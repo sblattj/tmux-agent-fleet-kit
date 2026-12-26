@@ -386,7 +386,9 @@ class GitHostCase(unittest.TestCase):
         r = [x for x in self.rows("token-restore") if x["step"] == "injector"][0]
         self.assertEqual(r["result"], "failed")
         self.assertIn("moved the active gh account", r["note"])
-        self.assertIn("--user bob", r["note"])
+        self.assertIn("AUTH sends ROUTE an AUTH-FIX", r["note"])
+        self.assertNotIn("auth switch", r["note"])  # AUTH never runs it, so the error never asks for it (Q1499)
+        self.assertNotIn("auth switch", out)
         self.assertFalse(any(c.startswith("auth switch") for c in self.gh_calls()))
         self.assertFalse(any("--show-token" in c for c in self.gh_calls()))
 

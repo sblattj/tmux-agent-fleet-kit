@@ -19,10 +19,22 @@ t "A: a resume at the dialog fails its proof and names AUTH" bash -c '[ "$1" != 
 out=$(FLEET_ROLE=worker FLEET_NAME=x "$FLEET" account-dialog answer acda-off --mode continue 2>&1)
 t "I: a worker can't answer" has "$out" "can't account-dialog answer"
 out=$("$FLEET" account-dialog answer acda-off 2>&1)
-for r in route auth; do
-  out2=$(FLEET_ROLE=$r FLEET_NAME=x "$FLEET" account-dialog answer acda-off 2>&1)
-  t "I: role $r is let through (to the off setting)" has "$out2" "the setting is off"
+out2=$(FLEET_ROLE=auth FLEET_NAME=x "$FLEET" account-dialog answer acda-off 2>&1)
+t "I: role auth is let through (to the off setting)" has "$out2" "the setting is off"
+# Q1499: only AUTH or the human answers Claude's account question. The mode is given, so a role let through presses keys
+for v in "answer acda-off --mode continue" "proof acda-off" "run --once"; do
+  # shellcheck disable=SC2086
+  out2=$(FLEET_ROLE=route FLEET_NAME=x "$FLEET" account-dialog $v 2>&1)
+  t "I: role route can't account-dialog ${v%% *}" has "$out2" "role route can't account-dialog ${v%% *}" || echo "$out2"
 done
+for r in route worker; do  # a leading -- once walked past the role check
+  for v in "answer acda-off --mode continue" "proof acda-off" "run --once"; do
+    # shellcheck disable=SC2086
+    out2=$(FLEET_ROLE=$r FLEET_NAME=x "$FLEET" account-dialog -- $v 2>&1)
+    t "I: role $r can't account-dialog -- ${v%% *}" has "$out2" "takes no leading --" || echo "$out2"
+  done
+done
+t "I: and route's tries pressed nothing" test -z "$(picks acda-off)"
 out2=$("$FLEET" account-dialog check acda-off 2>&1)
 t "I: check says what it would do" has "$out2" "answer would press keys now" || echo "$out2"
 t "I: and pressed nothing" test -z "$(picks acda-off)"
@@ -73,10 +85,18 @@ t "B: Continue only, never Copy" test "$(picks acda-run)" = "open-continue CONTI
 t "B: same session and pane" test "$(sid acda-run) $(pane acda-run)" = "$s0 $p0"
 t "B: one log line" until_ok 40 bash -c '[ "$(grep -c "account-dialog acda-run: continued" "$1")" = 1 ]' _ "$FLEET_STATE/log/fleet.log"
 t "B: the log has no account id or address" not grep -Eq 'acct-|org-|@example' "$FLEET_STATE/log/fleet.log"
+# Q1499: route may not answer, but ROUTE's tick and ensure still start the watcher
+for v in tick "account-dialog ensure"; do
+  tm kill-window -t "=${FLEET_TMUX_SESSION}-bg:account-dialog" >/dev/null 2>&1
+  t "B: the watcher is down before route's $v" until_ok 40 not running
+  # shellcheck disable=SC2086
+  FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" $v >/dev/null 2>&1
+  t "B: route's $v starts the watcher" until_ok 40 running
+done
 
 # --- (C)
 "$FLEET" stop acda-run >/dev/null 2>&1; : > "$ACCT_STUB/acda-run.picks"; dialog acda-run $ALL
-out=$("$FLEET" reopen acda-run 2>&1); rc=$?
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" reopen acda-run 2>&1); rc=$?  # Q1499: the launch proof still answers for ROUTE
 t "C: a resume gets past the dialog and the reopen succeeds" test "$rc" = 0 || echo "$out"
 t "C: Continue only, same session" test "$(picks acda-run)|$(sid acda-run)" = "open-continue CONTINUED |$s0" || { echo "--- sid $(sid acda-run), was $s0; reopen said:"; echo "$out"; state acda-run; }
 

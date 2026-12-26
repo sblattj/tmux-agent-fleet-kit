@@ -601,6 +601,21 @@ class StepCase(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.cfg, "hosts.yml.fleet-bak")))
         self.assertFalse(S.ensure_user_in_hosts(HOST, "alice"), "a second add changed hosts.yml again")
 
+    def test_a_write_that_moved_the_active_account_says_auth_fix_not_a_switch(self):
+        seen = iter(["octo-personal", "octo-work-account"])  # the active account before the write and after it
+        real, S.gh_active = S.gh_active, lambda host: next(seen)
+        self.addCleanup(setattr, S, "gh_active", real)
+        self.srv.token = "gho_" + "n" * 36
+        self.set_active("alice")
+        with open(os.path.join(self.gh, "api.json"), "w") as f:
+            json.dump({self.srv.token: {"login": "alice"}}, f)
+        with self.assertRaises(S.StepError) as err:
+            S.store_token(HOST, "alice", self.srv.token)
+        short = str(err.exception)[:120]  # run_step keeps 120 characters of a step's reason
+        self.assertIn("AUTH sends ROUTE an AUTH-FIX", short)
+        self.assertIn("moved from octo-personal to octo-work-account", short)
+        self.assertNotIn("auth switch", str(err.exception))
+
     def test_gh_without_status_json_still_finds_the_active_account(self):
         os.environ["FAKE_GH_NO_JSON"] = "1"
         self.assertEqual(S.gh_active(HOST), "bob")
