@@ -8940,7 +8940,8 @@ def given_answers(row):
     for n, old in enumerate(history):
         if isinstance(old, dict) and isinstance(old.get("answer"), str):
             then = {field: row[field] for field in ("aliases", "joinedWith", "joinBase") if field in row}
-            then.update(old, id=row.get("id"), status="answered", earlierAnswers=history[:n])
+            then.update(old, id=row.get("id"), status="answered", earlierAnswers=history[:n],
+                        reported=old.get("status") == ELSEWHERE)
             if old.get("deliveryId"):
                 then["answerDelivery"] = {"key": old["deliveryId"]}
             out.append((then, old.get("reopenedAt")))
@@ -8986,11 +8987,14 @@ def shared_answers(row, rows, among=None):
 
 
 def answer_position(answer, log):
-    """Where the line of this answer (a row from given_answers) sits in the log, or None."""
+    """Where the line of this answer (a row from given_answers) sits in the log, or None. A typed answer's line is
+    never a report, and a reported answer's always is: the two can have the same words."""
     ids, at, key = _decision_identities(answer), answer.get("answeredAt"), _receipt_key(answer)
+    reported = answer.get("reported", answer.get("status") == ELSEWHERE)
     for position, line in reversed(list(enumerate(log.rows, 1))):
         if (line.get("id") in ids and "amend" not in line and not line.get("action") and not line.get("retry")
-                and not line.get("takenBack") and (line.get("deliveryId") == key if key and line.get("deliveryId") else
+                and not line.get("takenBack") and is_elsewhere(line) == reported
+                and (line.get("deliveryId") == key if key and line.get("deliveryId") else
                      line.get("at") == at or (not line.get("deliveryId")
                                               and line.get("verbatim") == _first_words(answer)))):
             return position

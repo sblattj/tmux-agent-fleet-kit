@@ -2619,7 +2619,8 @@ def _task_written(cid, key, row):
 
 def _change_signed(line, row):
     """The answer path's own check, on one change. The desk's own caller label counts under any desk name: the desk may
-    have been renamed since. What it can't read isn't signed."""
+    have been renamed since. A change to a reported answer is a report too, never a typed yes: the caller label it was
+    saved with says who made it. What it can't read isn't signed."""
     stored = row.get("answerAmendment")
     held = line
     if isinstance(stored, dict) and stored.get("amendmentId") == line.get("amendmentId") is not None:
@@ -2629,7 +2630,9 @@ def _change_signed(line, row):
     try:
         if not isinstance(line.get("amended"), str):
             return False
-        return bool((line.get("caller") in mesh.DECIDE_CALLERS and held.get("caller") == line["caller"])
+        caller = line.get("caller")
+        known = caller in mesh.DECIDE_CALLERS or (mesh.is_elsewhere(line) and isinstance(caller, str) and caller != "")
+        return bool((known and held.get("caller") == caller)
                     or mesh.answer_signed(line, dict(row, answerAmendment=held)))
     except Exception:
         return False
