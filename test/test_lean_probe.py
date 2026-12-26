@@ -39,9 +39,9 @@ HOME_FILES = [".claude/CLAUDE.md", ".claude/AGENTS.md", ".claude/rules/**", "CLA
 RULES = [
     'Never rm -rf a path built from a bare variable; write rm -rf "${S:?}/${k:?}" or a literal path.',
     "Never run tmux kill-server or tmux kill-session without -L/-S naming your own server.",
-    "never a token, password or key on a command line",
-    "Never a tmux kill aimed at the fleet's own socket (`tmux -L fleet`), nor one under `env -u TMUX` without -L/-S",
-    "Never `rm` on another command's output",
+    "no token or password on a command line",
+    "no tmux kill on the fleet's own socket, nor under `env -u TMUX` without -L/-S",
+    "no `rm` on another command's output",
     "Secrets: never open a file made to hold them",
     "never quote any part of it",
     "never sign in, never ask for a password or key, never try another account",

@@ -8,6 +8,7 @@
   - The read-only limits do not change. Without that file a probe starts as it did; with it empty, unreadable or cut short too, and the launch says so. The lane's `OK` line ends with `start=lean` or `start=full`.
   - `lean_probe = "off"` in roles.toml turns it off.
   - Measured on one box: a probe's first request, its question included, is about 12,200 tokens on Claude instead of 33,000, and about 3,700 on OpenCode instead of 13,000. Yours depend on how long your home files are.
+- A probe's brief asks it to say, next to every "not found", what it searched, where and with which pattern (#1130).
 
 ### Fixed
 
