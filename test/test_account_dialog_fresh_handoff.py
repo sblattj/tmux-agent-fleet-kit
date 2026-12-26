@@ -189,6 +189,17 @@ class RunningCommand(unittest.TestCase):
         self.assertNotIn("Build it all", self.said[0], "it ended by itself: nothing was cut")
         self.assertNotIn("acfh-cmd", ad.load_tries())
 
+    def test_a_command_claude_moved_to_the_background_holds_the_lane_too(self):  # issue #1099
+        with open(os.path.join(CHOME, "projects", "-acfh", self.SID + ".jsonl"), "a") as f:
+            for r in ({"type": "assistant", "message": {"role": "assistant", "content": [
+                          {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make all", "description": "Build it all"}}]}},
+                      {"type": "user", "toolUseResult": {"stdout": "", "stderr": "", "backgroundTaskId": "b1"}, "message": {
+                          "role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                       "content": "Command was moved to the background (ID: b1) after running for 2s."}]}}):
+                f.write(json.dumps(dict(r, timestamp="2026-01-02T00:00:00Z")) + "\n")
+        self.assertIn("Build it all", ad.handle("acfh-cmd", "fresh"))
+        self.assertEqual(self.pressed, [])
+
     def test_past_the_bound_it_goes_on_and_names_the_command(self):
         self.command()
         with mock.patch.dict(os.environ, FLEET_ROLLOVER_MOVE="1000"):

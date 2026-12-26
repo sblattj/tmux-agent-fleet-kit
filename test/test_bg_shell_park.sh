@@ -253,6 +253,10 @@ eq "the cost mode's idle park keeps it the same way" keep-shell \
   "$(FLEET_COST_MODE=on FLEET_ROLES_FILE=/dev/null FLEET_NOW=$later "$LC" tick --json --no-hooks 2>/dev/null | jq -r '.[]|select(.name=="LEARN")|.action')"
 printf '{"type":"user","message":{"role":"user","content":"<task-notification><task-id>cmd1</task-id><status>completed</status></task-notification>"}}\n' >> "$FLEET_CLAUDE_HOME/projects/slug/$(uid 6).jsonl"
 eq "once the command ended it is park again" park "$(learn)"
+bgrec 6 mv1 "Build it all"
+eq "a command Claude moved to the background holds it too (#1099)" keep-shell "$(learn)"
+bgend 6 mv1
+eq "and once that one ended it is park" park "$(learn)"
 printf '[idle_park]\noutbox = "10m"\n' > "$T/off-roles.toml"
 p77=$(mkwin OUTBOX); addlane OUTBOX claude outbox "$(uid 77)" "$p77"; sess 77 shell
 task 77 cmd9 Bash "Command running in background with ID: cmd9" '{"command":"make all","run_in_background":true}'
