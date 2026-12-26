@@ -166,7 +166,8 @@ class Fleet:
                         with open(os.path.join(d, n), "rb") as f:
                             files[os.path.join(d, n)] = hashlib.sha256(f.read()).hexdigest()
         return {"files": files, "rows": self.rows(), "panes": self.panes(), "schedule": self.schedule_runs(),
-                "sign-in": self.fleet("login-start", "status")[1], "ui": self.fleet("ui", "url")[1],
+                "sign-in": self.fleet("login-start", "status")[1].splitlines()[0],  # the next lines name other fleets
+                "ui": self.fleet("ui", "url")[1],
                 "calls": re.sub(r"asked \w+ ago", "asked", self.tool("decision_list"))}
 
 
@@ -290,9 +291,11 @@ class TwoFleets(unittest.TestCase):
         self.assertEqual(self.ran(), {a.where(), b.where()})
         was = b.look()
         self.assertEqual(was["schedule"], True)
+        entry = [e for e in self.entries() if e["EnvironmentVariables"]["FLEET_STATE"] == b.state]
         a.stop()
         a.ok("login-start", "off")
         self.assertEqual(b.look(), was, "A stopped")
+        self.assertEqual(self.entries(), entry)
         self.assertIn("login-start: off", a.ok("login-start", "status"))
 
         kill_own_tmux(a.sock)
