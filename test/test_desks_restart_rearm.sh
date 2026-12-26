@@ -40,6 +40,7 @@ FAILS=0
 t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
 has() { printf '%s' "$1" | grep -qF -- "$2"; }
+hasnt() { ! has "$@"; }
 until_ok() { local n=$1; shift; while [ "$n" -gt 0 ]; do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; n=$((n-1)); done; return 1; }
 alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
 
@@ -80,22 +81,61 @@ fixture() { # file since-epoch -> a transcript with one live Monitor (WCMD) and 
     jq -cn --arg ts "$now" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_KILL",name:"TaskStop",input:{task_id:"bsh00001"}}]}}'
     jq -cn --arg ts "$now" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_SH2",name:"Bash",input:{command:"sleep 1005",run_in_background:true,description:"running shell"}}]}}'
     res toolu_SH2 "$now" "Command running in background with ID: bsh00002"
+    # #1096: Claude moved these foreground commands to the background itself: one still runs, one ended
+    for x in "MV bmov0001 1007 moved_shell" "MV2 bmov0002 1008 ended_move"; do
+      set -- $x
+      jq -cn --arg ts "$now" --arg i "toolu_$1" --arg c "sleep $3" --arg d "$4" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:$i,name:"Bash",input:{command:$c,description:$d,timeout:1}}]}}'
+      res "toolu_$1" "$now" "Command was moved to the background (ID: $2) after running for 2s. Output is being written to: /tmp/x." \
+        | jq -c --arg t "$2" '.toolUseResult={stdout:"",backgroundTaskId:$t,backgroundOutputPath:"/tmp/x",timedOutAfterMs:2000}'
+    done
+    printf '{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\\n<task-id>bmov0002</task-id>\\n<status>completed</status>\\n</task-notification>"}\n'
+    # an ordinary foreground command that only prints such a text is no background task
+    jq -cn --arg ts "$now" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_CAT",name:"Bash",input:{command:"cat old.log",description:"printed text"}}]}}'
+    res toolu_CAT "$now" "Command running in background with ID: bfake001." | jq -c '.toolUseResult={stdout:"x"}'
     # a replay record with no timestamp (Claude writes these too): never a start of its own
     jq -cn '{type:"api-request-blob",message:{content:[{type:"tool_use",id:"toolu_BLOB",name:"Monitor",input:{description:"blob",command:"sleep 1006",timeout_ms:3600000}}]}}'
     res toolu_BLOB "$now" "Monitor started (task bblob001)"
+    # odd records: ids that are no strings, half a character in a description, and a command with a secret and no description
+    printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":["x"],"content":"x"}]}}' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":["x"],"name":"Bash","input":{}},{"type":"tool_use","id":"toolu_K","name":"TaskStop","input":{"task_id":["x"]}}]}}'
+    # a stop that was refused ended nothing
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_K2","name":"TaskStop","input":{"task_id":"bsh00002"}}]}}' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_K2","is_error":true,"content":"no"}]}}'
+    # one refused because the task was over already says it ended
+    jq -cn --arg ts "$now" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_SH3",name:"Bash",input:{command:"sleep 1009",run_in_background:true,description:"over shell"}}]}}'
+    res toolu_SH3 "$now" "Command running in background with ID: bsh00003"
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_K3","name":"TaskStop","input":{"task_id":"bsh00003"}}]}}' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_K3","is_error":true,"content":"<tool_use_error>Task bsh00003 is not running (status: completed)</tool_use_error>"}]}}'
     echo 'not json'
-  } > "$f"
+  } | sed 's/"persistent watch"/"persistent watch \\ud83d"/' > "$f"
 }
 if [ -f "$LIB" ]; then
   s0=$(date +%s); fixture "$T/unit.jsonl" "$s0"
   out=$(python3 "$LIB" live --transcript "$T/unit.jsonl" --since "$(iso "$s0")" --now $(( s0 + 10 ))); rc=$?
   eq "bg_tasks: live exits 0" 0 "$rc"
-  eq "bg_tasks: the live tasks are the Monitor, the persistent one and the running shell" \
-    "blive001 bper0001 bsh00002" "$(printf '%s' "$out" | jq -r '[.[].task_id] | sort | join(" ")')"
+  eq "bg_tasks: the live tasks are the Monitor, the persistent one, the moved and the running shell" \
+    "blive001 bmov0001 bper0001 bsh00002" "$(printf '%s' "$out" | jq -r '[.[].task_id] | sort | join(" ")')"
   eq "bg_tasks: the live Monitor keeps its exact command" "$WCMD" "$(printf '%s' "$out" | jq -r '.[] | select(.task_id=="blive001") | .input.command')"
   out2=$(python3 "$LIB" live --transcript "$T/unit.jsonl"); rc=$?
   t "bg_tasks: without --since the older pane's Monitor counts" has "$out2" bold0001
   printf '%s' "$out" | jq '{tasks:.}' > "$T/unit.spec.json"
+  mkdir -p "$T/withsub/subagents"; cp "$T/unit.jsonl" "$T/withsub.jsonl"; fixture "$T/withsub/subagents/agent-a1.jsonl" "$s0"
+  sed -i.bak 's/bsh00002/bsubcmd1/g; s/blive001/bsubmon1/g; s/sleep 100/sleep 200/g' "$T/withsub/subagents/agent-a1.jsonl"
+  out3=$(python3 "$LIB" live --transcript "$T/withsub.jsonl" --since "$(iso "$s0")" --now $(( s0 + 10 )))
+  t "bg_tasks: a subagent's running command is listed too" has "$out3" bsubcmd1
+  t "bg_tasks: but not its Monitor, which is not the session's to re-arm" hasnt "$out3" bsubmon1
+  nm() { # INPUT-JSON [names args]: how one moved command is named
+    local i=$1; shift
+    { printf '{"type":"assistant","timestamp":"%s","message":{"content":[{"type":"tool_use","id":"n1","name":"Bash","input":%s}]}}\n' "$(iso "$s0")" "$i"
+      jq -cn '{type:"user",message:{content:[{type:"tool_result",tool_use_id:"n1",content:"moved"}]},toolUseResult:{backgroundTaskId:"bnam0001"}}'; } > "$T/n.jsonl"
+    python3 "$LIB" names --transcript "$T/n.jsonl" "$@" 2>&1; }
+  eq "names: a command with no description is named by its program and task id, never its text" "Bash curl (task bnam0001)" "$(nm '{"command":"curl -H \"Authorization: Bearer sk-abc\" https://x"}')"
+  eq "names: nor by a variable set before it" "Bash (task bnam0001)" "$(nm '{"command":"GH_TOKEN=ghp_abc gh api x"}')"
+  eq "names: control characters and half characters are dropped" "Bash Watch [2J x" "$(nm '{"command":"x","description":"Watch \u001b[2J\u0007 x\ud83d"}')"
+  eq "names --moved: one inside its own timeout (120 s when it names none)" "Bash w" "$(nm '{"command":"x","description":"w"}' --moved --now $(( s0 + 100 )))"
+  eq "names --moved: past it, nothing" "" "$(nm '{"command":"x","description":"w"}' --moved --now $(( s0 + 121 )))"
+  eq "names --moved: its own timeout counts" "Bash w" "$(nm '{"command":"x","description":"w","timeout":600000}' --moved --now $(( s0 + 599 )))"
+  eq "names --moved: a command started in the background on purpose is not one" "" "$(nm '{"command":"x","description":"w","run_in_background":true}' --moved --now $(( s0 + 1 )))"
+  eq "names: nor by a first word that looks like a key" "Bash (task bnam0001)" "$(nm '{"command":"ghp_0123456789012345678901234567890123456789 x"}')"
+  nm '{"command":"npm test","description":"w"}' > /dev/null; sed "s/$(iso "$s0")/$(iso $(( s0 + 300 )))/; s/n1/n2/g; s/bnam0001/bnam0002/" "$T/n.jsonl" > "$T/n2.jsonl"; cat "$T/n2.jsonl" >> "$T/n.jsonl"
+  eq "names --moved: the same command moved twice, the later one still runs" "Bash w" "$(python3 "$LIB" names --moved --transcript "$T/n.jsonl" --now $(( s0 + 302 )))"
   pr=$(python3 "$LIB" prompt --spec "$T/unit.spec.json" --desk DECIDE)
   eq "bg_tasks: the prompt has two Monitor lines" 2 "$(printf '%s\n' "$pr" | grep -c '^Monitor {')"
   t "bg_tasks: the prompt says re-arm first" has "$pr" "re-arm each standing Monitor with exactly this input"
@@ -155,6 +195,17 @@ w1=$(watchpid)
 t "setup: its heartbeat is fresh" until_ok 20 fresh_beat
 status DECIDE shell
 
+# #1096: a command Claude moved to the background after a moment is work the desk still waits for. The restart waits for it
+# as it did while that command held the turn: until it ends, or for its own timeout (the fixture's other one is past it)
+DT=$FLEET_CLAUDE_HOME/projects/slug/$dsid.jsonl
+jq -cn --arg ts "$(iso "$(date +%s)")" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_ONE",name:"Bash",input:{command:"sleep 1010",description:"one shot"}}]}}' >> "$DT"
+jq -cn '{type:"user",message:{content:[{type:"tool_result",tool_use_id:"toolu_ONE",content:"moved"}]},toolUseResult:{backgroundTaskId:"bone0001"}}' >> "$DT"
+out=$("$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 3 --wait 2>&1); rc=$?
+eq "a moved command inside its own timeout: the restart waits, then stops nothing" 1 "$rc"
+t "and says which command" has "$out" "Bash one shot"
+eq "DECIDE is still on its pane" "$oldp" "$(pane DECIDE)"
+printf '{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\\n<task-id>bone0001</task-id>\\n<status>completed</status>\\n</task-notification>"}\n' >> "$DT"
+
 out=$("$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 60 --wait 2>&1); rc=$?
 eq "restart exits 0" 0 "$rc"; [ "$rc" = 0 ] || printf '    %s\n' "$out" | tail -15
 t "the log ends OK restarted" grep -q "OK restarted DECIDE" "$LOG"
@@ -168,16 +219,17 @@ t "the new watch is a child of DECIDE's new pane" bash -c 'pp=$(tmux -L "$1" dis
 t "its heartbeat is fresh again" until_ok 20 fresh_beat
 eq "exactly one copy of the watch was re-armed" 2 "$(wc -l < "$T/watch.pids" | tr -d ' ')"
 spec=$FLEET_STATE/desks/DECIDE.rearm.json
-eq "the recorded spec has the live Monitor, the persistent one and the running shell" "blive001 bper0001 bsh00002" "$(jq -r '[.tasks[].task_id] | sort | join(" ")' "$spec" 2>/dev/null)"
+eq "the recorded spec has the live Monitor, the persistent one, the moved and the running shell" "blive001 bmov0001 bper0001 bsh00002" "$(jq -r '[.tasks[].task_id] | sort | join(" ")' "$spec" 2>/dev/null)"
 eq "the spec names the session" "$dsid" "$(jq -r .session_id "$spec" 2>/dev/null)"
 pr=$(cat "$T/prompt/DECIDE" 2>/dev/null)
 want=$(jq -c '.tasks[] | select(.task_id=="blive001") | .input' "$spec" 2>/dev/null | python3 -c 'import json,sys; print(json.dumps(json.loads(sys.stdin.read()), ensure_ascii=False, sort_keys=True))' 2>/dev/null)
 t "the resume prompt carries the watch's exact Monitor input" bash -c '[ -n "$2" ] && printf "%s\n" "$1" | grep -qxF -- "Monitor $2"' _ "$pr" "$want"
-t "the resume prompt never names an ended task" bash -c '! printf "%s" "$1" | grep -qE "finished watch|expired watch|timed out watch|older pane watch|stopped shell|sleep 1006"' _ "$pr"
+t "the resume prompt never names an ended task" bash -c '! printf "%s" "$1" | grep -qE "finished watch|expired watch|timed out watch|older pane watch|stopped shell|ended_move|printed text|sleep 1006"' _ "$pr"
+t "#1096: the resume prompt lists the moved command, as a shell not to replay blindly" bash -c 'printf "%s\n" "$1" | grep -A9 "never a one-shot" | grep "^Bash " | grep -q "sleep 1007"' _ "$pr"
 t "the argv resumes the session, then the prompt after --" bash -c 'grep -qx -- "--resume" "$1" && grep -qx -- "$2" "$1" && grep -qx -- "--" "$1"' _ "$T/argv/DECIDE" "$dsid"
 t "the one-shot prompt file was consumed by the window script" test ! -e "$FLEET_STATE/launch/DECIDE.resume.txt"
-t "the log names the re-armed tasks" grep -q "re-arm: 3 background task(s) still running" "$LOG"
-t "DECIDE's outcome line names what its resume prompt re-arms" until_ok 20 grep -q "its resume prompt told it to re-arm first the 3 background task" "$FLEET_STATE/inbox/DECIDE.jsonl"
+t "the log names the re-armed tasks" grep -q "re-arm: 4 background task(s) still running" "$LOG"
+t "DECIDE's outcome line names what its resume prompt re-arms" until_ok 20 grep -q "its resume prompt told it to re-arm first the 4 background task" "$FLEET_STATE/inbox/DECIDE.jsonl"
 
 # ---- (3) controls: an idle desk (no background task) gets no resume prompt; `shell` with nothing live in the
 # transcript keeps the hand re-arm note. The transcript holds a load of the current desk skill, so the #970 check

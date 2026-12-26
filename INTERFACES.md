@@ -2933,11 +2933,14 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   (`restart-idle PANE NAME`, `lib/fleet_opencode_idle.py`): a running turn, an open permission prompt or question in any directory
   its server has loaded, text in the box, or a server that does not answer is `busy`. Then `fleet stop` DESK (a dead pane skips it)
   and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof] [--resume-prompt F]`, both
-  without FLEET_ROLE. Re-arm (issue #246): when a read saw `status` `shell` and the desk's roster cli is claude (or
+  without FLEET_ROLE. A command that Claude moved to the background itself keeps the desk busy (issue #1096) until it
+  ends, or until its own timeout has passed (the call's `timeout`, else 120 s; `fleet_bg_tasks.py names --moved`): the
+  time it would have held the turn without the move. Re-arm (issue #246): when a read saw `status` `shell` and the desk's roster cli is claude (or
   unset), before the stop `lib/fleet_bg_tasks.py live --transcript <CHOME>/projects/*/<sid>.jsonl --since <roster
-  resumedAt, else at>` lists the background tasks still running: assistant `tool_use` Monitor, or Bash with
-  `run_in_background: true`, whose `tool_result` gave a task id (`Monitor started (task X`, `running in background with
-  ID: X`), with no end: no `<task-notification>` naming it with `<status>completed|failed|killed|stopped</status>` or
+  resumedAt, else at>` lists the background tasks still running: assistant `tool_use` Monitor or Bash whose
+  `tool_result` gave a task id (`Monitor started (task X`; for Bash with `run_in_background: true` also `running in
+  background with ID: X`; the record's `toolUseResult.backgroundTaskId`, the only sign that counts for a foreground Bash
+  call, which Claude moved to the background itself, issue #1096), with no end: no `<task-notification>` naming it with `<status>completed|failed|killed|stopped</status>` or
   `[Monitor expired after`, no TaskStop/KillShell/KillBash naming it, and (Monitor, not `persistent`) start +
   `timeout_ms` still ahead; identical inputs listed once. A non-empty list is written to `$FLEET_STATE/desks/DESK.rearm.json`
   and `fleet_bg_tasks.py prompt` turns it into `desks/DESK.rearm-prompt.txt`: one `Monitor <input JSON>` line per
@@ -3512,8 +3515,13 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   GOAL WAIT marker holds (issue #273: marker present, goal file not edited since the wait, the loop still waiting).
   A claude worker with a live pane that would be `park` while its session status is `shell` (idle with a background
   command or a Monitor running) gets ACTION `keep-shell` (issue #390; `--json` has it as `bgShell`): `fleet park` refuses
-  it (`FAIL NAME has a background command running in its session, which a park would kill; not parked ...`) without
-  `--force`, `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. A claude
+  it (`FAIL NAME has a background command running in its session (Bash DESCRIPTION; ...), which a park would kill; not
+  parked ...`) without `--force`. In the middle of a turn the status is `busy` or a dialog, so there park reads the
+  transcript (`fleet_bg_tasks.py names --shells`) and refuses the same way while a background Bash command of the lane has
+  no recorded end, one that Claude moved there itself or a subagent started included (issue #1096), or when that check
+  fails or the transcript of one of its sessions is not there (two kinds park: a lane
+  with no status, no transcript and no other session it went on in, and an ACP lane with no transcript). A lane whose recorded process is gone and whose session reports no status runs nothing. A command with no DESCRIPTION is named by its program and task id, never
+  by its text. At `keep-shell` also: `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. A claude
   desk with `idle_park` set is held the same way (`keep-shell`, `bgShell`) while a background command runs; only Monitors
   hold no desk, and `fleet desks off` goes on (issue #1124).
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
