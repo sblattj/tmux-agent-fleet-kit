@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- `fleet outbox add` tells OUTBOX by itself, so a lane no longer sends a message about its draft (fixes #1104).
+  - A new or changed draft gives OUTBOX one inbox line and one wake. The same draft saved again, or a refused add, gives none.
+  - The line names the draft and the lane, never the text, the person or the chat. It approves nothing: only your own `send NUMBER` sends.
+  - When OUTBOX can't be told, the draft stays saved, and the command says so and prints the command that tells it.
+
 ## v1.0.48 (2026-12-25)
 
 ### Added

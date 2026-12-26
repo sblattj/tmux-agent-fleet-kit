@@ -1563,7 +1563,11 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   whose it is, `by the human` or `by someone else` (`author unknown` when the read can't tell, Jira), never a name (#949).
 - `fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
   [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments] [--mention NAME ... | --clear-mentions]`:
-  `OK ID drafted (chat C ...)`. For a chat app (no `--app`, `teams`, `messages`, `slack`) a bare link inside parentheses,
+  `OK ID drafted (chat C ...)`. A new or changed draft then puts one line `[outbox saved] Draft ID was saved by LANE. ...`
+  in OUTBOX's inbox and wakes it once (#1104), after the ledger lock is released; nothing for the same draft saved again
+  (`OUTBOX: not told again, nothing changed`), a refused add or OUTBOX's own. The line holds no text, person or chat and
+  approves nothing. When it can't be delivered the draft stays saved, the exit code stays 0, and `WARN OUTBOX was not told`
+  comes with the `fleet send OUTBOX ...` command that does it. For a chat app (no `--app`, `teams`, `messages`, `slack`) a bare link inside parentheses,
   outside code and markdown links, adds `WARN ID: URL is a bare link inside parentheses ...` with the `[label](https://...)`
   form, and `verify` refuses that text, nothing verified (#949, `lib/fleet_outbox_lint.py`). `--mention NAME` (#731, repeat in order; one line, no leading `@`, no repeats) is a person to
   @mention by the full name the chat's @ list shows: kept as the row's `mentions`, passed in the stage file, shown on the card

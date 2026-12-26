@@ -86,6 +86,23 @@ class Saved(LivingBase):
         self.save("d1")
         self.count(2)
 
+    def test_a_file_with_new_bytes_at_the_same_path_gives_one(self):
+        page = self.root / "page.html"
+        page.write_text("one")
+        self.save("d1", TEXT, "--attachment", str(page))
+        self.save("d1", TEXT, "--attachment", str(page))
+        self.count(1)
+        page.write_text("two")
+        self.save("d1", TEXT, "--attachment", str(page))
+        self.save("d1", TEXT, "--attachment", str(page))
+        self.count(2)
+        self.save("d2", "Part two.\n", "--join", "d1")
+        self.save("d1", TEXT)  # the same file, now on a part
+        self.count(3)
+        page.write_text("three")
+        self.save("d1", TEXT)
+        self.count(4)
+
     def test_a_recheck_gives_none(self):
         self.save("d1")
         self.fleet("recheck", "d1", FLEET_NAME="lane-a")

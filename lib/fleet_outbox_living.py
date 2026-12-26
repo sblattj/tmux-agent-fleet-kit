@@ -327,6 +327,19 @@ def facts(m):
                       subject=m.get("topic"), target=m.get("channelTarget"))
 
 
+def new_bytes(m, files):
+    """Issue #1104: keep the hash of each attachment on the row (or part), and say whether a file it had has new bytes now."""
+    now, old = {}, m.pop("fileShas", None)
+    for path in files or []:
+        try:
+            now[path] = hashlib.sha256(ob.read_attachment(path)).hexdigest()
+        except (OSError, ob.Fail):
+            now[path] = None
+    if now:
+        m["fileShas"] = now
+    return any(path in now and now[path] != sha for path, sha in (old or {}).items())
+
+
 def void(m):
     """An earlier preview and approval don't count anymore, and the text must be verified again."""
     new_revision(m)
@@ -341,6 +354,8 @@ def part_of(m):
         raise ob.Fail("cannot read the text of %s, so nothing was merged" % m["id"])
     part = {"id": m["id"], "from": m.get("from"), "at": m.get("updatedAt"), "sha": sha, "topic": m.get("topic"),
             "chat": m.get("chat"), "attachments": list(m.get("attachments") or [])}
+    if m.get("fileShas"):
+        part["fileShas"] = m["fileShas"]
     if m.get("mergedFrom"):
         part.update(combined=True, attachments=[])  # its files belong to the ids in mergedFrom
     return part
@@ -462,6 +477,7 @@ def add_part(d, a, cur, text, sha, metadata):
     if mine and (text is None or sha == mine["sha"] or (cur is host and not host.get("merge") and sha == host.get("sha"))):
         changed = a.chat != label or files != list(mine.get("attachments") or []) or bool(cleared) or mentioned
         mine.update(chat=a.chat, attachments=files)
+        rewritten = new_bytes(mine, files)
         if host.get("merge"):
             if changed:
                 host["merge"]["token"] = uuid.uuid4().hex[:12]
@@ -471,14 +487,18 @@ def add_part(d, a, cur, text, sha, metadata):
             if facts(host) != before:
                 void(host)
         ob.save_ledger(d)
+        a.saved = changed or rewritten
         if changed:
             ob.log("update", dict(cur, chat=a.chat, chatFrom=None), into=host["id"])
         print("OK %s is %s part of %s (%s)" % (a.id, "changed as" if changed else "unchanged and already", host["id"],
                                              host["state"]))
         return 0
-    wait_for_text(host, [{"id": a.id, "from": owner, "at": ob.iso(), "sha": sha, "topic": a.topic or cur.get("topic"),
-                          "chat": a.chat, "attachments": files}])
+    part = {"id": a.id, "from": owner, "at": ob.iso(), "sha": sha, "topic": a.topic or cur.get("topic"), "chat": a.chat,
+            "attachments": files}
+    new_bytes(part, files)
+    wait_for_text(host, [part])
     ob.save_ledger(d)
+    a.saved = True
     ob.log("merge", dict(cur, sha=sha), into=host["id"])
     say_merged(a.id, host)
     return 0
