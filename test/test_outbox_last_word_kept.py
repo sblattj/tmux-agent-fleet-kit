@@ -72,6 +72,23 @@ class Orders:
                 self.assertEqual((None, "its last card is out of date; DECIDE shows a new one"), (text["number"], text["cardWhy"]))
                 self.goes_out_only_with_the_sentence("b")
 
+    def test_the_lists_compare_the_words_not_the_markup_or_an_unread_twin(self):
+        """b0 comes first and its text is gone. b1 has the same bytes, and only their markup differs from a's."""
+        self.play("s")
+        label = self.label
+        for mid in ("b0", "b1"):
+            self.make(mid, "--separate", text="The **report** is done.\n")
+            self.card(mid)
+        self.label = label
+        self.steps("n")
+        self.fleet("drop", "a", "--reason", "x")
+        body, = (p for p in self.odir.rglob("b0*") if p.is_file() and p.read_bytes().startswith(b"The **report**"))
+        body.unlink()
+        row, entry, tell, _text = self.views("b1")
+        self.assertIsNone(row["number"])  # its line names the other open draft first
+        self.assertIn("is out of date", entry["waitsOn"])
+        self.assertIn("It can't be sent now", tell)
+
     def test_the_lists_say_that_a_joined_text_of_another_draft_is_held(self):
         self.make("a")
         self.approve("a")

@@ -175,8 +175,8 @@ def has_text(row, parts, exact=False):
     return False
 
 
-def covers(row, binding):
-    return matches(row, binding["bodyHash"], _KEYS.get(binding["bodyHash"], []), place(binding))
+def covers(row, binding, keys=None):
+    return matches(row, binding["bodyHash"], _KEYS.get(binding["bodyHash"], []) if keys is None else keys, place(binding))
 
 
 # ---- the record ---------------------------------------------------------------------------------------------
@@ -975,16 +975,15 @@ def written(d, m):
 
 # ---- his last word on this text ---------------------------------------------------------------------------------
 
-def said_not_sent(d, binding, m):
+def said_not_sent(d, binding, m, keys=None, journal=None):
     """[(key, draft, when or None)] of every time the human called this text, or a text joined into this draft, not sent for
     this place, this draft's own earlier send included, unless that draft was sent since. The key names the row and the
-    word, so a later word is another one. A time that can't be read counts as now. What the chat showed is no word of his."""
-    journal, out = journal_rows(), []
+    word, so a later word is another one. A time that can't be read counts as now. What the chat showed is no word of his.
+    keys: the text's own, for a list that read it itself."""
+    journal, out = journal_rows() if journal is None else journal, []
     parts = m.get("mergedFrom", [])
     for r in load():
         if status(r, d.get(r["id"]), journal) != WATCH:
-            continue
-        if not covers(r, binding) and not (any(same_place(x, place(binding)) for x in r["places"]) and has_text(r, parts)):
             continue
         by, at = r.get("answeredBy"), r.get("answeredAt")
         if r.get("answer") != NOT_SENT:
@@ -992,6 +991,9 @@ def said_not_sent(d, binding, m):
             by, at = end.get("outcomeBy"), end.get("outcomeAt")
         when = ob.parse_iso(at)
         if by not in ob.BY_WORD or when is not None and ob.now() - when > KEEP:
+            continue
+        if not covers(r, binding, keys) and not (
+                any(same_place(x, place(binding)) for x in r["places"]) and has_text(r, parts)):
             continue
         out.append(("%s %s" % (r["key"], at), r["id"], None if when is None else at))
     return sorted(out, key=lambda x: (x[1], str(x[2])))
@@ -1026,10 +1028,10 @@ def keys_on(shown):
     return [x for x in known if isinstance(x, str)] if isinstance(known, list) else []
 
 
-def card_lacks(d, m, binding):
+def card_lacks(d, m, binding, keys=None, journal=None):
     """(what he said since that this draft's card doesn't say, the drafts it calls not sent that he called sent since)."""
     known = keys_on(m.get("sendPreview") or {})
-    said = said_not_sent(d, binding, m)
+    said = said_not_sent(d, binding, m, keys, journal)
     new = [x for x in said if x[0] not in known]
     return new, [] if new else sent_since(d, known, said)
 
@@ -1108,10 +1110,10 @@ def blocked(d, journal):
                     asked.add(question)
                 found[m["id"]] = {"id": r["id"], "sent": False, "part": r["id"] in ids - {m["id"]} and part, "asks": asks,
                                   "differs": differs(r, journal), "label": next(iter(labels(r, d.get(r["id"]))), None)}
-            elif (m.get("sendPreview") or {}).get("way") == "send":
+            elif (m.get("sendPreview") or {}).get("way") == "send" and (keys_on(m["sendPreview"]) or any(
+                    how == WATCH for _, how in rows)):
                 digest, keys = shown_text(m)
-                _KEYS.setdefault(digest, keys)
-                if any(card_lacks(d, m, {**m, "bodyHash": digest})):
+                if any(card_lacks(d, m, {**m, "bodyHash": digest}, keys, journal)):
                     found[m["id"]] = {"id": m["id"], "sent": False, "part": False, "asks": False, "card": True}
         except (KeyError, TypeError, AttributeError):  # `refuse` stops on it too; the other drafts still get their line
             found[mid] = {"id": mid, "asks": False, "damaged": ob.desk.DAMAGED_ROW}

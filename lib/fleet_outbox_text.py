@@ -89,14 +89,14 @@ def live_card(m, cfg, text, masked):
         ob.desk.put_blocked([entry], ob.hand.blocked({**ob.load_ledger(), m["id"]: m}, approvals))
         if entry.get("held") or entry.get("blocked"):
             return None, (ob.desk.held_line if entry.get("held") else ob.desk.blocked_line)(entry)[len("hold: "):]
-        if entry.get("lacks"):
-            return None, "its last card is out of date; DECIDE shows a new one"
     except ob.Fail as e:
         return None, str(e)
     except (KeyError, TypeError, AttributeError):  # a damaged row, maybe another draft's; every verb stops on it too
         return None, ob.desk.DAMAGED_ROW[len("hold: "):]
     if m["state"] not in ob.desk.READY:
         return None, "the draft is %s, so it has no card to send" % m["state"]
+    if entry.get("lacks"):
+        return None, "its last card is out of date; DECIDE shows a new one"
     if not shown:
         return None, "its card hasn't been shown yet"
     if cfg is None:
