@@ -57,6 +57,7 @@
   - When the new CLI's pane can't be stopped, the old session is not started and the desk's settings are not put back over it. The message says what to run.
   - One failed read of the tmux server's id no longer makes a desk that is back read as down.
 - A restore after a restart now ends with `OK restore done: the fleet is up` (fixes #1119).
+- A waiting `fleet restore` no longer gives up in the moment another run ends (refs #1053).
 - A failed Claude sign-in on macOS always says why (fixes #1123). When Claude printed its error and ended while the kit was busy with the browser, the reason was lost and only "ended early" was left.
 - `fleet outbox add --reply-to` for a chat is refused with a text that says to leave `--reply-to` out (fixes #1123). Before, it named only the options of a Teams channel.
 - AUTH asks a question that needs your answer as a numbered call, never as a plain message (fixes #1123).
