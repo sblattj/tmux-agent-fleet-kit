@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -188,6 +189,21 @@ class Saved(LivingBase):
         self.assertIn("OK d2 is unchanged", self.save("d2", "Part two.\n"))
         self.count(4)
 
+    def test_the_combined_text_saved_again_gives_none_unless_it_was_lost(self):
+        self.save("d1")
+        self.save("d2", "Part two.\n", "--join", "d1")
+        self.combine("d1", "Both parts.")
+        self.count(2)
+        self.assertIn("OK d1 is unchanged", self.save("d1", "Both parts."))
+        self.count(2)
+        body = self.odir / "bodies" / "d1.md"
+        body.unlink()
+        self.assertIn("OK d1 is changed", self.save("d1", "Both parts."))
+        self.assertEqual(body.read_text(), "Both parts.")
+        self.count(3)
+        self.save("d1", "Both parts.")
+        self.count(3)
+
     def test_a_part_that_names_another_place_is_refused_and_gives_none(self):
         self.save("d1")
         self.save("d2", "Part two.\n", "--join", "d1")
@@ -296,6 +312,7 @@ class Saved(LivingBase):
         self.env.update(FLEET_REOPEN_WAIT="1", FLEET_WAKE_DEFER_MAX="1")
         self.script("fleet-stub", 'sleep 3\n')
         slow = self.save("d1")
+        self.wait_for("reopen-follow OUTBOX: reopen pid")  # the detached follower's last act
         self.lane("OUTBOX", role="outbox", cli="codex", session_id="x")
         self.env["FLEET_CODEX_BIN"] = self.script("codex-stub", "exit 1\n")
         refused = self.save("d1", "Changed.\n")
@@ -409,6 +426,14 @@ class Saved(LivingBase):
         self.assertEqual(len(self.told()), 2)
         self.send("d1", rc=1)
         self.assertEqual(self.sent(), [])
+
+    def wait_for(self, words):
+        path, due = self.state / "log" / "fleet.log", time.monotonic() + 60
+        while time.monotonic() < due:
+            if path.exists() and words in path.read_text():
+                return
+            time.sleep(.05)
+        self.fail("no %r in: %s" % (words, path.read_text() if path.exists() else "no log"))
 
     def edit_roster(self, change):
         path = self.state / "roster.json"

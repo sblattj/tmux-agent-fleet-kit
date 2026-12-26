@@ -472,10 +472,13 @@ def add_part(d, a, cur, text, sha, metadata):
     if a.chat != label:
         host["chat"] = a.chat  # the newest change of the label counts for the whole draft
         host.pop("chatFrom", None)
-    lost = text is not None and not os.path.isfile(part_path(sha))
+    whole = text is not None and cur is host and not host.get("merge") and sha == host.get("sha")  # the combined text
+    lost = text is not None and not os.path.isfile(ob.body_path(host["id"]) if whole else part_path(sha))
+    if whole and lost:
+        write_private(ob.body_path(host["id"]), text.encode())
     if text is not None:
         save_part(text.encode())  # also when it is unchanged: that repairs a lost file
-    if mine and (text is None or sha == mine["sha"] or (cur is host and not host.get("merge") and sha == host.get("sha"))):
+    if mine and (text is None or sha == mine["sha"] or whole):
         changed = a.chat != label or files != list(mine.get("attachments") or []) or bool(cleared) or mentioned
         mine.update(chat=a.chat, attachments=files)
         again = new_bytes(mine, files) or lost
