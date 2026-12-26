@@ -390,10 +390,14 @@ class TwoFleets(unittest.TestCase):
         old, new = Fleet(self, "a"), Fleet(self, "b")
         old.ok("login-start", "on")
         self.assertNotIn("another entry", old.ok("login-start", "status"))
-        for what in ("status", "on", "off"):
+        for what in ("status", "on", "status", "off"):
             out = new.ok("login-start", what)
             self.assertIn("another entry starts the fleet in " + old.state, out)
             self.assertIn("FLEET_STATE=%s fleet login-start off" % old.state, out)
+        third = Fleet(self, "c")  # a fleet with an entry of its own name moves: that one is named too
+        new.ok("login-start", "on")
+        self.assertIn("another entry starts the fleet in " + new.state, third.ok("login-start", "status"))
+        new.ok("login-start", "off")
         old.ok("login-start", "off")
         self.assertNotIn("another entry", new.ok("login-start", "status"))
 
@@ -402,7 +406,7 @@ class TwoFleets(unittest.TestCase):
         a.ok("login-start", "on")
         shutil.rmtree(a.state)
         self.assertIn("login-start: off", b.ok("login-start", "status"))
-        b.ok("login-start", "on")
+        self.assertIn("it replaces the entry of a fleet whose folder is not there: " + a.state, b.ok("login-start", "on"))
         self.assertEqual([e["EnvironmentVariables"]["FLEET_STATE"] for e in self.entries()], [b.state])
 
 

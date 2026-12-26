@@ -304,7 +304,7 @@ class TestList(StaleBase):
     def test_another_fleets_server_is_not_listed(self):  # issue #1137: tick told this fleet to restart that one's lane
         ours = self.start(FLEET_MESH_REEXEC="0")
         os.unlink(os.path.join(self.state, "mesh", "%d.json" % ours.p.pid))
-        other = os.path.join(self.tmp, "other-state")
+        other = os.path.join(self.tmp, "other state")
         os.makedirs(other)
         theirs = self.start(FLEET_MESH_REEXEC="0", FLEET_STATE=other)
         self.edit_kit()

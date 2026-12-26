@@ -1784,8 +1784,8 @@ Set the three variables in every terminal, script and timer you use for that fle
 Shared on purpose, since both belong to one user:
 
 - What the install writes in each CLI's own home (plugin, MCP entry, hooks, role profiles), and the `fleet` command itself: one kit version. An install or update changes both fleets. A session belongs to the fleet its environment names.
-- The fleet rules, in part. The rendered file and its scope are in `FLEET_CONFIG_DIR`, but what a CLI loads from its own home comes from the fleet that ran the last install or rules refresh. In `lanes` scope, run `fleet rules refresh --rules-scope lanes` once with each fleet's settings, or the second fleet's Claude lanes start without the rules.
-- Your sign-ins, and the browser with its tabs. Tab leases go by lane name, so give lanes that use the browser different names. `fleet browse reap` knows only its own fleet's lanes. A browser per fleet keeps both apart: set `CDP_BASE` and `CDP_ARTIFACT_DIR` where you start that fleet. The start at sign-in doesn't carry those two.
+- The fleet rules, in part. The rendered file and its scope are in `FLEET_CONFIG_DIR`, but what a CLI loads from its own home comes from the fleet that ran the last install or rules refresh. In `lanes` scope, run `fleet rules refresh --rules-scope lanes` with each fleet's settings, and again after each update; otherwise the Claude lanes of the fleet you left out start without the rules or with old ones.
+- Your sign-ins, and the browser with its tabs. Tab leases go by lane name, so give lanes that use the browser different names. `fleet browse reap` knows only its own fleet's lanes. A browser per fleet keeps both apart: set `CDP_BASE` and `CDP_ARTIFACT_DIR` before that fleet's tmux server starts. A running fleet doesn't pick them up, and the start at sign-in doesn't carry them.
 - The Fleet UI app: there is one per user. Open the second fleet with `fleet ui --browser`.
 - Notices on your screen, and the desktop itself: let one fleet at a time run lanes that use the mouse and keyboard.
 
