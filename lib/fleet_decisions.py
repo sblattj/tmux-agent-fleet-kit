@@ -463,7 +463,8 @@ def called_list():
         if receipt.get("key") and ln.get("deliveryId") == receipt["key"]:
             delivery = {**delivery, **{lane: step["result"] for lane, step in (receipt.get("lanes") or {}).items()
                                       if step.get("result")}}
-        b = badge_of(delivery)
+        elsewhere = mesh.is_elsewhere(ln)
+        b = "elsewhere" if elsewhere else badge_of(delivery)
         rep = reports.get(cid)
         out.append({"id": cid, "at": ln.get("at"), "time": hhmm(ln.get("at")), "question": c.get("question", ""),
                     "asker": ln.get("asker"), "verbatim": ln.get("verbatim"), "kind": ln.get("kind"),
@@ -472,6 +473,7 @@ def called_list():
                     "retry": b in ("failed", "queued") and bool(delivery),
                     "acted": (None if not rep else ("acted on" if rep.get("ok") else "act failed")),
                     "actedNote": rep.get("note") if rep else None, "source": ln.get("source"),
+                    "where": ln.get("where") if elsewhere else None, "how": ln.get("how") if elsewhere else None,
                     "watch": watch_of(cid, c, meta), "task": (meta.get(cid) or {}).get("kind"),
                     "forwarded": ln.get("forwarded"), "learned": learned.get(cid), "sourceTag": mesh.source_tag(c)})
     out.sort(key=lambda r: (r.get("at") or "", _idnum(r["id"])), reverse=True)
@@ -526,6 +528,8 @@ def resolve_answer(card, option=None, text=None, kind=None, refuse=False):
             card["id"], o, ", ".join(x["letter"] for x in card["options"]) or "none, answer with --text"))
     if text is None or not str(text).strip():
         raise ValueError("an option letter or answer text is required")
+    if kind and kind not in mesh.ANSWER_KINDS:
+        raise ValueError("unknown kind of answer %r (one of: %s)" % (kind, ", ".join(mesh.ANSWER_KINDS)))
     return str(text), (kind or "own")
 
 
@@ -1369,12 +1373,20 @@ def find(text):
 
 
 def _answer_pick(row, verbatim, kind):
-    """issue #953: the option letter for a clean pick of one option, else the answer kind (own, refuse, ...)."""
+    """issue #953: the option letter for a clean pick of one option, else the answer kind (own, refuse, ...). An answer
+    given elsewhere keeps that kind beside the letter."""
     o = mesh._picked_option(row, verbatim)
+    if kind == mesh.ELSEWHERE:
+        return (o["letter"] if o else "own"), kind
     if o and kind in ("", "pick"):
         return o["letter"], "pick"
     kind = kind if kind and kind != "pick" else "own"
     return kind, kind
+
+
+def _answer_kind(row, kind):
+    """`kind`, unless the call was answered elsewhere: that comes from its status, log line or not."""
+    return mesh.ELSEWHERE if row.get("status") == mesh.ELSEWHERE else kind
 
 
 def recent(limit=20):
@@ -1390,7 +1402,7 @@ def recent(limit=20):
     def add(row, lg):
         verbatim = lg.get("verbatim") or row.get("answer") or ""
         row = mesh._revisions().as_of_rev(row, row.get("answeredRev") or lg.get("answeredRev"))  # issue #996
-        pick, kind = _answer_pick(row, verbatim, lg.get("kind") or row.get("answerKind") or "")
+        pick, kind = _answer_pick(row, verbatim, _answer_kind(row, lg.get("kind") or row.get("answerKind")) or "")
         at = lg.get("at") or row.get("answeredAt") or ""
         out.append({"id": row.get("id"), "at": at, "date": at[:10], "pick": pick, "kind": kind,
                     "question": row.get("question") or "", "answer": verbatim, "asker": row.get("from") or "",
@@ -1467,9 +1479,11 @@ def recent_args(rest):
 
 
 def answer_code(verbatim, kind, raw_options):
-    """0 = a clean pick of one of the options, 1 = refused / own answer / changes asked."""
+    """0 = a clean pick of one of the options, 1 = refused / own answer / changes asked / answered elsewhere."""
     if kind == "pick":
         return 0
+    if kind == mesh.ELSEWHERE:
+        return 1
     if kind in ("own", "edit", "refuse", "found"):
         opts = build_options(raw_options or [])
         v = (verbatim or "").strip()
@@ -1504,7 +1518,7 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
                     raw = (all_calls().get(h["id"]) or {}).get("rawOptions") or options
                     out.write('answered before: %s at %s: "%s"\n' %
                               (h["id"], amended.get("at") if amended else h.get("at"), verbatim))
-                    return answer_code(verbatim, "own" if amended else ln.get("kind"), raw)
+                    return answer_code(verbatim, _answer_kind(row, "own" if amended else ln.get("kind")), raw)
         except OSError as exc:
             out.write("prior answers unavailable: %s\n" % exc)
             return 2
@@ -1546,7 +1560,7 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
                 return 2
             kind = "own" if row.get("answerAmendment") else row.get("answerKind") or ln.get("kind")
             out.write("%s answered: %s\n" % (did, row.get("answer")))
-            return answer_code(row.get("answer"), kind, row.get("options"))
+            return answer_code(row.get("answer"), _answer_kind(row, kind), row.get("options"))
         time.sleep(0.3)
     out.write("no answer yet for %s after %ds\n" % (did, timeout))
     return 2
@@ -1606,6 +1620,15 @@ def cli_refresh_origin():
     return "`fleet decisions refresh` run in the human's own shell"
 
 
+def _elsewhere_text(line):
+    """A raw log line about an answer given elsewhere: a report, so refresh never offers it as the human's words."""
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(row, dict) and mesh.is_elsewhere(row)
+
+
 def refresh_all(cfg=None, origin=None):
     cfg = cfg or load_config()
     cards, _ = open_cards(include_snoozed=True)
@@ -1621,7 +1644,8 @@ def refresh_all(cfg=None, origin=None):
             if kind in ("jsonl", "file", "text"):
                 path = expand(src["path"])
                 if os.path.realpath(path) == os.path.realpath(mesh.decisions_log_path()):
-                    raw = "\n".join(json.dumps(row) for row in mesh.decision_answer_history())
+                    raw = "\n".join(json.dumps(row) for row in mesh.decision_answer_history()
+                                    if not mesh.is_elsewhere(row))
                 else:
                     with open(path) as f:
                         raw = f.read()
@@ -1672,7 +1696,7 @@ def refresh_all(cfg=None, origin=None):
     # exact repeats of a past answered call, grounded in the decisions log
     try:
         with open(mesh.decisions_log_path(), encoding="utf-8", errors="replace") as f:
-            lograw = f.read()
+            lograw = "".join(line for line in f if not _elsewhere_text(line))
     except OSError:
         lograw = ""
     _stale_candidates(cards, found)
@@ -2960,14 +2984,14 @@ def _new_answer(cid, key, row, rows, damaged):
     try:
         log = mesh.answer_log()
         changes = _changes_to(row, rows, log)
-        number = None if elsewhere else mesh.newer_answer_damage(row, log)  # that one has no line in the log
+        number = None if elsewhere else mesh.newer_answer_damage(row, log)  # its line may be missing
     except OSError as exc:
         return "wait", "the decisions log can't be read (%s)" % type(exc).__name__, words, yes
     except mesh.UnverifiedDecisionAnswer as exc:
         return "wait", str(exc), words, yes
     if number is not None:
         return "wait", "line %s of the decisions log can't be read and may change it" % number, words, yes
-    if elsewhere:  # it has no line in the log: the caller the answer check put on the call is its signature
+    if elsewhere:  # its line in the log is a report, never signed: the caller the answer check put on the call is its signature
         caller = mesh.first_answer_caller(row)
         signed = isinstance(caller, str) and bool(caller)
     else:
@@ -2980,8 +3004,9 @@ def _new_answer(cid, key, row, rows, damaged):
             kind = line["kind"]
         yes, caller = choice_of(words, options, kind) in ("yes", "fix"), mesh.first_answer_caller(row)
         try:
-            signed = bool((line.get("caller") in mesh.DECIDE_CALLERS and caller == line["caller"])
-                          or mesh.answer_signed(line, {"answerCaller": caller}))
+            signed = not mesh.is_elsewhere(line) and bool(
+                (line.get("caller") in mesh.DECIDE_CALLERS and caller == line["caller"])
+                or mesh.answer_signed(line, {"answerCaller": caller}))
         except Exception:  # an odd type in it: not signed
             signed = False
     if not signed:
@@ -3320,7 +3345,7 @@ def _forward_one(cid, m, d, rows, logs):
         choice = _old_pane_choice(d, log_line)
         if choice:  # not _settle_task: nothing is sent, probed or noted for an answer this old
             return _old_answer_entry(cid, d, choice)
-        if (isinstance(log_line.get("verbatim"), str) and by != mesh.desk_name()
+        if (isinstance(log_line.get("verbatim"), str) and by != mesh.desk_name() and not mesh.is_elsewhere(log_line)
                 and (log_line.get("caller") in mesh.DECIDE_CALLERS or by in mesh.RETIRED_DESKS)):
             choice = choice_of(d["answer"], options, d.get("answerKind") or "desk")
             if choice == "no":  # it asked for nothing
@@ -4192,7 +4217,8 @@ class Tui:
         lines = ["Called (%d)" % len(rows)]
         for r in rows:
             b = {"relayed": "relayed %s" % r["time"], "queued": "queued (no live lane)", "reopened": "reopened",
-                 "failed": "relay FAILED [t retry]"}[r["badge"]]
+                 "failed": "relay FAILED [t retry]",
+                 "elsewhere": "answered elsewhere (%s)" % (r.get("where") or "unknown")}[r["badge"]]
             lines.append('  %s%s%s  "%s"  -> %s  %s%s%s%s' % (
                 r["id"], ("  [%s]" % r["sourceTag"]) if r.get("sourceTag") else "",
                 ("  [%s]" % (r["watch"].get("sourceKind") or "watch")) if r.get("watch") else "",

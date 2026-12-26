@@ -197,6 +197,30 @@ class GrantCLI(unittest.TestCase):
         self.answer()
         self.assertEqual(self.cli("grant", PR.upper(), "--call", "Q1")["state"], "active")
 
+    def test_an_answer_given_elsewhere_never_grants(self):
+        elsewhere = {"by": "answered-elsewhere", "kind": "answered-elsewhere", "where": "unknown", "elsewhereId": "e1"}
+        rows = {"given": dict(elsewhere, how="given"), "derived": dict(elsewhere, how="derived", derivedFrom="Q9"),
+                "unknown": dict(elsewhere, how="unknown"),
+                "taken back": dict(elsewhere, how="given", takenBack=True),
+                "one mark on a signed row": {"elsewhereId": "e1"},
+                "unknown kind": {"kind": "made-up"}, "damaged kind": {"kind": None}}
+        calls, log = self.state / "decisions.jsonl", self.state / "decisions-log.jsonl"
+        self.answer()
+        call, line = json.loads(calls.read_text()), json.loads(log.read_text())
+        for status in ("answered", "answered-elsewhere"):
+            for name, change in rows.items():
+                with self.subTest(row=name, status=status):
+                    calls.write_text(json.dumps(dict(call, status=status)) + "\n")
+                    log.write_text(json.dumps(dict(line, **change)) + "\n")
+                    error = ("no answered standing grant" if status != "answered" else "explicit current grant"
+                             if name.startswith("one mark") else "missing a matching shown version")
+                    self.cli("grant", PR, "--call", "Q1", error=error)
+        calls.write_text(json.dumps(dict(call, status="answered-elsewhere")) + "\n")
+        log.write_text(json.dumps(line) + "\n")
+        self.cli("grant", PR, "--call", "Q1", error="no answered standing grant")  # a typed line left from before the call was reopened
+        calls.write_text(json.dumps(call) + "\n")
+        self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
+
     def mutations(self):
         if not self.requests.exists():
             return []

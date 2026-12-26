@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- An answer you gave outside DECIDE now gets a row in `decisions-log.jsonl` too (#1128). The row says it was answered elsewhere, where, who reported it, and whether you said it about this call or it was worked out from an earlier answer (`desk.sh elsewhere ID ANSWER --where TEXT`, with `--given` or `--derived-from ID`); what the reporter leaves out reads `unknown`. It is written once, also after a crash. A changed or taken-back answer gets its own row. It is a report and never counts as an answer you typed. Older answers are not filled in
+
 ## v1.0.49 (2026-12-26)
 
 ### Added

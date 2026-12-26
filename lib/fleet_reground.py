@@ -81,7 +81,7 @@ GIT_LOG_MAX = 50
 # name: (default on, default maxAgeHours, covers, reader). reader "kit" = a kit store; "slot" = needs a cmd or file.
 KINDS = {
     "decisions": (True, None, "open, tabled and answered calls", "kit"),
-    "decisions-log": (True, None, "every answer the human typed", "kit"),
+    "decisions-log": (True, None, "every answer the human typed, and each one reported from elsewhere", "kit"),
     "table": (True, None, "tabled calls and work", "kit"),
     "outbox": (True, None, "drafts to people and their state", "kit"),
     "git": (False, 72, "commits in the listed repos", "git"),
@@ -621,11 +621,11 @@ def norm(text):
 def latest_log(log):
     out = {}
     for row in log:
-        if isinstance(row.get("id"), str) and row.get("verbatim") and not row.get("action"):
+        if isinstance(row.get("id"), str) and (row.get("verbatim") or row.get("takenBack")) and not row.get("action"):
             prev = out.get(row["id"])
             if not prev or (row.get("at") or "") >= (prev.get("at") or ""):
                 out[row["id"]] = row
-    return out
+    return {did: row for did, row in out.items() if not row.get("takenBack")}
 
 
 def open_calls(kit, items):

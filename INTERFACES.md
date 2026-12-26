@@ -712,8 +712,8 @@ fleet decisions recent [--json] [--limit N] [--width N]   read-only, any role (#
                                          decisions-log.jsonl line per id (amendments applied), then desk-only answered items.
                                          One line each: "<id>  <YYYY-MM-DD HH:MMZ>  <pick>  <question>", the question on one line
                                          clipped with ... to the width (width as ll). pick is the option letter for a clean pick of
-                                         one option, else the kind the log line records (own, refuse, desks-off, auto; own when an old
-                                         line has none). Same answer time: the higher id first.
+                                         one option, else the kind the log line records (own, refuse, desks-off, auto, answered-elsewhere;
+                                         own when an old line has none). Same answer time: the higher id first.
                                          None answered: "no answered decisions", exit 0. --json: [{id, at, date, pick, kind
                                          (pick or that log kind), question, answer (the current verbatim), asker,
                                          summary (null when none), options [{letter, text, rec, downside}]}]: question, summary
@@ -3690,6 +3690,17 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   that keep the last row per id see the amended answer (#207). If the decisions store can't be updated, the amendment is saved
   only in this log, with `WARN <id> amendment saved only in the decisions log. Store: <why>` on stderr. If the log can't be
   written either, it refuses: `<id>: nothing was saved and the old answer can still go out. ...` (#470).
+- An answer given outside DECIDE (#1128): `desk.sh elsewhere <id> <answer> [--where TEXT] [--given | --derived-from ID]`, `decision
+  mark <id> <answer> answered-elsewhere` with the same options, and the doctor when it closes a row from the desk's copy
+  append one row: `{id, at, asker, verbatim, kind: "answered-elsewhere", by: "answered-elsewhere", where, how, reportedBy,
+  elsewhereId}`. `where` is `unknown` unless given. `how` is `given` (the human said it about this call), `derived` (worked
+  out from the answer to `derivedFrom`) or `unknown`. `reportedBy` is who recorded it. The row is a report, never an
+  answer the human typed: `fleet_mesh.answer_signed` refuses it, and a line whose `kind` is not one of
+  `fleet_mesh.ANSWER_KINDS`. The line is saved with the call (`pendingAnswerLog`) and appended after it, once per
+  `elsewhereId`; upkeep appends one a crash held back. A changed answer adds a row. Reopening the call adds one with
+  `takenBack: true`, an empty `verbatim` and the old answer in `takenBackAnswer`. An `amend` row of such an answer keeps
+  this `kind` and `by`. The doctor writes no row for a desk copy with no saved line and says so. Rows for older answers are
+  not filled in.
 - Who may record an answer (#1034, `lib/fleet_caller.py` `answer_caller()`): the caller's own `FLEET_*` settings are checked
   first and can only refuse. Then the processes above the command are read, together with the live roster and the tmux pane
   (the outbox's check, #165, uses the same code). Refused: a live lane above that isn't DECIDE, a schedule job, `fleet tick`

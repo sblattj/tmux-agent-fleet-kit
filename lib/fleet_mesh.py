@@ -175,9 +175,24 @@ def asks_was_it_you(caller):
         return True
 
 
+# An answer the human gave outside the DECIDE window. The status of its call, and the `kind` and the `by` of its line in
+# the decisions log: `by` names no sender there, so a kit that doesn't know the kind can't take the line as signed.
+ELSEWHERE = "answered-elsewhere"
+# Every kind an answer the human typed can have. A line with no kind at all is from before there were kinds.
+ANSWER_KINDS = ("pick", "option", "own", "edit", "refuse", "found", "desk")
+
+
+def is_elsewhere(line):
+    """True for a log line about an answer given outside the DECIDE window. Any one of its marks is enough."""
+    return line.get("kind") == ELSEWHERE or line.get("by") == ELSEWHERE or "elsewhereId" in line
+
+
 def answer_signed(line, row=None):
     """True when a decisions-log line carries a real answer's signature: the desk's, or HUMAN's with the caller label
-    beside it, the same one the store's row holds. The name HUMAN alone is never enough."""
+    beside it, the same one the store's row holds. The name HUMAN alone is never enough. An answer given elsewhere is
+    a report, never a signature, and neither is a line whose kind is damaged or unknown."""
+    if is_elsewhere(line) or ("kind" in line and line["kind"] not in ANSWER_KINDS):
+        return False
     by, caller = line.get("by"), line.get("caller")
     if by and by == desk_name():
         return True
@@ -6506,6 +6521,14 @@ _RAW_DECISION_ID = re.compile(rb"(?<![A-Za-z0-9_])Q[0-9]{1,18}(?![A-Za-z0-9_])")
 _RAW_PRIMARY_ID = re.compile(rb'"id"\s*:\s*"(Q[0-9]{1,18})"')
 
 
+def valid_elsewhere_line(line):
+    """A saved log line of an answer given elsewhere, whole enough to append."""
+    return (isinstance(line, dict) and all(isinstance(line.get(key), str) for key in ("id", "at", "verbatim"))
+            and line.get("kind") == line.get("by") == ELSEWHERE
+            and isinstance(line.get("elsewhereId"), str) and bool(line["elsewhereId"])
+            and not {"action", "amend", "deliveryId"} & set(line))
+
+
 def _valid_recovery(row):
     amendment = row.get("answerAmendment")
     if amendment is not None and (not isinstance(amendment, dict) or amendment.get("id") != row["id"]
@@ -6513,6 +6536,9 @@ def _valid_recovery(row):
                                              for key in ("amendmentId", "verbatim"))):
         return False
     if not isinstance(row.get("answerAmendmentLogged", False), bool):
+        return False
+    if not all(valid_elsewhere_line(line) and line["id"] in _decision_identities(row)
+               for line in row.get("pendingAnswerLog") or []):
         return False
     delivery = row.get("answerDelivery")
     if delivery is not None:
@@ -6704,6 +6730,7 @@ def _read_decision_rows(stream, *, require_id=True, path=None, limit=None, answe
                                       ("at", str), ("answer", str), ("answeredAt", str),
                                       ("options", list), ("revisions", list), ("earlierAnswers", list),
                                       ("answerDelivery", dict), ("pendingNotices", list), ("factParents", list),
+                                      ("pendingAnswerLog", list), ("answerElsewhere", dict),
                                       ("joinedWith", list)))
                     or any(not isinstance(lane, str) for lane in row.get("askers") or [])
                     or any(not isinstance(cid, str) for cid in row.get("joinedWith") or [])
@@ -8005,7 +8032,7 @@ def decision_version(row):
     """Bind the proposition and pin, independent of recipient joins and pending notices."""
     # Issue #859: the topic only files the call; changing it never bounces a displayed card.
     # Issue #925: a desk join only routes the answer, so joining or splitting never bounces a card either.
-    skip = ("askers", "pendingNotices", "topic") + JOIN_FIELDS
+    skip = ("askers", "pendingNotices", "pendingAnswerLog", "topic") + JOIN_FIELDS
     content = {key: value for key, value in row.items() if key not in skip}
     return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:32]
 
@@ -8361,8 +8388,71 @@ def _ago_iso(at):
 _ANSWER_FIELDS = (
     "shownVersion", "subjectCheck", "answerDelivery", "answerAmendment", "answerAmendmentLogged",
     "via", "answerFrontend", "answerKind", "answeredRev", "answerLogDamageBefore", "joinedAnswerOf",
-    "answerCaller", "givenAt", "changedAnswerCaller",
+    "answerCaller", "givenAt", "changedAnswerCaller", "answerElsewhere",
 )
+_ELSEWHERE_FACTS = ("where", "how", "derivedFrom", "reportedBy")
+
+
+def elsewhere_facts(where=None, given=False, derived_from=None, caller=None):
+    """Where an answer was given and how the reporter came by it: `given` by the human about this call, or `derived`
+    from the answer to another call. What the reporter doesn't say is `unknown`."""
+    facts = {"where": where or "unknown", "how": "derived" if derived_from else "given" if given else "unknown",
+             "reportedBy": answer_sender(caller) if caller else "unknown"}
+    if derived_from:
+        facts["derivedFrom"] = derived_from
+    if caller:
+        facts["caller"] = caller
+    return facts
+
+
+def elsewhere_line(did, asker, answer, at, facts):
+    """The decisions-log line of an answer given elsewhere. Its elsewhereId is saved beside the answer before the line is
+    appended, so a retry never writes it twice."""
+    return dict({"id": did, "at": at, "asker": asker or "", "verbatim": answer or "", "kind": ELSEWHERE, "by": ELSEWHERE},
+                **facts, elsewhereId=uuid.uuid4().hex)
+
+
+def _queue_elsewhere_line(row, line):
+    """Save the line with the answer, in the same store write. _recover_answer_logs appends it."""
+    row["answerElsewhere"] = {key: line[key] for key in _ELSEWHERE_FACTS if key in line}
+    if line["id"] != row["id"]:  # the doctor gave the call another id after the line was made
+        row["answerElsewhere"]["loggedAs"] = line["id"]
+    row.setdefault("pendingAnswerLog", []).append(line)
+
+
+def flush_elsewhere_lines(row):
+    """Append the row's saved lines now, ahead of a line about a newer answer. Raises OSError when it can't."""
+    for line in (row or {}).get("pendingAnswerLog") or []:
+        append_once(decisions_log_path(), line, "elsewhereId")
+
+
+def record_elsewhere_log(row):
+    """Append what set_decision_answer saved. A failure leaves it for upkeep and never fails the answer."""
+    try:
+        _recover_answer_logs([row])
+    except OSError as exc:
+        log("%s is closed; its answers-log line is pending: %s" % (row["id"], type(exc).__name__))
+
+
+def desk_elsewhere_line(item):
+    """The saved line of the answer that a desk item now shows, or None."""
+    line = item.get("elsewhereLine")
+    if item.get("status") == ELSEWHERE and valid_elsewhere_line(line) and line["verbatim"] == item.get("answer"):
+        return line
+    return None
+
+
+def _recover_desk_elsewhere_lines(rows):
+    """Append the line of a desk item with no store row whose first append failed. An item with no saved line is from
+    before there were lines, and gets none."""
+    lines = [line for line in map(desk_elsewhere_line, decision_desk_items()) if line]
+    if not lines:
+        return
+    known = {did for row in rows for did in _decision_identities(row)}
+    logged = {line.get("elsewhereId") for line in answer_log().rows if isinstance(line.get("elsewhereId"), str)}
+    for line in lines:
+        if line["elsewhereId"] not in logged and line["id"] not in known:
+            append_once(decisions_log_path(), line, "elsewhereId")
 
 
 def clear_decision_answer_fields(row):
@@ -8405,8 +8495,10 @@ def answer_rule_since():
     return since
 
 
-def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=None, recorded=False, explicit=False):
-    """Start a new answer generation on a row held under the store lock."""
+def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=None, recorded=False, explicit=False,
+                        elsewhere=None):
+    """Start a new answer generation on a row held under the store lock. elsewhere, for an answer given elsewhere: its
+    facts, or its saved log line; False writes no log line."""
     if status == "answered" and not recorded:
         check_answer_facts(row, (fields or {}).get("answerKind"))
     try:
@@ -8418,6 +8510,13 @@ def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=No
     row.pop("closedJoin", None)
     row.update(status=status, answer=answer, answeredAt=stamp or now())
     row.update(fields or {})
+    if status == ELSEWHERE and elsewhere is not False:
+        if elsewhere and "elsewhereId" in elsewhere:
+            line = elsewhere if elsewhere["id"] in _decision_identities(row) else dict(elsewhere, id=row["id"])
+        else:
+            line = elsewhere_line(row["id"], row.get("from"), answer, row["answeredAt"],
+                                  elsewhere or elsewhere_facts(caller=row.get("answerCaller")))
+        _queue_elsewhere_line(row, line)
     for notice in row.get("pendingNotices") or []:
         notice.pop("about", None)  # a question about an earlier answer keeps that answer's text
     if not row.get("joinedAnswerOf") and asks_was_it_you(row.get("answerCaller")):
@@ -8500,13 +8599,16 @@ def flush_was_it_you(caller):
         return {}
 
 
-def reopen_decision(row, stamp=None, why=None):
+def reopen_decision(row, stamp=None, why=None, by=None):
     """Reopen a locked row, retaining the answer history and clearing active proof. The history keeps how the call was
-    closed and why it is asked again (issue #1052), for the BACK label."""
+    closed and why it is asked again (issue #1052), for the BACK label. An answer given elsewhere that has a log line
+    gets a second one that takes it back, so the newest line is never an answer that no longer stands."""
     if row.get("answer") is not None or row.get("answeredAt") is not None:
         earlier = {"answer": row.get("answer"), "answeredAt": row.get("answeredAt"), "reopenedAt": stamp or now()}
+        amended = bool(row.get("answerAmendment"))
         try:  # an amendment may be in the log only
-            earlier["answer"] = (effective_answer_row(row) or row).get("answer")
+            current = effective_answer_row(row) or row
+            earlier["answer"], amended = current.get("answer"), bool(current.get("answerAmendment"))
         except (OSError, ValueError):
             pass
         if row.get("status"):
@@ -8519,6 +8621,16 @@ def reopen_decision(row, stamp=None, why=None):
         if isinstance(row.get("answerDelivery"), dict) and row["answerDelivery"].get("key"):
             earlier["deliveryId"] = row["answerDelivery"]["key"]
         row.setdefault("earlierAnswers", []).append(earlier)
+        held = dict(row.get("answerElsewhere") or {})
+        if row.get("status") == ELSEWHERE and (held or amended):
+            logged = held.pop("loggedAs", row["id"])
+            facts = dict(held or elsewhere_facts(), reportedBy=by or "unknown", takenBack=True,
+                         takenBackAnswer=earlier["answer"], text="taken back: the call is open again")
+            if why:
+                facts["why"] = why
+            for did in sorted({logged, row["id"]} if amended else {logged}):  # every id that has a line of the answer
+                row.setdefault("pendingAnswerLog", []).append(
+                    elsewhere_line(did, row.get("from"), "", earlier["reopenedAt"], facts))
     clear_decision_answer_fields(row)
     row.pop("sharedAnswer", None)
     row.pop("closedJoin", None)
@@ -8604,7 +8716,7 @@ def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_t
 
 
 def mark_decision(did, answer, extra=None, only_open=False, status="answered", checked=None, answer_delivery=None,
-                  desk_relay=False, relayed_to=(), already_relayed=False, askers=None):
+                  desk_relay=False, relayed_to=(), already_relayed=False, askers=None, elsewhere=None):
     """Mark an answer and capture any delivery in the same store transaction."""
     def fn(target):
         if target.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED) or (only_open and target.get("status") != "open"):
@@ -8620,7 +8732,8 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered", c
             else:
                 original = checked
             check_answer_version(compared, version=decision_version(original))
-        set_decision_answer(target, answer, extra, status=status, recorded=already_relayed, explicit=True)
+        set_decision_answer(target, answer, extra, status=status, recorded=already_relayed, explicit=True,
+                            elsewhere=elsewhere)
         if answer_delivery is not None:
             queue_decision_delivery(target, *answer_delivery, askers=askers,
                                     desk_relay=desk_relay, relayed_to=relayed_to)
@@ -8877,7 +8990,7 @@ def answer_position(answer, log):
     ids, at, key = _decision_identities(answer), answer.get("answeredAt"), _receipt_key(answer)
     for position, line in reversed(list(enumerate(log.rows, 1))):
         if (line.get("id") in ids and "amend" not in line and not line.get("action") and not line.get("retry")
-                and (line.get("deliveryId") == key if key and line.get("deliveryId") else
+                and not line.get("takenBack") and (line.get("deliveryId") == key if key and line.get("deliveryId") else
                      line.get("at") == at or (not line.get("deliveryId")
                                               and line.get("verbatim") == _first_words(answer)))):
             return position
@@ -8971,17 +9084,22 @@ def decision_answer_history(rows=None, *, log=None):
 
 
 def latest_decision_answers(rows=None):
+    """{id: its newest answer line}. A call whose newest line takes the answer back has none."""
     entries = decision_answer_history(rows)
-    return {line["id"]: line for line in entries
-            if isinstance(line.get("id"), str) and line["id"] and not line.get("action")}
+    latest = {line["id"]: line for line in entries
+              if isinstance(line.get("id"), str) and line["id"] and not line.get("action")}
+    return {did: line for did, line in latest.items() if not line.get("takenBack")}
 
 
 def _save_amendment(row, line):
+    held = row.get("answerElsewhere")
     caller = first_answer_caller(row)
     clear_decision_answer_fields(row)
     row.update(answer=line["verbatim"], answerAmendment=line)
     if caller:  # proof for what was answered before the change, never for the words the call holds now
         row["changedAnswerCaller"] = caller
+    if held:
+        row["answerElsewhere"] = held
 
 
 def first_answer_caller(row):
@@ -9019,14 +9137,23 @@ def _amendment_target(did):
         raise Refused("%s: nothing was saved and the old answer can still go out. Store: %s" % (did, exc)) from exc
 
 
-def _flush_amendment(line):
+def _flush_amendment(line, row):
+    flush_elsewhere_lines(row)  # the answer goes in ahead of the words added to it
     append_once(decisions_log_path(), line, "amendmentId")
+    written = [saved["elsewhereId"] for saved in row.get("pendingAnswerLog") or []]
 
     def mark_logged(row):
+        _drop_elsewhere_lines(row, written)
         if row.get("answerAmendment") == line:
             row["answerAmendmentLogged"] = True
 
     update_decision(line["id"], mark_logged)
+
+
+def _drop_elsewhere_lines(row, written):
+    left = [line for line in row.pop("pendingAnswerLog", None) or [] if line["elsewhereId"] not in written]
+    if left:
+        row["pendingAnswerLog"] = left
 
 
 def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None, joined=True,
@@ -9058,6 +9185,7 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         prior_amendment, damaged_before = prior(row, entries)
         previous = prior_amendment or next(
             (line for line in reversed(entries.rows) if line.get("id") == cid and not line.get("action")
+             and is_elsewhere(line) == (row["status"] == ELSEWHERE) and not line.get("takenBack")
              and line.get("verbatim") == row.get("answer")), {})
         receipt = row.get("answerDelivery") or {}
         original = previous.get("verbatim") or row.get("answer") or ""
@@ -9088,6 +9216,11 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
             line.update({k: legacy[k] for k in ("by", "kind", "via") if k in legacy})
         if caller:  # issue #1045: signed by who added it, not by who gave the answer
             line["by"] = answer_sender(caller)
+        if row["status"] == ELSEWHERE:  # words added to a reported answer make it no more signed than it was
+            facts = elsewhere_facts()
+            facts.update(row.get("answerElsewhere") or {}, reportedBy=answer_sender(caller) if caller else "unknown")
+            facts.pop("loggedAs", None)  # kept on the call only
+            line.update(facts, kind=ELSEWHERE, by=ELSEWHERE)
 
         def check_target(target):
             if (answer_delivery_identity(target) != answer_delivery_identity(row)
@@ -9108,12 +9241,13 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         try:
             if lock_error is not None:
                 raise lock_error
-            update_decision(cid, commit)
+            saved = update_decision(cid, commit)
         except (OSError, Refused) as store_error:
             def log_only(rows, damaged):
                 target = decision_store_row(rows, damaged, cid, require_row=True)
                 check_target(target)
                 fallback = dict(line, amendsIdentity=answer_delivery_identity(target))
+                flush_elsewhere_lines(target)
                 append_once(decisions_log_path(), fallback, "amendmentId")
 
             try:
@@ -9130,7 +9264,7 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         unfinished = None
         try:
             if in_store:
-                _flush_amendment(line)
+                _flush_amendment(line, saved)
                 if desk_script is not None:
                     subprocess.run(["bash", desk_script, "_record-amend", did, line["verbatim"], row["status"],
                                     row.get("answeredAt") or line["at"]], check=True, timeout=60)
@@ -9201,15 +9335,17 @@ def _delivery_results(delivery):
 
 
 def _recover_answer_logs(rows, results=None, extra=None):
-    pending, pending_amendments = {}, {}
+    pending, pending_amendments, elsewhere = {}, {}, set()
     for row in rows:
+        if row.get("pendingAnswerLog"):
+            elsewhere.add(row["id"])
         amendment = row.get("answerAmendment")
         if amendment and not row.get("answerAmendmentLogged"):
             pending_amendments[row["id"]] = amendment["amendmentId"]
         delivery = _current_delivery(row)
         if delivery and not delivery.get("logged"):
             pending[row["id"]] = delivery["key"]
-    if not pending and not pending_amendments:
+    if not pending and not pending_amendments and not elsewhere:
         return
 
     def append_current(rows):
@@ -9217,18 +9353,25 @@ def _recover_answer_logs(rows, results=None, extra=None):
         _ensure_write_dir(path)
         with open(path, "a+b") as f:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            keys, legacy = set(), {}
+            keys, legacy, written = set(), {}, set()
             amendments = AnswerLog(*_read_decision_rows(f, require_id=False, answer_log=True))
             amendment_ids = {line["amendmentId"] for line in amendments.amendments
                              if isinstance(line.get("amendmentId"), str)}
             for line in amendments.rows:
-                if isinstance(line.get("deliveryId"), str):
+                if is_elsewhere(line):
+                    if isinstance(line.get("elsewhereId"), str):
+                        written.add(line["elsewhereId"])
+                elif isinstance(line.get("deliveryId"), str):
                     keys.add(line["deliveryId"])
                 elif isinstance(line.get("id"), str) and isinstance(line.get("verbatim"), str):
                     legacy.setdefault((line["id"], line["verbatim"]), []).append(line)
             for row in rows:
-                if row["id"] not in pending and row["id"] not in pending_amendments:
+                if row["id"] not in pending and row["id"] not in pending_amendments and row["id"] not in elsewhere:
                     continue
+                for line in row.pop("pendingAnswerLog", None) or []:  # ahead of every line about a newer answer
+                    if line["elsewhereId"] not in written:
+                        _append_record(f, json.dumps(line))
+                        written.add(line["elsewhereId"])
                 try:
                     current_amendment = current_answer_amendment(row, amendments)
                 except UnverifiedDecisionAnswer:
@@ -9319,10 +9462,11 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
                 return {}
             if updated.get("answerAmendment") != amendment:
                 return {}
+            row = updated
         elif row.get("answerAmendmentLogged"):
             return {}
         try:
-            _flush_amendment(amendment)
+            _flush_amendment(amendment, row)
         except OSError as exc:
             if retry_wakes:
                 raise Refused("%s is amended; its log entry could not be recovered: %s" % (did, exc)) from exc
@@ -9436,6 +9580,7 @@ def retry_pending_decision_deliveries():
     if any(is_was_it_you(n) for row in rows for n in row.get("pendingNotices") or []):
         ask_was_it_you(decisions())
     _recover_answer_logs(decisions() if adopted_legacy else rows)
+    _recover_desk_elsewhere_lines(rows)
 
 
 class AlreadyAnswered(ValueError):
@@ -9915,7 +10060,7 @@ def _split_revised_call(rows, damaged, prior, current):
         return None
     split = dict(prior, id=next_decision_id(rows, damaged), askers=remaining)
     split["from"] = remaining[0]
-    for key in ("aliases", "answerDelivery", "pendingNotices"):
+    for key in ("aliases", "answerDelivery", "pendingNotices", "pendingAnswerLog"):
         split.pop(key, None)
     split["splitFrom"] = prior["id"]
     split["factParents"] = (prior.get("factParents") or []) + [prior["id"]]
@@ -10594,9 +10739,55 @@ def serve(kiro=False):
 
 # ---------------------------------------------------------------- CLI
 
+def _elsewhere_options(parser):
+    parser.add_argument("--where")
+    how = parser.add_mutually_exclusive_group()
+    how.add_argument("--given", action="store_true")
+    how.add_argument("--derived-from")
+
+
+def _elsewhere_said(parsed):
+    return parsed.where is not None or parsed.given or parsed.derived_from is not None
+
+
+def _elsewhere_facts_from(parsed, did, caller):
+    """What desk.sh elsewhere was told about the answer to `did`."""
+    where = " ".join((parsed.where or "").split())
+    if parsed.where is not None and not where:
+        raise ValueError("--where needs a place, for example: --where \"a call\"")
+    source = None
+    if parsed.derived_from is not None:
+        source = get_decision(parsed.derived_from) or decision_desk_item(parsed.derived_from)
+        if source is None:
+            raise ValueError("--derived-from: no such decision: %s" % parsed.derived_from)
+        if did in _decision_identities(source):
+            raise ValueError("--derived-from names the call itself: %s" % did)
+        if source.get("status") not in ("answered", ELSEWHERE):
+            raise ValueError("--derived-from: %s has no answer yet" % source["id"])
+    return elsewhere_facts(where, parsed.given, source and source["id"], caller)
+
+
+def _desk_elsewhere_answer(did, answer, options, caller):
+    """The line for a call that is only on the desk. The same answer again gets the line it already has."""
+    parser = argparse.ArgumentParser(prog="fleet mesh decision elsewhere-line")
+    _elsewhere_options(parser)
+    parsed = parser.parse_args(options)
+    facts = _elsewhere_facts_from(parsed, did, caller)
+    item = decision_desk_item(did)
+    if item is None:
+        raise ValueError("no such decision: %s" % did)
+    held = desk_elsewhere_line(item)
+    if held and held["verbatim"] == answer and (not _elsewhere_said(parsed) or all(
+            held.get(key) == facts.get(key) for key in ("where", "how", "derivedFrom"))):
+        return held
+    if valid_elsewhere_line(item.get("elsewhereLine")):  # its place in the item is about to be taken
+        append_once(decisions_log_path(), item["elsewhereLine"], "elsewhereId")
+    return elsewhere_line(item["id"], item.get("from"), answer, now(), facts)
+
+
 def decision_cli(args):
     """desk.sh's door into decisions.jsonl. get <id>: the row as JSON (alias-aware), exit 1 when unknown.
-    mark <id> <answer> [answered|answered-elsewhere]: close an open row (exit 0, prints the row id; "already <status>"
+    mark <id> <answer> [answered|answered-elsewhere [--where TEXT] [--given | --derived-from Qn]]: close an open row (exit 0, prints the row id; "already <status>"
     when it was closed before; exit 1 when unknown or closed as overtaken). may-overtake: exit 0 when this caller may
     close a call as overtaken, else 4 (issue #384). append: a JSON row on stdin, appended with its id when unused,
     else the next id; prints the id (exit 1 when the given id is taken)."""
@@ -10658,6 +10849,10 @@ def decision_cli(args):
                     current = decision_write_target(cid)
                     if current and current_answer_amendment(current):
                         raise Refused("%s has an amended answer" % cid)
+                    flush_elsewhere_lines(current)
+                    item = {} if current else decision_desk_item(cid) or {}
+                    if valid_elsewhere_line(item.get("elsewhereLine")):
+                        append_once(decisions_log_path(), item["elsewhereLine"], "elsewhereId")
                     _append_line(decisions_log_path(), json.dumps(rec))
                 asked = current and current.get("answer") == rec["verbatim"] and asks_was_it_you(current.get("answerCaller"))
                 if not rec.get("frontend") and not asked:  # a pick (it names its frontend) or the stored answer did it
@@ -10675,11 +10870,17 @@ def decision_cli(args):
             if verb == "mark":
                 parser.add_argument("status", choices=("answered", "answered-elsewhere"), nargs="?",
                                     default="answered")
+                _elsewhere_options(parser)
             else:
                 parser.add_argument("kind", nargs="?", default="pick")
             parser.add_argument("--rev", type=int)
             parser.add_argument("--version")
             parsed = parser.parse_args(args[3:])
+            facts = None
+            if verb == "mark":
+                facts = _elsewhere_facts_from(parsed, did, caller)
+                if parsed.status != ELSEWHERE and _elsewhere_said(parsed):
+                    raise ValueError("--where, --given and --derived-from are for an answer given elsewhere")
             desk_item = decision_desk_item(did)
             row = decision_write_target(did, desk_item)
             if row is None and verb == "check" and desk_item is not None:
@@ -10688,6 +10889,8 @@ def decision_cli(args):
             if row is None:
                 raise ValueError("no such decision: %s" % did)
             if row.get("status") != "open":
+                if row.get("pendingAnswerLog"):
+                    record_elsewhere_log(row)
                 raise closed_error(row)
             note, relayed_to, already_relayed = "", [], False
             sender = answer_sender(caller)
@@ -10730,7 +10933,10 @@ def decision_cli(args):
             with decision_delivery_lock(row["id"]):
                 marked = mark_decision(row["id"], answer, extra=fields, only_open=True, status=parsed.status, checked=row,
                                        answer_delivery=delivery, desk_relay=delivery is not None,
-                                       relayed_to=relayed_to, already_relayed=already_relayed, askers=relayed_to)
+                                       relayed_to=relayed_to, already_relayed=already_relayed, askers=relayed_to,
+                                       elsewhere=facts)
+                if parsed.status == ELSEWHERE:
+                    record_elsewhere_log(marked)
                 if delivery is not None:
                     results = retry_decision_delivery(marked["id"], expected_key=marked["answerDelivery"]["key"],
                                                       locked=True) or {}
@@ -10752,8 +10958,19 @@ def decision_cli(args):
         if verb == "may-answer" and len(args) == 1:
             answer_fence()
             return 0
+        if verb == "elsewhere-line" and len(args) >= 3:
+            print(json.dumps(_desk_elsewhere_answer(args[1], args[2], args[3:], answer_fence())))
+            return 0
+        if verb == "log-elsewhere" and len(args) == 2:
+            answer_fence()
+            line = desk_elsewhere_line(decision_desk_item(args[1]) or {})
+            if line is None:
+                raise ValueError("%s has no saved answers-log line" % args[1])
+            append_once(decisions_log_path(), line, "elsewhereId")
+            return 0
         if verb == "tell-elsewhere" and len(args) == 3:  # desk.sh elsewhere, for a desk item with no store row
-            tell_was_it_you({"id": args[1], "caller": answer_fence()}, args[2], "own")
+            line = desk_elsewhere_line(decision_desk_item(args[1]) or {}) or {}
+            tell_was_it_you({"id": args[1], "caller": answer_fence(), "at": line.get("at")}, args[2], "own")
             return 0
         if verb == "may-mirror" and len(args) == 1:
             # desk.sh _record-*: they copy an answer the store already holds to the desk, word for word, and refuse

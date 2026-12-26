@@ -422,7 +422,9 @@ def answers(path=None):
                     r = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(r, dict) and r.get("id") and r.get("verbatim"):
+                if isinstance(r, dict) and r.get("takenBack"):
+                    out.pop(str(r.get("id")), None)
+                elif isinstance(r, dict) and r.get("id") and r.get("verbatim"):
                     out[str(r["id"])] = (r.get("at"), str(r["verbatim"]))
     except OSError:
         pass

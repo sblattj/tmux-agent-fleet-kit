@@ -147,7 +147,7 @@ async function api(path, body) {
 
 function badgeText(c) {
   return { relayed: "relayed " + c.time, queued: "queued (no live lane)", reopened: "reopened",
-           failed: "relay FAILED" }[c.badge] || c.badge;
+           elsewhere: "answered elsewhere (" + (c.where || "unknown") + ")", failed: "relay FAILED" }[c.badge] || c.badge;
 }
 
 // Issue #1052: what the human already did with a call, worded by the hub (lib/fleet_call_labels.py). An older hub sends none.
