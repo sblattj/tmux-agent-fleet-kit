@@ -414,7 +414,7 @@ class Rows(Base):
         row = mesh.effective_answer_row(mesh.get_decision("Q2"))
         self.assertEqual((row["status"], row["answer"]), ("answered", "a: alone"))
 
-    def store_row_appears_midway(self, **fields):
+    def store_row_appears_midway(self, log=True, **fields):
         """The call gets a store row after its desk item is closed and before the line is in the log."""
         row = self.rows()["Q2"]
         self.desk_only()
@@ -423,7 +423,7 @@ class Rows(Base):
         undo()
         with open(os.path.join(self.state, "decisions.jsonl"), "a") as f:
             f.write(json.dumps(dict(row, **fields)) + "\n")
-        return self.sh([sys.executable, os.path.join(ROOT, "lib", "fleet_mesh.py"), "decision", "log-elsewhere", "Q2"])
+        return log and self.sh([sys.executable, os.path.join(ROOT, "lib", "fleet_mesh.py"), "decision", "log-elsewhere", "Q2"])
 
     def test_an_open_store_row_that_appears_midway_does_not_lose_the_line(self):
         p = self.store_row_appears_midway()
@@ -435,6 +435,32 @@ class Rows(Base):
         self.assertEqual(self.line(), first)
         self.assertEqual(self.rows()["Q2"]["status"], KIND)
         self.assertEqual(self.rows()["Q2"]["answeredAt"], first["at"])
+
+    def test_a_report_after_a_revise_gets_its_own_line(self):
+        self.store_row_appears_midway()
+        first = self.line()
+
+        def revise(row):
+            row.update(rev=2, revisions=[{"rev": 2, "at": "2099-01-01T00:00:00Z", "why": "new facts"}])
+        mesh.update_decision("Q2", revise)
+        self.elsewhere("Q2", "b: bundle")
+        self.upkeep()
+        self.assertEqual([line == first for line in self.lines()], [True, False])
+
+    def test_a_report_still_waiting_is_logged_ahead_of_a_typed_answer(self):
+        self.store_row_appears_midway(log=False)
+        self.answer("a: alone")
+        self.upkeep()
+        self.assertEqual([(line["verbatim"], mesh.is_elsewhere(line)) for line in self.lines()],
+                         [("b: bundle", True), ("a: alone", False)])
+        row = mesh.effective_answer_row(mesh.get_decision("Q2"))
+        self.assertEqual((row["status"], row["answer"]), ("answered", "a: alone"))
+
+    def test_a_report_still_waiting_is_logged_ahead_of_another_report(self):
+        self.store_row_appears_midway(log=False)
+        self.elsewhere("Q2", "a: alone")
+        self.upkeep()
+        self.assertEqual([line["verbatim"] for line in self.lines()], ["b: bundle", "a: alone"])
 
     def test_an_answered_store_row_that_appears_midway_gets_no_report(self):
         p = self.store_row_appears_midway(status="answered", answer="a: alone")

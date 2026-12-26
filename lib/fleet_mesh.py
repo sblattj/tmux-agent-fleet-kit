@@ -8509,6 +8509,10 @@ def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=No
         answer_rule_since()  # before this answer gets its time, so it counts as given after it
     except OSError as exc:
         log("answer rule start not recorded: %s" % exc)
+    earlier = None if row.get("earlierAnswers") else desk_elsewhere_line(decision_desk_item(row["id"]) or {})
+    if (earlier and earlier["id"] in _decision_identities(row)
+            and not (elsewhere and elsewhere.get("elsewhereId") == earlier["elsewhereId"])):
+        row.setdefault("pendingAnswerLog", []).append(earlier)  # reported before the call had a store row
     clear_decision_answer_fields(row)
     row.pop("sharedAnswer", None)
     row.pop("closedJoin", None)
@@ -10959,7 +10963,9 @@ def decision_cli(args):
                 delivery = (sender, note)
             if parsed.status == ELSEWHERE and not row.get("earlierAnswers"):
                 held = _same_report(desk_item or {}, answer, parsed, facts)
-                if held:  # reported before the call had a store row: the same line, not a second one
+                # Reported before the call had a store row: the same line, not a second one. After a revise it's a new
+                # report, about the new question.
+                if held and all(str(rev.get("at") or "") < held["at"] for rev in row.get("revisions") or []):
                     facts, fields = held, dict(fields or {}, answeredAt=held["at"])
             with decision_delivery_lock(row["id"]):
                 marked = mark_decision(row["id"], answer, extra=fields, only_open=True, status=parsed.status, checked=row,
