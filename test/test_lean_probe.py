@@ -70,6 +70,7 @@ class Lean(unittest.TestCase):
                    PYTHONDONTWRITEBYTECODE="1")
         self.env = env
         for k in ("HOME", "FLEET_STATE"):  # a lane's own env names the live folders: never write there
+            print("%s=%s" % (k, env[k]), file=sys.stderr)
             self.assertEqual(os.path.commonpath([env[k], self.tmp]), self.tmp, k)
         for d in ("home", "config", "state", "work", "claude", "xdg/opencode"):
             os.makedirs(self.p(d))
