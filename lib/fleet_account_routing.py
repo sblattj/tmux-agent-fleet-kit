@@ -456,7 +456,8 @@ def _opened(ref, problem_text):
     """The call an earlier run opened before it could save the id."""
     for row in mesh.decisions():
         question = str(row.get("question") or "")
-        if row.get("source") == "inbox" and question.startswith("Account %s " % ref) and problem_text in question:
+        if (row.get("source") == "inbox" and question.startswith("Account %s " % ref) and problem_text in question
+                and not mesh.answer_changed(row)):
             return row
     return None
 
@@ -488,6 +489,9 @@ def _read_answer(ask):
         return False
     ask["state"] = "closed"  # no actionable answer
     ask.pop("choice", None)
+    if call.get("status") == "answered" and call.get("answerAmendment"):
+        ask["state"] = "new"  # a changed answer decides nothing: the next pass opens a new call
+        return True
     if call.get("status") == "answered" and not call.get("answerAmendment") and W._authentic(call)[0]:
         # _choice names an option by its first word: "leave these ..." is a, "another fleet ..." is b.
         ask.update(state="answered", choice={"leave": "a", "another": "b"}.get(W._choice(call)))

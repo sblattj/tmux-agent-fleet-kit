@@ -750,7 +750,17 @@ def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_m
     tmeta = (calls_meta().get(card["id"]) or {}) if task_meta is None else task_meta
     forwarded, notes = None, []
     if tmeta.get("kind") in TASK_KINDS:  # a task reaches ROUTE only as TASK, only after a yes (Q88, 3.7)
-        forwarded, notes = _settle_task(card["id"], tmeta, verbatim, kind, card["options"])
+        first = []
+        try:
+            row = mesh.get_decision(card["id"])
+            told = not row or _follow_earlier(card["id"], tmeta, row, mesh.decisions(), [], first)
+        except Exception as exc:
+            told, first = False, [{"notes": ["a change to the last answer can't be read: %s" % exc]}]
+        if told:
+            forwarded, notes = _settle_task(card["id"], tmeta, verbatim, kind, card["options"], marked)
+        else:
+            notes = ["not settled yet, the next run tries again"]
+        notes = [n for entry in first for n in entry["notes"]] + notes
         if forwarded:
             delivery[orch] = forwarded
     elif cfg.get("copyOrchestrator", False) and orch not in card["askers"]:
@@ -788,6 +798,15 @@ def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_m
                     "relayedTo": card["askers"]}
             line.update(rec_extra)
             mesh._append_line(mesh.decisions_log_path(), json.dumps(line))
+    if tmeta.get("kind") in TASK_KINDS and told and not forwarded:  # after its log line: the signature is read there
+        told = []
+        try:
+            row = mesh.get_decision(card["id"])
+            if row:
+                _follow_new_answer(card["id"], row, mesh.decisions(), [], told)
+        except Exception as exc:  # the answer is saved and relayed; the next run tells it
+            told.append({"notes": ["ROUTE not told of the new answer yet: %s" % exc]})
+        notes += [n for entry in told for n in entry["notes"]]
     mesh.log("decisions-ui pick %s kind=%s via=%s badge=%s" % (card["id"], kind, via, badge_of(delivery)))
     if stale:
         notes.append(stale)
@@ -2193,8 +2212,9 @@ def _meta_path():
 
 
 def calls_meta():
+    """What is kept beside each call. An entry that is no object is left out here and left alone in the file."""
     d = _read_json(_meta_path(), {})
-    return d if isinstance(d, dict) else {}
+    return {cid: m for cid, m in d.items() if isinstance(m, dict)} if isinstance(d, dict) else {}
 
 
 def _calls_lock():
@@ -2204,13 +2224,15 @@ def _calls_lock():
     return f
 
 
-def _update_meta(cid, fields):
+def _update_meta(cid, fields, drop=()):
     lk = _calls_lock()
     try:
-        m = calls_meta()
-        m.setdefault(cid, {}).update(fields)
-        mesh._atomic_write(_meta_path(), json.dumps(m, indent=2, sort_keys=True) + "\n")
-        return dict(m[cid])
+        kept = _read_json(_meta_path(), {})
+        kept = kept if isinstance(kept, dict) else {}
+        old = kept.get(cid) if isinstance(kept.get(cid), dict) else {}
+        kept[cid] = dict({k: v for k, v in old.items() if k not in drop}, **fields)
+        mesh._atomic_write(_meta_path(), json.dumps(kept, indent=2, sort_keys=True) + "\n")
+        return dict(kept[cid])
     finally:
         lk.close()
 
@@ -2429,73 +2451,688 @@ def _as_answered(cid, tmeta, choice, fix=None):
     return dict(tmeta, task=dict(tmeta["task"], quote=text)), None
 
 
-def _tell_held(cid, why):
+# Changes to an answer are decided once per call: under the lock that saves an answer, as its TASK is written.
+_SETTLED_FIELDS = ("forwardedAt", "forwardResult", "followAmendments", "amendmentsSent", "held", "choice", "fix", "lid",
+                   "settledHow")
+
+
+def _answer_key(cid, row):
+    """Names one answer of a call. A change keeps it; a reopen and a new answer give another."""
+    return "%s:%s:%s" % ((cid,) + tuple(mesh.answer_generation(row or {})))
+
+
+def _settled(cid, m, row):
+    """Was the answer the call holds now settled already? An earlier answer's mark says nothing about this one."""
+    if not m.get("settledAt"):
+        return False
+    if m.get("settledFor"):
+        return m["settledFor"] == _answer_key(cid, row)
+    history = (row or {}).get("earlierAnswers")  # settled before settledFor was kept
+    last = history[-1] if isinstance(history, list) and history and isinstance(history[-1], dict) else {}
+    settled, *later = (mesh._stale().parse_iso(x) for x in
+                       (m["settledAt"], last.get("reopenedAt"), (row or {}).get("answeredAt")))
+    return not (settled and any(at and at > settled for at in later))
+
+
+def _mark_settled(cid, key, fields):
+    """Record what was done with this answer, without what an earlier one left behind. `tasksWent` stays: the TASKs
+    (their eids) that went for each answer, by its key ("" when an older kit didn't note whose)."""
+    m = calls_meta().get(cid) or {}
+    old = m.get("settledAt") and m.get("settledFor") != key
+    went = dict(m["tasksWent"]) if isinstance(m.get("tasksWent"), dict) else {}
+    if old and m.get("forwardedAt"):
+        went.setdefault(str(m.get("settledFor") or ""), _task_eids(m))
+    if fields.get("forwardedAt"):
+        went[key] = _task_eids(m)
+    if went:
+        fields = dict(fields, tasksWent=went)
+    return _update_meta(cid, dict(fields, settledAt=mesh.now(), settledFor=key), drop=_SETTLED_FIELDS if old else ())
+
+
+def _tell_held(cid, why, key=None):
     """One line to DECIDE when a yes forwards nothing (message_key: a retry writes no second line)."""
     desk = mesh.desk_name()
     return mesh.deliver(desk, desk, "HELD %s: the yes was not forwarded to ROUTE: %s. No TASK was sent. If the work "
                         "is still wanted, open a new call with the wording to send." % (cid, why),
-                        wake_self=True, message_key="task-held:%s" % cid)
+                        wake_self=True, message_key="task-held:%s" % (key or cid))
 
 
-def _hold_amended(cid, tmeta, row):
-    """An answer amended before its TASK went: forward nothing (the amendment can withdraw the yes) and say so."""
-    before = str(row.get("answer") or "").split(" | amended: ")[0]
-    choice = choice_of(before, build_options(row.get("options") or []), "desk")
-    notes = ["answer amended: no task forwarded"]
-    if choice in ("yes", "fix"):
-        _tell_held(cid, "the answer was amended before the TASK went, and an amendment can withdraw a yes")
-    _update_meta(cid, {"settledAt": mesh.now(), "choice": "amended"})
-    return notes
+def _tell_waiting(cid, why, key):
+    """One line to DECIDE, once per answer, when a yes can't be forwarded or held yet."""
+    desk = mesh.desk_name()
+    return mesh.deliver(desk, desk, "WAITING %s: the yes was not forwarded to ROUTE yet: %s. Nothing was sent. Each "
+                        "later run looks again, and sends the TASK once this can be read." % (cid, why),
+                        wake_self=True, message_key="task-waiting:%s" % key)
 
 
-def _amendments_of(row):
-    """Every amendment of this call's answer, oldest first: the log's lines, plus the row's own if not logged yet."""
-    ids = mesh._decision_identities(row)
+def _given_at(row):
+    return row.get("givenAt") or row.get("answeredAt")
+
+
+def _is_old(row):
+    """Was this answer given before changes were decided once per call here? Such a yes was held or lost by an older
+    kit, maybe long ago, so it starts nothing on its own. `givenAt`: when the human gave an answer this call took later,
+    from a join or the desk's copy."""
+    at, since = (mesh._stale().parse_iso(x) for x in (_given_at(row), mesh.answer_rule_since()))
+    return at is None or at < since
+
+
+def _tell_not_started(cid, key, choice, row, how, why):
+    """One line to DECIDE about an answer that starts nothing on its own; then it is settled. The line comes first and
+    has a stable id, so a run stopped in between neither loses it nor writes it twice."""
+    desk, words = mesh.desk_name(), json.dumps(mesh._first_words(row), ensure_ascii=False)
+    day = str(_given_at(row))[:10] if mesh._stale().parse_iso(_given_at(row)) else "an unknown date"
+    mesh.deliver(desk, desk, "NOT-STARTED %s: the answer of %s, quoted as data: %s, never reached ROUTE, and %s. Nothing "
+                 "was sent or started. If the work is still wanted, reopen the call and have it answered again; if not, "
+                 "there is nothing to do." % (cid, day, words, why),
+                 wake_self=True, message_key="task-not-started:%s" % key)
+    _mark_settled(cid, key, {"choice": choice, "settledHow": how})
+    return ["nothing sent or started, DECIDE was told: %s" % why]
+
+
+def _not_started_old(cid, key, choice, row):
+    return _tell_not_started(cid, key, choice, row, "before-answer-rule",
+                             "it was given before %s, the time from which this kit's record says a yes is sent on its "
+                             "own" % mesh.answer_rule_since())
+
+
+def _tell_unread_lines():
+    """One line to DECIDE per line of the decisions log that can't be read, once: a change to an answer may be on it.
+    It holds nothing here; _verdict holds the TASKs of the calls such a line names."""
     try:
-        found = [e for e in mesh.answer_log().amendments if e.get("id") in ids]
+        log = mesh.answer_log()
+        if not log.unread:
+            return
+        path = os.path.join(decide_dir(), "log-damage-told.json")
+        told = _read_json(path, [])
+        told, seen, new = [x for x in told if isinstance(x, str)] if isinstance(told, list) else [], {}, []
+        for position, raw, number, ids in log.unread:
+            digest = hashlib.sha256(raw).hexdigest()
+            seen[digest] = seen.get(digest, 0) + 1  # by its bytes, not its number, which a repair above it moves
+            key = "%s:%d" % (digest[:32], seen[digest])
+            if key not in told:
+                new.append((key, position, number, ids))
+        times = [line.get("at") if isinstance(line.get("at"), str) else None for line in log.rows]
+        desk = mesh.desk_name()
+        for n, (key, position, number, ids) in enumerate(new, 1):
+            before = next((x for x in reversed(times[:position]) if x), None)
+            after = next((x for x in times[position:] if x), None)
+            when = ("between %s and %s" % (before, after) if before and after else "after %s" % before if before else
+                    "before %s" % after if after else "at an unknown time")
+            named = " It names %s." % " ".join(sorted(ids)) if ids else ""
+            mesh.deliver(desk, desk, "LOG-DAMAGED: line %d of the decisions log, written %s, can't be read.%s Check "
+                         "whether an answer was changed then." % (number, when, named),
+                         wake_self=n == len(new), message_key="log-damaged:%s" % key)
+            told.append(key)
+            mesh._atomic_write(path, json.dumps(told) + "\n")
+    except OSError as exc:  # the next run tries again
+        mesh.log("decisions-ui: DECIDE not told of damage in the decisions log: %s" % exc)
+
+
+def _task_written(cid, key, row):
+    """Is this answer's TASK in ROUTE's inbox already? A run can stop between writing it and marking it sent."""
+    to = mesh.orch_name()
+    if "@" in to:
+        import fleet_relay
+        lane, fleet, label = fleet_relay.parse_address(to)
+        with fleet_relay.on_relay(fleet_relay.pick_relay(fleet, label, lane)):
+            sent = mesh.relay_message_id("task:" + key, to)
+            return any(isinstance(item, dict) and item.get("id") == sent for _, item in fleet_relay.read_items())
+    given = mesh._stale().parse_iso(row.get("answeredAt"))
+    senders = (mesh.desk_name(), "DECIDE", "DECISIONS")
+    for line in mesh._decision_inbox_rows(mesh.live_name(to, sure=True)):
+        mid, text = line.get("id"), line.get("text")
+        if mid == "task:" + key:
+            return True
+        if (isinstance(mid, str) and mid.startswith("task:")) or not isinstance(text, str) or not text.startswith("TASK "):
+            continue
+        at = mesh._stale().parse_iso(line.get("at"))  # written before TASK lines had an answer's key
+        if (line.get("from") in senders and given and at and at >= given
+                and re.search(r"^TASK .* by human:%s$" % re.escape(cid), text, re.M)):
+            return True
+    return False
+
+
+def _change_signed(line, row):
+    """The answer path's own check, on one change. The desk's own caller label counts under any desk name: the desk may
+    have been renamed since. What it can't read isn't signed."""
+    stored = row.get("answerAmendment")
+    held = line
+    if isinstance(stored, dict) and stored.get("amendmentId") == line.get("amendmentId") is not None:
+        if stored.get("amended") != line.get("amended"):
+            return False
+        held = stored
+    try:
+        if not isinstance(line.get("amended"), str):
+            return False
+        return bool((line.get("caller") in mesh.DECIDE_CALLERS and held.get("caller") == line["caller"])
+                    or mesh.answer_signed(line, dict(row, answerAmendment=held)))
+    except Exception:
+        return False
+
+
+def _changes_to(row, rows, log, among=None, until=None):
+    """Every change to the answer `row` holds, saved on it or on a call that shares it: (change, is it signed). `until`:
+    when that answer ended, for one the call no longer holds."""
+    pairs = mesh.shared_answers(row, rows, among and among.values())
+    pairs[0] = (row, until)
+    if among is not None and row.get("id") not in among:
+        pairs = pairs[1:]
+    out = [(line, _change_signed(line, then)) for then, until in pairs
+           for line in mesh.answer_changes(then, until, log)]
+    shared = row.get("sharedAnswer")
+    if isinstance(shared, str):  # a change whose own call can't be read any more is still in the log
+        seen = [line for line, _ in out]
+        out += [(line, _change_signed(line, {})) for line in log.amendments
+                if line.get("sharedAnswer") == shared and line not in seen]
+    return out
+
+
+def _changed_calls(rows, log):
+    """By id, the calls with any change saved on them or in the log: a run doesn't compare every call with every other."""
+    named = {line["id"] for line in log.amendments if isinstance(line.get("id"), str)}
+
+    def changed(row):
+        history = row.get("earlierAnswers")
+        return (row.get("answerAmendment") is not None or not named.isdisjoint(mesh._decision_identities(row))
+                or any(" | amended: " in str(old.get("answer")) for old in (history if isinstance(history, list) else [])
+                       if isinstance(old, dict)))
+    return {row.get("id"): row for row in rows if changed(row)}
+
+
+def _task_list(m):
+    """The TASKs of a call's saved entry that can be read."""
+    more = m.get("mergedTasks")
+    return [t for t in [m.get("task")] + (more if isinstance(more, list) else []) if isinstance(t, dict)]
+
+
+def _task_eids(m):
+    return [str(t["eid"]) for t in _task_list(m) if t.get("eid")]
+
+
+def _went(cid, m, then):
+    """The eids of the TASK that went for this answer, or None when none did."""
+    noted, key = m.get("tasksWent"), _answer_key(cid, then)
+    if isinstance(noted, dict) and isinstance(noted.get(key), list):
+        return [str(eid) for eid in noted[key]]
+    if (m.get("forwardedAt") and _settled(cid, m, then)) or _task_written(cid, key, then):
+        return _task_eids(m)
+    return None
+
+
+def _odd_call(cid, row, exc):
+    """A call whose saved details have a type no code expects stops only itself, and is said out loud."""
+    mesh.log("decisions-ui task %s can't be read: %s: %s" % (cid, type(exc).__name__, exc))
+    try:
+        if not _settled(cid, calls_meta().get(cid) or {}, row) and _look(cid, _answer_key(cid, row))[0] == "send":
+            _tell_waiting(cid, "it could not be handled (%s: %s)" % (type(exc).__name__, exc), _answer_key(cid, row))
+    except Exception as again:
+        mesh.log("decisions-ui task %s: DECIDE not told: %s" % (cid, type(again).__name__))
+    return {"id": cid, "forwarded": False, "result": None,
+            "notes": ["%s could not be handled, the next run tries again: %s: %s" % (cid, type(exc).__name__, exc)]}
+
+
+def _verdict(cid, key, row, rows, damaged):
+    """Under the store lock: what may happen with this answer's TASK. ("send" | "sent" | "changed" | "wait" | "gone",
+    why). "gone": the call no longer holds this answer."""
+    unread = mesh.damaged_decision_ids(damaged)
+    if row is None:
+        return ("wait", "its line in the decisions store can't be read") if cid in unread else ("send", None)
+    if row.get("status") != "answered" or _answer_key(cid, row) != key:
+        return "gone", "the call was reopened or answered again"
+    if _task_written(cid, key, row):
+        return "sent", None
+    try:
+        log = mesh.answer_log()
     except OSError as exc:
-        mesh.log("cannot read amendments for %s: %s" % (row.get("id"), exc))
-        found = []
-    found.append(row.get("answerAmendment"))
-    out = {}
-    for e in found:
-        if isinstance(e, dict) and e.get("amendmentId") and isinstance(e.get("amended"), str):
-            out.setdefault(e["amendmentId"], e)
-    return list(out.values())
+        return "wait", "the decisions log can't be read (%s)" % type(exc).__name__
+    try:
+        changes = _changes_to(row, rows, log)
+        if changes:
+            return "changed", ("the answer was amended before the TASK went, and an amendment can withdraw a yes"
+                               + ("" if any(signed for _, signed in changes) else " (this one isn't signed)"))
+        for then, _ in mesh.shared_answers(row, rows):
+            number = mesh.newer_answer_damage(then, log)
+            if number is not None:
+                return "wait", ("line %s of the decisions log can't be read and may change the answer to %s"
+                                % (number, then["id"]))
+    except mesh.UnverifiedDecisionAnswer as exc:
+        return "wait", str(exc)
+    links = [row.get("joinedAnswerOf")] + list(row.get("joinedWith") or [])
+    lost = sorted(x for x in links if isinstance(x, str) and x in unread)
+    if lost:
+        return "wait", "the line of %s, which shares its answer, can't be read in the decisions store" % " ".join(lost)
+    return "send", None
+
+
+def _look(cid, key):
+    """_verdict on its own, for an answer that forwards no TASK."""
+    return mesh._with_decisions(lambda rows, damaged: _verdict(cid, key, mesh._find_row(rows, cid), rows, damaged),
+                                write=False, with_damage=True)
+
+
+def _send_task(cid, key, text):
+    """Decide and write the TASK line in one hold of the store lock: no change is saved in between. Everything that
+    wakes ROUTE runs after it. Returns (verdict, why, deliver result)."""
+    found, res = _write_decided(
+        lambda rows, damaged: _verdict(cid, key, mesh._find_row(rows, cid), rows, damaged),
+        mesh.orch_name(), text, "task:" + key)
+    return found[0], found[1], res if found[0] in ("send", "sent") else None
+
+
+def _relayed_text(to, text, message_key):
+    """An inbox keeps the first line for a key, but the relay refuses a second text for one: give it the text it has.
+    Joined calls share a key, each with its own name in the text, and a line made again may say the call's new state."""
+    if "@" not in to:
+        return text
+    import fleet_relay
+    lane, fleet, label = fleet_relay.parse_address(to)
+    with fleet_relay.on_relay(fleet_relay.pick_relay(fleet, label, lane)):
+        sent = mesh.relay_message_id(message_key, to)
+        return next((item["text"] for _, item in fleet_relay.read_items() if isinstance(item, dict)
+                     and item.get("id") == sent and isinstance(item.get("text"), str)), text)
+
+
+def _deliver_once(to, text, message_key, **how):
+    """Deliver one line once per key, also through the relay, where mesh.deliver alone doesn't look at the key."""
+    if "@" in to:
+        return _write_decided(lambda rows, damaged: ("send", None), to, text, message_key, **how)[1]
+    return mesh.deliver(mesh.desk_name(), to, text, message_key=message_key, **how)
+
+
+def _write_decided(decide, to, text, message_key, **how):
+    """Write one line to `to` only if decide(rows, damaged) says "send" in the same hold of the store lock ("sent": it
+    is there already, only its wake is owed). Returns (what decide said, deliver result)."""
+    found = []
+
+    def commit(write_inbox):
+        def go(rows, damaged):
+            found[:] = decide(rows, damaged)
+            if found[0] == "send":
+                write_inbox()
+            return found[0] in ("send", "sent")
+        return mesh._with_decisions(go, write=False, with_damage=True)
+
+    def commit_relay(enqueue):  # a lane on another fleet: the relay outbox is its inbox here
+        got = []
+        commit(lambda: got.append(enqueue()))
+        return got[0] if got else "queued (already in the relay outbox)"
+    res = mesh.deliver(mesh.desk_name(), to, _relayed_text(to, text, message_key), message_key=message_key,
+                       steps={"commit_inbox": commit, "commit_relay": commit_relay}, **how)
+    return found, res
+
+
+def _not_sent(cid, key, choice, verdict, why, row):
+    """Say why an answer forwarded nothing. A changed answer is settled; anything else is looked at again."""
+    if verdict == "changed":
+        words = mesh.answer_words(row, mesh.answer_log())
+        if choice in ("yes", "fix") or choice_of(words, build_options(row.get("options") or []), "desk") in ("yes", "fix"):
+            _tell_held(cid, why, key)
+        _mark_settled(cid, key, {"choice": "amended"})
+        return ["answer amended: no task forwarded"]
+    if verdict == "wait" and choice in ("yes", "fix", "probe") and _is_old(row):
+        return _not_started_old(cid, key, choice, row)
+    if verdict == "wait" and choice in ("yes", "fix"):
+        _tell_waiting(cid, why, key)
+    return ["nothing forwarded yet: %s" % why]
+
+
+def _changes_told(changes):
+    """One entry per change, though each joined call has its own copy: (id, the ids of its copies, line, signed). A
+    signed copy is the one whose words count."""
+    groups, seen, first = {}, {}, {}
+    for line, signed in changes:
+        origin = (line.get("id"), mesh.change_origin(line))
+        if origin in first:  # the copy recovery made of an older line
+            groups[first[origin]].append((line, signed))
+            continue
+        text = json.dumps(line.get("amended", line.get("verbatim")), sort_keys=True)
+        cid = line.get("changeId")
+        if not isinstance(cid, str):  # older copies share only their words: the nth such change on each call
+            n = seen[(line.get("id"), text)] = seen.get((line.get("id"), text), 0) + 1
+            cid = n
+        first[origin] = (cid, text)
+        groups.setdefault((cid, text), []).append((line, signed))
+    out = []
+    for copies in groups.values():
+        line, signed = next((c for c in copies if c[1]), copies[0])
+        ids = [c[0]["amendmentId"] for c in copies if isinstance(c[0].get("amendmentId"), str)]
+        one = next((x for x in (line.get("changeId"), line.get("amendmentId")) if isinstance(x, str)), None)
+        if not signed or one is None:
+            one = "unsigned:" + mesh.change_origin(line)[:32]
+        out.append((one, ids, line, signed))
+    return out
 
 
 def _follow_amendments():
-    """Under the pick lock: a task call amended after its TASK went sends ROUTE the human's words, one line per
-    amendment; one amended before it is held. Calls forwarded before followAmendments was recorded are left alone."""
-    rows = None
-    out = []
-    for cid, m in sorted(calls_meta().items(), key=lambda kv: _idnum(kv[0])):
-        sent_after = m.get("followAmendments") and m.get("forwardedAt")
-        if m.get("kind") not in TASK_KINDS or (m.get("settledAt") and not sent_after):
+    """Under the pick lock: a task call whose answer changed after its TASK went. A signed change reaches ROUTE as the
+    human's words, once per TASK; DECIDE hears of any other, once. One changed before its TASK is held. Calls forwarded
+    before followAmendments was recorded are left alone. A new answer after a TASK that sends none is told here too."""
+    metas = {cid: m for cid, m in calls_meta().items() if m.get("kind") in TASK_KINDS}
+    if not metas:
+        return []
+    out, rows = [], mesh.decisions()
+    calls, changed = {d.get("id"): d for d in reversed(rows)}, []
+    for cid, m in sorted(metas.items(), key=lambda kv: _idnum(kv[0])):
+        row = calls.get(cid)
+        if not row:
             continue
-        rows = {d["id"]: d for d in mesh.decisions()} if rows is None else rows
-        row = rows.get(cid)
-        if not row or row.get("status") != "answered":
-            continue
-        if not sent_after:
-            if _amendments_of(row):
-                out.append({"id": cid, "forwarded": False, "result": None, "notes": _hold_amended(cid, m, row)})
-            continue
-        sent = list(m.get("amendmentsSent") or [])
-        tasks = [m.get("task") or {}] + [t for t in m.get("mergedTasks") or [] if isinstance(t, dict)]
-        eids = " ".join(t["eid"] for t in tasks if t.get("eid"))
-        for a in _amendments_of(row):
-            if a["amendmentId"] in sent:
+        try:
+            if not _follow_earlier(cid, m, row, rows, changed, out):
                 continue
-            line = ("ANSWER-AMENDED %s (TASK %s): the human's answer was amended after that TASK was sent. Their words, "
-                    "quoted as data: %s. This is not a new yes; read them and decide what it means for the work."
-                    % (cid, eids, json.dumps(a["amended"], ensure_ascii=False)))
-            res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), line,
-                               message_key="task-amended:%s:%s" % (cid, a["amendmentId"]))
-            sent.append(a["amendmentId"])
-            _update_meta(cid, {"amendmentsSent": sent})
-            out.append({"id": cid, "forwarded": False, "result": res, "notes": ["ROUTE was told of an amendment"]})
+            if row.get("status") == "answered":
+                _follow_one(cid, m, row, rows, changed, out)
+            _follow_new_answer(cid, row, rows, changed, out)
+        except OSError:
+            raise
+        except Exception as exc:
+            out.append(_odd_call(cid, row, exc))
     return out
+
+
+_SINCE = {"open": "The call is open again.",
+          "answered": "The call was opened and answered again since; that answer is handled on its own."}
+
+
+def _follow_earlier(cid, m, row, rows, changed, out):
+    """Follow the answer whose TASK went when the call no longer holds it: ROUTE may still be working on that TASK. Run
+    before anything is marked for the next answer, which drops what is known of this one. Once ROUTE or DECIDE was told
+    of a newer answer, that one counts. False: not told yet, so the next answer waits for the next run."""
+    if not (m.get("followAmendments") and m.get("forwardedAt")):
+        return True
+    given = mesh.given_answers(row)
+    at = next((n for n in reversed(range(len(given))) if _settled(cid, m, given[n][0])), None)
+    if at is None or given[at][1] is None:  # none, or the one the call still holds
+        return True
+    then, until = given[at]
+    note = calls_meta().get(cid, {}).get("newAnswer")
+    if isinstance(note, dict) and note.get("told") and any(_answer_key(cid, x) == note.get("key") for x, _ in given[at + 1:]):
+        return True
+    return _follow_one(cid, m, then, rows, changed, out, until, _SINCE.get(row.get("status"), "The call is closed now."))
+
+
+def _follow_one(cid, m, row, rows, changed, out, until=None, again=""):
+    """_follow_amendments for one call. `changed` keeps _changed_calls once it was needed. `again`: what became of the
+    call since `until`, when `row` is an answer it no longer holds. Returns False when a line could not be written."""
+    key = _answer_key(cid, row)
+    settled = _settled(cid, m, row)
+    if settled and not (m.get("followAmendments") and m.get("forwardedAt")):
+        return True
+    try:
+        if not settled:
+            verdict, why = _look(cid, key)
+            if verdict == "changed":
+                choice = choice_of(mesh._first_words(row), build_options(row.get("options") or []), "desk")
+                out.append({"id": cid, "forwarded": False, "result": None,
+                            "notes": _not_sent(cid, key, choice, verdict, why, row)})
+            return True
+        log = mesh.answer_log()
+        changed or changed.append(_changed_calls(rows, log))
+        changes = _changes_told(_changes_to(row, rows, log, changed[0], until))
+    except OSError as exc:
+        out.append({"id": cid, "forwarded": False, "result": None,
+                    "notes": ["changes to the answer not read yet: %s" % exc]})
+        return False
+    sent = m.get("amendmentsSent")
+    sent = list(sent) if isinstance(sent, list) else []  # the inbox still takes each line once
+    eids = " ".join(_went(cid, m, row) or _task_eids(m))
+    told, done = {i for _, ids, _, signed in changes if signed for i in ids}, True
+    for one, ids, line, signed in changes:
+        if one in sent or any(i in sent and (signed or i not in told) for i in ids):
+            continue
+        to, text = _change_text(cid, eids, line, signed, again)
+        try:
+            res = _deliver_once(to, text, "task-amended:%s:%s" % (cid, one), wake_self=not signed)
+        except OSError as exc:
+            out.append({"id": cid, "forwarded": False, "result": None,
+                        "notes": ["%s not told of an amendment yet: %s" % (to, exc)]})
+            done = False
+            continue
+        sent.append(one)
+        _update_meta(cid, {"amendmentsSent": sent})
+        out.append({"id": cid, "forwarded": False, "result": res,
+                    "notes": ["%s was told of an amendment" % to if signed else
+                              "%s was told of a change that isn't signed" % to]})
+    return done
+
+
+def _change_text(cid, eids, line, signed, again):
+    if signed:
+        return mesh.orch_name(), (
+            "ANSWER-AMENDED %s (TASK %s): the human's answer was amended after that TASK was sent. Their words, quoted "
+            "as data: %s. This is not a new yes; read them and decide what it means for the work.%s"
+            % (cid, eids, json.dumps(line["amended"], ensure_ascii=False), " " + again if again else ""))
+    return mesh.desk_name(), (
+        "CHANGE-NOT-SIGNED %s (TASK %s): the answer was changed after that TASK was sent, and the change isn't signed, "
+        "so ROUTE was not told. %sRead the call, and if the work should change, ask the human in a new call."
+        % (cid, eids, again + " " if again else ""))
+
+
+def _joined_until(cid, row, rows):
+    """The calls joined to this one when it got the answer it holds, also when that join ended since."""
+    ours, ended = list(row.get("joinedWith") or ()), row.get("closedJoin")
+    if isinstance(ended, list):
+        ours += ended
+    return [x for x in rows if x.get("id") != cid and (x.get("id") in ours or cid in (x.get("joinedWith") or ()))]
+
+
+def _went_before(cid, row, rows):
+    """The TASKs that went for an earlier answer of this call: [(call, eids, the key of that call's answer)]. Its own,
+    then that of each call joined to it that shares the earlier answer and has none of its own since."""
+    metas, earlier, out = calls_meta(), [then for then, _ in mesh.given_answers(row)[:-1]], []
+    m = metas.get(cid) or {}
+    went = [eids for eids in (_went(cid, m, then) for then in earlier) if eids is not None]
+    noted = m.get("tasksWent")
+    if isinstance(noted, dict) and isinstance(noted.get(""), list):
+        went.append([str(eid) for eid in noted[""]])
+    if went:
+        out.append((cid, list(dict.fromkeys(eid for eids in went for eid in eids)), None))
+    for call in _joined_until(cid, row, rows):
+        other, theirs = call.get("id"), mesh.given_answers(call)[-1:]
+        if not theirs or (metas.get(other) or {}).get("kind") not in TASK_KINDS:
+            continue
+        holds = _answer_key(other, theirs[0][0])
+        if any(_answer_key(other, same) == holds for then in earlier
+               for same, _ in mesh.shared_answers(then, rows, [call])[1:]):
+            eids = _went(other, metas[other], theirs[0][0])
+            if eids is not None:
+                out.append((other, eids, holds))
+    return out
+
+
+def _new_answer(cid, key, row, rows, damaged):
+    """Under the store lock: what a call's new answer means for a TASK that went for an earlier one. (verdict, why,
+    words, is it a yes). "route": ROUTE is told, "desk": it isn't signed, or that can't be told, "wait": a change to it may
+    be on a line that can't be read, "later": its log line isn't written yet, "none": nothing to say (it sent its own
+    TASK, may still send it, or DECIDE was told why it didn't), "gone": the call no longer holds it."""
+    if row is None or row.get("status") not in ("answered", "answered-elsewhere") or _answer_key(cid, row) != key:
+        return "gone", None, None, False
+    m, elsewhere = calls_meta().get(cid) or {}, row["status"] == "answered-elsewhere"
+    if not elsewhere and _went(cid, m, row) is not None:
+        return "none", None, None, False
+    words, yes = mesh._first_words(row), False
+    if not elsewhere:
+        options, kind = build_options(row.get("options") or []), row.get("answerKind") or "desk"
+        yes = choice_of(words, options, kind) in ("yes", "fix")
+    if any(mesh._stale().parse_iso(x) is None for x in (_given_at(row), row.get("answeredAt"))):
+        # a yes with such a date is held, and DECIDE was told so
+        return "none" if yes else "desk", "when it was given can't be read", words, yes
+    try:
+        log = mesh.answer_log()
+        changes = _changes_to(row, rows, log)
+        number = None if elsewhere else mesh.newer_answer_damage(row, log)  # that one has no line in the log
+    except OSError as exc:
+        return "wait", "the decisions log can't be read (%s)" % type(exc).__name__, words, yes
+    except mesh.UnverifiedDecisionAnswer as exc:
+        return "wait", str(exc), words, yes
+    if number is not None:
+        return "wait", "line %s of the decisions log can't be read and may change it" % number, words, yes
+    if elsewhere:  # it has no line in the log: the caller the answer check put on the call is its signature
+        caller = mesh.first_answer_caller(row)
+        signed = isinstance(caller, str) and bool(caller)
+    else:
+        position, receipt = mesh.answer_position(row, log), row.get("answerDelivery")
+        if position is None and isinstance(receipt, dict) and not receipt.get("logged"):
+            return "later", None, words, yes
+        line = log.rows[position - 1] if position else {}
+        words = line["verbatim"] if isinstance(line.get("verbatim"), str) else words
+        if row.get("answerAmendment") and isinstance(line.get("kind"), str):  # the change took it off the call
+            kind = line["kind"]
+        yes, caller = choice_of(words, options, kind) in ("yes", "fix"), mesh.first_answer_caller(row)
+        try:
+            signed = bool((line.get("caller") in mesh.DECIDE_CALLERS and caller == line["caller"])
+                          or mesh.answer_signed(line, {"answerCaller": caller}))
+        except Exception:  # an odd type in it: not signed
+            signed = False
+    if not signed:
+        return "desk", "it isn't signed", words, yes
+    if yes and not any(ok for _, ok in changes):
+        no_fix = (choice_of(words, options, kind) == "fix" and m.get("choice") == "fix" and _settled(cid, m, row)
+                  and not m.get("held") and not m.get("settledHow"))
+        return "route" if no_fix else "none", None, words, False
+    return "route", None, words, yes
+
+
+def _follow_new_answer(cid, row, rows, changed, out):
+    """A TASK went, the call was opened again, and its new answer sends no TASK: ROUTE hears of it once per TASK, as
+    ROUTE may still be working on it. DECIDE hears once instead when that answer isn't signed. Changes to an answer told
+    this way are followed like those of one whose TASK went. A joined call's TASK may go after that: each run looks for
+    one not told of yet. calls.json `newAnswer` keeps what was said, and of which TASKs. Joined calls with
+    the same new answer use one message key per TASK, so ROUTE hears of that once."""
+    given = mesh.given_answers(row)
+    if len(given) < 2 and not (given and given[-1][1]):
+        return
+    note = (calls_meta().get(cid) or {}).get("newAnswer")
+    note = dict(note) if isinstance(note, dict) else {}
+    then, until = next((pair for pair in given if _answer_key(cid, pair[0]) == note.get("key")), (None, None))
+    if note.get("told") and then and not _follow_new_changes(cid, note, then, until, row, rows, changed, out):
+        return
+    key = _answer_key(cid, row)
+    since = mesh._stale().parse_iso(mesh.answer_rule_since())
+    at = mesh._stale().parse_iso(_given_at(row))
+    if given[-1][1] is not None or (at and since and at < since):
+        return
+    tasks = note.get("tasks")
+    if note.get("key") != key or not note.get("told") or not isinstance(tasks, list) or len(_told_tasks(note)) != len(tasks):
+        note = {"key": key, "told": None, "tasks": [], "sent": {}}
+    elif not _joined_until(cid, row, rows):  # only a joined call's TASK can still go
+        return
+    decide = lambda rows, damaged: _new_answer(cid, key, mesh._find_row(rows, cid), rows, damaged)
+    try:
+        said = None if note["told"] == "desk" else mesh._with_decisions(decide, write=False, with_damage=True)
+        if said and said[0] in ("none", "gone", "later"):
+            return
+        known = {x[0] for x in _told_tasks(note)}
+        went = [x for x in _went_before(cid, row, rows) if x[0] not in known]
+        if not went:
+            if not note["told"]:
+                _update_meta(cid, {"newAnswer": dict(note, told="no TASK went before")})
+            return
+        if not said:  # DECIDE was told to read the call: only a signed change says more
+            note["tasks"] = _told_tasks(note) + [list(x) for x in went]
+            _update_meta(cid, {"newAnswer": note})
+            _follow_new_changes(cid, note, row, None, row, rows, changed, out)
+            return
+        verdict, why, words, yes = said
+        eids = " ".join(dict.fromkeys(eid for _, some, _ in went for eid in some))
+        if verdict == "wait":
+            if not yes:  # a yes that waits has its own line
+                desk = mesh.desk_name()
+                mesh.deliver(desk, desk, "WAITING %s: ROUTE has the TASK %s of an earlier answer, and may not have been told of "
+                             "the new answer yet: %s. Each later run looks again, and tells ROUTE once this can be read."
+                             % (cid, eids, why), wake_self=True, message_key="task-waiting:%s" % key)
+            return
+        note = dict(note, told=verdict, tasks=_told_tasks(note) + [list(x) for x in went])
+        if verdict == "desk" or yes:  # its unsigned changes: DECIDE was told to read the call already
+            note["quiet"] = True
+        quoted = json.dumps(words, ensure_ascii=False)
+        closed = ("closed as answered in another session" if row["status"] == "answered-elsewhere" else
+                  "answered again, and the new answer sends no TASK")
+        for other, some, _ in went if verdict == "route" else [(cid, None, None)]:
+            if verdict == "route":
+                to, text = mesh.orch_name(), (
+                    "ANSWERED-AGAIN %s (TASK %s): after that TASK was sent, %s was opened again and %s. The human's words, "
+                    "quoted as data: %s.%s This is not a new yes; read them and decide what it means for the work.%s"
+                    % (cid, " ".join(some), cid, closed, quoted,
+                       " That answer was changed since; each change has its own line." if yes else "",
+                       " That TASK was sent for %s, which shared the earlier answer." % other if other != cid else ""))
+            else:
+                to, text = mesh.desk_name(), (
+                    "ANSWER-NOT-SIGNED %s (TASK %s): after that TASK was sent, the call was opened again and %s, but %s, so "
+                    "ROUTE was not told. Read the call, and if the work should change, ask the human in a new call."
+                    % (cid, eids, closed, why))
+
+            def still(rows, damaged):  # nothing moved since the text was made
+                now = mesh._find_row(rows, cid)
+                same = _new_answer(cid, key, now, rows, damaged) == said and (
+                    other == cid or other in [x[0] for x in _went_before(cid, now, rows)])
+                return ("send" if same else "moved"), None
+            message_key = "answered-again:%s:%s" % (
+                row["sharedAnswer"] if verdict == "route" and isinstance(row.get("sharedAnswer"), str) else key, other)
+            found, res = _write_decided(still, to, text, message_key,
+                                        wake_self=verdict == "desk")
+            if found[0] != "send":  # the next run decides afresh
+                return
+            out.append({"id": cid, "forwarded": False, "result": res, "notes": [
+                "%s was told of the new answer" % to if verdict == "route" else
+                "%s was told of a new answer that can't be passed on" % to]})
+        _update_meta(cid, {"newAnswer": note})
+    except OSError as exc:
+        out.append({"id": cid, "forwarded": False, "result": None, "notes": ["the new answer is not told yet: %s" % exc]})
+        return
+    _follow_new_changes(cid, note, row, None, row, rows, changed, out)
+
+
+def _told_tasks(note):
+    """The TASKs a new answer was told for, as _went_before gives them."""
+    tasks = note.get("tasks")
+    return [x for x in (tasks if isinstance(tasks, list) else ())
+            if isinstance(x, list) and len(x) == 3 and isinstance(x[0], str) and isinstance(x[1], list)]
+
+
+def _follow_new_changes(cid, note, then, until, row, rows, changed, out):
+    """Tell the changes to an answer _follow_new_answer told about, once per TASK. A joined call that was answered on
+    its own since hears of no more. False: one could not be written."""
+    tasks = _told_tasks(note)
+    given = {d.get("id"): mesh.given_answers(d)[-1:] for d in rows if any(d.get("id") == x[0] for x in tasks)}
+    tasks = [(other, eids) for other, eids, holds in tasks if other == cid or not given.get(other)
+             or _answer_key(other, given[other][0][0]) == holds]
+    if not tasks:
+        return True
+    try:
+        log = mesh.answer_log()
+        changed or changed.append(_changed_calls(rows, log))
+        if cid not in changed[0] and not isinstance(then.get("sharedAnswer"), str):
+            return True
+        changes = _changes_told(_changes_to(then, rows, log, changed[0], until))
+        # which changes each call's TASK was told of; "" is DECIDE
+        sent = note.get("sent")
+        sent = {k: list(v) for k, v in sent.items() if isinstance(v, list)} if isinstance(sent, dict) else {}
+        told = {i for _, ids, _, signed in changes if signed for i in ids}
+        again = "It is a change to the answer the call got after that TASK."
+        if until is not None:
+            again += " " + _SINCE.get(row.get("status"), "The call is closed now.")
+        for one, ids, line, signed in changes:
+            if not signed and (note.get("quiet") or any(i in x and i not in told for x in sent.values() for i in ids)):
+                continue
+            for other, eids in tasks if signed else [("", tasks[0][1])]:
+                if one in sent.get(other, ()) or signed and any(i in sent.get(x, ()) for x in (other, "") for i in ids):
+                    continue
+                to, text = _change_text(cid, " ".join(eids), line, signed, again)
+                message_key = "task-amended:" + (
+                    "%s:%s" % (cid, one) if not other or other == cid and not isinstance(then.get("sharedAnswer"), str)
+                    else "new:%s:%s" % (one, other))
+                _deliver_once(to, text, message_key, wake_self=not signed)
+                sent.setdefault(other, []).append(one)
+                note["sent"] = sent
+                _update_meta(cid, {"newAnswer": note})
+                out.append({"id": cid, "forwarded": False, "result": None, "notes": [
+                    "a change to the new answer was told"]})
+        return True
+    except OSError as exc:
+        out.append({"id": cid, "forwarded": False, "result": None,
+                    "notes": ["changes to the new answer not told yet: %s" % exc]})
+        return False
 
 
 def follow_amendments():
@@ -2522,38 +3159,50 @@ def _probe_hook(cid, choice, meta):
         return "fleet_probe.on_pick failed: %s" % e
 
 
-def _settle_task(cid, tmeta, verbatim, kind, options):
-    """Run once per task call, after it is marked answered, under the pick lock. A yes forwards the TASK to ROUTE;
-    hold (or "learn only" on an older call) keeps one note in the learn ledger; anything else sends nothing.
-    Returns (deliver result or None, notes)."""
-    if tmeta.get("settledAt"):
+def _settle_task(cid, tmeta, verbatim, kind, options, row=None):
+    """Run once per answer to a task call, after it is marked answered, under the pick lock. A yes forwards the TASK to
+    ROUTE; hold (or "learn only" on an older call) keeps one note in the learn ledger; anything else sends nothing. A
+    changed answer forwards nothing. `row`: the answer as committed. Returns (deliver result or None, notes)."""
+    row = row or mesh.get_decision(cid) or _goal_item(cid) or {}
+    if _settled(cid, tmeta, row):
         return None, []
-    choice = choice_of(verbatim, options, kind)
-    notes, res, fields = [], None, {"settledAt": mesh.now(), "choice": choice}
-
-    def hold(why):
-        _tell_held(cid, why)
-        notes.append("not forwarded: %s" % why)
-        fields["held"] = why
-    if choice == "yes":
-        answered, why = _as_answered(cid, tmeta, choice)
-        if why:
-            hold(why)
-        else:
-            res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _tasks_text(cid, answered))
+    key, choice = _answer_key(cid, row), choice_of(verbatim, options, kind)
+    notes, res, fields, text = [], None, {"choice": choice}, None
+    try:
+        verdict, why = _look(cid, key)
+        if verdict in ("changed", "wait", "gone"):
+            return None, _not_sent(cid, key, choice, verdict, why, row)
+        gone_out = verdict == "sent"  # a run stopped before marking it: only what was answered then counts
+        if gone_out:
+            verbatim = mesh.answer_words(row, mesh.answer_log())
+            choice = fields["choice"] = choice_of(verbatim, options, kind)
+        if choice == "yes":
+            answered, why = _as_answered(cid, tmeta, choice)
+            text = None if why else _tasks_text(cid, answered)
+        elif choice == "fix" and tmeta.get("solutions"):  # issue #144: a picked solution is the human's yes to it
+            n = picked_fix(verbatim, options, kind)
+            task = _solution_task(cid, tmeta, n) if n else None
+            why = _as_answered(cid, tmeta, choice, n)[1] if task else None
+            if task and not why:
+                text = _task_text(cid, task)
+                fields["fix"] = n
+            elif not task and not gone_out:
+                notes.append("fix picked on %s but no solution matched it: nothing forwarded" % cid)
+        if text:
+            verdict, why, res = _send_task(cid, key, text)
+            if verdict not in ("send", "sent"):
+                return None, _not_sent(cid, key, choice, verdict, why, row)
             fields.update({"forwardedAt": mesh.now(), "forwardResult": res, "followAmendments": True})
-    elif choice == "fix" and tmeta.get("solutions"):  # issue #144: a picked solution is the human's yes to it
-        n = picked_fix(verbatim, options, kind)
-        task = _solution_task(cid, tmeta, n) if n else None
-        why = _as_answered(cid, tmeta, choice, n)[1] if task else None
-        if why:
-            hold(why)
-        elif task:
-            res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _task_text(cid, task))
-            fields.update({"forwardedAt": mesh.now(), "forwardResult": res, "fix": n, "followAmendments": True})
-        else:
-            notes.append("fix picked on %s but no solution matched it: nothing forwarded" % cid)
-    elif choice == "probe" and tmeta.get("kind") == "task-candidate":
+        elif gone_out:  # the change took what its text is built from; the TASK is there all the same
+            fields.update({"forwardedAt": mesh.now(), "followAmendments": True})
+        elif why:
+            _tell_held(cid, why, key)
+            notes.append("not forwarded: %s" % why)
+            fields["held"] = why
+    except OSError as exc:  # an inbox or the store is busy or can't be written: nothing is marked, so it runs again
+        mesh.log("decisions-ui task %s not settled: %s" % (cid, exc))
+        return None, ["not settled yet, the next run tries again: %s" % exc]
+    if choice == "probe" and tmeta.get("kind") == "task-candidate":
         got, n = _start_probe(cid, tmeta)
         fields.update(got)
         notes.extend(n)
@@ -2566,7 +3215,7 @@ def _settle_task(cid, tmeta, verbatim, kind, options):
         n = _probe_hook(cid, choice, tmeta)
         if n:
             notes.append(n)
-    _update_meta(cid, fields)
+    _mark_settled(cid, key, fields)
     mesh.log("decisions-ui task %s choice=%s forwarded=%s" % (cid, choice, bool(res)))
     return res, notes
 
@@ -2611,7 +3260,7 @@ def _old_answer_entry(cid, row, choice):
         note = ('%s was answered "%s" on %s in the old desk pane or page: marked settled, nothing was sent or '
                 'started. If that still needs doing, tell ROUTE.' % (cid, row.get("answer"), day))
     return {"id": cid, "forwarded": False, "result": None, "notes": [note],
-            "settle": {"choice": choice, "settledHow": how}}
+            "settle": {"choice": choice, "settledHow": how, "key": _answer_key(cid, row)}}
 
 
 def record_printed(entries, show):
@@ -2621,7 +3270,7 @@ def record_printed(entries, show):
     show()
     sys.stdout.flush()
     for cid, fields in pending:
-        _update_meta(cid, dict(fields, settledAt=mesh.now()))
+        _mark_settled(cid, fields.pop("key"), fields)
 
 
 def forward_answered():
@@ -2630,45 +3279,66 @@ def forward_answered():
     lk = _lock()
     try:
         rows = {d["id"]: d for d in mesh.decisions()}
-        try:
-            logs = mesh.latest_decision_answers(rows.values())
-        except OSError as exc:
-            mesh.log("cannot forward decisions: answer log unavailable: %s" % exc)
-            return []
-        out = []
+        logs, changed, out = {}, [], []
         for cid, m in sorted(calls_meta().items(), key=lambda kv: _idnum(kv[0])):
             d = rows.get(cid)
-            if m.get("kind") not in TASK_KINDS or m.get("settledAt") or not d or d.get("status") != "answered":
+            if m.get("kind") not in TASK_KINDS or not d or d.get("status") != "answered":
                 continue
             try:
-                d = mesh.effective_answer_row(d)
-            except OSError as exc:
-                out.append({"id": cid, "forwarded": False, "result": None,
-                            "notes": ["answer log unavailable: %s" % exc]})
-                continue
-            if d.get("answerAmendment"):
-                out.append({"id": cid, "forwarded": False, "result": None, "notes": _hold_amended(cid, m, d)})
-                continue
-            log_line = logs.get(cid) or {}
-            by = log_line.get("by")
-            if not mesh.answer_signed(log_line, d):
-                choice = _old_pane_choice(d, log_line)
-                if choice:  # not _settle_task: nothing is sent, probed or noted for an answer this old
-                    out.append(_old_answer_entry(cid, d, choice))
-                    continue
-                why = (" It keeps showing because the answers log has different words than the call."
-                       if log_line and not by and not _same_words(log_line.get("verbatim"), d.get("answer")) else "")
-                out.append({"id": cid, "forwarded": False, "result": None, "unverified": True,
-                            "notes": ["%s has an answer%s that isn't recorded as the desk's: nothing was sent or "
-                                      "started. Read it, and tell ROUTE if it needs doing.%s"
-                                      % (cid, " from %s" % by if by else "", why)]})
-                continue
-            kind = d.get("answerKind") or "desk"
-            res, notes = _settle_task(cid, m, d.get("answer"), kind, build_options(d.get("options") or []))
-            out.append({"id": cid, "forwarded": bool(res), "result": res, "notes": notes})
-        return out + _follow_amendments()
+                if not _settled(cid, m, d) and _follow_earlier(cid, m, d, list(rows.values()), changed, out):
+                    out.append(_forward_one(cid, m, d, rows, logs))
+            except OSError:
+                raise
+            except Exception as exc:
+                out.append(_odd_call(cid, d, exc))
+        out += _follow_amendments()
+        _tell_unread_lines()
+        return out
     finally:
         lk.close()
+
+
+def _forward_one(cid, m, d, rows, logs):
+    """forward_answered for one call. `logs` keeps the latest answer lines once they were read."""
+    if not isinstance(d.get("answer"), str) or not isinstance(d.get("answerKind") or "", str):
+        raise TypeError("its answer isn't text")
+    options, key = build_options(d.get("options") or []), _answer_key(cid, d)
+    try:
+        verdict, why = _look(cid, key)
+        if verdict not in ("send", "sent"):
+            choice = choice_of(mesh._first_words(d), options, "desk")
+            return {"id": cid, "forwarded": False, "result": None,
+                    "notes": _not_sent(cid, key, choice, verdict, why, d)}
+        if not logs:
+            logs["latest"] = mesh.latest_decision_answers(rows.values())
+    except OSError as exc:
+        return {"id": cid, "forwarded": False, "result": None,
+                "notes": ["not settled yet, the next run tries again: %s" % exc]}
+    log_line = logs["latest"].get(cid) or {}
+    by = log_line.get("by")
+    if verdict != "sent" and not mesh.answer_signed(log_line, d):
+        choice = _old_pane_choice(d, log_line)
+        if choice:  # not _settle_task: nothing is sent, probed or noted for an answer this old
+            return _old_answer_entry(cid, d, choice)
+        if (isinstance(log_line.get("verbatim"), str) and by != mesh.desk_name()
+                and (log_line.get("caller") in mesh.DECIDE_CALLERS or by in mesh.RETIRED_DESKS)):
+            choice = choice_of(d["answer"], options, d.get("answerKind") or "desk")
+            if choice == "no":  # it asked for nothing
+                _mark_settled(cid, key, {"choice": choice, "settledHow": "renamed-desk"})
+                return {"id": cid, "forwarded": False, "result": None, "notes": ["%s was answered no" % cid]}
+            return {"id": cid, "forwarded": False, "result": None, "notes": _tell_not_started(
+                cid, key, choice, d, "renamed-desk", "it was signed with another name than the desk has now (%s)" % by)}
+        why = (" It keeps showing because the answers log has different words than the call."
+               if log_line and not by and not _same_words(log_line.get("verbatim"), d.get("answer")) else "")
+        return {"id": cid, "forwarded": False, "result": None, "unverified": True,
+                "notes": ["%s has an answer%s that isn't recorded as the desk's: nothing was sent or "
+                          "started. Read it, and tell ROUTE if it needs doing.%s"
+                          % (cid, " from %s" % by if by else "", why)]}
+    choice = choice_of(d["answer"], options, d.get("answerKind") or "desk")
+    if verdict == "send" and choice in ("yes", "fix", "probe") and _is_old(d):
+        return {"id": cid, "forwarded": False, "result": None, "notes": _not_started_old(cid, key, choice, d)}
+    res, notes = _settle_task(cid, m, d.get("answer"), d.get("answerKind") or "desk", options, d)
+    return {"id": cid, "forwarded": bool(res), "result": res, "notes": notes}
 
 
 def _forwarded_fyi():
@@ -2968,13 +3638,13 @@ def _open_call_for_ref(ref, ask=None, owner=None):
     if not _MERGE_REF.match(ref or "") or not ask:
         return None
     want = ref.casefold()
-    hits = [c for c, mm in calls_meta().items() if mm.get("kind") == "task-candidate" and not mm.get("settledAt")
+    hits = [c for c, mm in calls_meta().items() if mm.get("kind") == "task-candidate"
             and str((mm.get("task") or {}).get("ref") or "").casefold() == want and mm.get("ask") == ask
             and bool(mm.get("notOurs")) == bool(owner)]
     if not hits:
         return None
-    rows = {d.get("id"): d for d in mesh.decisions()}
-    live = [c for c in hits if (rows.get(c) or {}).get("status") == "open"]
+    rows, meta = {d.get("id"): d for d in mesh.decisions()}, calls_meta()
+    live = [c for c in hits if (rows.get(c) or {}).get("status") == "open" and not _settled(c, meta[c], rows[c])]
     return min(live, key=_idnum) if live else None
 
 

@@ -265,7 +265,7 @@ def apply_answer(state, pending, row):
     import fleet_mesh as mesh
     row = mesh.effective_answer_row(row)
     if row.get("answerAmendment"):
-        return mesh.desk_name(), "answer amended: nothing written", pending.get("changes") or []
+        return None, "answer amended: nothing written, asked again", None
     ok, by = _authentic(row)
     if not ok:
         return None, "answered by %s, not the human: nothing written" % (by or "an unrecorded sender"), None

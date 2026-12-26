@@ -1365,10 +1365,11 @@ def marker(mid, this):
 
 
 def find_question(mid, this):
-    """The question is opened once: its marker finds it again after a crash between opening and remembering it."""
+    """The question is opened once: its marker finds it again after a crash between opening and remembering it. One
+    whose answer was changed is passed over, so it is asked again."""
     for row in mesh().decisions():
         if isinstance(row, dict) and row.get("from") == SENDER \
-                and str(row.get("question") or "").startswith(marker(mid, this)):
+                and str(row.get("question") or "").startswith(marker(mid, this)) and not mesh().answer_changed(row):
             return row
     return None
 
@@ -1591,7 +1592,7 @@ def apply_answer(st, waiting, this, q):
                 "overtaken; an answer to it changes nothing" % (row["id"], q["id"]), done=[this])
         q["done"] = True
     elif row is None:
-        q["asked"] = False  # the call is gone from the decisions file: ask it again
+        q["asked"] = False  # the call is gone from the decisions file, or its answer was changed: ask it again
     elif status == "answered":
         row = mesh().effective_answer_row(row)
         answer = None if row.get("answerAmendment") else plain_answer(row)

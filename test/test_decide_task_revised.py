@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +45,8 @@ class RevisedTask(unittest.TestCase):
         self.env.update(HOME=tmp.name, FLEET_STATE=tmp.name, FLEET_NAME="DECIDE", FLEET_ROLE="decide",
                         FLEET_DECIDE="DECIDE", FLEET_NO_DESKS="1", PYTHONPATH=str(ROOT / "lib"),
                         FLEET_TMUX_SOCKET="revised-fixture-%d" % os.getpid(),
-                        FLEET_GOAL_BIN=str(ROOT / "bin/fleet-goal"))
+                        FLEET_GOAL_BIN=str(ROOT / "bin/fleet-goal"),
+                        FLEET_WAKE_SPAWN="0")  # a detached helper could still write here while the dir is removed
         roster = {name: {"name": name, "role": role, "status": "live", "cli": "claude", "pane": ""}
                   for name, role in (("DECIDE", "decide"), ("ROUTE", "route"))}
         (self.state / "roster.json").write_text(json.dumps(roster))
@@ -314,6 +316,942 @@ class RevisedTask(unittest.TestCase):
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("can't be told who is answering", out.stderr)
         self.assertEqual((self.log_rows(), self.row()), kept)
+
+    # One rule for a change to an answer: decided once per call, when its TASK is written. T1 to T17 name the rows.
+    def add_line(self, call, bound="delivery", words="no, delete everything", **fields):
+        """A hand-written change line for `call`, tied to its answer the way `bound` says."""
+        self.cid = call
+        row = self.row()
+        line = {"id": call, "at": "2099-01-01T00:00:00Z", "asker": "DECIDE", "amend": True, "amended": words,
+                "verbatim": "%s | amended: %s" % (row["answer"], words), "amendmentId": os.urandom(16).hex()}
+        if bound == "delivery":
+            line["amendsDeliveryId"] = (row.get("answerDelivery") or {}).get("key")
+        if bound == "identity":
+            line["amendsIdentity"] = json.loads(self.py(
+                "print(json.dumps(m.answer_delivery_identity(m.get_decision(sys.argv[1]))))", call))
+        self.damage(json.dumps(dict(line, **fields)))
+
+    def damage(self, text):
+        with open(self.state / "decisions-log.jsonl", "a") as f:
+            f.write(text + "\n")
+
+    def calls(self, n, joined=True):
+        """n task calls, all waiting for an answer."""
+        self.open_call()
+        more = [13 + i for i in range(n - 1)]
+        if joined and more:
+            return self.join(*more)
+        out = [self.cid]
+        for i in more:
+            out += self.intake("Paint it %d" % i, eid="github:example:acme/widget#%d:opened" % i)["calls"]
+            self.run_(DESK, "take", out[-1])
+        return out
+
+    def yes(self, call):
+        self.cid = call
+        self.desk_answer()
+
+    def change(self, call, words="no, stop", log_only=False):
+        store = self.state / "decisions.jsonl"
+        if log_only:
+            store.chmod(0o400)
+        try:
+            self.py("m.amend_decision(sys.argv[1], sys.argv[2], caller='decide')", call, words)
+        finally:
+            store.chmod(0o600)
+
+    def reopen(self, call):
+        self.py("m.update_decision(sys.argv[1], lambda r: m.reopen_decision(r))", call)
+        self.later()
+
+    def later(self):
+        self.py("import time\nt = m.now()\nend = time.time() + 5\n"  # the next answer needs a later second
+                "while m.now() == t and time.time() < end: time.sleep(.02)")
+
+    def edit_store(self, change):
+        path = self.state / "decisions.jsonl"
+        rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows if change(r) is not False))
+
+    def sent(self):
+        return sorted(re.search(r"by human:(\w+)", x).group(1) for x in self.inbox("ROUTE", "TASK "))
+
+    def held_calls(self):
+        return sorted(x.split()[1].rstrip(":") for x in self.inbox("DECIDE", "HELD "))
+
+    def test_t4_a_change_to_a_joined_answer_stops_every_task_not_sent_yet(self):
+        for n in (2, 3):
+            for on in range(n):
+                for how in ("row", "log only", "line"):
+                    with self.subTest(joined=n, on=on, how=how):
+                        calls = self.calls(n)
+                        self.yes(calls[0])
+                        if how == "line":
+                            self.add_line(calls[on])
+                        else:
+                            self.change(calls[on], log_only=how == "log only")
+                        self.forward()
+                        self.assertEqual((self.sent(), self.held_calls()), ([], sorted(calls)))
+
+    def test_t5_it_still_stops_them_after_a_reopen_an_unjoin_or_through_an_alias(self):
+        for on in (0, 1):
+            for then in ("reopened", "answered again", "unjoined", "alias"):
+                with self.subTest(on=on, then=then):
+                    calls = self.calls(3 if then == "unjoined" else 2)
+                    self.yes(calls[0])
+                    if then == "alias":
+                        def link(row):
+                            if row["id"] == calls[0]:
+                                row["aliases"] = ["Q901"]
+                            else:
+                                row.update(joinedAnswerOf="Q901", joinedWith=["Q901"])
+                        self.edit_store(link)
+                    self.change(calls[on], log_only=True)
+                    if then in ("reopened", "answered again"):
+                        self.reopen(calls[on])
+                    if then == "answered again":
+                        self.yes(calls[on])
+                    if then == "unjoined":
+                        for c in calls[:2]:
+                            self.py("m.unjoin_decision(sys.argv[1])", c)
+                    self.forward()
+                    again = [calls[on]] if then == "answered again" else []
+                    held = [c for c in calls if c != calls[on] or then in ("unjoined", "alias")]
+                    self.assertEqual((self.sent(), self.held_calls()), (again, sorted(held)))
+
+    def test_t6_a_partner_that_is_only_open_again_or_gone_holds_nothing(self):
+        for on in (0, 1):
+            for then in ("reopened", "gone"):
+                with self.subTest(on=on, then=then):
+                    calls = self.calls(2)
+                    self.yes(calls[0])
+                    if then == "reopened":
+                        self.reopen(calls[on])
+                    else:
+                        self.edit_store(lambda r: r["id"] != calls[on])
+                    self.forward()
+                    self.assertEqual((self.sent(), self.held_calls()), ([calls[1 - on]], []))
+
+    def test_t8_newer_damage_on_a_partner_waits_and_goes_on_after_the_repair(self):
+        for on in (0, 1):
+            with self.subTest(on=on):
+                calls = self.calls(2)
+                self.yes(calls[0])
+                self.py("m.retry_pending_decision_deliveries()")
+                log = self.state / "decisions-log.jsonl"
+                good = log.read_text()
+                self.damage('{"id": "%s", "verbatim": "a' % calls[on])
+                self.forward()
+                self.assertEqual((self.sent(), self.held_calls()), ([], []))
+                log.write_text(good)
+                self.forward()
+                self.assertEqual((self.sent(), self.held_calls()), (sorted(calls), []))
+
+    def test_t13_a_change_to_an_earlier_answer_never_touches_the_new_one(self):
+        for how in ("row", "log only", "line"):
+            for sent_first in (False, True):
+                with self.subTest(how=how, sent_first=sent_first):
+                    call, = self.calls(1)
+                    self.yes(call)
+                    if how == "line":
+                        self.add_line(call, "identity")
+                    else:
+                        self.change(call, "wait a day", log_only=how == "log only")
+                    self.reopen(call)
+                    self.yes(call)
+                    self.forward()
+                    if sent_first:
+                        self.change(call, "use blue")
+                        self.forward()
+                    told = self.inbox("ROUTE", "ANSWER-AMENDED ")
+                    self.assertEqual((self.sent(), self.held_calls(), len(told)), ([call], [], int(sent_first)))
+                    self.assertTrue(all('"use blue"' in x for x in told), told)
+
+    def test_t14_a_change_saved_while_another_task_is_sent_is_seen(self):
+        for joined in (False, True):
+            for how in ("row", "log only"):
+                with self.subTest(joined=joined, how=how):
+                    calls = self.calls(3, joined=False)
+                    if joined:
+                        self.py("m.join_decisions(sys.argv[1:], 'DECIDE')", *calls[1:])
+                    for c in calls[:2] if joined else calls:
+                        self.yes(c)
+                    self.py("""import os, subprocess
+real, done = m.deliver, []
+def deliver(frm, to, text, *a, **k):
+    out = real(frm, to, text, *a, **k)
+    if text.startswith("TASK ") and not done:
+        done.append(1)
+        if sys.argv[2] == "log only": os.chmod(m._decisions_path(), 0o400)
+        try:
+            subprocess.run([sys.executable, "-c", "import sys, fleet_mesh as m\\n"
+                            "m.amend_decision(sys.argv[1], 'no, stop', caller='decide')", sys.argv[1]], check=True, timeout=40)
+        finally: os.chmod(m._decisions_path(), 0o600)
+    return out
+m.deliver = deliver
+d.forward_answered()""", calls[1], how)
+                    self.forward()
+                    stopped = calls[1:] if joined else calls[1:2]
+                    self.assertEqual((self.sent(), self.held_calls()),
+                                     (sorted(set(calls) - set(stopped)), sorted(stopped)))
+
+    def test_t15_a_write_to_route_that_fails_is_tried_again(self):
+        call, = self.calls(1)
+        self.yes(call)
+        box = self.state / "inbox/ROUTE.jsonl"
+        box.parent.mkdir(exist_ok=True)
+        box.mkdir()
+        subprocess.run([str(FLEET), "decisions", "forward"], env=self.env, capture_output=True, timeout=60)
+        box.rmdir()
+        self.forward()
+        self.assertEqual((self.sent(), self.held_calls()), ([call], []))
+
+    def test_t16_an_unwritable_sidecar_never_sends_a_task_twice(self):
+        calls = self.calls(2, joined=False)
+        for c in calls:
+            self.yes(c)
+        side = self.state / "decide"
+        (side / ".calls.lock").touch()
+        side.chmod(0o500)
+        try:
+            runs = [subprocess.run([str(FLEET), "decisions", "forward"], env=self.env, capture_output=True,
+                                   timeout=60).returncode for _ in range(3)]
+        finally:
+            side.chmod(0o700)
+        self.assertNotIn(0, runs)
+        self.assertEqual(len(self.sent()), len(set(self.sent())), self.sent())
+        self.forward()
+        self.assertEqual((self.sent(), self.held_calls()), (sorted(calls), []))
+
+    def test_t1_a_new_yes_after_a_reopen_sends_its_own_task(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.reopen(call)
+        self.yes(call)
+        self.forward(3)
+        self.assertEqual(self.sent(), [call])
+
+    def test_t17_an_odd_field_on_one_row_stops_no_other_call(self):
+        for field, value in (("joinedAnswerOf", ["Q1"]), ("joinedAnswerOf", {"a": 1}), ("joinedAnswerOf", 5),
+                             ("joinedWith", "Q1"), ("answerAmendment", [1]), ("answerAmendment", "x")):
+            with self.subTest(field=field, value=value):
+                calls = self.calls(3, joined=False)
+                for c in calls:
+                    self.yes(c)
+                self.edit_store(lambda r: r.__setitem__(field, value) if r["id"] == calls[0] else None)
+                self.forward()
+                self.assertEqual([c for c in self.sent() if c != calls[0]], sorted(calls[1:]))
+                self.assertEqual(self.held_calls(), [])
+
+    def meta(self, change=None):
+        path = self.state / "decide/calls.json"
+        calls = json.loads(path.read_text())
+        if change:
+            change(calls)
+            path.write_text(json.dumps(calls))
+        return calls
+
+    def told(self):
+        """Lines about a change after the TASK: (to ROUTE, to DECIDE)."""
+        return len(self.inbox("ROUTE", "ANSWER-AMENDED ")), len(self.inbox("DECIDE", "CHANGE-NOT-SIGNED "))
+
+    def test_t3_the_held_line_says_what_kind_of_change_it_was(self):
+        for signed in (True, False):
+            with self.subTest(signed=signed):
+                call, = self.calls(1)
+                self.yes(call)
+                self.change(call) if signed else self.add_line(call)
+                self.forward()
+                held, = self.inbox("DECIDE", "HELD ")
+                self.assertEqual((self.sent(), "isn't signed" in held), ([], not signed), held)
+
+    def test_a_yes_whose_words_were_replaced_is_still_held_out_loud(self):
+        for on in (0, 1):
+            with self.subTest(on=on):
+                calls = self.calls(2)
+                self.yes(calls[0])
+                self.add_line(calls[0], words="other", verbatim="other", at=self.row()["answeredAt"])
+                self.change(calls[on])
+                self.forward()
+                self.assertEqual((self.sent(), self.held_calls()), ([], sorted(calls)))
+
+    def test_t7_newer_damage_on_the_call_itself_waits_and_is_told_once(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.py("m.retry_pending_decision_deliveries()")
+        log = self.state / "decisions-log.jsonl"
+        good = log.read_text()
+        self.damage('{"id": "%s", "verbatim": "a' % call)
+        self.forward(3)
+        line, = self.inbox("DECIDE", "WAITING ")
+        self.assertIn("%s:" % call, line)
+        self.assertIn("line %d of the decisions log" % (good.count("\n") + 1), line)
+        self.assertEqual((self.sent(), self.held_calls()), ([], []))
+        log.write_text(good)
+        self.forward()
+        self.assertEqual((self.sent(), self.held_calls()), ([call], []))
+
+    def test_t9_damage_older_than_the_answer_holds_no_call_of_the_join(self):
+        for on in (0, 1):
+            for flushed in (False, True):
+                with self.subTest(on=on, flushed=flushed):
+                    calls = self.calls(2)
+                    self.damage('{"id": "%s", "verbatim": "a' % calls[on])
+                    self.yes(calls[0])
+                    if flushed:
+                        self.py("m.retry_pending_decision_deliveries()")
+                    self.forward()
+                    self.assertEqual((self.sent(), self.held_calls()), (sorted(calls), []))
+
+    def test_t11_a_change_after_the_task_is_told_once_per_task(self):
+        for on in (0, 1):
+            for log_only in (False, True):
+                with self.subTest(on=on, log_only=log_only):
+                    calls = self.calls(2)
+                    self.yes(calls[0])
+                    self.forward()
+                    self.change(calls[on], log_only=log_only)
+                    self.forward(3)
+                    told = sorted(x.split()[1] for x in self.inbox("ROUTE", "ANSWER-AMENDED "))
+                    self.assertEqual((told, self.told(), self.sent()), (sorted(calls), (2, 0), sorted(calls)))
+
+    def test_t12_who_is_told_of_a_change_after_the_task(self):
+        odd = ({}, {"by": "human", "caller": "terminal", "amendsDeliveryId": 5}, {"by": ["x"]}, {"by": "DECIDE", "amended": 5},
+               {"by": "human", "caller": ""}, {"amendmentId": ["x"]})
+        for fields in odd:
+            with self.subTest(fields=fields):
+                first, other = self.calls(2, joined=False)
+                self.yes(first)
+                self.forward()
+                self.add_line(first, **fields)
+                self.yes(other)
+                self.forward(3)
+                self.assertEqual((self.told()[0], self.sent()), (0, sorted([first, other])))
+                self.assertLessEqual(self.told()[1], 1)
+                if fields == {}:
+                    self.assertEqual(self.told(), (0, 1))
+                    self.assertNotIn("no, delete everything", self.inbox("DECIDE", "CHANGE-NOT-SIGNED ")[0])
+
+    def test_one_change_with_two_log_lines_is_told_once(self):
+        for unsigned_first in (True, False):
+            with self.subTest(unsigned_first=unsigned_first):
+                call, = self.calls(1)
+                self.yes(call)
+                self.forward()
+                self.change(call, "hold off")
+                rows = [r for r in self.log_rows() if not r.get("amend")]
+                kept = self.row()["answerAmendment"]
+                bare = {k: v for k, v in kept.items() if k not in ("by", "caller")}
+                (self.state / "decisions-log.jsonl").write_text(
+                    "".join(json.dumps(r) + "\n" for r in rows + ([bare, kept] if unsigned_first else [kept, bare])))
+                self.forward(3)
+                self.assertEqual(self.told()[0], 1)
+
+    def test_a_run_killed_at_any_write_sends_and_says_everything_once(self):
+        """The run dies right before or right after each file it writes; the next one finishes the job."""
+        kill = """import os
+stop, seen = int(sys.argv[1]), [0]
+def dies(real):
+    def go(*a, **k):
+        for after in (False, True):
+            if after: out = real(*a, **k)
+            seen[0] += 1
+            if seen[0] == stop: os._exit(9)
+        return out
+    return go
+m._atomic_write = dies(m._atomic_write)
+m.append_once = dies(m.append_once)
+d.forward_answered()"""
+        for case in ("yes", "changed before", "changed after"):
+            for stop in range(1, 40):
+                call, = self.calls(1)
+                self.yes(call)
+                self.py("m.retry_pending_decision_deliveries()")
+                if case == "changed after":
+                    self.forward()
+                if case != "yes":
+                    self.change(call)
+                run = subprocess.run([sys.executable, "-c", "import sys, fleet_mesh as m, fleet_decisions as d\n" + kill,
+                                      str(stop)], env=self.env, text=True, capture_output=True, timeout=60)
+                self.assertIn(run.returncode, (0, 9), run.stderr)
+                self.forward()
+                with self.subTest(case=case, stop=stop):
+                    self.assertEqual((self.sent(), self.held_calls(), self.told()),
+                                     {"yes": ([call], [], (0, 0)), "changed before": ([], [call], (0, 0)),
+                                      "changed after": ([call], [], (1, 0))}[case])
+                if run.returncode == 0:
+                    break
+            self.assertGreater(stop, 2, "the kill never landed on a write")
+            self.assertEqual(run.returncode, 0, "more writes than this test looks at")
+
+    def test_r2_a_later_line_for_another_answer_hides_no_change(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.change(call, "no, stop", log_only=True)
+        self.add_line(call, None, amendsDeliveryId="an-earlier-answer")
+        self.assertEqual(json.loads(self.py("print(json.dumps(m.effective_answer_row(m.get_decision(sys.argv[1]))"
+                                            "['answerAmendment']['amended']))", call)), "no, stop")
+        self.forward()
+        self.assertEqual((self.sent(), self.held_calls()), ([], [call]))
+
+    def test_a_yes_given_again_after_a_reopen_sends_its_own_task(self):
+        for before in ("held", "sent"):
+            for upgraded in (False, True):
+                with self.subTest(before=before, upgraded=upgraded):
+                    call, = self.calls(1)
+                    self.yes(call)
+                    if before == "held":
+                        self.change(call)
+                    self.forward()
+                    self.reopen(call)
+                    if upgraded:  # settled by a kit that kept no settledFor
+                        self.meta(lambda calls: calls[call].pop("settledFor"))
+                        mark = self.meta()[call]["settledAt"]  # reopened in the second it was settled in
+                        self.edit_store(lambda r: r["earlierAnswers"][-1].update(reopenedAt=mark))
+                    self.yes(call)
+                    self.forward()
+                    self.assertEqual(self.sent(), [call] * (2 if before == "sent" else 1))
+                    self.change(call, "use blue")
+                    self.forward()
+                    self.assertEqual(self.told(), (1, 0))
+
+    def test_a_call_settled_before_the_upgrade_is_not_sent_again(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.forward()
+        self.meta(lambda calls: calls[call].pop("settledFor"))
+        box = self.state / "inbox/ROUTE.jsonl"
+        box.write_text("")
+        self.forward()
+        self.assertEqual(self.sent(), [])
+
+    def test_a_join_answered_before_the_upgrade_still_stops_together(self):
+        for on in (0, 1):
+            with self.subTest(on=on):
+                calls = self.calls(2)
+                self.yes(calls[0])
+                self.edit_store(lambda r: r.pop("sharedAnswer", None) and None)
+                self.change(calls[on], log_only=True)
+                self.reopen(calls[on])
+                self.forward()
+                self.assertEqual((self.sent(), self.held_calls()), ([], [calls[1 - on]]))
+
+    def test_a_log_that_cannot_be_read_waits_and_says_so_once(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.py("m.retry_pending_decision_deliveries()")
+        log = self.state / "decisions-log.jsonl"
+        log.chmod(0)
+        try:
+            for _ in range(2):
+                subprocess.run([str(FLEET), "decisions", "forward"], env=self.env, capture_output=True, timeout=60)
+            self.assertEqual((self.sent(), len(self.inbox("DECIDE", "WAITING "))), ([], 1))
+        finally:
+            log.chmod(0o600)
+        self.forward()
+        self.assertEqual((self.sent(), self.held_calls()), ([call], []))
+
+    def test_route_is_woken_after_the_store_lock_is_released(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.env["FLEET_WAKE_SPAWN"] = "1"  # the helpers are what must not start under the lock; they are not run here
+        out = self.py("""import subprocess
+held, real, started = [0], m._with_decisions, []
+def locked(*a, **k):
+    held[0] += 1
+    try: return real(*a, **k)
+    finally: held[0] -= 1
+m._with_decisions = locked
+bad = []
+for mod, name in ((subprocess, "Popen"), (m, "_atomic_write")):
+    was = getattr(mod, name)
+    def look(*a, was=was, **k):
+        if held[0]: bad.append(repr(a[0])[:80])
+        if isinstance(a[0], list) and {"unread-watch", "wake-later"} & set(a[0]): return started.append(a[0])
+        return was(*a, **k)
+    setattr(mod, name, look)
+d.forward_answered()
+print("BAD", bad, "STARTED", len(started) > 0)""")
+        self.assertIn("BAD [] STARTED True", out)
+        self.assertEqual(self.sent(), [call])
+
+    def test_an_odd_entry_beside_the_calls_stops_no_other_call(self):
+        for odd in ("x", 5, None, ["a"]):
+            with self.subTest(odd=odd):
+                first, other = self.calls(2, joined=False)
+                self.yes(first)
+                self.yes(other)
+                self.meta(lambda calls: calls.__setitem__(first, odd))
+                self.forward()
+                self.assertEqual((self.sent(), self.meta()[first]), ([other], odd))
+
+    # What a second reader found.
+    def killed_after_task(self, run="d.forward_answered()", *args, line="TASK "):
+        """A run that dies right after its TASK (or `line`) is written, before anything is marked."""
+        code = """import os, sys, fleet_mesh as m, fleet_decisions as d
+real = m.append_once
+def dies(path, row, *a, **k):
+    out = real(path, row, *a, **k)
+    if str(row.get("text", "")).startswith(%r): os._exit(9)
+    return out
+m.append_once = dies
+""" % line + run
+        out = subprocess.run([sys.executable, "-c", code, *args], env=self.env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(out.returncode, 9, out.stderr)
+
+    def test_t10_a_change_after_a_task_that_was_never_marked_reaches_route(self):
+        for how in ("forward", "pick", "reworded"):
+            for log_only in (False, True):
+                with self.subTest(how=how, log_only=log_only):
+                    call, = self.calls(1)
+                    if how == "reworded":
+                        self.reword()
+                    if how == "pick":
+                        self.killed_after_task("d.pick(sys.argv[1], option='a', rev=1)", call)
+                    else:
+                        self.yes(call)
+                        self.killed_after_task()
+                    self.change(call, log_only=log_only)
+                    self.forward(3)
+                    self.assertEqual((self.sent(), self.held_calls(), self.told()), ([call], [], (1, 0)))
+
+    def test_t13_a_change_stays_with_the_answer_it_was_made_to(self):
+        """One of two joined calls was reopened and answered with the same words again: that is another answer."""
+        for again in (0, 1):
+            for on in (0, 1):
+                for sent_first in (False, True):
+                    with self.subTest(again=again, on=on, sent_first=sent_first):
+                        calls = self.calls(2)
+                        self.yes(calls[0])
+                        self.forward() if sent_first else None
+                        self.reopen(calls[again])
+                        self.yes(calls[again])
+                        self.forward() if sent_first else None
+                        self.change(calls[on])
+                        self.forward()
+                        told = [x.split()[1] for x in self.inbox("ROUTE", "ANSWER-AMENDED ")]
+                        if sent_first:
+                            self.assertEqual((told, self.held_calls()), ([calls[on]], []))
+                        else:
+                            self.assertEqual((self.sent(), self.held_calls()), ([calls[1 - on]], [calls[on]]))
+
+    def test_a_change_recovery_takes_in_is_told_once(self):
+        for signed in (True, False):
+            for bound in ("delivery", None):  # None: an older line, which names no answer and has no id
+                with self.subTest(signed=signed, bound=bound):
+                    ids = {} if bound else {"amendmentId": None}
+                    call, = self.calls(1)
+                    self.yes(call)
+                    self.py("m.retry_pending_decision_deliveries()")
+                    self.forward()
+                    self.add_line(call, bound, **dict({"by": "DECIDE", "caller": "decide"} if signed else {}, **ids))
+                    self.forward()
+                    self.py("m.retry_decision_delivery(sys.argv[1])", call)
+                    self.assertTrue(self.row().get("answerAmendment"))
+                    self.forward()
+                    self.assertEqual(self.told(), (1, 0) if signed else (0, 1))
+
+    def test_a_change_the_desk_made_under_its_old_name_is_signed(self):
+        for sent_first in (True, False):
+            with self.subTest(sent_first=sent_first):
+                call, = self.calls(1)
+                self.yes(call)
+                self.forward() if sent_first else None
+                self.change(call)
+                path = self.state / "roster.json"
+                roster = json.loads(path.read_text())
+                roster["DESK2"] = dict(roster.pop("DECIDE"), name="DESK2")
+                path.write_text(json.dumps(roster))
+                self.env.update(FLEET_NAME="DESK2", FLEET_DECIDE="DESK2")
+                self.forward()
+                self.assertEqual((self.told()[0], self.inbox("DESK2", "CHANGE-NOT-SIGNED ")), (int(sent_first), []))
+                self.assertFalse(any("isn't signed" in x for x in self.inbox("DESK2")))
+
+    def test_t12_a_human_change_needs_a_caller_that_is_text(self):
+        for caller in (5, True, ["x"], {"a": 1}):
+            with self.subTest(caller=caller):
+                call, = self.calls(1)
+                self.yes(call)
+                self.forward()
+                self.add_line(call, by="human", caller=caller)
+                self.forward()
+                self.assertEqual(self.told(), (0, 1))
+
+    def test_t17_odd_details_of_one_call_stop_no_other_and_are_said(self):
+        def store(**fields):
+            return lambda first: self.edit_store(lambda r: r.update(fields) if r["id"] == first else None)
+
+        def side(**fields):
+            return lambda first: self.meta(lambda calls: calls[first].update(fields))
+        for name, odd in (("revisions", store(revisions=[5])), ("answer", store(answer=None)),
+                          ("answerKind", store(answerKind=5)), ("mergedTasks", side(mergedTasks=5)),
+                          ("task text", side(task="x")), ("no task", side(task=None))):
+            with self.subTest(odd=name):
+                first, other = self.calls(2, joined=False)
+                self.yes(first)
+                self.yes(other)
+                odd(first)
+                out = json.dumps(self.py("print(json.dumps(d.forward_answered()))"))
+                self.forward()
+                self.assertEqual(self.sent(), [other])
+                line, = self.inbox("DECIDE", "WAITING ")
+                self.assertIn("%s:" % first, line)
+                self.assertIn("could not be handled", out)
+
+    def test_t17_an_odd_note_of_what_was_sent_loses_no_change(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.forward()
+        self.meta(lambda calls: calls[call].update(amendmentsSent=5))
+        self.change(call)
+        self.forward(3)
+        self.assertEqual(self.told(), (1, 0))
+
+    def test_t17_an_odd_line_in_routes_inbox_stops_nothing(self):
+        for sender in (["x"], {"a": 1}, 5):
+            with self.subTest(sender=sender):
+                call, = self.calls(1)
+                self.yes(call)
+                box = self.state / "inbox/ROUTE.jsonl"
+                box.parent.mkdir(exist_ok=True)
+                box.write_text(json.dumps({"id": 5, "from": sender, "text": "TASK x"}) + "\n")
+                self.forward()
+                self.assertEqual(len(self.inbox("ROUTE", "TASK github:")), 1)
+
+    def test_t4_a_change_counts_when_the_call_it_was_saved_on_is_lost(self):
+        """The run that saved it died before the joined call got its copy, then that row went too."""
+        for on in (0, 1):
+            with self.subTest(on=on):
+                calls = self.calls(2)
+                self.yes(calls[0])
+                self.py("m.amend_decision(sys.argv[1], 'no, stop', caller='decide', joined=False)", calls[on])
+                self.edit_store(lambda r: r["id"] != calls[on])
+                self.forward()
+                self.assertEqual((self.sent(), self.held_calls()), ([], [calls[1 - on]]))
+
+    def test_a_route_on_another_fleet_gets_each_task_once(self):
+        call, = self.calls(1)
+        self.yes(call)
+        relay = """import fleet_relay as r
+box = m.os.path.join(m.state_dir(), "sent.json")
+items = json.load(open(box)) if m.os.path.exists(box) else []
+r.read_items = lambda *a, **k: list(enumerate(items))
+def send(frm, to, text, stable_id=None):
+    items.append({"id": stable_id, "to": to, "text": text})
+    json.dump(items, open(box, "w"))
+    if sys.argv[1:] == ["die"]: m.os._exit(9)
+    return "relayed"
+r.send = send
+d.forward_answered()
+"""
+        code = "import json, sys\nimport fleet_mesh as m, fleet_decisions as d\n" + relay
+        env = dict(self.env, FLEET_ROUTE="ROUTE@other")
+        runs = [subprocess.run([sys.executable, "-c", code, *how], env=env, text=True, capture_output=True, timeout=60)
+                for how in (["die"], [], [])]
+        self.assertEqual([p.returncode for p in runs], [9, 0, 0], runs[1].stderr)
+        sent = json.loads((self.state / "sent.json").read_text())
+        self.assertEqual([x["text"].split()[0] for x in sent], ["TASK"])
+        self.assertTrue(self.meta()[call]["forwardedAt"])
+
+    def test_settled_calls_are_not_compared_with_each_other(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.forward()
+        out = self.py("""row = m.get_decision(sys.argv[1])
+rows = [dict(row, id="Q%d" % n) for n in range(1000, 1300)]
+metas = {r["id"]: dict(d.calls_meta()[sys.argv[1]], settledFor=d._answer_key(r["id"], r)) for r in rows}
+m.decisions, d.calls_meta = lambda *a, **k: rows, lambda: metas
+looks, real = [0], m.given_answers
+def given(row):
+    looks[0] += 1
+    return real(row)
+m.given_answers = given
+d._follow_amendments()
+print("LOOKS", looks[0])""", call)
+        self.assertLess(int(out.split("LOOKS ")[1]), 1000)
+
+    # Changed after its TASK, then opened again before ROUTE heard of it.
+    def test_t18_a_change_after_the_task_reaches_route_when_the_call_is_open_again(self):
+        for joined in (False, True):
+            for signed in (True, False):
+                for how in ("row", "log only", "line", "killed"):
+                    if not signed and how != "line":
+                        continue
+                    with self.subTest(joined=joined, signed=signed, how=how):
+                        calls = self.calls(2 if joined else 1)
+                        self.yes(calls[0])
+                        self.forward()
+                        if how == "line":
+                            self.add_line(calls[0], "identity", "no, stop",
+                                          **({"by": "DECIDE", "caller": "decide"} if signed else {}))
+                        else:
+                            self.change(calls[0], log_only=how == "log only")
+                        self.reopen(calls[0])
+                        if how == "killed":
+                            self.killed_after_task(line="ANSWER-AMENDED ")
+                        self.forward(3)
+                        n = len(calls)
+                        self.assertEqual((self.sent(), self.told()), (sorted(calls), (n, 0) if signed else (0, n)))
+                        lines = self.inbox("ROUTE", "ANSWER-AMENDED ") + self.inbox("DECIDE", "CHANGE-NOT-SIGNED ")
+                        for line in lines:
+                            self.assertEqual("open again" in line, line.split()[1] == calls[0], line)
+                            self.assertEqual("no, stop" in line, signed, line)
+
+    def test_t18_a_change_to_the_last_answer_reaches_route_before_the_next_task(self):
+        for route in ("pick", "desk", "no", "closed", "unsigned"):
+            with self.subTest(route=route):
+                call, = self.calls(1)
+                self.yes(call)
+                self.forward()
+                if route == "unsigned":
+                    self.add_line(call, "identity")
+                else:
+                    self.change(call, "no, stop")
+                self.reopen(call)
+                if route == "closed":
+                    self.py("m.update_decision(sys.argv[1], lambda r: r.update(status=m.OVERTAKEN))", call)
+                elif route == "no":
+                    self.py("m.t_decision_answer({'id': sys.argv[1], 'answer': 'no: drop'})", call)
+                elif route == "pick":
+                    path = self.state / "desk.goal.json"
+                    goal = json.loads(path.read_text())
+                    for item in goal["openCalls"]:  # reopened on the desk too, as the doctor leaves it
+                        if item["id"] == call:
+                            item.update(status="open", answer=None, answeredAt=None)
+                    path.write_text(json.dumps(goal))
+                    self.pick()
+                    self.assertEqual(len(self.sent()), 2)  # the pick itself told the change, then sent the TASK
+                else:
+                    self.yes(call)
+                box = self.state / "inbox/ROUTE.jsonl"
+                if route == "desk":  # ROUTE's inbox can't be written: the next TASK waits with the line before it
+                    kept = box.read_bytes()
+                    box.unlink()
+                    box.mkdir()
+                    subprocess.run([str(FLEET), "decisions", "forward"], env=self.env, capture_output=True, timeout=60)
+                    box.rmdir()
+                    box.write_bytes(kept)
+                self.forward()
+                again = route in ("pick", "desk", "unsigned")
+                self.assertEqual(self.sent(), [call] * (1 + again))
+                self.assertEqual(self.told(), (0, 1) if route == "unsigned" else (1, 0))
+                if route in ("pick", "desk"):
+                    self.assertEqual([x.split()[0] for x in self.inbox("ROUTE", "")
+                                      if x.startswith(("TASK ", "ANSWER-AMENDED "))], ["TASK", "ANSWER-AMENDED", "TASK"])
+                line = (self.inbox("ROUTE", "ANSWER-AMENDED ") + self.inbox("DECIDE", "CHANGE-NOT-SIGNED "))[0]
+                self.assertIn("closed now" if route == "closed" else "answered again", line)
+
+    def test_t18_an_open_call_is_told_nothing_more(self):
+        """Never changed, changed before its TASK, or told already: a reopen adds no line."""
+        for case in ("unchanged", "held", "told"):
+            with self.subTest(case=case):
+                call, = self.calls(1)
+                self.yes(call)
+                self.change(call) if case == "held" else None
+                self.forward()
+                if case == "told":
+                    self.change(call)
+                    self.forward()
+                before = self.told()
+                self.reopen(call)
+                self.forward()
+                self.assertEqual((before, self.told()), ((int(case == "told"), 0),) * 2)
+
+    # Answers from before changes were decided once per call.
+    def upgrade(self):
+        """Everything answered so far was answered before this kit first ran here."""
+        self.later()
+        self.py("m._atomic_write(m.os.path.join(m.state_dir(), 'decide/answer-rule.json'), json.dumps({'since': m.now()}))")
+
+    def not_started(self):
+        return [x.split()[1].rstrip(":") for x in self.inbox("DECIDE", "NOT-STARTED ")]
+
+    def test_t19_a_yes_from_before_the_upgrade_starts_nothing_and_is_told_once(self):
+        for case in ("reopened", "never looked at", "joined", "damaged", "killed"):
+            with self.subTest(case=case):
+                calls = self.calls(2 if case == "joined" else 1)
+                self.yes(calls[0])
+                if case == "reopened":  # the older kit held it, and did nothing with the yes that came after
+                    self.change(calls[0])
+                    self.forward()
+                    self.reopen(calls[0])
+                    self.yes(calls[0])
+                    self.meta(lambda kept: kept[calls[0]].pop("settledFor"))
+                if case == "damaged":
+                    self.py("m.retry_pending_decision_deliveries()")
+                    self.damage('{"id": "%s", "verbatim": "a' % calls[0])
+                self.upgrade()
+                if case == "killed":
+                    self.killed_after_task(line="NOT-STARTED ")
+                self.forward(3)
+                self.assertEqual((self.sent(), sorted(self.not_started())), ([], sorted(calls)))
+                self.assertEqual(self.inbox("DECIDE", "WAITING "), [])
+                self.assertIn(self.row()["answeredAt"][:10], self.inbox("DECIDE", "NOT-STARTED ")[0])
+
+    def test_t19_that_yes_given_again_is_sent(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.upgrade()
+        self.forward()
+        self.reopen(call)
+        self.yes(call)
+        self.forward()
+        self.assertEqual((self.sent(), self.not_started()), ([call], [call]))
+
+    def test_t19_other_old_answers_say_nothing_new(self):
+        for case in ("no", "changed", "task went"):
+            with self.subTest(case=case):
+                call, = self.calls(1)
+                if case == "no":
+                    self.py("m.t_decision_answer({'id': sys.argv[1], 'answer': 'c: no: drop', 'rev': 1})", call)
+                else:
+                    self.yes(call)
+                if case == "changed":
+                    self.change(call)
+                if case == "task went":
+                    self.killed_after_task()
+                self.upgrade()
+                self.forward()
+                self.assertEqual((self.sent(), self.held_calls(), self.not_started()),
+                                 ([call] if case == "task went" else [], [call] if case == "changed" else [], []))
+
+    def test_t19_an_old_yes_brought_in_after_the_upgrade_starts_nothing(self):
+        for how in ("join", "desk copy", "desk copy without a date"):
+            with self.subTest(how=how):
+                a, b = self.calls(2)
+                if how == "join":  # its facts moved, so it takes the yes only once it was checked again
+                    self.py("m.update_decision(sys.argv[1], lambda r: r.update(subjectChangedAt=m.now()))", b)
+                self.yes(a)
+                self.upgrade()
+                self.forward()
+                if how == "join":
+                    self.assertEqual(self.not_started(), [a])
+                    self.py("m.t_decision_refresh({'id': sys.argv[1], 'from': m.desk_name(), 'subject': {'ref': "
+                            "'acme/widget#13', 'state': 'open', 'headSha': 'abc1234def', 'host': 'github'}})", b)
+                else:
+                    path = self.state / "desk.goal.json"
+                    goal = json.loads(path.read_text())
+                    for item in goal["openCalls"]:
+                        if item["id"] == b:
+                            item.update(status="answered", answer=YES, answeredAt="2026-01-02T03:04:05Z")
+                            if how != "desk copy":
+                                item.pop("answeredAt")
+                    path.write_text(json.dumps(goal))
+                    (self.state / "decide/calls.json").write_text(json.dumps(
+                        {c: {k: v for k, v in m.items() if not k.startswith("settled")} if c == b else m
+                         for c, m in self.meta().items()}))
+                    (self.state / "inbox/DECIDE.jsonl").unlink()
+                    self.edit_store(lambda r: [r.pop(k, None) for k in ("answer", "answeredAt", "givenAt", "via",
+                                    "joinedAnswerOf", "sharedAnswer", "answerDelivery")] and r.update(status="open")
+                                    if r["id"] == b else None)
+                    self.run_(FLEET, "decisions", "doctor", "--apply")
+                self.cid = b
+                self.assertEqual(self.row()["status"], "answered")
+                self.forward(3)
+                self.assertEqual((self.sent(), self.not_started()), ([], [a, b] if how == "join" else [b]))
+                if how == "desk copy":
+                    self.assertIn("answer of 2026-01-02,", self.inbox("DECIDE", "NOT-STARTED ")[0])
+                if how == "desk copy without a date":
+                    self.assertIn("answer of an unknown date,", self.inbox("DECIDE", "NOT-STARTED ")[0])
+
+    def test_t19_a_start_dated_ahead_refuses_no_new_yes(self):
+        call, = self.calls(1)
+        path = self.state / "decide/answer-rule.json"
+        path.write_text('{"since": "2099-01-01T00:00:00Z"}')
+        self.yes(call)
+        self.forward()
+        self.assertEqual((self.sent(), self.not_started()), ([call], []))
+
+    def test_t19_a_yes_that_waited_while_the_start_was_lost_is_told_with_the_new_start(self):
+        call, = self.calls(1)
+        self.yes(call)
+        path = self.state / "decide/answer-rule.json"
+        self.later()
+        path.write_text("")
+        self.forward(3)
+        line, = self.inbox("DECIDE", "NOT-STARTED ")
+        self.assertEqual(self.sent(), [])
+        self.assertIn("given before %s," % json.loads(path.read_text())["since"], line)
+
+    def test_t19_two_processes_record_one_start(self):
+        """One is held up between finding no start and writing it, while the first new yes is saved."""
+        call, = self.calls(1)
+        path = self.state / "decide/answer-rule.json"
+        path.unlink(missing_ok=True)
+        flag, go = self.state / "flag", self.state / "go"
+        code = """import fleet_mesh as m, os, sys, time
+real = m.os.makedirs
+def slow(path, *a, **k):
+    if not os.path.exists(sys.argv[1]):
+        open(sys.argv[1], 'w').close()
+        end = time.time() + 60
+        while not os.path.exists(sys.argv[2]) and time.time() < end: time.sleep(.02)
+    return real(path, *a, **k)
+m.os.makedirs = slow
+m.answer_rule_since()"""
+        late = subprocess.Popen([sys.executable, "-c", code, str(flag), str(go)], env=self.env)
+        try:
+            end = time.time() + 60
+            while not flag.exists() and late.poll() is None and time.time() < end:
+                time.sleep(.02)
+            self.assertTrue(flag.exists())
+            self.yes(call)
+            first = path.read_text()
+            self.later()
+        finally:
+            go.touch()
+            late.wait(60)
+        self.assertEqual(path.read_text(), first)
+        self.forward()
+        self.assertEqual((self.sent(), self.not_started()), ([call], []))
+
+    def test_t19_the_first_answer_after_the_upgrade_counts_as_new(self):
+        for route in ("pick", "desk"):
+            with self.subTest(route=route):
+                self.open_call()
+                (self.state / "decide/answer-rule.json").unlink(missing_ok=True)
+                self.answer(route)
+                self.assertEqual((self.sent(), self.not_started()), ([self.cid], []))
+
+    def test_a_yes_the_desk_took_under_its_old_name_is_told_once(self):
+        call, = self.calls(1)
+        self.yes(call)
+        self.py("m.retry_pending_decision_deliveries()")
+        path = self.state / "roster.json"
+        roster = json.loads(path.read_text())
+        roster["DESK2"] = dict(roster.pop("DECIDE"), name="DESK2")
+        path.write_text(json.dumps(roster))
+        self.env.update(FLEET_NAME="DESK2", FLEET_DECIDE="DESK2")
+        first = self.py("print(json.dumps(d.forward_answered()))")
+        self.assertIn("another name", first)
+        self.assertEqual(json.loads(self.py("print(json.dumps(d.forward_answered()))")), [])
+        line, = self.inbox("DESK2", "NOT-STARTED ")
+        self.assertIn("%s:" % call, line)
+        self.assertEqual(self.sent(), [])
+
+    # A log line that names no call can't be tied to an answer: it holds nothing, and DECIDE hears of it.
+    def test_a_log_line_that_names_no_call_holds_nothing_and_is_told_once(self):
+        calls = self.calls(2, joined=False)
+        self.yes(calls[0])
+        self.py("m.retry_pending_decision_deliveries()")
+        self.damage('{"at": "20')
+        self.later()
+        self.yes(calls[1])
+        self.py("m.retry_pending_decision_deliveries()")
+        self.killed_after_task(line="LOG-DAMAGED")
+        self.forward(3)
+        self.assertEqual((self.sent(), self.held_calls(), self.inbox("DECIDE", "WAITING ")), (sorted(calls), [], []))
+        line, = self.inbox("DECIDE", "LOG-DAMAGED")
+        at = [r["at"] for r in map(json.loads, (x for x in (self.state / "decisions-log.jsonl").read_text().splitlines()
+                                                if x != '{"at": "20'))]
+        self.assertTrue(any("between %s and %s" % pair in line for pair in zip(at, at[1:])), line)
+        self.damage('{"at": "20')  # the same bytes on another line are other damage
+        self.damage('{"id": "%s", "verbatim": "a' % calls[0])
+        self.forward(3)
+        lines = self.inbox("DECIDE", "LOG-DAMAGED")
+        self.assertEqual(len(lines), 3)
+        self.assertIn("after ", lines[1])
+        self.assertIn("names %s" % calls[0], lines[2])
 
 
 if __name__ == "__main__":

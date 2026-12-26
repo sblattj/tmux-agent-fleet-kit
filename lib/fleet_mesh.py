@@ -181,7 +181,7 @@ def answer_signed(line, row=None):
     by, caller = line.get("by"), line.get("caller")
     if by and by == desk_name():
         return True
-    if by != HUMAN or not caller or answer_sender(caller) != HUMAN:
+    if by != HUMAN or not caller or not isinstance(caller, str) or answer_sender(caller) != HUMAN:
         return False
     if row is None:
         return True
@@ -4366,6 +4366,11 @@ def native_reply(frm, to, ts, typed):
                                                                                                to))
 
 
+def relay_message_id(message_key, to):
+    """The id a keyed message to NAME@FLEET has in the relay outbox."""
+    return hashlib.sha256((message_key + "\0" + to).encode()).hexdigest()[:32]
+
+
 def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None, wake_existing=False, steps=None, wake_self=False, reopen=True, sent_at=None):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
@@ -4399,7 +4404,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
             sys.path.insert(0, here)
         import fleet_relay  # lazy: it imports this module
         if steps is not None:
-            stable_id = hashlib.sha256((message_key + "\0" + to).encode()).hexdigest()[:32]
+            stable_id = relay_message_id(message_key, to)
             return steps["commit_relay"](lambda: fleet_relay.send(frm, to, text, stable_id=stable_id))
         return fleet_relay.send(frm, to, text)
     _check_name(to)
@@ -8213,7 +8218,7 @@ def _ago_iso(at):
 _ANSWER_FIELDS = (
     "shownVersion", "subjectCheck", "answerDelivery", "answerAmendment", "answerAmendmentLogged",
     "via", "answerFrontend", "answerKind", "answeredRev", "answerLogDamageBefore", "joinedAnswerOf",
-    "answerCaller",
+    "answerCaller", "givenAt", "changedAnswerCaller",
 )
 
 
@@ -8231,11 +8236,43 @@ def check_answer_facts(row, kind="pick"):
                       % (did, did, did))
 
 
+def answer_rule_since():
+    """When changes to an answer were first decided once per call on this state dir (UTC text), recorded the first time
+    it is asked. An answer given before it doesn't start work on its own any more (fleet_decisions)."""
+    path = os.path.join(state_dir(), "decide", "answer-rule.json")
+
+    def saved():
+        try:
+            with open(path, encoding="utf-8") as stream:
+                since = decode_json(stream.read()).get("since")
+            at = _stale().parse_iso(since)
+            return since if at and at <= _stale().parse_iso(now()) else None  # ahead: the clock was wrong that day
+        except (FileNotFoundError, ValueError, AttributeError, TypeError):
+            return None
+    since = saved()
+    if since:
+        return since
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(os.path.join(os.path.dirname(path), ".answer-rule.lock"), "a+b") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        since = saved()  # another process may have recorded it, and an answer been given since
+        if not since:
+            since = now()
+            _atomic_write(path, json.dumps({"since": since}) + "\n")
+    return since
+
+
 def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=None, recorded=False, explicit=False):
     """Start a new answer generation on a row held under the store lock."""
     if status == "answered" and not recorded:
         check_answer_facts(row, (fields or {}).get("answerKind"))
+    try:
+        answer_rule_since()  # before this answer gets its time, so it counts as given after it
+    except OSError as exc:
+        log("answer rule start not recorded: %s" % exc)
     clear_decision_answer_fields(row)
+    row.pop("sharedAnswer", None)
+    row.pop("closedJoin", None)
     row.update(status=status, answer=answer, answeredAt=stamp or now())
     row.update(fields or {})
     for notice in row.get("pendingNotices") or []:
@@ -8250,6 +8287,12 @@ def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=No
         else:
             if damage:
                 row["answerLogDamageBefore"] = damage
+
+
+def answer_generation(row):
+    """Which of the call's answers the row holds: a change to that answer keeps it, a reopen and a new answer don't."""
+    history = row.get("earlierAnswers")
+    return [row.get("answeredAt"), len(history) if isinstance(history, list) else 0]
 
 
 def was_it_you(did, caller, answer, at, frontend, kind="pick"):
@@ -8327,8 +8370,15 @@ def reopen_decision(row, stamp=None, why=None):
             earlier["status"] = row["status"]
         if why:
             earlier["why"] = why
+        for field in ("sharedAnswer", "joinedAnswerOf", "answerLogDamageBefore"):  # a joined call may still need them
+            if field in row:
+                earlier[field] = row[field]
+        if isinstance(row.get("answerDelivery"), dict) and row["answerDelivery"].get("key"):
+            earlier["deliveryId"] = row["answerDelivery"]["key"]
         row.setdefault("earlierAnswers", []).append(earlier)
     clear_decision_answer_fields(row)
+    row.pop("sharedAnswer", None)
+    row.pop("closedJoin", None)
     row.update(status="open", answer=None, answeredAt=None)
 
 
@@ -8465,6 +8515,8 @@ class AnswerLog:
         self.answers = {}
         self.positions = {}
         self.damage = {}
+        self.damages = []
+        self.unread = []  # (position, bytes) of every line that can't be read, whether or not it names a call
         for position, line in enumerate(rows, 1):
             did = line.get("id")
             self.positions[id(line)] = position
@@ -8473,8 +8525,10 @@ class AnswerLog:
                 self.answers[did] = position
         for position, raw, info in damaged:
             ids = damaged_decision_ids([(position, raw, info)])
+            self.unread.append((position, raw.rstrip(b"\n"), info["line"], ids))
             if ids:
                 marker = [info["line"], hashlib.sha256(raw.rstrip(b"\n")).hexdigest()]
+                self.damages.append((position, marker, ids))
                 for did in ids:
                     self.damage[did] = (position, marker)
 
@@ -8573,6 +8627,7 @@ def _logged_amendment(row, amendments, stored, damaged):
     # A delayed answer logger may have appended the original after an amendment.
     # Match the amendment to the generation independently of that append order.
     ids = _decision_identities(row)
+    other_answer = False
     for line in reversed(amendments):
         if line.get("id") not in ids:
             continue
@@ -8592,6 +8647,8 @@ def _logged_amendment(row, amendments, stored, damaged):
             continue
         if stored is not None:
             return stored
+        if other_answer:
+            continue
         reference = line.get("amendsDeliveryId")
         if amendment_id or reference is not None:
             # A durable entry for another generation also bounds older unkeyed entries.
@@ -8601,7 +8658,10 @@ def _logged_amendment(row, amendments, stored, damaged):
             key = (receipt or {}).get("key")
             if not amendment_id or (key is not None and not isinstance(key, str)):
                 raise damaged("delivery key")
-            return line if key and reference == key else None
+            if key and reference == key:
+                return line
+            other_answer = True  # an earlier line may still name this very answer
+            continue
         if row.get("answer") is None:
             continue  # A legacy timestamp alone cannot bind an amendment to a missing answer.
         logged_at = line.get("at")
@@ -8615,6 +8675,132 @@ def _logged_amendment(row, amendments, stored, damaged):
         if not stamp or at >= stamp:
             return line
     return stored
+
+
+def given_answers(row):
+    """Every answer this call got, oldest first: (the row as it was then, when it was reopened or None)."""
+    history = row.get("earlierAnswers")
+    history, out = history if isinstance(history, list) else [], []
+    for n, old in enumerate(history):
+        if isinstance(old, dict) and isinstance(old.get("answer"), str):
+            then = {field: row[field] for field in ("aliases", "joinedWith", "joinBase") if field in row}
+            then.update(old, id=row.get("id"), status="answered", earlierAnswers=history[:n])
+            if old.get("deliveryId"):
+                then["answerDelivery"] = {"key": old["deliveryId"]}
+            out.append((then, old.get("reopenedAt")))
+    if row.get("status") in ("answered", "answered-elsewhere"):
+        out.append((row, None))
+    return out
+
+
+def _first_words(answer):
+    return str(answer.get("answer") or "").split(" | amended: ")[0]
+
+
+def shared_answers(row, rows, among=None):
+    """The answer `row` holds, then that same answer on each call a join gave it to, as given_answers() pairs. It is
+    found also when that call was reopened, answered again or taken out of the join since. `among`: look only at these."""
+    def same(then, until):
+        ours, theirs = row.get("sharedAnswer"), then.get("sharedAnswer")
+        if isinstance(ours, str) and isinstance(theirs, str):
+            return ours == theirs
+        if _first_words(row) != _first_words(then):  # answered before sharedAnswer: read it from the join
+            return False
+        mine, other = _decision_identities(row), _decision_identities(then)
+        at, when, end = (_stale().parse_iso(x) for x in (row.get("answeredAt"), then.get("answeredAt"), until))
+        if not at or not when:
+            return False
+        source, whose = row.get("joinedAnswerOf"), then.get("joinedAnswerOf")
+        if isinstance(source, str) and source in other:
+            return when <= at and (not end or at <= end)
+        if isinstance(whose, str) and whose in mine:
+            return at <= when
+        if isinstance(source, str) and isinstance(whose, str) and any(
+                source in ids and whose in ids for ids in [[source]] + [_decision_identities(r) for r in rows]):
+            return True
+        if isinstance(ours, str) or isinstance(theirs, str):  # one was answered on its own since
+            return False
+        # An amendment or a reopen dropped joinedAnswerOf. A join answers all its calls in one write.
+        return (any(cid in other for cid in row.get("joinedWith") or ())
+                and all(x.get("joinBase") == answer_generation(x)[1] for x in (row, then))
+                and abs((when - at).total_seconds()) <= 5)
+
+    return [(row, None)] + [pair for call in (rows if among is None else among) if call is not row and call.get("id") != row.get("id")
+                            for pair in given_answers(call) if same(*pair)]
+
+
+def answer_position(answer, log):
+    """Where the line of this answer (a row from given_answers) sits in the log, or None."""
+    ids, at, key = _decision_identities(answer), answer.get("answeredAt"), _receipt_key(answer)
+    for position, line in reversed(list(enumerate(log.rows, 1))):
+        if (line.get("id") in ids and "amend" not in line and not line.get("action") and not line.get("retry")
+                and (line.get("deliveryId") == key if key and line.get("deliveryId") else
+                     line.get("at") == at or (not line.get("deliveryId")
+                                              and line.get("verbatim") == _first_words(answer)))):
+            return position
+    return None
+
+
+def answer_words(answer, log):
+    """What was answered, from the answer's own log line: a change can replace the words the call holds."""
+    position = answer_position(answer, log)
+    words = log.rows[position - 1].get("verbatim") if position else None
+    return words if isinstance(words, str) else _first_words(answer)
+
+
+def _receipt_key(answer):
+    receipt = answer.get("answerDelivery")
+    return receipt.get("key") if isinstance(receipt, dict) else None
+
+
+def answer_changes(answer, until, log):
+    """Every recorded change to one answer (a given_answers pair), oldest first, whoever made it."""
+    ids, mine, key = _decision_identities(answer), answer_generation(answer), _receipt_key(answer)
+    given = {line["deliveryId"]: line.get("at") for line in log.rows
+             if line.get("id") in ids and "amend" not in line and isinstance(line.get("deliveryId"), str)}
+    start, end = _stale().parse_iso(answer.get("answeredAt")), _stale().parse_iso(until)
+    stored, position, found = answer.get("answerAmendment"), answer_position(answer, log), []
+
+    def bound(line):
+        named, identity, reference = (line.get(k) for k in ("amendsAnswer", "amendsIdentity", "amendsDeliveryId"))
+        if line == stored:
+            return True
+        if isinstance(named, list):
+            return named == mine
+        if isinstance(identity, list) and len(identity) == 5:
+            return identity[3:] == mine
+        if isinstance(reference, str) and (reference == key or reference in given):
+            return reference == key or given[reference] == mine[0]
+        at = _stale().parse_iso(line.get("at"))  # older lines name no answer: by time, else by place in the log
+        if at and start:
+            return start <= at and (not end or at <= end)
+        return position is None or log.positions[id(line)] > position
+
+    found = [line for line in log.amendments if line.get("id") in ids and bound(line)]
+    if stored is not None and stored not in found:
+        if not isinstance(stored, dict):
+            raise UnverifiedDecisionAnswer("%s: its saved amendment can't be read" % answer.get("id"))
+        found.append(stored)
+    if until and not found and " | amended: " in answer["answer"]:
+        found.append({"id": answer["id"], "amend": True, "verbatim": answer["answer"],
+                      "amended": answer["answer"].split(" | amended: ", 1)[1]})
+    return found
+
+
+def change_origin(line):
+    """Names a change line as first written. Recovery gives an older line a new id and keeps this name on the copy."""
+    kept = line.get("recoveredFrom")
+    return kept if isinstance(kept, str) else hashlib.sha256(json.dumps(line, sort_keys=True).encode()).hexdigest()
+
+
+def newer_answer_damage(answer, log):
+    """The number of a damaged log line that may hide a change to this answer, or None. Older and newer go by the
+    place in the log. When the answer's own line isn't there, only damage it is known to follow counts as older."""
+    ids, position = set(_decision_identities(answer)), answer_position(answer, log)
+    ours = [(at, marker) for at, marker, named in log.damages if ids & named]
+    known = [n for n, (_, marker) in enumerate(ours) if marker == answer.get("answerLogDamageBefore")]
+    return next((marker[0] for at, marker in ours[known[-1] + 1 if known else 0:]
+                 if position is None or at >= position), None)
 
 
 def decision_answer_history(rows=None, *, log=None):
@@ -8648,8 +8834,16 @@ def latest_decision_answers(rows=None):
 
 
 def _save_amendment(row, line):
+    caller = first_answer_caller(row)
     clear_decision_answer_fields(row)
     row.update(answer=line["verbatim"], answerAmendment=line)
+    if caller:  # proof for what was answered before the change, never for the words the call holds now
+        row["changedAnswerCaller"] = caller
+
+
+def first_answer_caller(row):
+    """The caller label of the answer a call got, also after a change to it was saved."""
+    return row.get("changedAnswerCaller") if row.get("answerAmendment") else row.get("answerCaller")
 
 
 def effective_answer_row(row, amendments=None):
@@ -8664,6 +8858,15 @@ def effective_answer_row(row, amendments=None):
     current = dict(row)
     _save_amendment(current, amendment)
     return current
+
+
+def answer_changed(row):
+    """Was the answer this call holds changed after it was given? A reader that acts on answers does nothing with a
+    changed one and asks again."""
+    try:
+        return bool(row and (effective_answer_row(row) or {}).get("answerAmendment"))
+    except OSError:
+        return False  # not known yet: the reader's own look at the answer says so
 
 
 def _amendment_target(did):
@@ -8684,7 +8887,7 @@ def _flush_amendment(line):
 
 
 def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None, joined=True,
-                   caller=None):
+                   caller=None, change_id=None):
     """Commit the replacement and cancel the old receipt before returning to the desk. Issue #925: the calls one
     join answered with this answer get the same addendum, each for its own askers."""
     row = _amendment_target(did)
@@ -8724,7 +8927,7 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
             raise ValueError("amendment log metadata must be an object")
         # An addendum does not inherit the original pick's grant or delivery proof.
         unsafe = {"shownVersion", "subjectCheck", "answeredRev", "deliveryId", "frontend", "delivery", "action",
-                  "amendsIdentity"}
+                  "amendsIdentity", "amendsAnswer", "changeId", "sharedAnswer", "recoveredFrom"}
         line.update({k: v for k, v in extra.items() if k not in unsafe})
         if caller:
             line["caller"] = caller
@@ -8732,9 +8935,12 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
             recipients = current_askers(row)
         line.update(id=cid, at=now(), asker=row.get("from") or "", amend=True, amended=addendum,
                     verbatim=original + " | amended: " + addendum, amendmentId=uuid.uuid4().hex,
-                    amendsDeliveryId=receipt.get("key"),
+                    amendsDeliveryId=receipt.get("key"), amendsAnswer=answer_generation(row),
                     relayedTo=recipients or previous.get("relayedTo") or list(receipt.get("lanes") or ())
                     or ([row["from"]] if row.get("from") else []))
+        line["changeId"] = change_id or line["amendmentId"]  # one change, though each joined call gets its own line
+        if isinstance(row.get("sharedAnswer"), str):  # it counts for each of them, also once this call's row is gone
+            line["sharedAnswer"] = row["sharedAnswer"]
         if legacy is not None:
             line.update({k: legacy[k] for k in ("by", "kind", "via") if k in legacy})
         if caller:  # issue #1045: signed by who added it, not by who gave the answer
@@ -8755,6 +8961,7 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
             if damaged_before:
                 target["answerLogDamageBefore"] = damaged_before
 
+        in_store = True
         try:
             if lock_error is not None:
                 raise lock_error
@@ -8776,21 +8983,26 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
             print("WARN %s amendment saved only in the decisions log. Store: %s" % (cid, store_error),
                   file=sys.stderr)
             tell_was_it_you(line, addendum, "amend")
-            return
+            in_store = False
+        unfinished = None
         try:
-            _flush_amendment(line)
-            if desk_script is not None:
-                subprocess.run(["bash", desk_script, "_record-amend", did, line["verbatim"], row["status"],
-                                row.get("answeredAt") or line["at"]], check=True, timeout=60)
+            if in_store:
+                _flush_amendment(line)
+                if desk_script is not None:
+                    subprocess.run(["bash", desk_script, "_record-amend", did, line["verbatim"], row["status"],
+                                    row.get("answeredAt") or line["at"]], check=True, timeout=60)
         except (OSError, subprocess.SubprocessError) as exc:
-            raise Refused("%s amendment saved in the store, but finishing the log or desk copy failed: %s" %
-                          (cid, exc)) from exc
+            unfinished = exc  # it is saved, so the joined calls get it before this is said
     if joined:
         for partner in _joined_answer_partners(row):
             try:
-                amend_decision(partner, addendum, desk_script=desk_script, legacy=legacy, joined=False, caller=caller)
+                amend_decision(partner, addendum, desk_script=desk_script, legacy=legacy, joined=False, caller=caller,
+                               change_id=line["changeId"])
             except (OSError, ValueError) as exc:
                 print("WARN %s amended; its joined call %s was not: %s" % (cid, partner, exc), file=sys.stderr)
+    if unfinished is not None:
+        raise Refused("%s amendment saved in the store, but finishing the log or desk copy failed: %s" %
+                      (cid, unfinished)) from unfinished
 
 
 def tell_was_it_you(line, answer, kind):
@@ -8809,10 +9021,12 @@ def _joined_answer_partners(row):
     """The answered calls of this call's join that took the same answer through it (issue #925)."""
     rows = {r["id"]: r for r in decisions()}
     source = row.get("joinedAnswerOf") or row["id"]
+    same = {r["id"] for r, until in shared_answers(row, list(rows.values())) if until is None}  # not a newer answer
     out = []
     for cid in _uniq_keep([source] + list(row.get("joinedWith") or [])):
         other = rows.get(cid)
-        if (cid != row["id"] and other and other.get("status") == "answered" and other.get("answer") == row.get("answer")
+        if (cid != row["id"] and other and cid in same and other.get("status") == "answered"
+                and other.get("answer") == row.get("answer")
                 and (cid == source or other.get("joinedAnswerOf") == source)):
             out.append(cid)
     return out
@@ -8950,7 +9164,7 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
         if row.get("answerAmendment") != amendment:
             logged_amendment = amendment
             if "amendsIdentity" not in amendment:
-                amendment = dict(amendment, id=did, amendmentId=uuid.uuid4().hex,
+                amendment = dict(amendment, id=did, amendmentId=uuid.uuid4().hex, recoveredFrom=change_origin(amendment),
                                  amendsDeliveryId=(row.get("answerDelivery") or {}).get("key"))
             def adopt(target):
                 if target == row and current_answer_amendment(target) == logged_amendment:
@@ -9162,6 +9376,19 @@ def _clear_join(row):
         row.pop(field, None)
 
 
+def _joined_ids(row, rows):
+    """Who a call is joined to. A call that wasn't open when others were joined again still names them on its own side."""
+    return _uniq_keep(list(row.get("joinedWith") or []) + [
+        x["id"] for x in rows if isinstance(x, dict) and x is not row and row["id"] in (x.get("joinedWith") or [])])
+
+
+def _keep_closed_join(row, others):
+    """A join ends for a call that holds an answer: keep who it was joined to when it got that one (`closedJoin`)."""
+    if row.get("status") in ("answered", "answered-elsewhere"):
+        ended = row.get("closedJoin")
+        row["closedJoin"] = _uniq_keep((ended if isinstance(ended, list) else []) + list(others))
+
+
 def join_decisions(ids, by):
     """Join two or more open lane calls with the same options under one store lock. Each keeps its own ID and
     askers; one answer to any of them answers them all (see _settle_joins). Returns the joined rows."""
@@ -9209,10 +9436,14 @@ def unjoin_decision(did):
         row = _find_row(rows, did)
         if row is None or not row.get("joinedWith"):
             raise Refused("%s is not joined" % did)
-        partners = [_find_row(rows, other) for other in row["joinedWith"]]
-        _clear_join(row)
+        others = _joined_ids(row, rows)
+        partners = [_find_row(rows, other) for other in others]
         rest = [p for p in partners if p is not None]
+        named = {p["id"]: _joined_ids(p, rows) for p in rest}  # before any of them is cleared
+        _keep_closed_join(row, others)
+        _clear_join(row)
         for partner in rest:
+            _keep_closed_join(partner, _uniq_keep([row["id"]] + named[partner["id"]]))
             partner["joinedWith"] = [cid for cid in partner.get("joinedWith") or [] if cid != row["id"]]
             if not partner["joinedWith"]:
                 _clear_join(partner)
@@ -9226,6 +9457,7 @@ def _settle_joins(rows):
     joined = {row["id"]: row for row in rows if isinstance(row, dict) and row.get("joinedWith")}
     if not joined:
         return []
+    others = {cid: _joined_ids(row, rows) for cid, row in joined.items()}
     for row in list(joined.values()):
         if not row.get("joinedWith"):  # An earlier member's split already cleared it.
             continue
@@ -9234,6 +9466,7 @@ def _settle_joins(rows):
                or _revisions().current_rev(m) != m.get("joinRev") for m in group):
             for member in group:
                 if member is not None:
+                    _keep_closed_join(member, others[member["id"]])
                     _clear_join(member)
     settled = []
     for row in rows:
@@ -9245,18 +9478,22 @@ def _settle_joins(rows):
                        and not p.get("joinedAnswerOf") and isinstance(p.get("answer"), str)), None)
         if source is None:
             continue
+        if not isinstance(source.get("sharedAnswer"), str):  # also for a call that takes this answer only later
+            source["sharedAnswer"] = uuid.uuid4().hex
         before = copy.deepcopy(row)
         try:
             kind = source.get("answerKind")
             check_answer_facts(row, kind)
-            fields = {"via": "join", "joinedAnswerOf": source["id"], "answeredRev": row.get("rev") or 1}
+            fields = {"via": "join", "joinedAnswerOf": source["id"], "answeredRev": row.get("rev") or 1,
+                      "givenAt": source.get("givenAt") or source.get("answeredAt")}  # maybe long before this call took it
             if kind:
                 fields["answerKind"] = kind
             if source.get("answerCaller"):
                 fields["answerCaller"] = source["answerCaller"]
-            set_decision_answer(row, source["answer"], fields, recorded=True)
+            set_decision_answer(row, source["answer"], fields, recorded=True, explicit=True)
             delivery = source.get("answerDelivery") or {}
             queue_decision_delivery(row, delivery.get("from") or desk_name(), delivery.get("note") or "")
+            row["sharedAnswer"] = source["sharedAnswer"]
         except Exception as exc:  # never fail the write that settled it: the call stays open, still joined
             row.clear()
             row.update(before)
@@ -9502,7 +9739,7 @@ def _follow_task_amendments():
     try:
         import fleet_decisions
         fleet_decisions.follow_amendments()
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
         print("WARN amendment saved; the task notice is still owed: %s" % exc, file=sys.stderr)
 
 

@@ -765,14 +765,43 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   note is kept, nothing runs | no: drop` (`fleet_decisions.TASK_OPTIONS`; a probe call offers yes, no, nuke,
   `fleet_probe_contract.CHOICES`). The middle option was `learn only` before; a call opened with that text still settles
   the same way, choice `learn`; typed `hold`, `learn` or `learn only` names the note option on either. Inside the pick lock, a yes delivers `TASK <eid> <ref> "<quote>" <url|-> by human:<Qn>`
-  from `$FLEET_DECIDE` to `$FLEET_ROUTE`, once per call (`settledAt` in calls.json); task calls get no "[DECISIONS UI
+  from `$FLEET_DECIDE` to `$FLEET_ROUTE`, once per answer (`settledAt` and `settledFor` in calls.json; a call
+  reopened and answered yes again sends a new one); task calls get no "[DECISIONS UI
   copy]". The quote is the call as it was answered (`answeredRev`), not the text it opened with (#1048). A reworded call
   forwards what now stands between the quotes of `... start a writing lane? "<quote>"`; anything that can't be told apart
   (words outside the quotes, a changed head, any rewording of a probe call) or a reworded picked option forwards nothing:
-  DECIDE gets one `HELD <Qn>: ... <why>` line and calls.json records `held`. An answer amended before the forward forwards
-  nothing either (an amendment can withdraw the yes), with the same `HELD` line. An answer amended after it sends ROUTE one
-  `ANSWER-AMENDED <Qn> (TASK <eid>...): ... quoted as data: "<words>". This is not a new yes; ...` line per amendment, at
-  `desk.sh amend`, else at the next `intake` or `forward`. Calls forwarded by an older kit are not followed.
+  DECIDE gets one `HELD <Qn>: ... <why>` line and calls.json records `held`. Changes to an answer are
+  decided once per call, under the store lock, as its TASK is written. An answer amended before the forward forwards
+  nothing (an amendment can withdraw the yes), with the same `HELD` line; joined calls share one answer, so an amendment on
+  any of them holds every TASK not sent yet, also when that call was reopened or left the join since. An answer amended
+  after the forward sends ROUTE one `ANSWER-AMENDED <Qn> (TASK <eid>...): ... quoted as data: "<words>". This is not a new
+  yes; ...` line per TASK and amendment, at `desk.sh amend`, else at the next `intake` or `forward`; an amendment that
+  isn't signed gives DECIDE one `CHANGE-NOT-SIGNED <Qn> ...` line instead. A call reopened before that line went still
+  gives it, before anything is sent for its next answer, and it says whether the call is open, answered again or closed. Calls forwarded by an older kit are not followed.
+  A call reopened after its TASK went, whose new answer sends no TASK of its own (a no, own words that start nothing,
+  closed as answered elsewhere, a yes that is held for a change), sends ROUTE one `ANSWERED-AGAIN <Qn> (TASK <eid>...): ...
+  quoted as data: "<words>" ... This is not a new yes; ...` line per TASK that went, also for each call it was joined to
+  when it got that answer and whose own latest answer is the one that TASK was for (calls that share the new answer say it
+  once between them, also through the relay). If a joined call's TASK goes only later, its line comes then. When that new answer isn't signed, DECIDE gets one
+  `ANSWER-NOT-SIGNED <Qn> (TASK <eid>...): ...` line instead. A call that is only reopened says nothing yet, a new yes sends
+  its own TASK, and an answer from before the rule's start says nothing. While a log line that may change the new answer
+  can't be read, DECIDE gets one `WAITING <Qn>: ...` line. A signed change to the new answer sends its own
+  `ANSWER-AMENDED` line per TASK, but not to a joined call answered on its own since; one that isn't signed gives DECIDE `CHANGE-NOT-SIGNED`, unless DECIDE was told to read
+  that call already. calls.json keeps `tasksWent` (answer: its TASK eids) and `newAnswer` (what was said of the
+  latest one, and for which TASKs); a saved change keeps the answer's own caller on the call as `changedAnswerCaller`, and
+  a join that ends keeps, on each call that holds an answer, who it was joined to as `closedJoin`. Once a call's new answer
+  was told, changes to its earlier one are not.
+  While the log or a store line that could hold an amendment can't be read, the yes waits: DECIDE gets one
+  `WAITING <Qn>: ... <why>` line per answer, and a later run sends the TASK once it can be read. Log damage older than the
+  answer holds nothing, and neither does a damaged log line that names no call. `forward` tells DECIDE of each damaged log
+  line once: `LOG-DAMAGED: line <n> of the decisions log, written between <time> and <time>, can't be read ...`
+  (`log-damage-told.json` keeps which). A call whose saved details have a type nothing expects stops only itself: it waits the same way, and
+  each run prints why.
+  An answer given (`givenAt` when a join or the desk's copy brought it in later, else `answeredAt`) before this rule
+  first ran on the state dir (`since` in `answer-rule.json`) starts nothing on its own: a yes,
+  fix or probe that never went gives DECIDE one `NOT-STARTED <Qn>: ...` line with its date and that start, and is settled (`settledHow`
+  `before-answer-rule`). A start that was lost is recorded again as now, so a yes still waiting then gets that line too. So does an answer the desk signed under another name than it has now (`renamed-desk`). To go on
+  with one, reopen the call and have it answered again.
   `hold` (choice `hold`) on a task candidate starts no lane, probe or TASK and writes the event as one note to
   the learn ledger (`add_learn_item`), with or without a LEARN desk in the roster.
   A task candidate whose ref (`owner/repo`, `owner/repo#N`) or github.com url names a

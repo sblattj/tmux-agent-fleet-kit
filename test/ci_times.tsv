@@ -678,7 +678,7 @@ test_real_caller_name.py	8.0
 test_windows_start_at_sign_in.sh	25.0
 test_start_at_sign_in.sh	25.0
 test_start_at_sign_in_relay.py	6.0
-test_decide_task_revised.py	73.0
+test_decide_task_revised.py	665.0
 test_outbox_channel_send.py	91.5
 test_outbox_teams_channel.py	20.9
 test_first_start_sign_in.sh	150.0
@@ -692,3 +692,4 @@ test_fleet_wake_fails.py	60.0
 test_keep_warm.py	90.0
 test_step_watch.sh	55.0
 test_outbox_saved_tells_outbox.py	40.0
+test_decide_answered_again.py	212.0

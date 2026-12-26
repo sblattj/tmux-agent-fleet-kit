@@ -205,6 +205,22 @@ class AskTest(Base):
         calls = self.poll()  # the next poll uses the accepted list
         self.assertTrue(any("/repos/octo-dev/tool/" in u for u in calls))
 
+    def test_a_changed_answer_writes_nothing_and_is_asked_again_once(self):
+        A.refresh(self.st, FakeRun(), default_http())
+        self.loop()
+        import fleet_mesh as mesh
+        for n in (1, 2):  # each changed answer gives one new call
+            cid = self.calls_from_watch()[-1]["id"]
+            self.answer_as(mesh.desk_name(), cid, "a")
+            mesh.amend_decision(cid, "no, leave them", caller="decide")
+            for _ in range(3):
+                self.loop()
+            self.assertEqual((self.accepted(), len(self.calls_from_watch())), ([], n + 1))
+        self.answer_as(mesh.desk_name(), self.calls_from_watch()[-1]["id"], "a")
+        self.loop()
+        self.loop()
+        self.assertEqual((len(self.accepted()), len(self.calls_from_watch())), (3, 3))
+
     def test_keep_as_is_changes_nothing_and_is_not_reasked_until_the_suggestion_moves(self):
         A.refresh(self.st, FakeRun(), default_http())
         self.loop()
