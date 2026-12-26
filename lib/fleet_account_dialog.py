@@ -578,8 +578,9 @@ def _commands(entry, sid):
     started again on purpose. "" also when that can't be told, so a transcript nobody can read holds no lane."""
     try:
         import fleet_bg_tasks
+        import fleet_pause
         since = max(entry.get("at") or "", entry.get("resumedAt") or "")
-        tasks = fleet_bg_tasks.live(mesh._claude_transcript(sid), since=since or None)
+        tasks = fleet_pause.tasks_of({"session_id": sid, "launchedAt": fleet_bg_tasks.epoch(since)})
         named = [t.get("description") or t.get("command") or t["task_id"] for t in tasks if t["tool"] != "Monitor"]
         return "; ".join(" ".join(str(n).split())[:120] for n in named)
     except Exception:  # noqa: BLE001
