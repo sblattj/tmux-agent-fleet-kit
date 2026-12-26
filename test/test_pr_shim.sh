@@ -5,7 +5,7 @@
 #     CLI whose "shell tool" runs `gh pr create` (codex's in a real `zsh -lc`, with a made-up HOME whose startup files
 #     prepend the user's gh dirs the way brew shellenv and path_helper do; claude's then runs the role PostToolUse
 #     hook, as Claude Code does). Each lane ends with exactly one ledger row, its own lane
-#     name and session id (claude: the hook's row; the others: the shim's)
+#     name and session id (the shim's; claude's hook, which runs after it, adds no second one, #1094)
 # (2) the shim itself: output and exit code pass through unchanged on success and on failure, a failure records
 #     nothing, every other gh command and a non-lane shell are untouched, a user's own gh wrapper ahead on PATH still
 #     runs with the same args and GH_TOKEN, the real gh never sees the shim dir on PATH, no token lands in the state dir
@@ -17,7 +17,7 @@ set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 export FLEET_OC_COMPACT_PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/stubs/opencode-compact-plugin"  # #704: no compact plugin refuses an opencode launch
 . "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
-unset GH_TOKEN GITHUB_TOKEN CLAUDE_CONFIG_DIR ZDOTDIR
+unset GH_TOKEN GITHUB_TOKEN CLAUDE_CONFIG_DIR CLAUDE_CODE_SESSION_ID ZDOTDIR
 ZSH=zsh; command -v zsh >/dev/null 2>&1 || ZSH=  # no zsh (a bare Linux box): the codex stub uses bash, (3) is skipped
 export STUB_SH=${ZSH:-bash}
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -152,8 +152,7 @@ for k in $KINDS; do
   eq "$k: the row is PR #$((100 + i))" "$(printf '%s' "$r" | jq -r .number 2>/dev/null | head -1)" "$((100 + i))"
   eq "$k: the row has the lane's session id" "$(printf '%s' "$r" | jq -r .session_id 2>/dev/null | head -1)" "$(sid $i)"
   eq "$k: the row's cli" "$(printf '%s' "$r" | jq -r .cli 2>/dev/null | head -1)" "$k"
-  if [ "$k" = claude ]; then want=hook; else want=shim; fi
-  eq "$k: the row's source" "$(printf '%s' "$r" | jq -r .source 2>/dev/null | head -1)" "$want"
+  eq "$k: the row's source" "$(printf '%s' "$r" | jq -r .source 2>/dev/null | head -1)" shim
 done
 eq "five lanes, five rows: nothing recorded twice" "$(wc -l < "$L" 2>/dev/null | tr -d ' ')" 5
 out=$("$F" who-opened acme/widgets#102 2>&1)
@@ -224,11 +223,53 @@ eq "no FLEET_NAME: output unchanged" "$out" "https://github.com/acme/widgets/pul
 eq "no FLEET_NAME: exit 0" "$rs" 0
 eq "no FLEET_NAME: no row" "$(grep -c '"number": 40' "$L")" 0
 
-# a claude lane: the hook is the one writer, so the shim records nothing
-FLEET_NAME=cl PATH=$SHIM:$BASEPATH STUB_PR=41 gh pr create > /dev/null 2>&1
-eq "claude lane: the shim adds no row (hook's job)" "$(rows_for cl | grep -c .)" 0
+# a claude lane (issue #1094): Claude can move the command to the background, and its hook then runs before gh printed
+# anything. So the shim records there too, with the session id Claude gives its commands and that session's transcript
+CSID=$(sid 32); mkdir -p "$HOME/.claude/projects/-tmp-w"; : > "$HOME/.claude/projects/-tmp-w/$CSID.jsonl"
+clane() { CLAUDE_CODE_SESSION_ID=$CSID FLEET_NAME=cl PATH=$SHIM:$BASEPATH "$@"; }
+clhook() { # STDOUT COMMAND [BACKGROUND TASK ID]: the role's hook, as Claude runs it
+  jq -cn --arg c "$2" --arg o "$1" --arg s "$CSID" --arg b "${3:-}" '{tool_name:"Bash",tool_input:{command:$c},session_id:$s,
+    transcript_path:"/x.jsonl",tool_response:({stdout:$o,stderr:""} + (if $b == "" then {} else {backgroundTaskId:$b} end))}' \
+    | FLEET_NAME=cl "$PY" "$SRC/lib/fleet_pr_ledger.py" hook; }
+clhook "" "gh pr create" b1a2   # moved: the hook has nothing to read yet
+eq "claude lane, moved command: no row while it runs" "$(rows_for cl | grep -c .)" 0
+clane env STUB_PR=41 gh pr create > /dev/null 2>&1
+eq "claude lane, moved command: one row when gh ends, with the session of the command, not the roster's" \
+  "$(rows_for cl | jq -r '"\(.number) \(.session_id) \(.source) \(.cli)"')" "41 $CSID shim claude"
+eq "claude lane: the row has the transcript" "$(rows_for cl | jq -r .transcript)" "$HOME/.claude/projects/-tmp-w/$CSID.jsonl"
+clhook "https://github.com/acme/widgets/pull/41" "gh pr create"
+eq "claude lane, not moved: the hook after the shim adds no second row" "$(rows_for cl | grep -c .)" 1
+clane env STUB_PR=44 STUB_GH_FAIL=1 gh pr create > /dev/null 2>&1
+eq "claude lane, failed create: the shim adds no row" "$(rows_for cl | grep -c .)" 1
+clhook "$(printf 'a pull request for branch "feat" into branch "main" already exists:\nhttps://github.com/acme/widgets/pull/3')" "gh pr create 2>&1 || true"
+eq "claude lane, failed create behind || true: the address of the old PR is no row" "$(rows_for cl | grep -c .)" 1
+FLEET_NAME=cl PATH=$SHIM:$BASEPATH STUB_PR=45 gh pr create > /dev/null 2>&1
+eq "claude lane, no session id in the environment: the roster's" "$(rows_for cl | jq -r 'select(.number==45) | .session_id')" "$(sid 31)"
+CLAUDE_CODE_SESSION_ID=$CSID FLEET_NAME=cx PATH=$SHIM:$BASEPATH STUB_PR=46 gh pr create > /dev/null 2>&1
+eq "codex lane: a Claude session id it inherited is not used" "$(rows_for cx | jq -r 'select(.number==46) | .session_id')" "$(sid 30)"
+CLAUDE_CODE_SESSION_ID=$CSID FLEET_NAME=gone PATH=$SHIM:$BASEPATH STUB_PR=48 gh pr create > /dev/null 2>&1
+eq "a lane the roster lost: Claude's own session id" "$(rows_for gone | jq -r '"\(.cli) \(.session_id)"')" "claude $CSID"
+# Claude stops the commands of a session that ends (TERM to the whole group): a create that was already through is recorded
+cat > "$T/slowpy" <<'EOF'
+#!/usr/bin/env bash
+: > "$STUB_LOG/recording"; sleep 1; exec "$REALPY" "$@"
+EOF
+mkdir -p "$T/slowbin"; mv "$T/slowpy" "$T/slowbin/python3"; chmod +x "$T/slowbin/python3"
+rm -f "$STUB_LOG/recording"
+REALPY=$PY CLAUDE_CODE_SESSION_ID=$CSID FLEET_NAME=cl PATH=$SHIM:$T/slowbin:$BASEPATH STUB_PR=47 "$PY" -c '
+import os, signal, subprocess, sys, time
+p = subprocess.Popen(["gh", "pr", "create"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+end = time.time() + 20
+while not os.path.exists(sys.argv[1]) and time.time() < end:
+    time.sleep(0.02)
+os.killpg(p.pid, signal.SIGTERM)
+p.wait(20)' "$STUB_LOG/recording"
+eq "claude lane, the session ends while the row is being written: the row is there" "$(rows_for cl | jq -r 'select(.number==47) | .source')" shim
 
 # FLEET_PR_SHIM=0 in the lane's env: recording off
+FLEET_NAME=cx PATH=$SHIM:$BASEPATH STUB_PR=49 gh pr create --dry-run > /dev/null 2>&1
+FLEET_NAME=cx PATH=$SHIM:$BASEPATH STUB_PR=49 gh pr create --dry-run=true > /dev/null 2>&1
+eq "a dry run opens nothing: no row, whatever address it prints" "$(jq -r 'select(.number == 49) | .number' "$L")" ""
 FLEET_PR_SHIM=0 FLEET_NAME=cx PATH=$SHIM:$BASEPATH STUB_PR=42 gh pr create > /dev/null 2>&1
 eq "FLEET_PR_SHIM=0: no row" "$(grep -c '"number": 42' "$L")" 0
 

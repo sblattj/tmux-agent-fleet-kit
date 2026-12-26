@@ -261,10 +261,12 @@ pr-loops/<lane>.*      a PR loop lane's goal file (.goal.json) and launch condit
 pr-loops.json.lock     flock for every registry write
 pr-grants.sqlite3      (#443) PR grants and their action receipts: tables `grants` and `actions`
 pr-grant-authority.sqlite3  (#443) used call ids and stops, kept apart from the receipts; never delete it
-pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (PR, session, source): {"at", "host", "repo",
-                       "number", "url", "lane", "cli", "session_id", "transcript", "source": "hook"|"shim"|"manual"|"backfill"}.
+pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (PR, session, source), hook and shim as one:
+                       {"at", "host", "repo", "number", "url", "lane", "cli", "session_id", "transcript",
+                       "source": "hook"|"shim"|"manual"|"backfill"}.
                        Private and local: never pushed, never in a repo. `fleet who-opened` reads it
-pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino"}}, "at": last complete scan}
+pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino", "wait"?}}, "at": last complete scan};
+                       `wait` (#1094) holds the background creates that have not ended: {TOOL_USE_ID: {"at", "sid", "how", "out"?, "said"?}}
 pr-ledger.lock         flock for ledger writes and backfill runs
 ```
 Writers update roster.json atomically (write temp file in the same dir, then `mv`), and only under the roster lock
@@ -1357,7 +1359,7 @@ fleet doctor adapters [--json]  the pinned ACP adapters (issue #300, lib/fleet_a
 ```
 `doctor install` adds one item, kind `roles`: verdict `ok` (absent: the kit defaults apply, or valid) or `invalid` (a finding; `detail` is the `PATH:LINE: key K: why` line, fix `fleet roles check`). `doctor roles --json` is `fleet roles show --json` plus `ok` and `check` (the check lines); while the file is invalid the table shows the kit defaults that apply.
 
-Compact threshold (#571): `fleet roles get compact threshold [--cli C] [--source] [--why]` prints the token count a lane on CLI C compacts at: `[compact.C] threshold`, else `[compact] threshold`, else 175000, capped at 200000 with a stderr warning (#700) (source `file` or `kit`; an invalid file gives the kit value). Codex ranks the user's own codex limit between `[compact.codex]` and `[compact]` (`lib/fleet_compact_codex.py`); `--env CLAUDE_CODE_AUTO_COMPACT_WINDOW` above 233000 (a k/M shorthand included) and `--env AGY_CLI_AUTO_COMPACT_OVERRIDE` above 200000 (or a percent) are lowered by `lib/fleet_compact_cap.py`, and a value that switches compaction off or drops the piece that does it is refused, exit 3 with a `fleet compact: refused:` line (#704): `DISABLE_AUTO_COMPACT` or `DISABLE_COMPACT` true on Claude, `OPENCODE_PURE` true on OpenCode, an `OPENCODE_CONFIG_CONTENT` that is not a JSON object or finds no compact plugin (otherwise the plugin entry is merged back in). `fleet_compact_cap.py claude-managed` exits 3 when Claude Code managed settings (`FLEET_CLAUDE_MANAGED_DIRS`, colon-separated, replaces `/Library/Application Support/ClaudeCode:/etc/claude-code`) would lift the cap. Every Claude launch passes `--settings $FLEET_STATE/launch/<name>.settings.json` (tmux, and `extraArgs.settings` over ACP): the role file plus `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `env.DISABLE_AUTO_COMPACT="0"`, `env.DISABLE_COMPACT="0"` and `autoCompactEnabled: true` (#704). `fleet roles show --json` adds `compact: {CLI: {value, source}}`. It also has `desksRetired`: the desks of the file's `desks` line that 1.0 retired (WATCH, LEARN, BROWSE, LISTEN), `[]` without a line; the text output then prints a `desks: RETIRED ...` line. `fleet update` takes them out of the line once (#620), and out of the `night_desks` line (unit `roles-night-desks`, no INBOX put in, an emptied line stays `[]`; #587). `fleet roles check` adds one `roles.toml:LINE: key desks|night_desks: WARN DESK is retired in 1.0 (who does its work now); ...` line per retired desk and stays ok (exit 0, `ok: true`) (#587). The Claude launch exports the Claude threshold plus 33000, Claude Code's autocompact buffer (`CLAUDE_AUTOCOMPACT_BUFFER` in `lib/fleet_roles.py`), as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (shell export and ACP env) before the `--env` exports, so the lane compacts at the threshold (#603); `fleet roles claude-window` prints that value. The roles check's Claude floor is 67000, whose window is Claude's own 100000 minimum.
+Compact threshold (#571): `fleet roles get compact threshold [--cli C] [--source] [--why]` prints the token count a lane on CLI C compacts at: `[compact.C] threshold`, else `[compact] threshold`, else 175000 (Claude: 200000, #1099), capped at 200000 with a stderr warning (#700) (source `file` or `kit`; an invalid file gives the kit value). Codex ranks the user's own codex limit between `[compact.codex]` and `[compact]` (`lib/fleet_compact_codex.py`); `--env CLAUDE_CODE_AUTO_COMPACT_WINDOW` above 233000 (a k/M shorthand included) and `--env AGY_CLI_AUTO_COMPACT_OVERRIDE` above 200000 (or a percent) are lowered by `lib/fleet_compact_cap.py`, and a value that switches compaction off or drops the piece that does it is refused, exit 3 with a `fleet compact: refused:` line (#704): `DISABLE_AUTO_COMPACT` or `DISABLE_COMPACT` true on Claude, `OPENCODE_PURE` true on OpenCode, an `OPENCODE_CONFIG_CONTENT` that is not a JSON object or finds no compact plugin (otherwise the plugin entry is merged back in). `fleet_compact_cap.py claude-managed` exits 3 when Claude Code managed settings (`FLEET_CLAUDE_MANAGED_DIRS`, colon-separated, replaces `/Library/Application Support/ClaudeCode:/etc/claude-code`) would lift the cap. Every Claude launch passes `--settings $FLEET_STATE/launch/<name>.settings.json` (tmux, and `extraArgs.settings` over ACP): the role file plus `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `env.DISABLE_AUTO_COMPACT="0"`, `env.DISABLE_COMPACT="0"` and `autoCompactEnabled: true` (#704). `fleet roles show --json` adds `compact: {CLI: {value, source}}`. It also has `desksRetired`: the desks of the file's `desks` line that 1.0 retired (WATCH, LEARN, BROWSE, LISTEN), `[]` without a line; the text output then prints a `desks: RETIRED ...` line. `fleet update` takes them out of the line once (#620), and out of the `night_desks` line (unit `roles-night-desks`, no INBOX put in, an emptied line stays `[]`; #587). `fleet roles check` adds one `roles.toml:LINE: key desks|night_desks: WARN DESK is retired in 1.0 (who does its work now); ...` line per retired desk and stays ok (exit 0, `ok: true`) (#587). The Claude launch exports the Claude threshold plus 33000, Claude Code's autocompact buffer (`CLAUDE_AUTOCOMPACT_BUFFER` in `lib/fleet_roles.py`), as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (shell export and ACP env) before the `--env` exports, so the lane compacts at the threshold (#603); `fleet roles claude-window` prints that value. The roles check's Claude floor is 67000, whose window is Claude's own 100000 minimum.
 
 Compaction loop (#975, `lib/fleet_compact_loop.py tick`, live worker lanes as JSON on stdin from `bin/fleet-lifecycle` `compact_loop_tick`; run by `fleet tick` and `fleet tick --hooks-only`, not with `FLEET_TICK_READONLY=1`): per lane, the trailing compactions since its last launch or reopen with no progress before them or since. Progress is a finished tool call whose (tool, input, output) is new to the session. It trips at `[compact_loop] limit`, or on OpenCode v1 when the first request and the latest one are both past the compaction point. Then, in order: OpenCode v1 gets `POST /session/<id>/command` (`goal`, `halt`) and `POST /session/<id>/abort`; the roster row gets `stalled: {at, why, compactions, context, limit, stopped}` (null again on progress or after a reopen); ROUTE and DECIDE get one `COMPACT-LOOP NAME: ...` line each per episode, with no reopen of a parked desk. Every CLI but OpenCode v1 is told about and NOT stopped. `fleet lane-view` gives a `stalled` lane state `stuck` and its `why`.
 
@@ -2836,6 +2838,22 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `<lane> fullscreen start died rc=N, starting on the normal screen` goes to log/fleet.log. The proof follows the new pid
   into the roster and prints a WARN line on stderr. The proof ends with a check that Claude still runs after its first
   frame; dead: FAIL, exit 1.
+- Claude defaults (#1099, lib/fleet_claude_defaults.py `lane --dir DIR [--no-background] [--env-name NAME]... [--config-dir DIR]`, `clean`): the
+  launcher calls `lane` once per Claude launch and gets `{window, env, script}`. Background: roles.toml top level
+  `claude_background_ms` = `2000` (kit default) | whole ms from 2000 | `"off"`, and `claude_background_tasks` = `on` (kit
+  default) | `off`, for `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS` and `CLAUDE_AUTO_BACKGROUND_TASKS=1`. First that applies:
+  `--env` and a roles.toml value (both in the `launch/<lane>.settings.json` env block), the person's Claude settings, the
+  environment the lane starts in or the shell of the person who launches (not a lane's or a Claude session's), the kit. The
+  kit's value is only exported, and only when the variable is not set, since a settings env block beats an export. `off`:
+  nothing from the kit. Not over ACP. No other CLI gets them.
+  `FLEET_KIT_BG_MS` / `FLEET_KIT_BG_TASKS` hold a value that came from the kit or roles.toml. `CLAUDE_ENV_FILE` is
+  `lib/claude-env.sh`, which Claude Code runs before each Bash command: it unsets a variable that equals its marker, then
+  gives back what the environment had (`FLEET_USER_BG_MS` / `_TASKS`, when roles.toml beat it) and
+  runs the person's own `CLAUDE_ENV_FILE` (kept in `FLEET_USER_CLAUDE_ENV_FILE`; when it is in their Claude settings, the kit's
+  goes in the lane's settings env block). It does not run for a hook or an MCP server. Every lane script, whatever its CLI, first drops
+  marked values and a `*/lib/claude-env.sh` it inherited. `window`: roles.toml, else `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
+  from the project's `.claude/settings.local.json`, `.claude/settings.json`, the user's `settings.json` or the
+  launching shell, else `autoCompactWindow` from the same files, at most 233000; else the kit's 233000.
 - tmux mouse (#1071, lib/fleet_tmux_mouse.py `apply [--dry-run]`, `status`): roles.toml top level `tmux_mouse` = `off` (kit
   default) | `on` | `keep`. `set-option -g mouse off|on` on the fleet's own server (`FLEET_TMUX_SOCKET`), by the launch that
   starts the fleet session and by every `fleet desks up`. Without `FLEET_TMUX_SOCKET` or with `default` (shared default server), with `keep`, or with no
@@ -2891,11 +2909,14 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   (`restart-idle PANE NAME`, `lib/fleet_opencode_idle.py`): a running turn, an open permission prompt or question in any directory
   its server has loaded, text in the box, or a server that does not answer is `busy`. Then `fleet stop` DESK (a dead pane skips it)
   and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof] [--resume-prompt F]`, both
-  without FLEET_ROLE. Re-arm (issue #246): when a read saw `status` `shell` and the desk's roster cli is claude (or
+  without FLEET_ROLE. A command that Claude moved to the background itself keeps the desk busy (issue #1096) until it
+  ends, or until its own timeout has passed (the call's `timeout`, else 120 s; `fleet_bg_tasks.py names --moved`): the
+  time it would have held the turn without the move. Re-arm (issue #246): when a read saw `status` `shell` and the desk's roster cli is claude (or
   unset), before the stop `lib/fleet_bg_tasks.py live --transcript <CHOME>/projects/*/<sid>.jsonl --since <roster
-  resumedAt, else at>` lists the background tasks still running: assistant `tool_use` Monitor, or Bash with
-  `run_in_background: true`, whose `tool_result` gave a task id (`Monitor started (task X`, `running in background with
-  ID: X`), with no end: no `<task-notification>` naming it with `<status>completed|failed|killed|stopped</status>` or
+  resumedAt, else at>` lists the background tasks still running: assistant `tool_use` Monitor or Bash whose
+  `tool_result` gave a task id (`Monitor started (task X`; for Bash with `run_in_background: true` also `running in
+  background with ID: X`; the record's `toolUseResult.backgroundTaskId`, the only sign that counts for a foreground Bash
+  call, which Claude moved to the background itself, issue #1096), with no end: no `<task-notification>` naming it with `<status>completed|failed|killed|stopped</status>` or
   `[Monitor expired after`, no TaskStop/KillShell/KillBash naming it, and (Monitor, not `persistent`) start +
   `timeout_ms` still ahead; identical inputs listed once. A non-empty list is written to `$FLEET_STATE/desks/DESK.rearm.json`
   and `fleet_bg_tasks.py prompt` turns it into `desks/DESK.rearm-prompt.txt`: one `Monitor <input JSON>` line per
@@ -3470,8 +3491,13 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   GOAL WAIT marker holds (issue #273: marker present, goal file not edited since the wait, the loop still waiting).
   A claude worker with a live pane that would be `park` while its session status is `shell` (idle with a background
   command or a Monitor running) gets ACTION `keep-shell` (issue #390; `--json` has it as `bgShell`): `fleet park` refuses
-  it (`FAIL NAME has a background command running in its session, which a park would kill; not parked ...`) without
-  `--force`, `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. Desks are not
+  it (`FAIL NAME has a background command running in its session (Bash DESCRIPTION; ...), which a park would kill; not
+  parked ...`) without `--force`. In the middle of a turn the status is `busy` or a dialog, so there park reads the
+  transcript (`fleet_bg_tasks.py names --shells`) and refuses the same way while a background Bash command of the lane has
+  no recorded end, one that Claude moved there itself or a subagent started included (issue #1096), or when that check
+  fails or the transcript of one of its sessions is not there (two kinds park: a lane
+  with no status, no transcript and no other session it went on in, and an ACP lane with no transcript). A lane whose recorded process is gone and whose session reports no status runs nothing. A command with no DESCRIPTION is named by its program and task id, never
+  by its text. At `keep-shell` also: `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. Desks are not
   held by it: a standing Monitor is status `shell` too.
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
   of `type` `page` from a read-only `GET <CDP base>/json/list` (the same base as `fleet browse`, 1.5 s timeout);
@@ -3493,13 +3519,15 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   - `hook`: the PostToolUse Bash hook in every `roles/<role>.claude.json` except probe. The shell guard passes only hook
     JSON holding `pr create` or `mr create`; the Python side records a row (source hook, cli claude, session id and
     transcript path from the hook JSON, lane `$FLEET_NAME`) for each PR URL in the tool output when the command runs
-    `gh pr create` or `glab mr create`. No `$FLEET_MESH` (not a lane): a no-op. Always exit 0, prints nothing.
+    `gh pr create` or `glab mr create`, unless the shim already did; the URL after gh's `already exists:` is not one. For a
+    command Claude moved to the background it runs before gh ended and records nothing. No `$FLEET_MESH` (not a lane): a
+    no-op. Always exit 0, prints nothing.
   - `shim [--last] FILE` (issue #232): the recorder behind `lib/pr-shim/gh` (and `glab`, a symlink to it). FILE holds
-    the stdout of a `gh pr create` (`glab mr create`) that exited 0; one row per PR URL in it (`--last`, for a
-    terminal run's typescript, issue #238: only the last PR URL) (source shim, lane `$FLEET_NAME`, CLI
-    and session id from the lane's roster entry read now, transcript empty). A lane whose roster cli is claude is
-    skipped: the hook is the writer for that kind. The ledger lock is waited on for up to 10 s, then the row is appended
-    anyway. Always exit 0, prints nothing.
+    the stdout of a `gh pr create` (`glab mr create`) that exited 0; one row per PR URL in it (`--last`, for a terminal
+    run's typescript, issue #238: only the last PR URL) (source shim, lane `$FLEET_NAME`, CLI and session id from the
+    lane's roster entry read now, transcript empty). In a lane whose roster cli is claude the session id is
+    `$CLAUDE_CODE_SESSION_ID` when set, and the transcript is looked up (issue #1094). The ledger lock is waited on for
+    up to 10 s, then the row is appended anyway. Always exit 0, prints nothing.
   - The shim (`lib/pr-shim/gh`): every lane's launch script has `export PATH=<kit>/lib/pr-shim:$PATH` right after the
     `FLEET_NAME` line (left out only when both `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0` at launch, issue #285; each
     one set to 0 at launch is also exported into the lane; an `--env PATH=...` comes later and wins). It drops
@@ -3508,7 +3536,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     while `prSweep.lanes` is set a `gh` command that is not a read first goes to `fleet_pr_lanes.py gate-gh` (exit 3 when
     refused, whatever `FLEET_PR_SHIM` says; see "fleet pr-lanes"). For
     `pr create` in a lane: stdout through `tee` to a 0600 temp file, stderr untouched, exit with gh's code, then
-    `shim FILE` on exit 0. From a terminal (stdin, stdout and stderr all a tty; issue #238) gh runs as
+    `shim FILE` on exit 0, with HUP, INT and TERM ignored from there. From a terminal (stdin, stdout and stderr all a
+    tty; issue #238) gh runs as
     `script -q FILE gh ...` (BSD) or `script -q -e -c "<argv quoted by printf %q>" FILE` (util-linux), which exit
     with gh's code, so gh keeps its terminal; then `shim --last FILE`. A terminal stdout with stdin or stderr
     redirected, or no script, execs gh untouched and records nothing. No gh after it on
@@ -3551,7 +3580,18 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     `FLEET_CLAUDE_PROJECTS`, else `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`), from each file's saved byte
     offset, complete lines only. One row per (PR, session) at the earliest link; lane and CLI from the roster
     (`roster.json`, then `archive/roster-*.json`) by session id. Claude Code writes pr-link when a session links a PR, so
-    a review session can link one it did not open: these rows say "linked".
+    a review session can link one it did not open: these rows say "linked". Also (issue #1094) each `gh pr create` or
+    `glab mr create` in those files and in `DIR/*/*/subagents/**/*.jsonl` whose result has
+    `toolUseResult.backgroundOutputPath`: the PR URL is a line of that output file that is only a URL. It is strict, as the
+    shim has the exact one for a lane: a command is read only when plain `cd`, `git` and assignments run before its one
+    create, and only `&&` steps, or one last `| tail -3` or more, come after it. With no `git` step the first such line
+    counts, also when a later step failed or the command was killed. After a `git` step, whose hooks can print any URL, and for glab, which can push by itself, the
+    command must have ended with exit 0 (`how` in the cursor): `last`, the create is the last step, so the last URL is its;
+    `only`, more steps follow, so there must be one URL in all; `end`, `| tail` hides the create's exit code, so its URL
+    must be the last line (not read with `timeout` or `2>/dev/null`). Never a PR that gh says `already exists`, nor a URL
+    in the command itself (`said`). Not read: a command that builds a URL from pieces, a line break in a `cd` or
+    assignment word, a loop, a comment, a subshell, `;` after the create, or `url=$(gh pr create)`.
+    One that has not ended waits in the cursor, for 7 days at most.
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (an OpenCode v2 lane: `POST /api/session/<id>/compact` instead; others guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s, read every FLEET_COMPACT_POLL, 1 s) for the CLI's

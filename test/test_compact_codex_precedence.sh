@@ -66,9 +66,10 @@ helper_args
 t "no source: -c limit 175000 and the total scope" eq "$A" "-c $K=175000 -c ${K}_scope=\"total\" "
 t "no source: the kit's own limit logs nothing" eq "$E" ""
 t "fleet roles: codex kit default 175000" eq "$(python3 "$ROLES" get compact threshold --cli codex --source)" "$(printf '175000\tkit')"
-for c in claude kiro agy opencode; do
+for c in kiro agy opencode; do
   t "fleet roles: $c kit default 175000" eq "$(python3 "$ROLES" get compact threshold --cli $c --source)" "$(printf '175000\tkit')"
 done
+t "fleet roles: claude kit default 200000 (#1099)" eq "$(python3 "$ROLES" get compact threshold --cli claude --source)" "$(printf '200000\tkit')"
 t "every helper default and the roles default agree on 175000" python3 -c '
 import sys; sys.path.insert(0, sys.argv[1])
 import fleet_compact_codex as c, fleet_roles as r, fleet_agy_compact as a, fleet_kiro_compact as k, fleet_opencode_compact as o
@@ -185,7 +186,7 @@ done
 t "[compact] 300000: the reader warns" has "$(python3 "$ROLES" get compact threshold --cli kiro 2>&1 >/dev/null)" "above the 200000 cap"
 t "[compact] 300000: claude window 233000" eq "$(python3 "$ROLES" claude-window 2>/dev/null)" 233000
 reset
-t "no roles file: claude window 208000" eq "$(python3 "$ROLES" claude-window)" 208000
+t "no roles file: claude window 233000" eq "$(python3 "$ROLES" claude-window)" 233000
 CAPH=$HERE/../lib/fleet_compact_cap.py
 cap() { python3 "$CAPH" env "$@" 2>/dev/null; }
 t "env cap: claude window 150000 kept" eq "$(cap CLAUDE_CODE_AUTO_COMPACT_WINDOW 150000)" 150000
@@ -202,7 +203,7 @@ dry PX8 --cli claude --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000
 t "launch, claude --env window 400000: exports 233000" has "$OUT" "CLAUDE_CODE_AUTO_COMPACT_WINDOW=233000"
 t "launch, claude --env window 400000: not 400000" hasnt "$OUT" "CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000"
 dry PX9 --cli claude
-t "launch, claude no roles: exports 208000" has "$OUT" "CLAUDE_CODE_AUTO_COMPACT_WINDOW=208000"
+t "launch, claude no roles: exports 233000" has "$OUT" "CLAUDE_CODE_AUTO_COMPACT_WINDOW=233000"
 t "no tmux server was started" bash -c '! ls "$1" 2>/dev/null | grep -q .' _ "$TMUX_TMPDIR/tmux-$(id -u)"
 
 echo "fails=$FAILS"

@@ -538,7 +538,8 @@ def tasks_of(f):
     import fleet_bg_tasks
     home = os.environ.get("FLEET_CLAUDE_HOME") or os.path.join(os.path.expanduser("~"), ".claude")
     files = glob.glob(os.path.join(glob.escape(home), "projects", "*", "%s.jsonl" % f.get("session_id")))
-    return fleet_bg_tasks.live(files[0], since=stamp(f["launchedAt"]) if f.get("launchedAt") else None)
+    return fleet_bg_tasks.live(files[0], since=stamp(f["launchedAt"]) if f.get("launchedAt") else None,
+                               also=fleet_bg_tasks.subagents(files[0]))
 
 
 def _background(f):

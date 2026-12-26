@@ -5,8 +5,8 @@
 #   1. what the launch script exported (CLAUDE_CODE_AUTO_COMPACT_WINDOW line of the lane's .sh)
 #   2. the CLAUDE_CODE_AUTO_COMPACT_WINDOW the running claude process actually has (ps eww of its pid)
 #   3. Claude's own /autocompact view (it says the env var is set and takes precedence, with the window)
-# Usage: test/live_compact_claude.sh [THRESHOLD]   (no arg: no roles.toml, so the kit default 175000, #700)
-# The export is THRESHOLD + 33000 (208000 with no arg): Claude compacts 33000 under the window it reads (issue #603).
+# Usage: test/live_compact_claude.sh [THRESHOLD]   (no arg: no roles.toml, so the kit default 200000, #1099)
+# The export is THRESHOLD + 33000 (233000 with no arg): Claude compacts 33000 under the window it reads (issue #603).
 # The work dir is the repo's main checkout (already trusted, so no trust dialog; the lane only answers "ready").
 # Cleanup: a trap kills only this script's own tmux server (-L) and removes only its own temp dir.
 set -u

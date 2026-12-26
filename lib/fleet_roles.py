@@ -9,8 +9,8 @@
                                         mode reads (issue #147)
   fleet roles get compact threshold [--cli C]
                                         the token count a kit-launched lane compacts at (Q844): [compact.C] threshold,
-                                        else [compact] threshold, capped at 200000 (#700), else 175000 (codex:
-                                        the user's own codex limit ranks above [compact]:
+                                        else [compact] threshold, capped at 200000 (#700), else 175000,
+                                        Claude 200000 (#1099) (codex: the user's own codex limit ranks above [compact]:
                                         lib/fleet_compact_codex.py)
   fleet roles get cache ROLE [--cli C] [--goal FILE]
                                         the prompt-cache TTL a Claude lane of ROLE runs with (issue #850): the goal's
@@ -63,6 +63,10 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
                                                  # fleet tmux server of its own; keep leaves it alone
   claude_fullscreen = "off"                      # issue #1071: on (kit default) | off: Claude lanes and desks start in
                                                  # Claude Code's fullscreen mode; off: as your own settings say
+  claude_background_ms = 60000                   # issue #1099: 2000 (kit default) | milliseconds from 2000 | "off": a
+                                                 # Claude lane moves a longer shell command to the background
+  claude_background_tasks = "off"                # issue #1099: on (kit default) | off: the same for a subagent; off for
+                                                 # either: as your own settings say
   tmux_rgb = "on"                                # issue #855: off (kit default) | on: 24-bit color for xterm-256color
                                                  # viewers (mosh, Blink): terminal-features xterm-256color:RGB, on a
                                                  # fleet tmux server of its own only
@@ -98,7 +102,7 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   run = "~/bin/acme-register --renew"
 
   [compact]              # Q844: every lane and desk the kit launches compacts at this many tokens (kit default 175000,
-                         # capped at 200000, #700)
+                         # Claude 200000, #1099; capped at 200000, #700)
   threshold = 200000     # whole tokens; Claude needs at least 67000 (the kit exports it plus Claude's 33000 buffer)
 
   [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
@@ -224,13 +228,13 @@ _KEY_FROM = re.compile(r"^(ferry-client|keychain:[A-Za-z0-9._-]+)$")
 _LOCAL_NAME = re.compile(r"^[A-Za-z0-9._/-]+$")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 KIT_COMPACT_THRESHOLD = 175000
-# issue #700, Q996: no kit-launched lane's context grows past COMPACT_CAP. Every CLI checks its limit between model
-# steps, so one large step (a big tool result) can carry a lane past it; the kit default for those CLIs leaves room
-# under the cap, Claude included (Q998). A [compact] or [compact.CLI] value above the cap is lowered to it (a warning on
-# stderr from `get`), and each CLI's own user setting may only go lower (lib/fleet_compact_codex.py,
+# issue #700, Q996: no kit-launched lane is told to compact later than COMPACT_CAP. Every CLI checks its limit between
+# model steps, so one step can carry a lane past it; the kit default for those CLIs leaves room under the cap (Q998).
+# Claude's is the cap itself (#1099): real opus lanes compacted at 210,700 to 212,300 tokens.
+# A [compact] or [compact.CLI] value above the cap is lowered to it (a warning on stderr from `get`), and each CLI's own user setting may only go lower (lib/fleet_compact_codex.py,
 # lib/fleet_kiro_compact.py, lib/fleet_opencode_compact.py, lib/fleet_compact_cap.py for --env values).
 COMPACT_CAP = 200000
-KIT_CLI_COMPACT_THRESHOLD = {}  # per-CLI kit defaults; none differ from KIT_COMPACT_THRESHOLD now
+KIT_CLI_COMPACT_THRESHOLD = {"claude": 200000}  # issue #1099: per-CLI kit defaults; the rest KIT_COMPACT_THRESHOLD
 LOCAL_KIT_CAP = 75000           # issue #760: a local-model lane's context cap when [local_models] context_cap is unset
 COMPACT_MIN = 10000              # below this a lane would spend its turns compacting
 # issue #603: Claude Code reads CLAUDE_CODE_AUTO_COMPACT_WINDOW as a context window and compacts at that window minus a
@@ -279,7 +283,8 @@ TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_
        "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume", "resume_dialog", "account_rollover",
        "account_rollover_at",
        "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "tmux_ctrl_z", "tmux_rgb", "tmux_mouse",
-       "claude_fullscreen", "info_pane_tint", "info_lane_order", "artifact_tool")
+       "claude_fullscreen", "claude_background_ms", "claude_background_tasks", "info_pane_tint", "info_lane_order",
+       "artifact_tool")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
 # issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
@@ -304,7 +309,8 @@ KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens
            "account_dialog": "off", "limit_resume": "off", "resume_dialog": "full", "account_rollover": "off",
            "account_rollover_at": 98, "deska_burn_pane": "off",
            "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`", "tmux_ctrl_z": "block",
-           "tmux_rgb": "off", "tmux_mouse": "off", "claude_fullscreen": "on", "info_pane_tint": "#18202e", "info_lane_order": "working-first",
+           "tmux_rgb": "off", "tmux_mouse": "off", "claude_fullscreen": "on", "claude_background_ms": 2000,
+           "claude_background_tasks": "on", "info_pane_tint": "#18202e", "info_lane_order": "working-first",
            "artifact_tool": "off"}
 # issue #726: info_pane_tint, the colours tmux takes for the info pane's focus background (lowercased; none is off)
 TINT_NAMES = tuple(b + c for b in ("", "bright") for c in ("black", "red", "green", "yellow", "blue", "magenta", "cyan",
@@ -517,7 +523,8 @@ def _validate_night_keys(top, s):
     resume_dialog; issue #644:
     deska_burn_pane (issue #659: deska_info_pane, its new name, and info_pieces_off); issue #647: tmux_prefix2; issue
     #796: tmux_ctrl_z; issue #855: tmux_rgb; issue #726: info_pane_tint; issue #898: info_lane_order;
-    issue #976: artifact_tool; issue #1071: tmux_mouse, claude_fullscreen."""
+    issue #976: artifact_tool; issue #1071: tmux_mouse, claude_fullscreen; issue #1099:
+    claude_background_ms, claude_background_tasks."""
     k = "tmux_prefix2"
     if k in top:
         v, n = top[k]
@@ -548,6 +555,20 @@ def _validate_night_keys(top, s):
         if v not in ("on", "off"):
             raise RolesError(n, k, "on or off (Claude lanes and desks start in Claude Code's fullscreen mode, or as your "
                                    "own Claude settings say)")
+        s[k] = v
+    k = "claude_background_ms"  # issue #1099; Claude Code takes no less than 2000
+    if k in top:
+        v, n = top[k]
+        if v != "off" and (isinstance(v, bool) or not isinstance(v, int) or v < 2000):
+            raise RolesError(n, k, "whole milliseconds, 2000 or more, or \"off\" (a Claude lane moves a longer shell "
+                                   "command to the background; off: as your own Claude settings say)")
+        s[k] = v
+    k = "claude_background_tasks"  # issue #1099
+    if k in top:
+        v, n = top[k]
+        if v not in ("on", "off"):
+            raise RolesError(n, k, "on or off (a Claude lane moves a long subagent to the background, or as your own "
+                                   "Claude settings say)")
         s[k] = v
     k = "tmux_rgb"  # issue #855
     if k in top:
@@ -897,7 +918,7 @@ def compact_file_threshold(cli=None, settings=None):
 
 def compact_threshold(cli=None, settings=None):
     """(tokens, source): [compact.CLI] threshold, else [compact] threshold (source file), capped at COMPACT_CAP
-    (Q996), else the kit default 175000 on every CLI (issue #700, Q998)."""
+    (Q996), else the kit default: 175000 (issue #700, Q998), 200000 on Claude (#1099)."""
     v = compact_file_threshold(cli, settings)
     if v is not None:
         return min(v, COMPACT_CAP), "file"
