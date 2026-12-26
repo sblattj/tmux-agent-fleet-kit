@@ -50,10 +50,10 @@ class Late(BaseException):
 
 
 def own_rules(guard, role):
-    """The role's deny rules. Raises when the file is missing, damaged or empty, which must never read as "no rules"."""
+    """The role's deny rules. Raises when the file is missing, damaged or empty or a rule can't be read: never "no rules"."""
     with open(guard.guard_file(role), encoding="utf-8") as f:
         rules = json.load(f)["deny"]
-    if not isinstance(rules, list) or not rules or not all(isinstance(r, str) for r in rules):
+    if not isinstance(rules, list) or not rules or not all(isinstance(r, str) and guard.RULE.match(r.strip()) for r in rules):
         raise ValueError("no deny rules for role %s" % role)
     return rules
 
@@ -132,17 +132,21 @@ def lane_hook_fault(path, role):
     try:
         with open(path) as f:
             d = json.load(f)
-        w = shlex.split(d["fleet-role-guard"]["PreToolUse"][0]["hooks"][0]["command"])
-        if os.path.basename(w[1]) != "fleet_agy_guard.py" or w[2] != "hook":
+        entry = d["fleet-role-guard"]["PreToolUse"][0]
+        command = entry["hooks"][0]["command"]
+        script, verb, own = shlex.split(command)[1:4]
+        if os.path.basename(script) != "fleet_agy_guard.py" or verb != "hook":
             raise ValueError
     except FileNotFoundError:
         return "started without the hook, so only agy's own deny rules hold there"
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         return "its hook file can't be read, so only agy's own deny rules hold there"
-    if w[3] != role:
-        return "its hook guards the role %s, not %s" % (w[3], role)
-    if not os.path.isfile(w[1]):
+    if own != role:
+        return "its hook guards the role %s, not %s" % (own, role)
+    if not os.path.isfile(script):
         return "its hook names a script that is gone, so every call there is refused"
+    if entry.get("matcher") != "*" or "|| printf" not in command:
+        return "its hook does not cover every call, or lets one through when it breaks"
     return None
 
 

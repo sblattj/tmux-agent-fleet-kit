@@ -1648,21 +1648,21 @@ def check_agy_guard():
     import fleet_agy_guard as g
     p = os.path.join(HERE, "fleet_agy_guard.py")
     name = "role guard in agy lanes"
-    bad = ["%s: %s" % (r, why) for r in g.roles() for why in [g.check(r)] if why]
-    out = [item("agy-guard", name, p, "blocks", "check that python3 runs, then fleet install agy", "; ".join(bad))
-           if bad else item("agy-guard", name, p, "ok")]
     try:
         with open(os.path.join(state_dir(), "roster.json")) as f:
             r = json.load(f)
     except (OSError, ValueError):
-        return out
-    for e in (r.values() if isinstance(r, dict) else r if isinstance(r, list) else []):
-        if not isinstance(e, dict) or e.get("cli") != "agy" or e.get("status") != "live" \
-                or e.get("transport") == "acp" or e.get("role") == "probe":
-            continue
-        lane = e.get("name")
-        if not isinstance(lane, str) or not lane:
-            continue
+        r = None
+    live = [e for e in (r.values() if isinstance(r, dict) else r if isinstance(r, list) else [])
+            if isinstance(e, dict) and e.get("cli") == "agy" and e.get("status") == "live" and e.get("transport") != "acp"
+            and e.get("role") != "probe" and isinstance(e.get("name"), str) and e["name"]]
+    names = sorted(set(g.roles()) | {str(e.get("role") or "worker") for e in live})  # a live lane's role, its file gone or not
+    bad = ["%s: %s" % (n, why) for n in names for why in [g.check(n)] if why]
+    out = [item("agy-guard", name, p, "blocks", "check that python3 runs and that the kit's roles/*.guard.json files are "
+                "there and whole", "; ".join(bad))
+           if bad else item("agy-guard", name, p, "ok")]
+    for e in live:
+        lane = e["name"]
         h = os.path.join(state_dir(), "launch", lane + ".agy-agent", ".agents", "hooks.json")
         why = g.lane_hook_fault(h, e.get("role") or "worker")
         if why:

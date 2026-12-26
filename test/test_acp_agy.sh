@@ -71,9 +71,11 @@ VERB="fleet launch demo goal x.txt"
 printf '{"colorScheme":"dark"}\n' > "$FLEET_AGY_HOME/antigravity-cli/settings.json"
 
 # ---- (1) the issue's failure case, and the control
+old=$FLEET_STATE/launch/ag1.agy-agent/.agents; mkdir -p "$old/agents"; echo old > "$old/hooks.json"; echo old > "$old/agents/fleet-worker-direct.md"
 out=$("$FLEET" launch --cli agy --role worker --dir "$T/work" --transport acp ag1 prompt "reply hi" 2>&1); rc=$?
 echo "$out" | sed 's/^/  | /'
 t "launch --cli agy --transport acp exits 0 with the ACP launch proof (was refused before #320)" test "$rc" = 0
+t "the hook and lane agent of an earlier tmux start of the name are gone (#436)" test -z "$(find "$old" -type f)"
 t "config: perm.agyDeny is roles/worker.agy.json's deny list" \
   test "$(cj ag1 '.perm.agyDeny')" = "$(jq '.permissions.deny' "$HERE/../roles/worker.agy.json")"
 t "config: watchUnasked, mode default, requireMode default" \

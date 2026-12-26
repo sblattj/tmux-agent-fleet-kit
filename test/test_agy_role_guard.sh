@@ -97,7 +97,7 @@ eq "text for a running task in a shape the guard can't read" "$(call manage_task
 mkdir -p "$T/kit/roles"; cp -R "$SRC/lib" "$T/kit/lib"; cp "$SRC"/roles/*.guard.json "$T/kit/roles/"
 K=$T/kit/lib/fleet_agy_guard.py; kg=$T/kit/roles/worker.guard.json
 eq "the copied kit: its guard file whole" "$(python3 "$K" check worker) $(cmdcall 'echo ok' | python3 "$K" hook worker 2>/dev/null | verdict)" "ok none"
-for bad in '{"deny": [' '{}' '{"deny": []}' '[]'; do
+for bad in '{"deny": [' '{}' '{"deny": []}' '[]' '{"deny": ["Bash(fleet launch:*)", "Bash(fleet park"]}'; do
   printf '%s' "$bad" > "$kg"
   eq "damaged guard file $bad: denied" "$(cmdcall 'fleet park X' | python3 "$K" hook worker 2>/dev/null | verdict)" deny
   python3 "$K" check worker >/dev/null 2>&1; eq "damaged guard file $bad: check fails" "$?" 1
@@ -130,8 +130,6 @@ echo old > "$old/.agents/hooks.json"; echo old > "$old/.agents/agents/fleet-rout
 "$F" launch --no-proof --cli agy --role worker --dir "$T" GUARDO prompt "$T/prompt.txt" > "$T/o.out" 2>&1 || fail "relaunch over an old folder ran ($(head -3 "$T/o.out"))"
 eq "an old folder: this start's hook" "$(jq -c . "$old/.agents/hooks.json" 2>/dev/null)" "$(python3 "$G" hooks-json worker | jq -c .)"
 test ! -e "$old/.agents/agents/fleet-route-direct.md" && pass "an old folder: the earlier lane agent is gone" || fail "an old folder: the earlier lane agent is gone"
-grep -n 'rm -f "$ldir/$name.agy-agent/.agents/hooks.json"' "$F" | cut -d: -f1 > "$T/rm.line"; grep -n '"$transport" = acp ]; then acp_start; return' "$F" | cut -d: -f1 > "$T/acp.line"
-[ -s "$T/rm.line" ] && [ "$(cat "$T/rm.line")" -lt "$(cat "$T/acp.line")" ] && pass "an old hook is removed before an ACP start too" || fail "an old hook is removed before an ACP start too"
 
 # ---- (6) doctor: the guard answers right, and a live lane started without it is named
 doc() { FLEET_CLIS=agy FLEET_CONFIG_DIR=$XDG_CONFIG_HOME/fleet "$F" doctor install --json 2>/dev/null | jq -c '[.items[] | select(.kind == "agy-guard") | [.verdict, .finding]] | unique'; }
@@ -143,6 +141,13 @@ has "doctor: a worker lane is fixed by park and reopen" "$(fixes)" "park, then r
 python3 "$G" hooks-json route > "$hj"; eq "doctor: a hook of another role is a finding" "$(doc)" '[["ok",false],["stale",true]]'
 python3 "$G" hooks-json worker | sed "s#$SRC/lib#/gone/lib#" > "$hj"; eq "doctor: a hook whose script is gone is a finding" "$(doc)" '[["ok",false],["stale",true]]'
 : > "$hj"; eq "doctor: an empty hook file is a finding" "$(doc)" '[["ok",false],["stale",true]]'
+for odd in '.["fleet-role-guard"].PreToolUse[0].matcher = "nothing"' '.["fleet-role-guard"].PreToolUse[0].hooks[0].command = 5' \
+  '.["fleet-role-guard"].PreToolUse[0].hooks[0].command = "python3 /k/fleet_agy_guard.py hook"' '.["fleet-role-guard"].PreToolUse[0].hooks[0].command |= sub(" [|][|] printf.*"; "")'; do
+  python3 "$G" hooks-json worker | jq "$odd" > "$hj"; eq "doctor: an odd hook file is a finding ($odd)" "$(doc)" '[["ok",false],["stale",true]]'
+done
+jq '.GUARDW.role = "goneguard"' "$FLEET_STATE/roster.json" > "$T/r.json"; cp "$FLEET_STATE/roster.json" "$T/r.keep"; cp "$T/r.json" "$FLEET_STATE/roster.json"
+has "doctor: a live lane whose role has no guard file blocks" "$(doc)" '["blocks",true]'
+cp "$T/r.keep" "$FLEET_STATE/roster.json"
 jq '.GUARDW.mode = "desk"' "$FLEET_STATE/roster.json" > "$T/r.json" && cp "$T/r.json" "$FLEET_STATE/roster.json"
 has "doctor: a desk is fixed by a desk restart" "$(fixes)" "fleet desks restart GUARDW"
 eq "check: every guarded role" "$(for f in "$SRC"/roles/*.guard.json; do python3 "$G" check "$(basename "$f" .guard.json)"; done | sort -u)" ok
