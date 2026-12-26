@@ -13,13 +13,14 @@ it. MODE:
   roster:ROLE[:NAME]  P is in the roster with role ROLE but its launch env has no FLEET_ROLE
   env:ROLE            P is launched with FLEET_ROLE=ROLE but has no roster entry
 
-Prints the command's merged stdout/stderr and exits with its exit code. The roster entry is removed afterwards.
+Prints the command's merged stdout/stderr as it comes and exits with its exit code. The roster entry is removed afterwards.
 
 P gets the command and the caller's env as JSON on its stdin, a pipe, never on its command line: argv is public to any
 local `ps`, and the env holds whatever tokens the test run has (issue #1023).
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -102,19 +103,29 @@ def main():
     except BrokenPipeError:
         pass  # P died before reading: no MARK in its output, so exit 125 below
     os.waitpid(pid, 0)
-    chunks = []
+    held = b""  # what may be the MARK line; the rest goes out as it comes, so a killed run still shows where it was
     while True:
         b = os.read(r, 65536)
+        held += b
+        n = mark_at(held) if b else held.rfind(MARK.encode())
+        if n < 0:
+            n = len(held)
+        sys.stdout.buffer.write(held[:n])
+        sys.stdout.buffer.flush()
+        held = held[n:]
         if not b:
             break
-        chunks.append(b)
-    out = b"".join(chunks).decode("utf-8", "replace")
-    body, _, rc = out.rpartition(MARK)
-    if not _:
-        sys.stdout.write(out)
-        sys.exit(125)
-    sys.stdout.write(body)
-    sys.exit(int(rc.strip() or 125))
+    rc = held[len(MARK):].decode("utf-8", "replace").strip()
+    sys.exit(int(rc or 125) if held else 125)
+
+
+def mark_at(buf):
+    """Where a MARK that ends buf starts, whole or still coming in; len(buf) when there is none."""
+    m = re.search(br"\n(?:__FLEET_AS_RC__=-?\d*\s*)\Z", buf)
+    if m:
+        return m.start()
+    mark = MARK.encode()
+    return next((len(buf) - k for k in range(min(len(mark), len(buf)), 0, -1) if mark.startswith(buf[-k:])), len(buf))
 
 
 if __name__ == "__main__":

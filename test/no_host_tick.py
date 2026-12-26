@@ -5,6 +5,8 @@
 CLIs' homes, roles.toml and ach's run records. This points HOME and the browser at the test's own dir and drops every
 variable that would lead back to the host. Call it first, then set what the test needs.
 On a 1.x kit a tick also starts the timer jobs (fleet_schedule.py), which outlive the test: FLEET_SCHEDULE_SPAWN=0.
+A resume or restore waits up to 30 s per wave while the host's load is high: FLEET_RESUME_LOAD_WAIT=0 (issue #1095; the
+wait has its own test, test_overload_has_deadline in test_fleet_pause.py).
 """
 import os
 
@@ -24,5 +26,5 @@ def no_host_tick(env, root):
     os.makedirs(home, exist_ok=True)
     env.update(HOME=home, FLEET_CDP_URL="http://127.0.0.1:1", CDP_ARTIFACT_DIR=os.path.join(root, "nohost-cdp"),
                FLEET_ROLES_FILE=os.path.join(root, "nohost-roles.toml"),  # never written
-               FLEET_SCHEDULE_SPAWN="0")
+               FLEET_SCHEDULE_SPAWN="0", FLEET_RESUME_LOAD_WAIT="0")
     return env

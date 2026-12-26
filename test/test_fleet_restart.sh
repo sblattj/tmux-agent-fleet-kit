@@ -25,24 +25,31 @@ if [ -e "$FLEET_STATE" ]; then echo "FAIL $FLEET_STATE is there already"; exit 1
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$FLEET_CONFIG_DIR" "$W" "$T/bin"
 . "$HERE/reap_run_procs.sh"
+. "$HERE/step_watch.sh"  # prints each step with its time, and says where a stuck one was
 cleanup() {
   local rc=$?
+  step cleanup
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
+  STEP_FILE=  # it is in $T
   reap_run_procs "$T"; rm -rf "${T:?}"
+  step_watch_end
   exit "$rc"
 }
 trap cleanup EXIT
+step_watch "$T" "$FLEET_TMUX_SOCKET" "$FLEET_STATE/log"
+step "start the private tmux server"
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
 tm -f /dev/null new-session -d -x 200 -y 50 -s "$FLEET_TMUX_SESSION" -n home -c "$T" || { echo "FAIL could not start private tmux"; exit 1; }
 
 FAILS=0
-pass() { echo "PASS $1"; }
-fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); return 1; }
+pass() { echo "PASS $1"; step_quiet "after: $1"; }
+fail() { echo "FAIL $1"; step_quiet "after: $1"; FAILS=$((FAILS + 1)); return 1; }
 t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then pass "$label"; else fail "$label"; fi; }
 eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (expected '$2', got '$3')"; fi; }
 has() { case $2 in *"$3"*) pass "$1" ;; *) fail "$1 (no '$3' in: $2)" ;; esac; }
 hasnt() { case $2 in *"$3"*) fail "$1 ('$3' in: $2)" ;; *) pass "$1" ;; esac; }
-run() { out=$("$@" 2>&1); rc=$?; }
+cmdline() { local a s=; for a in "$@"; do a=${a##*/}; s="$s $a"; done; echo "${s# }"; }
+run() { local c; c=$(cmdline "$@"); step "$c"; out=$("$@" 2>&1); rc=$?; step_took "$c"; }
 waitfor() { local end=$(($(date +%s) + WAIT)); while ! "$@" >/dev/null 2>&1; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.2; done; }
 
 # stub claude: its session file says idle, and each line typed into it goes to typed/<lane>

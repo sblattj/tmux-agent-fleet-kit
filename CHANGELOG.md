@@ -5,6 +5,9 @@
 ### Fixed
 
 - An odd character in some program's command line, process name, path or window name no longer makes a kit step fail or read the process or pane list wrong. A row of `ps`, `lsof` or a tmux list now ends at a newline only: a Unicode line separator, a next-line, vertical tab, form feed or carriage return stays inside its row, and bytes that are not UTF-8 no longer stop the read (fixes #1103).
+- `test/test_fleet_restart.sh` no longer runs into the 900 s limit on a busy macOS runner (fixes #1095). It was not stuck: since v1.0.46 each group of a restore waits up to 30 seconds for the computer's load to drop, and the test restores many times. Tests that call `no_host_tick` now set `FLEET_RESUME_LOAD_WAIT=0`; the wait keeps its own test. The kit itself is unchanged.
+  - The test prints each step with its time, and stops a stuck step early with its name and the test's own panes, processes and logs (`test/step_watch.sh`).
+  - A test that starts itself again outside a lane (`test/fleet_as.py`) passes its output on as it comes, so a stopped one no longer leaves an empty log.
 
 ## v1.0.48 (2026-12-25)
 
