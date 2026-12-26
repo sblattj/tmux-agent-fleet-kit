@@ -388,6 +388,15 @@ def waves_busy():
             _flocked(os.path.join(held_dir(), ".flush")))
 
 
+def _woken_since(mesh, to):
+    """Did a message that came after the resume point the lane at its inbox? That pointer covered every line."""
+    entry = mesh.load_roster().get(to)
+    if not isinstance(entry, dict) or entry.get("status") in ("parked", "done"):
+        return False
+    need, wait = (mesh._rewake_lines if mesh.typed_doorbell(entry) else mesh._wake_needed)(to)[:2]
+    return not need and not wait
+
+
 def flush(automatic=False, exclude=(), resume=False):
     """Point every lane with a marker at its inbox, once. Returns the lines to print. A marker goes away only after its
     pointer is out, and the pointer's inbox line has the marker's id, so a run that died in between is finished by the
@@ -432,6 +441,10 @@ def flush(automatic=False, exclude=(), resume=False):
                 if not n and not rec.get("told"):
                     _finish_marker(p, rec)
                     out.append("%s: read its messages already" % to)
+                    continue
+                if not rec.get("told") and _woken_since(mesh, to):
+                    _finish_marker(p, rec)
+                    out.append("%s: a later message woke it already" % to)
                     continue
                 text = "%d message(s) waited in your inbox while the fleet was paused: run peer_inbox" % n if n else ""
                 if rec.get("told"):
@@ -729,7 +742,7 @@ def scan_commands():
                 pid = f.read().split()[0]
         except (OSError, IndexError):
             continue
-        if _alive(pid):
+        if rh.runs(pid, "release-gate"):
             out.append(item("release-gate", os.path.basename(p)[:12], "the release gate runs for %s, pid %s" % (
                 os.path.basename(p)[:12], pid)))
     return out
@@ -953,6 +966,11 @@ def lift(exclude=()):
             _mark_told(d)
         except Exception as e:  # noqa: BLE001  never in the way of a resume
             print("WARN could not note the lanes that were told to stop: %s" % e, file=sys.stderr)
+        try:
+            import fleet_mesh as mesh
+            mesh.deferrals_skip(os.lstat(path()).st_mtime if d.get("damaged") else mesh._iso_epoch(d["since"]))
+        except Exception as e:  # noqa: BLE001  never in the way of a resume
+            print("WARN could not leave the pause out of the waiting wakes: %s" % e, file=sys.stderr)
         # Keep excluded lanes' inboxes intact, but don't let an old wake undo --without.
         for name in exclude:
             if os.path.basename(name) == name:

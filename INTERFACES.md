@@ -60,8 +60,9 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_WAKE_DEFER_MAX | `900` | seconds a deferred typed wake keeps retrying before it leaves a notice instead (see Typed wakes) |
 | FLEET_WAKE_BACKOFF | `2` | first retry gap of a deferred wake, in seconds; doubles, capped at 30 |
 | FLEET_WAKE_TRIES | `40` | refused or failed tries of one wake before its waker gives up, if `FLEET_WAKE_DEFER_MAX` has not ended it first (#1060) |
-| FLEET_WAKE_ECHO_WAIT | `2` | seconds a typed wake waits for its text to show in the box; still empty after that means in flight, and the text is never typed again (issue #150) |
-| FLEET_WAKE_INFLIGHT_MAX | `30` | seconds an unseen paste blocks another paste into that pane when its lane is unknown; a lane's pointer is held until the lane reads its inbox, the pane runs another process or the lane gets another session, and is dropped after this long only when nothing is unread (issues #150, #618) |
+| FLEET_WAKE_ECHO_WAIT | `2` | seconds a typed wake waits for its text to show in the box; still empty after that means in flight, and the text is not typed again, with the one exception in the FLEET_WAKE_INFLIGHT_MAX row (issue #150) |
+| FLEET_WAKE_INFLIGHT_MAX | `30` | seconds an unseen paste blocks another paste into that pane when its lane is unknown; a lane's pointer is held until the lane reads its inbox, the pane runs another process or the lane gets another session, and is dropped after this long only when nothing is unread; a pointer typed into a Claude lane that had only just started is typed once more after this long (not in a pane too small to show two pointers, with a blank in the state path or a non-ASCII letter in the pointer, or once a person pressed a key there), when the box is empty and Claude Code says no turn runs (issues #150, #618) |
+| FLEET_WAKE_YOUNG | `60` | seconds after its start in which a CLI may throw a typed wake pointer away, so that one is typed once more; `0` turns that off |
 | FLEET_WAKE_SUBMIT_WAIT | `3` | seconds after Enter for the box to stop holding the pointer; after that the kit clears it, so no unsent text stays behind (issue #150) |
 | FLEET_WAKE_GROW | on | `0`: a Claude pane too low to show its input box is never made taller for a wake; the waker retries, then leaves the notice (issue #1019, see Typed wakes) |
 | FLEET_WAKE_GROW_EVERY | `300` | least seconds between two such grows of one pane |
@@ -1249,7 +1250,7 @@ that failed) goes the same way (#1060): `wake/<to>.deferred` gets `refused: true
 again on each try. While the lane is parked, done or held it types nothing and looks again until the limit. It also ends
 after `FLEET_WAKE_TRIES` tries. A newer line that needs a wake starts the time and the tries over. At the first limit
 ROUTE gets one `WAKE-DEFERRED` line naming the lane and the message id (never about ROUTE itself). `fleet tick` starts
-a waker again for a `refused` marker whose waker died with its job. A desk that never gets typed keys gets no waker.
+a waker again for a marker whose waker died with its job, until a waker gave up on it (`gaveUp`). A desk that never gets typed keys gets no waker.
 A codex, OpenCode or ACP wake types nothing, so it has no pane lock. Its senders share a flock on
 `wake/.<to>.channel.lock` and the waker needs it alone (issue #1060): the waker never sends while a sender is at it, and a
 sender (which waits up to 20 s for it) sends nothing when its line is already read or woken for, `wake(..., line)`. A waker

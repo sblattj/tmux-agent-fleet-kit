@@ -234,9 +234,11 @@ python3 -c 'import os, sys; os.setsid(); open(sys.argv[1], "w").write(str(os.get
 eq "control: the first restore was killed" 137 "$?"
 t "with its record kept" test -e "$REC"
 t "DECIDE's stub noted its start" waitfor eval '[ "$(starts DECIDE)" -gt "$d0" ]'
-dstarts="$(starts ROUTE) $(starts DECIDE)"
+# the processes tmux holds for the two desks: a stub notes its start only a moment after a restart, so its count can come too late
+desks_run() { tm list-panes -a -F '#{pane_pid} #{pane_dead} #{pane_start_command}' | grep -E '/launch/(ROUTE|DECIDE)[.]sh' | sort; }
+before=$(desks_run); eq "control: both desks run" 2 "$(printf '%s\n' "$before" | grep -c ' 0 ')"
 run "$FLEET" restore --no-proof; eq "run again, it finishes" 0 "$rc" || printf '    %s\n' "$out"
-eq "it restarted no desk that runs" "$dstarts" "$(starts ROUTE) $(starts DECIDE)"
+eq "it restarted no desk that runs" "$before" "$(desks_run)"
 eq "ROUTE is in the desk window" deskA "$(deskwin ROUTE)"
 eq "and DECIDE beside it" deskA "$(deskwin DECIDE)"
 eq "no placeholder window is left" 0 "$(homes)"

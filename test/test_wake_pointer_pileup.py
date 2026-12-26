@@ -11,10 +11,12 @@ drawing them, and when HIDDEN goes away the box is submitted as one line. Every 
 import importlib.util
 import json
 import os
+import pty
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -58,12 +60,16 @@ class WakePointerPileupTest(unittest.TestCase):
         self.env = {"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_NAME": "alpha",
                     "FLEET_DECIDE": "DECISIONS", "FLEET_ROUTE": "ORCHESTRATOR",
                     "FLEET_CLAUDE_JSON": os.path.join(self.tmp, "claude.json"),
+                    "FLEET_CLAUDE_SETTINGS": os.path.join(self.tmp, "claude.json"),  # not the settings of whoever runs this
+                    "FLEET_CLAUDE_HOME": os.path.join(self.tmp, "claude"),
                     # short clocks: the old in-flight hold (1 s) runs out several times while the box is hidden
                     "FLEET_WAKE_DEFER_MAX": "8", "FLEET_WAKE_BACKOFF": "0.2", "FLEET_WAKE_QUIET": "0",
                     "FLEET_WAKE_INFLIGHT_MAX": "1", "FLEET_WAKE_ECHO_WAIT": "0.3", "FLEET_WAKE_SUBMIT_WAIT": "1",
                     "FLEET_NATIVE_GRACE": "120", "CLAUDECODE": "", "FLEET_WAKE_SPAWN": "1"}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
+        with open(self.env["FLEET_CLAUDE_JSON"], "w") as f:
+            json.dump({"editorMode": "normal"}, f)
         guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or exit stops the server, removes the dir
         self.addCleanup(kill_own_tmux, self.sock)  # registered before the server starts, so setUp failures reap too
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "160",
@@ -223,6 +229,369 @@ class WakePointerPileupTest(unittest.TestCase):
         self.assertTrue(len(sub) == 1 and sub[0].count(POINTER) == 1,
                         "a hold from the pane's old process blocked the new one's wake: %r" % (sub,))
         self.assertNotIn("in flight", res, "the new pane process waited on the old one's hold")
+
+    def says(self, status):
+        """Claude Code's own record of the lane's session."""
+        d = os.path.join(self.tmp, "claude", "sessions")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "1.json"), "w") as f:
+            json.dump({"pid": os.getpid(), "sessionId": "u-1", "name": "cl", "status": status}, f)
+
+    def lost_paste(self):
+        """A CLI that has only just started throws the first paste away: the box is empty, and stays so."""
+        self.hide()
+        mesh.deliver("alpha", "cl", "first")
+        self.assertTrue(_wait(lambda: self.lines("PASTE"), timeout=5), "control: no pointer was pasted")
+        self.tm("send-keys", "-t", self.pane, "C-u")
+
+    def test_a_pointer_lost_as_the_lane_started_is_typed_once_more(self):
+        self.says("idle")
+        self.lost_paste()
+        again = _wait(lambda: len(self.lines("PASTE")) > 1, timeout=6)
+        self.assertTrue(again, "the lane waits on a pointer that is gone")
+        time.sleep(3.0)  # the new one stays unseen too: several holds of 1 s run out
+        self.assertEqual(len(self.lines("PASTE")), 2, "it is typed once more, not every time a hold runs out")
+
+    def test_a_second_typing_that_tmux_refuses_is_still_to_come(self):
+        self.says("idle")
+        self.lost_paste()
+        self.stop_wakers()
+        time.sleep(1.2)
+        real, mesh._deliver_text = mesh._deliver_text, lambda *a: (False, "tmux said no")
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+        note = POINTER
+        res = mesh.type_wake(self.pane, note, "claude", still=lambda: True, lane="cl")
+        self.assertEqual(res, (False, "tmux said no"), "control: the second typing was tried")
+        mesh._deliver_text = real
+        time.sleep(1.2)  # another hold runs out
+        mesh.type_wake(self.pane, note, "claude", still=lambda: True, lane="cl")
+        self.assertTrue(_wait(lambda: len(self.lines("PASTE")) == 2, timeout=3), "a pointer that was never typed keeps the next one out")
+
+    def test_a_second_typing_that_may_have_landed_is_not_typed_a_third_time(self):
+        self.says("idle")
+        self.lost_paste()
+        self.stop_wakers()
+        time.sleep(1.2)
+        real, mesh._deliver_text = mesh._deliver_text, lambda *a: (False, "timeout after 15s")
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+        res = mesh.type_wake(self.pane, POINTER, "claude", still=lambda: True, lane="cl")
+        self.assertEqual(res[0], False, "control: the second typing was tried: %r" % (res,))
+        mesh._deliver_text = real
+        time.sleep(1.2)
+        mesh.type_wake(self.pane, POINTER, "claude", still=lambda: True, lane="cl")
+        time.sleep(0.5)
+        self.assertEqual(len(self.lines("PASTE")), 1)
+
+    def test_a_dead_waker_is_replaced_after_the_warning_too(self):
+        self.says("busy")
+        self.hide()
+        mesh.deliver("alpha", "cl", "first")
+        self.stop_wakers()
+        mesh.note_deferred("cl", "busy")
+        with open(mesh._deferred_path("cl")) as f:
+            rec = json.load(f)
+        rec["since"] = rec["alerted"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 480))
+        os.environ["FLEET_WAKE_DEFER_MAX"] = "900"  # setUp's cleanup puts the environment back
+        got, real = [], mesh.spawn_waker
+        mesh.spawn_waker = lambda to, *a, **k: got.append(to)
+        self.addCleanup(setattr, mesh, "spawn_waker", real)
+        for refused in (False, True):
+            rec["refused"] = refused
+            with open(mesh._deferred_path("cl"), "w") as f:
+                json.dump(rec, f)
+            mesh.deferred_wake_tick()
+        self.assertEqual(got, ["cl", "cl"])
+        self.assertFalse(mesh.warn_deferred("cl", "x", "y", gave_up=True), "ROUTE was told before")
+        mesh.deferred_wake_tick()
+        self.assertEqual(got, ["cl", "cl"], "its waker gave up")
+
+    def test_a_pointer_that_may_still_sit_in_a_busy_lane_is_not_typed_again(self):
+        self.says("busy")
+        self.lost_paste()
+        time.sleep(3.0)
+        self.assertEqual(len(self.lines("PASTE")), 1)
+
+    def test_a_pointer_unseen_by_a_lane_that_runs_for_long_is_not_typed_again(self):
+        os.environ["FLEET_WAKE_YOUNG"] = "0"
+        self.addCleanup(os.environ.pop, "FLEET_WAKE_YOUNG", None)
+        self.says("idle")
+        self.lost_paste()
+        time.sleep(3.0)
+        self.assertEqual(len(self.lines("PASTE")), 1)
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class NarrowBoxTest(WakePointerPileupTest):
+    """The same pane 80 columns wide, where a pointer wraps: test/stubs/claude-low-box clears one drawn row per C-k."""
+    mode = "insert"
+
+    def lane_cmd(self):
+        script = os.path.join(self.state, "launch", "cl.sh")
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, "w") as f:
+            f.write("exec env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 python3 '%s' '%s' '%s' '%s'\n"
+                    % (os.path.join(ROOT, "test", "stubs", "claude-low-box"), self.log, self.mode, self.hidden))
+        return "bash '%s'" % script
+
+    def lines(self, kind):
+        with open(self.log) as f:
+            rows = [ln.rstrip("\n").split(" ", 1)[1] for ln in f if " " in ln]
+        return [r[len(kind) + 1:] for r in rows if r.startswith(kind + ":")]
+
+    def narrow(self):
+        path = os.path.join(self.state, "roster.json")
+        with open(path) as f:
+            row = json.load(f)
+        row["cl"]["mesh"] = {}
+        with open(path, "w") as f:
+            json.dump(row, f)
+        self.tm("resize-window", "-t", "w", "-x", "80", "-y", "30")
+        time.sleep(0.4)
+        self.says("idle")
+        self.hide()
+
+    def test_a_wrapped_pointer_the_box_held_unseen_is_taken_out_whole(self):
+        os.environ["FLEET_WAKE_DEFER_MAX"] = "60"
+        self.narrow()
+        # the pointer names this test's dir, so its length depends on the temp path: three rows each, two of them in the box
+        n = len(POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read %s/inbox/cl.jsonl)" % self.state)
+        self.tm("resize-window", "-t", "w", "-x", str(n // 3 + 14), "-y", "30")
+        mesh.deliver("alpha", "cl", "first")
+        self.assertTrue(_wait(lambda: len(self.lines("PASTE")) > 1, timeout=9), "control: it is typed once more")
+        self.assertGreater(len(self.lines("PASTE")[0]), 2 * (n // 3 + 8), "control: it wraps into three rows")
+        self.show()
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT"), timeout=15), "a piece of the first one keeps every wake out:\n"
+                        + self.tm("capture-pane", "-p", "-t", self.pane))
+        self.assertEqual(self.lines("SUBMIT")[0].count("[fleet]"), 1, self.lines("SUBMIT"))
+
+    def test_a_long_typing_that_tmux_refuses_leaves_no_hold(self):
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        real, mesh._deliver_text = mesh._deliver_text, lambda *a: (False, "tmux said no")
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+        note = POINTER.replace("alpha", "alpha" * 160)  # over half the screen: typed in pieces
+        self.assertTrue(mesh._POINTER.match(mesh._squash(note)), "control: the kit's own pointer")
+        self.assertEqual(self.wake(note), (False, "nothing was typed: tmux said no"))
+        self.assertFalse(os.path.exists(mesh._inflight_path(self.pane)), "a pointer never typed keeps the next one out")
+
+    def test_the_first_one_draws_while_the_second_is_on_its_way(self):
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        first, second = POINTER.replace("alpha", "alphabet"), POINTER
+        self.wake(first)
+        self.assertTrue(_wait(lambda: self.lines("PASTE")))
+        time.sleep(1.2)
+        real, late = mesh._deliver_text, []
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+
+        def slow(*a):  # tmux took it, the CLI has not read it yet
+            late.append(a)
+            if os.path.exists(self.hidden):
+                self.show()
+            return True, ""
+        mesh._deliver_text = slow
+        got = self.wake(second)
+        self.assertTrue(late, "control: it was typed a second time")
+        self.assertIn(mesh._squash(first), mesh._squash(self.tm("capture-pane", "-p", "-t", self.pane)),
+                      "keys were pressed at the first one while the second was on its way")
+        self.assertEqual((got[0], len(late)), (None, 1))
+        mesh._deliver_text = real
+        self.assertTrue(real(*late[0])[0])
+        self.assertTrue(_wait(lambda: len(self.lines("PASTE")) == 2))
+        time.sleep(0.3)
+        self.wake(second)
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "a piece of the first one blocks every wake")
+        self.assertEqual([s.count("[fleet]") for s in self.lines("SUBMIT")], [1])
+
+    def test_no_second_typing_after_a_person_pressed_a_key(self):
+        self.key_pressed(early=False)
+
+    def test_no_second_typing_after_a_key_in_the_echo_wait_of_the_first(self):
+        os.environ["FLEET_WAKE_ECHO_WAIT"] = "4"
+        self.key_pressed(early=True)
+
+    def test_no_second_typing_after_a_key_when_the_hold_is_written_late(self):
+        real = mesh._process_age  # read while the hold is made: a slow machine can take seconds there
+        self.addCleanup(setattr, mesh, "_process_age", real)
+        mesh._process_age = lambda pid: (time.sleep(5), real(pid))[1]
+        self.key_pressed(early=True)
+
+    def key_pressed(self, early):
+        self.narrow()
+        self.tm("resize-window", "-t", "w", "-x", "160", "-y", "30")
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        pid, tty = pty.fork()  # a real client: tmux counts its keys, not those of send-keys
+        if not pid:
+            os.environ["TERM"] = "xterm-256color"
+            os.execvp("tmux", ["tmux", "-L", self.sock, "attach", "-t", "w"])
+
+        def drain():
+            try:
+                while os.read(tty, 65536):
+                    pass
+            except OSError:
+                pass
+        reader = threading.Thread(target=drain)
+        reader.daemon = True
+        reader.start()
+        self.addCleanup(os.waitpid, pid, 0)
+        self.addCleanup(lambda: self.tm("detach-client", "-s", "w"))
+        self.assertTrue(_wait(lambda: self.tm("list-clients").strip()), "control: the client attached")
+        time.sleep(3.2)  # attaching counts as a key too
+        def left():
+            if _wait(lambda: self.lines("PASTE")):
+                os.write(tty, b"\x1b[D" * 5)
+        finger = threading.Thread(target=left)
+        if early:
+            finger.start()
+        self.wake(POINTER)
+        if not early:
+            finger.start()
+        finger.join()
+        time.sleep(1.5)
+        self.assertFalse(mesh.human_active(self.pane, 1), "control: the key is older than the usual quiet time")
+        self.wake(POINTER)
+        time.sleep(0.3)
+        self.show()
+        time.sleep(0.3)
+        self.wake(POINTER)
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "the second one inside the first one blocks every wake")
+        self.assertEqual(self.lines("SUBMIT"), [POINTER])
+
+    def test_the_second_typing_needs_letters_of_one_column(self):
+        self.narrow()
+        self.assertTrue(mesh._shows_two(self.pane, POINTER), "control")
+        self.assertFalse(mesh._shows_two(self.pane, POINTER + " (no peer_inbox tool? read /tmp/\u6f22\u5b57/inbox/cl.jsonl)"))
+
+    def test_no_second_typing_with_a_blank_in_the_state_path(self):
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        self.tm("resize-window", "-t", "w", "-x", "100", "-y", "30")
+        spaced = os.path.join(self.state, "sp ace")
+        os.mkdir(spaced)
+        for name in os.listdir(self.state):
+            if name != "sp ace":
+                os.symlink(os.path.join(self.state, name), os.path.join(spaced, name))
+        self.addCleanup(os.environ.__setitem__, "FLEET_STATE", os.environ["FLEET_STATE"])
+        os.environ["FLEET_STATE"] = spaced
+        note = POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read %s/inbox/cl.jsonl)" % ("/tmp/" + "x" * 50 + "/sp ace")
+        self.wake(note)
+        time.sleep(1.2)
+        self.wake(note)
+        time.sleep(0.3)
+        self.assertEqual(len(self.lines("PASTE")), 1)
+        self.show()
+        time.sleep(0.3)
+        self.wake(note)
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "a piece of it blocks every wake")
+        self.assertEqual(self.lines("SUBMIT"), [note])
+
+    def test_no_second_typing_where_the_box_can_not_show_both(self):
+        n = len(POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read /tmp//inbox/cl.jsonl)")
+        long = POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read /tmp/" + "x" * (159 - n) + "/inbox/cl.jsonl)"
+        self.assertEqual(len(long), 159)  # three rows of the box at 60 columns: one paste, not typed in pieces
+        self.assertTrue(mesh._POINTER.match(mesh._squash(long)), "control: the kit's own pointer")
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        for cols, rows, note in ((80, 14, long), (60, 16, long), (100, 12, long), (50, 24, long), (40, 14, POINTER)):
+            self.tm("resize-window", "-t", "w", "-x", str(cols), "-y", str(rows))
+            time.sleep(0.3)
+            sent = len(self.lines("SUBMIT"))
+            n = len(self.lines("PASTE")) + 1
+            self.wake(note)
+            time.sleep(1.2)
+            self.wake(note)
+            time.sleep(0.3)
+            self.assertEqual(len(self.lines("PASTE")), n, "%dx%d" % (cols, rows))
+            self.show()
+            time.sleep(0.3)
+            self.wake(note)
+            self.assertTrue(_wait(lambda: len(self.lines("SUBMIT")) == sent + 1), "%dx%d: it never went out" % (cols, rows))
+            self.assertEqual(self.lines("SUBMIT")[-1], note)
+            self.hide()
+
+    def unseen(self, first):
+        """One pointer in a box that has not drawn it, whose hold has run out. No waker."""
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        self.assertIsNone(mesh.type_wake(self.pane, first, "claude", still=lambda: True, lane="cl")[0])
+        self.assertTrue(_wait(lambda: self.lines("PASTE")), "control: it was typed")
+        time.sleep(1.2)
+
+    def wake(self, note=POINTER):
+        return mesh.type_wake(self.pane, note, "claude", still=lambda: True, lane="cl")
+
+    def test_words_a_person_typed_unseen_are_not_deleted_by_the_second_typing(self):
+        self.unseen(POINTER)
+        self.tm("send-keys", "-t", self.pane, "-l", "my own words")
+        self.wake()
+        self.assertEqual(len(self.lines("PASTE")), 2, "control: it is typed once more")
+        self.show()
+        self.assertTrue(_wait(lambda: "my own words" in self.tm("capture-pane", "-p", "-t", self.pane)), "the words are gone")
+        for _ in range(2):
+            self.wake()
+        self.assertIn("my own words", self.tm("capture-pane", "-p", "-t", self.pane))
+        self.assertEqual(self.lines("SUBMIT"), [], "a person's words went out")
+
+    def test_a_longer_first_pointer_is_taken_out_whole_too(self):
+        self.unseen(POINTER.replace("alpha", "a-lane-" + "x" * 90))
+        self.wake()
+        self.assertEqual(len(self.lines("PASTE")), 2, "control: it is typed once more")
+        self.show()
+        for _ in range(3):
+            self.wake()
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT"), timeout=5), self.tm("capture-pane", "-p", "-t", self.pane))
+        self.assertEqual(self.lines("SUBMIT")[0].count("[fleet]"), 1, self.lines("SUBMIT"))
+
+    def test_no_hold_is_left_when_keys_were_eaten_and_cleared(self):
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        self.show()
+        mesh._set_inflight(self.pane, True, "cl", typed=time.time())
+        time.sleep(1.2)
+        real, busy, looks = mesh._deliver_text, mesh.pane_busy, []
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+        self.addCleanup(setattr, mesh, "pane_busy", busy)
+        mesh._deliver_text = lambda pane, text, paste: real(pane, text[:30], paste)
+        mesh.pane_busy = lambda *a, **k: looks.append(1) or ((True, "a turn runs") if len(looks) > 1 else busy(*a, **k))
+        self.assertEqual(self.wake(), (None, "a turn runs"))
+        self.assertFalse(os.path.exists(mesh._inflight_path(self.pane)), "a box read back empty keeps the next one out")
+
+    def test_a_waker_that_gives_up_during_a_new_note_stays_marked(self):
+        mesh._append_line(mesh._inbox_path("cl"), json.dumps({"id": "m1", "at": mesh.now(), "from": "alpha", "to": "cl", "text": "x"}))
+        mesh.note_deferred("cl", "busy")
+        real, sent, threads = mesh._waiting, mesh.deliver, []
+        self.addCleanup(setattr, mesh, "_waiting", real)
+        self.addCleanup(setattr, mesh, "deliver", sent)
+        mesh.deliver = lambda *a, **k: "ok"
+
+        def between(*a):  # the marker is read and not yet written back
+            if not threads:
+                threads.append(threading.Thread(target=mesh.warn_deferred, args=("cl", "x", "y", True)))
+                threads[0].start()
+                threads[0].join(1)
+            return real(*a)
+        mesh._waiting = between
+        mesh.note_deferred("cl", "busy")
+        self.assertTrue(threads, "control: it gave up in between")
+        threads[0].join(10)
+        rec = mesh._deferred("cl")
+        self.assertEqual((rec.get("gaveUp"), rec.get("alerted")), (rec["since"], rec["since"]))
+
+    def test_a_pointer_is_not_typed_again_where_it_can_not_be_taken_out(self):
+        with open(self.env["FLEET_CLAUDE_JSON"], "w") as f:
+            json.dump({"editorMode": "vim"}, f)
+        self.assertTrue(mesh._claude_vim(), "control: vim mode")
+        self.narrow()
+        mesh.deliver("alpha", "cl", "first")
+        self.assertTrue(_wait(lambda: self.lines("PASTE"), timeout=5), "control: a pointer was pasted")
+        time.sleep(3.0)
+        self.assertEqual(len(self.lines("PASTE")), 1)
+
+
+for _name in dir(WakePointerPileupTest):  # those run once, in their own class
+    if _name.startswith("test_"):
+        setattr(NarrowBoxTest, _name, None)
 
 
 if __name__ == "__main__":

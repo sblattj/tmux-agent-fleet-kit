@@ -1266,28 +1266,21 @@ record_last_working() { # name -> after a proved launch: the row's cli, session 
 # returns 1 on FAIL. Nothing here reads the TCC database, runs tccutil or opens a System Settings pane.
 DESKTOP_MIN_CLAUDE=2.1.353  # hook "onFailure": "block" (the gate's fail-closed setting) is in this build; older ones unverified
 DESKTOP_LOCK= DESKTOP_LOCK_PID=
+DESKTOP_LOCK_CMD='* launch *'  # only a launch takes it, under any name of bin/fleet; a lane's own state/launch/NAME.sh is none
+. "$FLEET_MOVE_LIB/fleet_stale_lock.sh"
 desktop_lock_dir() { printf '%s\n' "$STATE/desktop/.lock"; }
 desktop_lock_release() { # only the process that took the lock, once
   [ -n "${DESKTOP_LOCK:-}" ] && [ "${BASHPID:-$$}" = "$DESKTOP_LOCK_PID" ] || return 0
   rm -f "$DESKTOP_LOCK/pid"; rmdir "$DESKTOP_LOCK" 2>/dev/null || true
   DESKTOP_LOCK=
 }
-desktop_lock_take() { # mkdir lock; a lock whose pid is gone (or an empty one over 60 s old) is taken over
-  local d pid age
+desktop_lock_take() { # a lock whose pid is no fleet launch any more (or an empty one over 60 s old) is taken over
+  local d pid old
   d=$(desktop_lock_dir); mkdir -p "$STATE/desktop"
-  if ! mkdir "$d" 2>/dev/null; then
-    pid=$(cat "$d/pid" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      die "another --needs desktop launch holds the lock (pid $pid, $d); one desktop lane at a time"
-    fi
-    if [ -z "$pid" ]; then
-      age=$(python3 -c 'import os,sys,time; print(int(time.time()-os.stat(sys.argv[1]).st_mtime))' "$d" 2>/dev/null || echo 0)
-      [ "$age" -ge 60 ] || die "another --needs desktop launch holds the lock (taking it now, $d); one desktop lane at a time"
-    fi
-    rm -f "$d/pid"; rmdir "$d" 2>/dev/null || true
-    mkdir "$d" 2>/dev/null || die "another --needs desktop launch holds the lock ($d); one desktop lane at a time"
-    flog "desktop lock: took over a stale lock (pid ${pid:-none})"
-  fi
+  old=$(cat "$d/pid" 2>/dev/null || true)
+  pid=$(dir_lock_take "$d" "$DESKTOP_LOCK_CMD" 60) \
+    || die "another --needs desktop launch holds the lock (pid $pid, $d); one desktop lane at a time"
+  [ -z "$old" ] || flog "desktop lock: took over a stale lock (pid $old)"
   printf '%s\n' "$$" > "$d/pid"
   DESKTOP_LOCK=$d DESKTOP_LOCK_PID=${BASHPID:-$$}
 }
@@ -1372,9 +1365,8 @@ cmd_desktop() { # fleet desktop check [--goal FILE]: read-only, any role
   dk_claude || rc=1
   d=$(desktop_lock_dir)
   if [ -d "$d" ]; then
-    pid=$(cat "$d/pid" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "FAIL lock held by pid $pid ($d)"; rc=1
-    else echo "OK lock stale (pid ${pid:-none} gone; the next launch takes it over)"; fi
+    if pid=$(dir_lock_held "$d" "$DESKTOP_LOCK_CMD" 60); then echo "FAIL lock held by pid $pid ($d)"; rc=1
+    else echo "OK lock stale (pid $(cat "$d/pid" 2>/dev/null || echo none) gone; the next launch takes it over)"; fi
   else
     echo "OK lock free"
   fi

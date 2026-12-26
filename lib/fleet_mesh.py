@@ -1492,6 +1492,9 @@ def _wake(frm, to, text, entry):
         hit = None if cli == "agy" else _wake_signin(to, entry, cli)  # agy: its own look below reads the pane
         if hit:  # issue #691: never type into a sign-in screen; a waker types the wake once the screen is gone
             why = "sign-in screen: %s; routed to AUTH" % hit
+            held = pause_hold(to)
+            if held:
+                return "fleet pause", True, "deferred (%s)" % held
             if spawn_waker(to):
                 return "tmux send-keys", True, "deferred (%s); not typed, retrying for up to %ds, then a tmux notice" % (
                     why, int(_env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX)))
@@ -1517,6 +1520,9 @@ def _wake(frm, to, text, entry):
         needed = _rewake_lines if doorbell else _wake_needed
         ok, detail = type_pointer(frm, to, entry, needed)
         if ok is None:  # the pane is busy: never type into it now; a detached waker retries, then leaves a notice
+            held = pause_hold(to)  # a pause that began since the look above: a waker would only stop at it, and not wake
+            if held:
+                return "fleet pause", True, "deferred (%s)" % held
             note_deferred(to, detail)
             if spawn_waker(to):
                 return "tmux send-keys", True, "deferred (%s); retrying for up to %ds, then a tmux notice" % (
@@ -2388,7 +2394,7 @@ def _inflight(pane, lane=None, read_ends=True):
     screen the reader can't parse) let a pointer in every INFLIGHT_MAX and they reached the lane as one message.
     The paths that see the pointer in the box (submit, clear, skip) drop the hold too, and settle_box drops it when
     nothing is unread and the paste never drew within INFLIGHT_MAX. A paste whose lane is not known (another
-    caller's text) keeps the time limit. read_ends=False (settle_box): an inbox read does not end the hold, so a
+    caller's text) keeps the time limit. The one other end is _paste_lost. read_ends=False (settle_box): an inbox read does not end the hold, so a
     waker still watches for a paste that draws late and clears it (issue #150)."""
     path = _inflight_path(pane)
     try:
@@ -2420,14 +2426,66 @@ def _inflight(pane, lane=None, read_ends=True):
     return age
 
 
-def _set_inflight(pane, on, lane=None):
+def _process_age(pid):
+    """Seconds the process has run, or None."""
+    try:
+        t = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=5).stdout.strip()
+        days, _, clock = t.rpartition("-")
+        n = 0
+        for part in clock.split(":"):
+            n = n * 60 + int(part)
+        return n + int(days or 0) * 86400
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _shows_two(pane, note):
+    """True when the box in `pane` can show two pointers like `note` whole, each with a row to spare, in the 9 rows
+    input_text reads. Only what is seen can be cleared: a pointer that scrolled out leaves a piece that blocks every wake.
+    Never with a blank in the state path (_tidy does not know a pointer that names such an inbox) or with letters that
+    can be two columns wide."""
+    if re.search(r"\s", state_dir()) or any(ord(c) > 126 for c in note):
+        return False
+    out = (_tmux_out("display-message", "-p", "-t", pane, "#{pane_width}\t#{pane_height}") or "").strip().split("\t")
+    if len(out) != 2 or not (out[0].isdigit() and out[1].isdigit()) or int(out[0]) <= 6:
+        return False
+    return 2 * (-(-len(note) // (int(out[0]) - 6)) + 1) <= min(8, max(3, int(out[1]) // 2 - 5))
+
+
+def _paste_lost(pane, lane, age, note):
+    """True for a pointer typed into a CLI that had only just started, which can throw the paste away: its box still reads
+    empty (the caller looked) after the time a late echo takes, and Claude Code itself says no turn runs. Only then may the
+    pointer be typed again, and only once (`again` in _set_inflight): anywhere else the box may hold it unseen (#618)."""
+    try:
+        with open(_inflight_path(pane)) as f:
+            hold = json.load(f)
+    except (OSError, ValueError):
+        return False
+    e = load_roster().get(lane) or {}
+    wb, me = _wake_box()
+    return (isinstance(hold, dict) and hold.get("young") is True and hold.get("lane") == lane
+            and age >= _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)
+            and e.get("cli") == "claude" and claude_at_prompt(e.get("session_id"))
+            and wb.inserting(me, pane)  # in vim NORMAL mode it could land inside the first one
+            # a person's Left in a box that draws nothing puts it inside the first one. Counted from just before the first
+            # typing: the hold itself is written later, how much later depends on the machine
+            and isinstance(hold.get("typed"), (int, float)) and not human_active(pane, time.time() - hold["typed"] + 3)
+            and _shows_two(pane, note))
+
+
+def _set_inflight(pane, on, lane=None, again=False, typed=None):
     path = _inflight_path(pane)
     try:
         if on:
             hold = {"at": int(time.time())}
             if lane:
-                hold.update(lane=lane, cursor=read_cursor(lane), pid=_pane_pid(pane),
+                pid = _pane_pid(pane)
+                hold.update(lane=lane, cursor=read_cursor(lane), pid=pid,
                             sid=(load_roster().get(lane) or {}).get("session_id"))
+                ran = _process_age(pid) if pid and not again else None
+                if ran is not None and ran < _env_float("FLEET_WAKE_YOUNG", WAKE_YOUNG):
+                    hold.update(young=True, typed=typed)
             _atomic_write(path, json.dumps(hold) + "\n")
         elif os.path.exists(path):
             os.remove(path)
@@ -2437,6 +2495,7 @@ def _set_inflight(pane, on, lane=None):
 
 TYPE_TRIES = 3  # attempts per typed wake when the box ends up holding a fragment of it (issue #38)
 ECHO_WAIT = 2.0  # seconds to wait for a paste to show in the box before calling it in flight
+WAKE_YOUNG = 60  # seconds after its start in which a CLI may throw a paste away (_paste_lost)
 INFLIGHT_MAX = 30  # seconds an unseen paste blocks another paste when its lane is unknown (issue #150, #618)
 SUBMIT_WAIT = 3.0  # seconds after Enter for the box to empty before our text is cleared (issue #150)
 
@@ -2753,6 +2812,9 @@ def _wraps(pane, note):
     return (cols, rows) if "\n" in note or sum(c[2] for c in screen_cells(note)) > cols - 6 else None
 
 
+NONE_TYPED = "nothing was typed: "
+
+
 def _type_long(pane, note, size, still, brief=False):
     """Issue #1001: a wake of more than one row into an empty Claude box, under the pane lock. input_text reads at
     most 9 rows and stops at a blank one, so such a text read as empty, got no Enter and stayed in the box. It goes the
@@ -2765,20 +2827,29 @@ def _type_long(pane, note, size, still, brief=False):
     me = types.SimpleNamespace(**globals())  # this module, under whatever name it was loaded
     late = 0 if brief else max(_env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT),
                                _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX))
+    went = []  # what became of each piece
+
+    def piece(part):
+        went.append(_deliver_text(pane, part, True))
+        return went[-1]
     try:
-        fcb.send(lambda *a: _run(_tmux_argv(*a)), me, pane, pane, note, True, size,
-                 lambda part: _deliver_text(pane, part, True), vim=True, still=still, late=late)
+        fcb.send(lambda *a: _run(_tmux_argv(*a)), me, pane, pane, note, True, size, piece, vim=True, still=still, late=late)
     except fcb.Skipped as e:
         log("type_wake %s: skipped before Enter (%s)" % (pane, e))
         return True, "skipped (no longer needed before Enter): %s" % e
     except fcb.MaybeSent as e:
         log("type_wake %s: %s" % (pane, e))
         return False, str(e)
-    except fcb.Undrawn as e:  # "in flight" as for a short text: fleet_stopped counts it, so it is not pasted twice
+    except fcb.Undrawn as e:
+        if went and not any(ok or detail.startswith("timeout") for ok, detail in went):
+            return False, NONE_TYPED + went[-1][1]
+        # "in flight" as for a short text: fleet_stopped counts it, so it is not pasted twice
         log("type_wake %s: in flight: %s" % (pane, e))
         return None, "in flight: %s" % e
     except fcb.NotSent as e:  # no Enter, so nothing went out: None, the callers try again and don't count it as a wake
         log("type_wake %s: %s" % (pane, e))
+        if not e.left:
+            _set_inflight(pane, False)  # the box was read back without it
         return None, str(e)
     return True, "ok"
 
@@ -2836,19 +2907,33 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
             busy, why = pane_busy(pane)
     if busy:
         return None, why
-    if is_ptr and _inflight(pane, lane) is not None:  # an earlier paste is not drawn yet: never paste a second one
+    age = _inflight(pane, lane) if is_ptr else None
+    again = age is not None and _paste_lost(pane, lane, age, note)
+    if age is not None and not again:  # an earlier paste is not drawn yet: never paste a second one
         if still is not None and not still():
             return _skip(pane, want, "0 unread at fire time")
         return None, "an earlier pointer paste into %s is still in flight" % pane
     if still is not None and not still():
         return _skip(pane, want, "0 unread at fire time")
+    if again:
+        log("type_wake %s: %s had only just started when the pointer from %ds ago was typed, and sits at an empty prompt; "
+            "typing it once more" % (pane, lane, age))
+        try:
+            with open(_inflight_path(pane)) as f:
+                first = f.read()
+        except OSError:
+            return None, "the pointer in flight into %s was settled meanwhile" % pane
+        _set_inflight(pane, True, lane, again=True)  # before the paste: whatever happens now, no third one
+        # no Backspaces for a first one the box may hold unseen: a person's words could stand there too. Both pointers show
+        # up once it draws, and what is seen is cleared
+    typed = time.time()
     size = _wraps(pane, note) if cli == "claude" else None
     if size and is_ptr and len(note) <= (size[0] - 6) * max(3, size[1] // 2 - 5):
         size = None  # the box shows all of it: one paste, read back whole
     if size:
         res = _type_long(pane, note, size, still, brief)
         if is_ptr and res[0] is None and res[1].startswith("in flight"):
-            _set_inflight(pane, True, lane)
+            _set_inflight(pane, True, lane, typed=typed)
         return res
     paste = cli == "claude"
     if cli is None:
@@ -2859,6 +2944,9 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
     for attempt in range(1, tries + 1):
         ok, detail = _deliver_text(pane, note, paste)
         if not ok:
+            # nothing was typed, so the one more time is still to come, after another INFLIGHT_MAX; a timeout says less
+            if again and not detail.startswith("timeout"):
+                _atomic_write(_inflight_path(pane), first)
             return False, detail
         # race guard: Enter only once the input reads exactly the text; a human key in between means no Enter
         # a pointer has a waker to finish it; other text (the park step's /compact) has nobody else, so it waits longer
@@ -2877,10 +2965,14 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
         if got is not None and not _squash(got):
             # nothing drawn yet: the paste is in flight, not eaten. Pasting again is how two pointers piled up in one
             # box (issue #150); the next look (a waker, or the leftover path above) submits or clears it instead
-            _set_inflight(pane, True, lane if is_ptr else None)
+            _set_inflight(pane, True, lane if is_ptr else None, again, typed)
             log("type_wake %s: the input still reads empty %gs after typing; in flight, not typed again"
                 % (pane, _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT)))
             return None, "typed, but the input has not drawn it yet (in flight); not typed again"
+        if again and got is not None and _POINTER.match(_squash(got)):
+            # the first one has drawn and this one is still on its way: Backspaces would land in this one and leave a
+            # piece of the first. The next look sends the one it finds, or takes two out
+            return None, "the pointer typed earlier has drawn, this one not yet; Enter not sent"
         # the box holds something else. A piece of our own text (keys eaten, issue #38) is cleared and retried;
         # anything else may hold a human's keys and stays as it is, without Enter
         if got is None or not _ours(got, want):
@@ -2890,9 +2982,10 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
             return False, ("typed the pointer, but the input then read %r, not the pointer alone; Enter not sent"
                            " (a human may have typed at the same moment)" % (got or "")[:80])
         log("type_wake %s: attempt %d left %r in the input (keys eaten); clearing it" % (pane, attempt, got))
-        if not _clear_ours(pane, _squash(got)):
+        if not _clear_pointer(pane, got, cli):  # got can be two whole pointers: one the box held unseen, and this one
             return False, ("typed the pointer, the input then read %r and could not be cleared; Enter not sent"
                            % (got or "")[:80])
+        _set_inflight(pane, False)  # the box was read back empty
         busy, why = pane_busy(pane)
         if busy:
             return None, why
@@ -2913,7 +3006,7 @@ def settle_box(to, entry=None):
     if not_own_pane(to, entry):  # issue #388: the box there is not this lane's
         return True
     with _PaneLock(pane) as got_lock:
-        if not got_lock:
+        if not got_lock or paused():  # no key while the fleet is paused, not even for a pointer of ours
             return False
         if entry.get("cli") == "claude":  # issue #1019: more than a few rows of pointers, or a person's text with them
             need = _wake_needed(to)[0]
@@ -3001,6 +3094,15 @@ def _deferred_path(to):
 DEFER_WARN_MIN = 5.0  # minutes a typed wake may stay deferred before fleet tick warns (FLEET_WAKE_DEFER_WARN_MIN)
 
 
+def _deferred_lock(to):
+    """Held (until closed) by whoever reads the marker and writes it back, so no mark of another process gets lost."""
+    path = os.path.join(state_dir(), "wake", ".%s.warn.lock" % to)
+    _ensure_write_dir(path)
+    lk = open(path, "a")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    return lk
+
+
 def note_deferred(to, why, refused=False, entry=None, upto=None):
     """Issue #785: record when a typed wake to `to` was first deferred (kept until it lands or the lane reads its
     inbox), so fleet tick can warn after the waker has given up. The latest reason replaces the old one.
@@ -3009,32 +3111,37 @@ def note_deferred(to, why, refused=False, entry=None, upto=None):
     `upto` of the inbox) and for which pane and session: see maybe_sent().
     When every line the marker was about has been read or woken for, this is a new deferral with its own time and its
     own warning."""
-    path = _deferred_path(to)
-    lines = len(_read_lines(_inbox_path(to)))
     try:
-        with open(path) as f:
-            rec = json.load(f)
-    except (OSError, ValueError):
-        rec = {}
-    if not isinstance(rec, dict) or _iso_epoch(rec.get("since")) is None:
-        rec = {}
-    elif type(rec.get("lines")) is int and not _waiting(to, rec["lines"]):
-        rec = {}
-    rec.setdefault("since", now())  # ISO UTC like the rest of the state (a state copy shifts it; an epoch it would not)
-    rec["lines"] = lines
-    rec["why"] = str(why)[:200]
-    rec["refused"] = refused or bool(rec.get("refused"))  # a busy box later on does not end that waker's job
-    if entry and MAYBE_SENT in str(why):
-        at, was = _wake_target(entry), rec.get("maybe")
-        n = lines if upto is None else upto
-        if isinstance(was, dict) and was.get("at") == at and type(was.get("lines")) is int:
-            n = max(n, was["lines"])
-        rec["maybe"] = {"lines": n, "at": at}
-    try:
-        _ensure_write_dir(path)
-        _atomic_write(path, json.dumps(rec) + "\n")
+        lk = _deferred_lock(to)
     except OSError as e:
-        log("note_deferred %s: %s" % (to, e))
+        return log("note_deferred %s: %s" % (to, e))
+    with lk:
+        path = _deferred_path(to)
+        lines = len(_read_lines(_inbox_path(to)))
+        try:
+            with open(path) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            rec = {}
+        if not isinstance(rec, dict) or _iso_epoch(rec.get("since")) is None:
+            rec = {}
+        elif type(rec.get("lines")) is int and not _waiting(to, rec["lines"]):
+            rec = {}
+        rec.setdefault("since", now())  # ISO UTC like the rest of the state (a state copy shifts it; an epoch it would not)
+        rec["lines"] = lines
+        rec["why"] = str(why)[:200]
+        rec["refused"] = refused or bool(rec.get("refused"))  # a busy box later on does not end that waker's job
+        if entry and MAYBE_SENT in str(why):
+            at, was = _wake_target(entry), rec.get("maybe")
+            n = lines if upto is None else upto
+            if isinstance(was, dict) and was.get("at") == at and type(was.get("lines")) is int:
+                n = max(n, was["lines"])
+            rec["maybe"] = {"lines": n, "at": at}
+        try:
+            _ensure_write_dir(path)
+            _atomic_write(path, json.dumps(rec) + "\n")
+        except OSError as e:
+            log("note_deferred %s: %s" % (to, e))
 
 
 def clear_deferred(to):
@@ -3042,6 +3149,36 @@ def clear_deferred(to):
         os.remove(_deferred_path(to))
     except OSError:
         pass
+
+
+def deferrals_skip(began):
+    """The fleet was paused from <began> (epoch seconds) until now: no wake could be tried, so that time counts neither
+    toward FLEET_WAKE_DEFER_MAX nor toward the warning. A wake ROUTE was told of stays told of."""
+    d = os.path.join(state_dir(), "wake")
+    try:
+        names = [f[:-len(".deferred")] for f in os.listdir(d) if f.endswith(".deferred")]
+    except OSError:
+        return
+    for to in names:
+        try:
+            lk = _deferred_lock(to)
+        except OSError as e:
+            log("deferrals_skip %s: %s" % (to, e))
+            continue
+        with lk:
+            rec = _deferred(to)
+            if not rec:
+                continue
+            since = datetime.datetime.fromtimestamp(time.time() - max(0, began - _iso_epoch(rec["since"])), datetime.timezone.utc)
+            since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+            for mark in ("alerted", "gaveUp"):
+                if rec.get(mark) == rec["since"]:
+                    rec[mark] = since
+            rec["since"] = since
+            try:
+                _atomic_write(_deferred_path(to), json.dumps(rec) + "\n")
+            except OSError as e:
+                log("deferrals_skip %s: %s" % (to, e))
 
 
 def _deferred(to):
@@ -3109,24 +3246,28 @@ def _first_waiting(to, entry=None):
     return next((rec for rec in _waiting(to, after=sent) if rec), {})
 
 
-def warn_deferred(to, what, advice):
-    """One line to ROUTE per deferral of `to`'s wake, whoever gets here first (its waker at the limit, or fleet tick)."""
+def warn_deferred(to, what, advice, gave_up=False):
+    """One line to ROUTE per deferral of `to`'s wake, whoever gets here first (its waker at the limit, or fleet tick).
+    gave_up: its waker stops trying now, so fleet tick starts no other one for this deferral."""
     route = live_name(os.environ.get("FLEET_ROUTE", "ROUTE"))
     if route == to:
         return False
-    path = os.path.join(state_dir(), "wake", ".%s.warn.lock" % to)
-    _ensure_write_dir(path)
-    with open(path, "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with _deferred_lock(to):
         rec = _deferred(to)
-        if not rec or rec.get("alerted") == rec["since"]:
+        if not rec:
             return False
-        rec["alerted"] = rec["since"]
+        told, rec["alerted"] = rec.get("alerted") == rec["since"], rec["since"]
+        if told and not gave_up:
+            return False
+        if gave_up:
+            rec["gaveUp"] = rec["since"]
         try:
             _atomic_write(_deferred_path(to), json.dumps(rec) + "\n")
         except OSError as e:
             log("warn_deferred %s: %s" % (to, e))
             return False  # not latched: better said by a later tick than said every tick
+        if told:
+            return False
     deliver("fleet", route, "WAKE-DEFERRED %s (message %s); the lane has not seen these messages. %s" % (
         what, _first_waiting(to).get("id") or "?", advice))
     return True
@@ -3179,11 +3320,13 @@ def deferred_wake_tick():
             clear_deferred(to)
             continue
         age = time.time() - since
-        if rec.get("refused") and rec.get("alerted") != rec["since"] and age < _env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX):
+        # the warning alone ends no waker's job
+        if rec.get("gaveUp") != rec["since"] and age < _env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX):
             # issue #1060: the waker dies with its sender's job on some systems (a systemd unit); this one has the fleet's env
             if not _waker_running(to) and not hold_reason(to, entry):
                 spawn_waker(to)
-            continue
+            if rec.get("refused"):
+                continue
         if age < limit:
             continue
         line = ("WARN wake: %s has %d unread, its typed wake deferred %dm (%s; latest from %s); over "
@@ -3444,7 +3587,7 @@ def wake_later(to):
                 if need:
                     notice(to, entry, frm, need, why)
                     if refused and warn_deferred(to, "%s has %d unread and could not be woken in %ds and %d tries (%s)" % (
-                            to, need, time.time() - start, tries, why), REFUSED_ADVICE):
+                            to, need, time.time() - start, tries, why), REFUSED_ADVICE, gave_up=True):
                         log("wake-later %s: gave up, ROUTE told" % to)
                 # a line that came while ROUTE was told, or whose native grace still runs: its own waker left it to this one
                 while needed(to)[1] and _newest_waiting(to, entry) <= seen:

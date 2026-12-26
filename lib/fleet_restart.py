@@ -730,7 +730,7 @@ def cmd_restore(a):
         fleet("relay", "tick")
         if rec.get("awayNotice"):
             notify_peers(False)
-    print("OK restore done")
+    print("OK restore done: the fleet is up")
     return 0
 
 

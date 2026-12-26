@@ -49,6 +49,7 @@ Internal: `fleet-release-gate mac-leg <sha> <logdir>` is the default mac leg.
 """
 import argparse
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -62,6 +63,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SELF = os.path.realpath(__file__)
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import fleet_tmux_restart_hold  # noqa: E402
 SLOT = os.path.join(os.path.dirname(SELF), "fleet-test-slot")
 LEGS = ("mac", "linux")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -390,22 +393,18 @@ def lock(sha):
     d = state_dir()
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, f"{sha}.lock")
-    for _ in range(2):
+    with open(os.path.join(d, ".take"), "a") as one:  # one run at a time judges and takes: two never both take a stale one
+        fcntl.flock(one, fcntl.LOCK_EX)
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
-            return path
-        except FileExistsError:
-            try:
-                pid = int(open(path).read().strip() or 0)
-                os.kill(pid, 0)
-                refuse(f"a gate run for {sha} is already running (pid {pid})")
-            except (ValueError, ProcessLookupError):
-                os.unlink(path)  # stale: its pid is gone
-            except PermissionError:
-                refuse(f"a gate run for {sha} is already running")
-    refuse(f"could not take {path}")
+            with open(path) as f:
+                pid = f.read().strip()
+        except FileNotFoundError:
+            pid = ""
+        if fleet_tmux_restart_hold.runs(pid, "release-gate"):
+            refuse(f"a gate run for {sha} is already running (pid {pid})")
+        with open(path, "w") as f:
+            f.write(str(os.getpid()))
+        return path
 
 
 def cmd_run(a):
