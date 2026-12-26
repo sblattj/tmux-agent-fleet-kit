@@ -231,6 +231,8 @@ def checked_out(args, before):
     name = names[0]
     if name == "-":
         return before or gh.git("rev-parse", "--abbrev-ref", "@{-1}") or UNKNOWN
+    if name in ("HEAD", "@"):  # stays where it is
+        return None
     if "$" in name:
         return UNKNOWN
     if "-t" in args or "--track" in args:
@@ -322,7 +324,7 @@ def pushed_repo(remote, here):
         return UNKNOWN
     if ":" not in url or url.startswith("file:"):
         return None
-    path = re.sub(r"^(\w+://)?[^/:]+(:\d+(?=/))?[:/]+", "", url).strip("/")
+    path = re.sub(r"^(\w+://)?([^/@]*@)?[^/:]+(:\d+(?=/))?[:/]+", "", url).strip("/")
     if path.count("/") > 1:  # a GitHub repo is owner/name
         return None
     alias = re.fullmatch(r"[^/:@]+:/*([^/:]+/[^/:]+?)(\.git)?/*", url)  # a host name of ~/.ssh/config
@@ -520,7 +522,10 @@ def refusal(acts, cwd, lane):
         elif ws[0] == "mkdir" and dirs.place:
             for w in ws[1:]:
                 if not w.startswith("-") and "$" not in w:
-                    dirs.new.add(os.path.normpath(os.path.join(dirs.place, os.path.expanduser(w))))
+                    made = os.path.normpath(os.path.join(dirs.place, os.path.expanduser(w)))
+                    while made not in dirs.new and not os.path.isdir(made):  # -p makes the parents too
+                        dirs.new.add(made)
+                        made = os.path.dirname(made)
         elif act.token:
             printed[act.token] = answer(ws, dirs.place, dirs)
     return None
