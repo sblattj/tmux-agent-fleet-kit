@@ -217,8 +217,10 @@ class Base(unittest.TestCase):
         (self.state / "outbox/ledger.json").write_text(json.dumps(rows))
 
     def inbox(self, name):
+        """Without the line each saved draft gives OUTBOX (#1104, test_outbox_saved_tells_outbox.py)."""
         path = self.state / "inbox" / (name + ".jsonl")
-        return [json.loads(line)["text"] for line in path.read_text().splitlines()] if path.exists() else []
+        rows = [json.loads(line)["text"] for line in path.read_text().splitlines()] if path.exists() else []
+        return [text for text in rows if not text.startswith("[outbox saved] ")]
 
     def stubs(self):
         path = self.tmp / "stubs.log"
@@ -433,6 +435,7 @@ class Desks(Base):
     def test_an_inbox_that_cannot_be_written_keeps_the_approval(self):
         self.draft()
         number, version, _ = self.card()
+        shutil.rmtree(self.state / "inbox")
         (self.state / "inbox").write_text("in the way")
         self.assertIn("OUTBOX: not told", self.type_send(number, version))
         self.assertEqual(self.state_of(), "approved")

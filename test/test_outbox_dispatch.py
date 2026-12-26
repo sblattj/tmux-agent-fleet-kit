@@ -142,7 +142,7 @@ class Dispatch(LivingBase):
         for words in ("d1", "o/r#12 oldtip -> newtip", "fleet outbox recheck d1", "fleet outbox drop-ask d1", "stale"):
             self.assertIn(words, line)
         self.assertEqual(self.inbox("ignored-by-dispatch"), [])
-        self.assertEqual(self.inbox("OUTBOX"), [])
+        self.assertEqual(self.inbox("OUTBOX"), self.inbox("OUTBOX", "saved"))  # the add told it (#1104), nothing else did
         self.assertFalse([x for x in self.argvs() if x.startswith("launch")])
 
     def test_a_parked_owner_is_reopened_and_no_lane_is_launched(self):
@@ -151,7 +151,7 @@ class Dispatch(LivingBase):
         self.dispatch(self.row_for("d1"))
         self.assertIn("reopen lane-a --for-message", self.argvs())
         self.assertEqual(len(self.inbox("lane-a", "refresh")), 1)
-        self.assertEqual(self.inbox("OUTBOX"), [])
+        self.assertEqual(self.inbox("OUTBOX"), self.inbox("OUTBOX", "saved"))  # the add told it (#1104), nothing else did
         self.assertFalse([x for x in self.argvs() if x.split()[:1] == ["launch"]])
 
     def test_a_gone_owner_hands_the_recheck_to_outbox(self):
