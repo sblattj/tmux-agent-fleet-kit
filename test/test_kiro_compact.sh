@@ -95,6 +95,12 @@ t "lane home: the human's customized fleet-worker is what the lane sees" jq -e '
 eq "lane home: steering is the human's own (a link)" "$KIRO_HOME/steering" "$(readlink "$LH/steering")"
 t "lane home: mcp.json is a copy of the human's" cmp -s "$KIRO_HOME/settings/mcp.json" "$LH/settings/mcp.json"
 t "lane home: settings are copies, not links" bash -c '[ -f "$1/settings/cli.json" ] && [ ! -L "$1/settings/cli.json" ] && [ ! -L "$1/settings" ]' _ "$LH"
+t "lane home: hooks/ is the lane's own, with the role guard (#436)" bash -c '[ ! -L "$1/hooks" ] && jq -e ".hooks[0].action.command|contains(\" kiro-hook worker \")" "$1/hooks/fleet-role-guard.json"' _ "$LH"
+t "launch says nothing about the role guard on this Kiro (#436)" bash -c '! printf "%s" "$1" | grep -q "weaker role guard"' _ "$out"
+old=$(STUB_KIRO_VERSION=2.12.9 "$FLEET" launch --cli kiro --dir "$W" kc-old prompt "$T/p.txt" 2>&1)
+t "launch says a Kiro older than 2.13.0 has the weaker role guard (#436)" bash -c 'printf "%s" "$1" | grep -q "warn: kc-old: Kiro 2.12.9 is older than 2.13.0, so its fleet lanes have the weaker role guard"' _ "$old"
+"$FLEET" stop kc-old >/dev/null 2>&1
+t "control: the human's home gets no guard hook" test ! -e "$KIRO_HOME/hooks/fleet-role-guard.json"
 t "lane home: no permission preset the human's home lacks" test ! -e "$LH/settings/permissions.yaml"
 eq "lane home: sessions link to the source home" "$KIRO_HOME/sessions" "$(readlink "$LH/sessions")"
 SID=$(rj kc1 session_id)

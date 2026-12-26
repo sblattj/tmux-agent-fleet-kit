@@ -26,7 +26,9 @@ One line per kit file the installers place, with a verdict:
             issue #472), or a CLI the kit is not in use for
   invalid   a roles.toml that fails `fleet roles check` (issue #143; each bad key is ignored until fixed, the rest of
             the file applies, issue #676), or a desk goal file
-            the desk can't use, one that lacks an open desk call, or a call store that can't be read (issue #472)
+            the desk can't use, one that lacks an open desk call, or a call store that can't be read (issue #472), or
+            an installed Kiro role file whose role block is missing or broken (kiro-role, issue #436; an open Kiro lane
+            without the guard in its own home, or a Kiro too old to read it there, is stale)
   hint      not a finding, a note: an agy or kiro DECIDE wakes only by a typed pointer (issue #663), the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
             that were open when the plugin was turned on (issue #95), or the call store is busy, so its open calls were
             not checked (issue #472), or whosaid printed no version or outbox.json can't be read (issue #599), or
@@ -1220,6 +1222,44 @@ def check_roles():
                                                                "those lines", "it is" if len(bad) == 1 else "they are"))]
 
 
+def check_kiro_roles():
+    """Issue #436: every installed Kiro role file (${KIRO_HOME:-~/.kiro}/agents/fleet-<role>.json) must run the role
+    guard. One ok item when they all do, else one invalid item per file; none when no kit role file is there."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_role_guard
+    agents = os.path.join(os.environ.get("KIRO_HOME") or os.path.expanduser("~/.kiro"), "agents")
+    files = sorted(glob.glob(os.path.join(glob.escape(agents), "fleet-*.json")))
+    if not files:
+        return check_kiro_lanes(fleet_role_guard)
+    bad = [(f, why) for f, why in ((f, fleet_role_guard.kiro_problem(f)) for f in files) if why]
+    lanes = check_kiro_lanes(fleet_role_guard)
+    return [item("kiro-role", os.path.basename(f)[:-5], f, "invalid", "fleet install kiro --no-desks", why)
+            for f, why in bad] + lanes or [item("kiro-role", "role blocks", agents, "ok")]
+
+
+def check_kiro_lanes(guard):
+    """Issue #436: what keeps open Kiro lanes from the whole role guard: a Kiro too old to read the hooks of a lane's own
+    home, and each live lane whose home has no current guard (it started before the kit wrote one)."""
+    kiro = shutil.which(os.environ.get("FLEET_KIRO_BIN") or "kiro-cli")
+    why = guard.kiro_weaker(kiro) if kiro and cli_in_use("kiro")[0] else None
+    out = [item("kiro-role", "Kiro version", kiro, "stale", "kiro-cli update", why)] if why else []
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            roster = json.load(f)
+    except (OSError, ValueError):
+        roster = {}
+    for lane, e in sorted(roster.items() if isinstance(roster, dict) else []):
+        if not isinstance(e, dict) or e.get("cli") != "kiro" or e.get("status") != "live":
+            continue
+        kh = e.get("kiroHome") or os.environ.get("KIRO_HOME") or os.path.expanduser("~/.kiro")
+        why = guard.kiro_home_problem(e.get("role") or "worker", kh)
+        if why:
+            out.append(item("kiro-role", "role guard in %s" % lane, os.path.join(kh, "hooks", guard.KIRO_HOME_FILE), "stale",
+                            "restart %s (ROUTE: park, then reopen)" % lane, why))
+    return out
+
+
 SERVER_CRED_VARS = ("CLAUDE_CODE_OAUTH_TOKEN",)  # bin/fleet SERVER_CRED_STRIP: every lane drops it
 CLAUDE_CRED_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")  # bin/fleet CLAUDE_CRED_STRIP: claude lanes drop these
 
@@ -1725,7 +1765,7 @@ def doctor():
         items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
-    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_start() + check_desk_registration() + check_desk_doorbell() + check_whosaid() + check_outbox_replies() + check_inbox_reads()
+    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_kiro_roles() + check_codex_model() + check_desk_roles() + check_desk_start() + check_desk_registration() + check_desk_doorbell() + check_whosaid() + check_outbox_replies() + check_inbox_reads()
 
 
 def roles_main(rest):

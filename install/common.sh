@@ -763,10 +763,13 @@ $missing"
 # Write $1/fleet-<role>.json (agents dir) from each roles/<role>.kiro.json: .name = "fleet-<role>" and
 # .prompt = the INLINE text of roles/<role>.md (Kiro rejects absolute file:// prompts and silently falls
 # back to the default agent, dropping the deny rules). Idempotent; reuses fc_jq_edit for backups.
+# Issue #436: a role with a guard file (roles/<role>.guard.json) also gets the role guard as a PreToolUse hook, on top
+# of the native deny rules, which miss `sh -c "..."`. A role file's own hooks stay; Kiro's older object form
+# ({trigger: [{matcher, command}]}) is rewritten to the list form, since one file can't hold both.
 # fleet-probe sets includeMcpJson false, so it gets its servers here: the mesh (inbox) and the read-only
 # fleet-probe verbs (docs/design/four-desks.md 2.5).
 fc_install_kiro_roles() {
-  local dir=$1 f role found=0 p fleet_call
+  local dir=$1 f role found=0 p fleet_call hook
   fc_retire_role_files "$dir" .json "kiro agent"
   for f in "$FC_ROLES_DIR"/*.kiro.json; do
     [ -f "$f" ] || continue
@@ -787,10 +790,16 @@ fc_install_kiro_roles() {
     fi
     # issue #606: a goal lane has one actor; while Kiro's goal workflow runs, its step works the goal, not main
     if [ "$role" = worker ]; then cat "$FC_REPO/roles/kiro-goal-workflow.txt" >> "$p"; fi
+    hook=$(python3 -B "$FC_REPO/lib/fleet_role_guard.py" kiro-entry "$role" "$FC_REPO") && [ -n "$hook" ] \
+      || fc_die "can't build the role guard hook for kiro agent fleet-$role"
     fc_jq_edit "$dir/fleet-$role.json" "kiro agent fleet-$role" --arg n "fleet-$role" \
-      --rawfile p "$p" --slurpfile a "$f" \
+      --rawfile p "$p" --slurpfile a "$f" --argjson hook "$hook" \
       --arg m "$FC_REPO/lib/fleet_mesh.py" --arg q "$FC_REPO/lib/fleet_probe.py" --argjson fleet_call "$fleet_call" \
       '$a[0] | .name = $n | .prompt = $p
+       | if (.hooks | type) == "object" then .hooks |= [to_entries[] | .key as $t | .value | to_entries[]
+           | {name: "\($t)-\(.key)", trigger: $t, action: {type: "command", command: .value.command}}
+             + (if .value.matcher then {matcher: .value.matcher} else {} end)] else . end
+       | if $hook then .hooks = (.hooks // []) + [$hook] else . end
        | if $n == "fleet-probe" then .mcpServers = {fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$q,"serve"]}}
          elif $fleet_call then .mcpServers.fleet = {command:"python3",args:[$m,"serve","--kiro"]} else . end'
     rm -f "$p"

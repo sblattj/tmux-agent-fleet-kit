@@ -15,8 +15,9 @@ json`, field context_window_tokens) and writes it into the lane's own KIRO_HOME.
 
   fleet_kiro_compact.py apply --home H --bin B [--model M]
       write the percent into H/settings/cli.json; prints `kiro compact: threshold=T window=W model=M percent=P file=F`
-  fleet_kiro_compact.py overlay --lane-home LH --source SRC
-      build a tmux lane's overlay home: SRC with its own settings/. Every other entry of SRC (agents, steering,
+  fleet_kiro_compact.py overlay --lane-home LH --source SRC --role ROLE
+      build a tmux lane's overlay home: SRC with its own settings/ and hooks/ (SRC's hook files plus ROLE's role
+      guard, issue #436). Every other entry of SRC (agents, steering,
       sessions, ...) is a symlink, and settings/ holds copies of SRC's settings files made on every launch. So the
       lane runs with the human's agents, MCP servers and steering as before, a reopen, a move or a desk that
       already ran in SRC keeps its sessions, and only the lane's cli.json differs. Prints the lane home.
@@ -30,6 +31,8 @@ import os
 import shutil
 import subprocess
 import sys
+
+import fleet_role_guard
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_THRESHOLD = 175000  # lib/fleet_roles.py KIT_COMPACT_THRESHOLD
@@ -173,7 +176,7 @@ def real_source(home):
 
 
 def overlay(lh, source, role=""):
-    """A tmux lane's KIRO_HOME that IS the source home except for its settings: every top-level entry of the source
+    """A tmux lane's KIRO_HOME that IS the source home except for its settings and hooks (_hooks): every top-level entry of the source
     (agents, steering, sessions and the rest of kiro's state) is a symlink into it, and settings/ holds copies of the
     source's settings files, re-seeded on every launch, so `apply` can set this lane's compaction percent without
     touching the source. The lane sees the human's own agents, MCP servers, steering and permissions, as it did
@@ -207,14 +210,32 @@ def overlay(lh, source, role=""):
                 shutil.rmtree(lp)
             else:
                 os.unlink(lp)
+    _hooks(source, lh, role)
     for n in os.listdir(source):
-        if n in ("settings", MARKER):
+        if n in ("settings", "hooks", MARKER):
             continue
         _link(os.path.join(source, n), os.path.join(lh, n))
     with open(os.path.join(lh, MARKER), "w") as f:
         f.write(source + "\n")
     print(lh)
     return 0
+
+
+def _hooks(source, lh, role):
+    """The lane's own hooks/: copies of the source's hook files plus the role guard (issue #436). Never a link to the
+    source's: the guard would land in the human's home. Made again on every launch."""
+    src, dst = os.path.join(source, "hooks"), os.path.join(lh, "hooks")
+    if os.path.islink(dst):
+        os.unlink(dst)
+    os.makedirs(dst, exist_ok=True)
+    names = {n for n in os.listdir(src) if os.path.isfile(os.path.join(src, n))} if os.path.isdir(src) else set()
+    for n in names:
+        shutil.copy2(os.path.join(src, n), os.path.join(dst, n))
+    for n in os.listdir(dst):
+        p = os.path.join(dst, n)
+        if n not in names and n != fleet_role_guard.KIRO_HOME_FILE and (os.path.islink(p) or os.path.isfile(p)):
+            os.unlink(p)
+    fleet_role_guard.kiro_home(role, lh)
 
 
 def _link(target, link):

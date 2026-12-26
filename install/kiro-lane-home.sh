@@ -8,6 +8,7 @@
 #   settings/mcp.json          SOURCE_HOME's servers + fleet  (fleet = python3 <repo>/lib/fleet_mesh.py serve)
 #   settings/cli.json          SOURCE_HOME's settings + chat.defaultAgent fleet-ROLE, chat.disableTrustAllConfirmation
 #   agents/fleet-<role>.json   from roles/<role>.kiro.json, as install/kiro.sh writes them (deny rules included)
+#   hooks/fleet-role-guard.json  the role guard, for every session in this home, goal steps and helpers too (#436)
 #   steering/AGENTS.fleet.md   the fleet rules (rules scope global; lanes scope puts them in the agent prompts)
 # Never touched: sessions/, session-leases/ and the rest of the lane's own kiro state (a reopen loads from them),
 # and SOURCE_HOME (default ${KIRO_HOME:-~/.kiro}), which is only read.
@@ -40,6 +41,7 @@ mkdir -p "$LH/settings" "$LH/agents" "$LH/steering"
     '."chat.defaultAgent" = $a | ."chat.disableTrustAllConfirmation" = true'
 
   fc_install_kiro_roles "$LH/agents"
+  python3 "$FC_REPO/lib/fleet_role_guard.py" kiro-home "$ROLE" "$LH" || fc_die "can't write the role guard into $LH/hooks"
   if [ "$FC_RULES_SCOPE" = lanes ]; then rm -f "$LH/steering/AGENTS.fleet.md"
   else fc_render_rules; fc_commit "$FC_TMP" "$LH/steering/AGENTS.fleet.md" "fleet rules (steering)"; fi
 } >/dev/null

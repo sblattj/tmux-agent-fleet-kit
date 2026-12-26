@@ -146,12 +146,17 @@ out=$(STUB_ACP_SID_PREFIX= "$FLEET" launch --no-proof --cli kiro --dir "$T/work"
 t "v2 session id refused" test "$rc" != 0
 t "v2 refusal says why" grep -q 'not a v3 session' "$A/k3.host.log"
 
-# ---- (5) a role with hooks stays on tmux
+# ---- (5) hooks over ACP (#436): the lane's agent carries the role guard, the host asks kiro to run hooks, and a role
+#      with hooks of its own is no longer refused
+t "lane home's worker agent carries the role guard" jq -e '[.hooks[]|select(.name=="fleet role guard" and .trigger=="PreToolUse" and .matcher=="shell")]|length==1' "$LH/agents/fleet-worker.json"
+t "host asks kiro to run hooks in initialize" jq -se '[.[]|.msg|objects|select(.method=="initialize")|.params.clientCapabilities._meta.kiro.hooks]|length>=1 and all(.enabled==true and .v2==true)' "$A/k1.frames.jsonl"
 mkdir -p "$T/roles"; cp "$HERE/../roles/"* "$T/roles/"
 jq '.hooks = {agentSpawn: [{command: "true"}]}' "$HERE/../roles/worker.kiro.json" > "$T/roles/worker.kiro.json"
 out=$(FLEET_ROLES_DIR=$T/roles "$FLEET" launch --dry-run --cli kiro --dir "$T/work" --transport acp k4 prompt "$T/p1.txt" 2>&1); rc=$?
-t "role with hooks refused under --transport acp" test "$rc" != 0
-t "hooks refusal names tmux" grep -q 'hooks do not fire over ACP' <<< "$out"
+t "role with its own hooks launches under --transport acp" test "$rc" = 0
+
+# ---- (5b) the guard is also a hook of the lane's home, so goal steps and helpers run it too
+t "lane home itself carries the role guard" jq -e '.version=="v1" and (.hooks|length)==1 and (.hooks[0]|.name=="fleet role guard" and .trigger=="PreToolUse" and (.action.command|contains(" kiro-hook worker ")))' "$LH/hooks/fleet-role-guard.json"
 
 # ---- (6) builder guards: never the source home, never without the preset
 out=$(bash "$HERE/../install/kiro-lane-home.sh" "$HOME/.kiro" worker "$HOME/.kiro" 2>&1); rc=$?
