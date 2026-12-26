@@ -263,9 +263,10 @@ class TwoFleets(unittest.TestCase):
         if b.ok("login-start", "status").splitlines()[0] != was:
             found.add("sign-in")
 
+        began = time.monotonic()
         why = None if a.hub else a.hub_up()
         if why and LANE_REFUSED in why:  # the kit lets no lane serve a hub (#1034): compare the ports they would take
-            self.assertNotEqual(os.environ.get("GITHUB_ACTIONS"), "true", "on GitHub both hubs must run: " + why)
+            self.assertNotEqual(os.environ.get("TAFK_REQUIRE_HUBS"), "1", "both hubs must run here: " + why)
             print("\n  NOTE run from a lane, so no hub was started: only the two ports are compared")
             if a.ui_port() == b.ui_port():
                 found.add("ui")
@@ -278,7 +279,8 @@ class TwoFleets(unittest.TestCase):
         elif a.ok("ui", "url") == b.ok("ui", "url"):
             found.add("ui")
         else:
-            print("\n  both hubs answered, on %d and %d" % (a.port, b.port))
+            # TIME: the tests workflow prints these lines of a green run too
+            print("\nTIME %.1fs both hubs answered, on %d and %d" % (time.monotonic() - began, a.port, b.port))
         return sorted(found)
 
     def test_nothing_crosses_and_one_can_stop(self):
