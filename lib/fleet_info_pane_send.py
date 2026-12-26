@@ -29,10 +29,14 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import fleet_rows  # noqa: E402
 HOOKS = ("after-send-keys", "after-paste-buffer", "after-pipe-pane")
 HOOK_INDEX = 683
 COUNTER = "@fleet-keys-in"
@@ -99,7 +103,7 @@ def active_secs():
 def own_tmux(*args, timeout=5):
     """tmux on the pane's own server (the pane's $TMUX), or None when it fails."""
     try:
-        p = subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        p = fleet_rows.run(["tmux", *args], capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout if p.returncode == 0 else None
@@ -139,7 +143,7 @@ def counter(tm, pane):
 
 def _hook_lines(out):
     """(name, index, command) per show-hooks line that has a command."""
-    for ln in out.splitlines():
+    for ln in fleet_rows.split(out):
         head, _, cmd = ln.partition(" ")
         name, _, idx = head.partition("[")
         if cmd:
@@ -295,15 +299,15 @@ def server_tmux(pane_pid, server_pid):
         return None
     clean = {"LC_ALL": "C", "PATH": "/bin:/usr/bin:/usr/sbin"}
     try:
-        socks = subprocess.run([ob.LSOF, "-a", "-p", str(server_pid), "-U", "-F", "n"], capture_output=True, text=True,
+        socks = fleet_rows.run([ob.LSOF, "-a", "-p", str(server_pid), "-U", "-F", "n"], capture_output=True,
                                timeout=10, env=clean).stdout
-        exe = subprocess.run([ob.LSOF, "-a", "-p", str(server_pid), "-d", "txt", "-F", "n"], capture_output=True,
-                             text=True, timeout=10, env=clean).stdout
+        exe = fleet_rows.run([ob.LSOF, "-a", "-p", str(server_pid), "-d", "txt", "-F", "n"], capture_output=True,
+                             timeout=10, env=clean).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    binary = next((ln[1:] for ln in exe.splitlines() if ln.startswith("n/") and ob._is_tmux(os.path.basename(ln[1:]))),
+    binary = next((ln[1:] for ln in fleet_rows.split(exe) if ln.startswith("n/") and ob._is_tmux(os.path.basename(ln[1:]))),
                   None)
-    for s in (ln[1:] for ln in socks.splitlines() if ln.startswith("n/")):
+    for s in (ln[1:] for ln in fleet_rows.split(socks) if ln.startswith("n/")):
         argv = [binary, "-S", s]
         out = _run(argv, "list-panes", "-a", "-F", "#{pane_pid}")
         if out is not None and str(pane_pid) in out.split():
@@ -313,7 +317,7 @@ def server_tmux(pane_pid, server_pid):
 
 def _run(argv, *args):
     try:
-        p = subprocess.run(argv + list(args), capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+        p = fleet_rows.run(argv + list(args), capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
                            env={"LC_ALL": "C", "PATH": "/bin:/usr/bin", "HOME": "/"})
     except (OSError, subprocess.SubprocessError, TypeError):
         return None
@@ -329,11 +333,11 @@ def _stdin_of(pid):
     if not ob.LSOF:
         return None
     try:
-        out = subprocess.run([ob.LSOF, "-a", "-p", str(pid), "-d", "0", "-F", "n"], capture_output=True, text=True,
+        out = fleet_rows.run([ob.LSOF, "-a", "-p", str(pid), "-d", "0", "-F", "n"], capture_output=True,
                              timeout=10, env={"LC_ALL": "C", "PATH": "/bin:/usr/bin:/usr/sbin"}).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    return next((ln[1:] for ln in out.splitlines() if ln.startswith("n/")), None)
+    return next((ln[1:] for ln in fleet_rows.split(out) if ln.startswith("n/")), None)
 
 
 def caller():
@@ -367,7 +371,7 @@ def caller():
     if not tm_argv:
         raise Refused("the info pane's tmux server can't be found")
     out = _run(tm_argv, "list-panes", "-a", "-F", "#{pane_pid} #{pane_id} #{pane_tty}")
-    pane, tty = next((f[1:] for f in (ln.split() for ln in (out or "").splitlines())
+    pane, tty = next((f[1:] for f in (ln.split() for ln in fleet_rows.split(out))
                       if len(f) == 3 and f[0] == str(pane_pid)), (None, None))
     if not pane:
         raise Refused("the info pane's tmux pane can't be found")
@@ -436,7 +440,7 @@ def require_keys(tm, pane, mark, typed_at):
         table = ob._proc_table()
     except (OSError, subprocess.SubprocessError):
         raise Refused("the attached clients can't be traced")
-    for ln in out.splitlines():
+    for ln in fleet_rows.split(out):
         f = ln.split("|")
         if len(f) != 4 or f[0] != pane or f[2] not in ("", "0") or not f[1].isdigit() or not f[3].isdigit():
             continue

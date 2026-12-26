@@ -13,7 +13,7 @@ done
 ROOT=$(cd "$(dirname "$SELF")/.." && pwd -P)
 lane=${FLEET_NAME:-unknown}
 url=${1:-}
-caller=$(ps -o comm= -p "$PPID" 2>/dev/null | sed 's#.*/##' | tr -cd 'A-Za-z0-9._-' | cut -c1-40)
+caller=$(ps -o comm= -p "$PPID" 2>/dev/null | LC_ALL=C sed 's#.*/##' | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-40)
 python3 "$ROOT/lib/fleet_auth.py" breach --lane "$lane" --url "$url" --caller-pid "$PPID" \
   --note "a CLI${caller:+ ($caller)} tried to open a browser; fleet-browser-guard blocked it" >/dev/null 2>&1 \
   || printf 'fleet-browser-guard: could not write the auth log row\n' >&2

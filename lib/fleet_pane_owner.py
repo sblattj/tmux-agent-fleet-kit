@@ -37,6 +37,9 @@ import shlex
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_rows  # noqa: E402
+
 OWN, OTHER, GONE, UNKNOWN, PANELESS = "own", "other", "gone", "unknown", "paneless"
 ALIVE = (OWN, UNKNOWN, PANELESS)
 FORMAT = "#{pane_id}\t#{pane_dead}\t#{pane_pid}\t#{window_activity}\t#{pane_start_command}"
@@ -57,7 +60,7 @@ def state_dir():
 def parse(out):
     """{pane id: Pane} from list-panes output in FORMAT."""
     snap = {}
-    for ln in (out or "").splitlines():
+    for ln in fleet_rows.split(out):
         f = ln.split("\t", 4)
         if not f[0].startswith("%"):
             continue

@@ -5,6 +5,7 @@ import os
 import re
 
 import fleet_pause as fp
+import fleet_rows
 
 
 def agent_pid(n):
@@ -60,11 +61,11 @@ def trees(mesh, rows):
     panes = {x["pane"]: n for n, x in rows.items() if x.get("pane")}
     roots, kids, ps = {n: agent_pid(n) for n, x in rows.items() if x.get("acp")}, {}, {}
     if panes:
-        for ln in fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"), timeout=15).splitlines():
+        for ln in fleet_rows.split(fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"), timeout=15)):
             a = ln.split()
             if len(a) == 2 and a[0] in panes:
                 roots[panes[a[0]]] = int(a[1])
-    for ln in fp._lines(["ps", "-axww", "-o", "pid=,ppid=,stat=,etime=,command="]).splitlines():
+    for ln in fleet_rows.split(fp._lines(["ps", "-axww", "-o", "pid=,ppid=,stat=,etime=,command="])):
         a = ln.split(None, 4)
         if len(a) == 5 and a[0].isdigit() and a[1].isdigit() and not a[2].startswith("Z"):  # a zombie runs nothing
             kids.setdefault(int(a[1]), []).append(int(a[0]))

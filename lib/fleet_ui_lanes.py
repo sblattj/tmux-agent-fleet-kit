@@ -18,6 +18,7 @@ import subprocess
 
 import fleet_pane_owner
 import fleet_pane_turn
+import fleet_rows
 
 STUBS = ()
 
@@ -175,8 +176,7 @@ def _waiting_on(ctx):
 def _tmux(ctx, *args):
     argv = ctx.mesh._tmux_argv(*args) if hasattr(ctx.mesh, "_tmux_argv") else ["tmux"] + list(args)
     try:
-        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
-                           universal_newlines=True)
+        p = fleet_rows.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
     except (subprocess.TimeoutExpired, OSError):
         return None
     return p.stdout if p.returncode == 0 else None
