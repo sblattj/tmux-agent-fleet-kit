@@ -289,9 +289,9 @@ def timers(path, since=0.0, now=None):
 
 
 def task_name(t):
-    i = t.get("input") or {}
-    text = " ".join(str(i.get("description") or i.get("command") or "").split())
-    return "%s %s" % ("Monitor" if t.get("tool") == "Monitor" else "background command", json.dumps(text[:60], ensure_ascii=False))
+    import fleet_bg_tasks
+    return "%s %s" % ("Monitor" if t.get("tool") == "Monitor" else "background command",
+                      json.dumps(fleet_bg_tasks.plain(t)[:60], ensure_ascii=False))
 
 
 def wakers(n, f, entry):

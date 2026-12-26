@@ -218,10 +218,10 @@ class RunningCommand(unittest.TestCase):
         self.start(command="deploy --token made-up-secret", run_in_background=True)
         with mock.patch.object(mesh, "log", lambda text, *a, **k: self.said.append(text)):
             res = ad.handle("acfh-cmd", "fresh")
-            self.assertIn("deploy (task b1)", res)
+            self.assertIn("no description, task b1", res)
             self.assertTrue(ad.handle("acfh-cmd", "fresh", explicit=True).startswith("fresh"))
-        self.assertIn("deploy (task b1)", "\n".join(self.said))
-        self.assertNotIn("made-up-secret", res + "\n".join(self.said))
+        self.assertIn("no description, task b1", "\n".join(self.said))
+        self.assertNotRegex(res + "\n".join(self.said), "deploy|made-up-secret")
 
     def test_a_failed_fresh_start_names_the_command_that_exit_ended(self):
         self.command()

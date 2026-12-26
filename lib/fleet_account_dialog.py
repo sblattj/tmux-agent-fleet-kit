@@ -581,7 +581,7 @@ def _commands(entry, sid):
         import fleet_pause
         since = max(entry.get("at") or "", entry.get("resumedAt") or "")
         tasks = fleet_pause.tasks_of({"session_id": sid, "launchedAt": fleet_bg_tasks.epoch(since)})
-        return "; ".join(dict.fromkeys(t["name"] for t in tasks if t["tool"] != "Monitor"))
+        return "; ".join(dict.fromkeys(fleet_bg_tasks.plain(t) for t in tasks if t["tool"] != "Monitor"))
     except Exception:  # noqa: BLE001
         return ""
 

@@ -183,6 +183,12 @@ def label(inp, tid):
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:80]
 
 
+def plain(t):
+    """What to call a task where not one word of its command may show: its description, else its task id."""
+    text = str((t.get("input") or {}).get("description") or "")
+    return label({"description": text}, "") if text.strip() else "no description, task %s" % t.get("task_id")
+
+
 def names(tasks):
     return "; ".join(dict.fromkeys("%s %s" % (t["tool"], t["name"]) for t in tasks))
 

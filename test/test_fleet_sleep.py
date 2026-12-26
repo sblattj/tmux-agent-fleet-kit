@@ -531,7 +531,8 @@ class Wakers(Sleep):
         self.wait(lambda: self.shells("watch-lane"), "the background shell")
         code, out = self.fleet("sleep", "--wait", "3s")
         self.assertEqual(fp.NOT_SAFE, code, out)
-        self.assertRegex(out, "can still wake it: background command \"while")
+        self.assertRegex(out, "can still wake it: background command \"no description, task bg")
+        self.assertNotIn("while", out, "a command is never quoted")
         self.assertTrue(self.shells("watch-lane"))
         stop = threading.Event()
         self.addCleanup(stop.set)
@@ -704,7 +705,7 @@ class Wakers(Sleep):
 
     def test_a_subagents_monitor_is_not_the_sessions_to_start_again(self):
         self.ready("sub-lane")
-        mon = {"tool": "Monitor", "input": {"command": "sub watch"}, "sub": True}
+        mon = {"tool": "Monitor", "input": {"command": "sub watch"}, "sub": True, "task_id": "m1"}
         rec = {"id": "x", "lanes": {"sub-lane": {"stopped": [mon]}}}
         fs.tell_stopped(rec)
         self.assertEqual([], self.inbox("sub-lane"))
@@ -716,7 +717,7 @@ class Wakers(Sleep):
         self.ready("part-lane")
         fs.tell_stopped({"id": "y", "lanes": {"part-lane": {"stopped": [dict(mon, still=[4242])]}}})
         text, = [m["text"] for m in self.inbox("part-lane")]
-        self.assertEqual((False, True), ("Start again" in text, 'Monitor "sub watch" (process 4242)' in text))
+        self.assertEqual((False, True), ("Start again" in text, 'Monitor "no description, task m1" (process 4242)' in text))
         self.ready("deaf-lane")
         out, (mesh, real) = io.StringIO(), (sys.modules["fleet_mesh"], sys.modules["fleet_mesh"].deliver)
         mesh.deliver = lambda *a, **k: (_ for _ in ()).throw(OSError("box locked"))
@@ -725,7 +726,7 @@ class Wakers(Sleep):
                 fs.tell_stopped({"id": "z", "lanes": {"deaf-lane": {"stopped": [dict(mon, still=[4242])]}}})
         finally:
             mesh.deliver = real
-        self.assertIn('(box locked): Monitor "sub watch" (process 4242)', out.getvalue())
+        self.assertIn('(box locked): Monitor "no description, task m1" (process 4242)', out.getvalue())
 
     def test_a_sleep_whose_pause_is_gone_still_tells_what_was_stopped(self):
         self.ready("told-lane")
