@@ -32,7 +32,8 @@ One line per kit file the installers place, with a verdict:
             not checked (issue #472), or whosaid printed no version or outbox.json can't be read (issue #599), or
             agy's config/mcp_config.json has no enabled fleet server (agy-mesh, issue #666: kit lanes then get the
             mesh from their per-lane launch agent; fix with fleet install agy)
-  blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
+  blocks    the role guard hook of agy lanes giving a wrong answer or none (agy-guard, issue #436; a live agy lane started
+            without the hook is stale), or a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
             Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
             hook, or blockReadsOutsideWorkingDirectories), CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT set in a
             settings env block or this shell (the prompt then never times out), or a malformed/non-object
@@ -1641,6 +1642,32 @@ def check_agy_mesh():
                  "no enabled fleet server; kit lanes get the mesh from their launch agent, other agy sessions get none")]
 
 
+def check_agy_guard():
+    """Issue #436: agy lanes run the role guard as a hook, and agy lets a call through when a hook fails, so run the
+    hook of every role here, and name each live tmux lane that was started without it (before the kit had it)."""
+    import fleet_agy_guard as g
+    p = os.path.join(HERE, "fleet_agy_guard.py")
+    name = "role guard in agy lanes"
+    bad = ["%s: %s" % (r, why) for r in g.roles() for why in [g.check(r)] if why]
+    out = [item("agy-guard", name, p, "blocks", "check that python3 runs, then fleet install agy", "; ".join(bad))
+           if bad else item("agy-guard", name, p, "ok")]
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            r = json.load(f)
+    except (OSError, ValueError):
+        return out
+    for e in (r.values() if isinstance(r, dict) else r if isinstance(r, list) else []):
+        if not isinstance(e, dict) or e.get("cli") != "agy" or e.get("status") != "live" \
+                or e.get("transport") == "acp" or e.get("role") == "probe":
+            continue
+        lane = str(e.get("name"))
+        h = os.path.join(state_dir(), "launch", lane + ".agy-agent", ".agents", "hooks.json")
+        if not os.path.isfile(h):
+            out.append(item("agy-guard", "role guard in %s" % lane, h, "stale", "restart %s (ROUTE: park, then reopen)" % lane,
+                            "started without the hook, so only agy's own deny rules hold there"))
+    return out
+
+
 def check_whosaid():
     """Issue #599: the installed whosaid against the minimum the box's outbox.json needs. Only an older one is a finding."""
     import fleet_whosaid_version as wv
@@ -1722,7 +1749,7 @@ def doctor():
     if claude:
         items += check_mcp() + check_mesh_twice() + check_rm_waiver() + check_rm_timeout()
     if agy:
-        items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh()
+        items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh() + check_agy_guard()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
     return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_start() + check_desk_registration() + check_desk_doorbell() + check_whosaid() + check_outbox_replies() + check_inbox_reads()

@@ -2631,14 +2631,14 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `developer_instructions` from the role file, `[mcp_servers.fleet] enabled_tools` list),
   `roles/<role>.opencode.json` (an OpenCode agent object in v1's form, which v2 also reads: `prompt`, `tools`, `permission`),
   `roles/<role>.kiro.json` (a Kiro V3 agent: `tools`, `includeMcpJson`, `permissions.rules` with capability `shell`, effect `deny`),
-  `roles/<role>.agy.json` (only `permissions.deny`, merged into the lane's `--settings`) and `roles/<role>.agy.md`
+  `roles/<role>.agy.json` (only `permissions.deny`, merged into the lane's `--settings`; `roles/<role>.guard.json` holds for agy tmux lanes too, through the per-lane hook below) and `roles/<role>.agy.md`
   (agent frontmatter: `name`, `description`, `mainAgent: true`, `inheritMcp: true`, `tools`; the installer appends roles/<role>.md as the body).
 - Launch wiring: claude `--settings <repo>/roles/<role>.claude.json --append-system-prompt-file <repo>/roles/<role>.md`;
   codex `-p fleet-<role>` (installer writes `$CODEX_HOME/fleet-<role>.config.toml`); opencode `--agent fleet-<role>`
   (installer adds `agent.fleet-<role>` to opencode.json); kiro `--agent fleet-<role>` (installer writes
   `$KIRO_HOME/agents/fleet-<role>.json`, prompt = inline text of roles/<role>.md because a `file://` prompt path is rejected
   at runtime and Kiro falls back to the default agent, dropping the denies; PROVEN); agy `--agent fleet-<role>` (installer writes
-  `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`, whose tools list leaves `ask_question` and `invoke_subagent` off) plus the per-lane `--settings` carrying the role's deny rules. If the profile/agent is not installed the launcher
+  `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`, whose tools list leaves `ask_question` and `invoke_subagent` off) plus the per-lane `--settings` carrying the role's deny rules, and on tmux `--add-dir $FLEET_STATE/launch/<name>.agy-agent`, whose `.agents/hooks.json` runs `lib/fleet_agy_guard.py hook <role>` before each tool call (issue #436; verbs `hook`, `hooks-json`, `check`; prints a deny decision or nothing). If the profile/agent is not installed the launcher
   warns once and launches without it (agy keeps its deny rules then).
 - Deny lists: route denies Edit, Write, NotebookEdit, `Bash(git commit:*)`, `Bash(git push:*)`;
   decide, watch, learn and listen deny Edit, Write, NotebookEdit, `Bash(fleet launch:*)`, `Bash(fleet park:*)`,
@@ -2647,8 +2647,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   (`fleet park*`); PROVEN enforced under trust-all but `sh -c "fleet park X"` is not caught; no AskUserQuestion equivalent (UNVERIFIED).
   agy: worker and decide/watch/learn/listen deny `command(fleet launch)`, `command(fleet park)`, `command(fleet stop)`, `command(fleet reopen)`;
   route and decide/watch/learn/listen deny `write_file(*)`, `command(git commit)`, `command(git push)` and their agent files list no
-  write or edit tools. PROVEN a `command(fleet stop)` deny blocked `fleet stop nothing` under `--dangerously-skip-permissions`; whether `write_file(*)` also
-  covers edit tools and artifacts, and whether `sh -c` wrappers are caught: UNVERIFIED.
+  write or edit tools. PROVEN a `command(fleet stop)` deny blocked `fleet stop nothing` under `--dangerously-skip-permissions`; the
+  role guard hook refuses it in compound commands and `sh -c` too, and refuses a desk role's writes and edits (PROVEN, agy 1.6.4).
 - Role guard: `fleet launch|park|stop|reopen|restore|cleanup --apply` refuse with `FAIL role <r> can't <verb>` when
   `FLEET_ROLE` is set and is not `route` (also `fleet desks`; `orchestrator` is refused like any other role). Unset `FLEET_ROLE` (the human's own shell) is allowed.
 

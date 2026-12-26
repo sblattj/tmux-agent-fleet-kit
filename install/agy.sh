@@ -13,7 +13,9 @@
 # Permissions: nothing global. fleet launch runs each lane with AGY_CLI_DISABLE_AUTO_UPDATE=true,
 # --dangerously-skip-permissions and a per-lane --settings (toolPermission always-proceed, artifactReviewPolicy
 # always-proceed, allowNonWorkspaceAccess true, showFeedbackSurvey false, the lane dir trusted, roles/<role>.agy.json
-# deny rules), plus --agent fleet-<role> (installed here, keeping ask_question and invoke_subagent off).
+# deny rules), plus a per-lane PreToolUse hook that asks the kit's role guard before each tool call
+# (lib/fleet_agy_guard.py, issue #436; checked below, written by fleet launch, nothing in agy's own hooks.json),
+# plus --agent fleet-<role> (installed here, keeping ask_question and invoke_subagent off).
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli agy`)  --prefix DIR (default $HOME/.local)  --trust DIR
 #   --link  --allow-git-dir  --gitignore
 #   --human NAME, --decide NAME, --route NAME  rename (saved in rules.env; issue #540)
@@ -25,7 +27,7 @@ set -eu
 while [ $# -gt 0 ]; do
   if fc_common_flag "$@"; then shift "$FC_SHIFT"; continue; fi
   case $1 in
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -70,6 +72,13 @@ else
 fi
 
 fc_install_agy_roles "$CFG/agents"
+
+# issue #436: agy lets a call through when its hook fails, so prove the lanes' guard answers on this box
+for g in "$FC_REPO"/roles/*.guard.json; do
+  r=$(basename "$g" .guard.json)
+  why=$(python3 "$FC_REPO/lib/fleet_agy_guard.py" check "$r" 2>&1) || fc_die "agy role guard for $r: ${why#FAIL }"
+done
+fc_say "checked: agy role guard (lib/fleet_agy_guard.py)"
 
 fc_copy_skills "$CFG/skills"
 

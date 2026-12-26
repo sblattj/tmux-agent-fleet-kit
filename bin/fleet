@@ -2084,7 +2084,7 @@ cmd_launch() {
 
   local rdir=$ROOT/roles
   [ -f "$rdir/$role.md" ] || die "role file missing: $rdir/$role.md"
-  local bglines= first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext= deskkeep='[]'
+  local bglines= first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext= agyhooks= deskkeep='[]'
   case $cli in
     claude)
       [ -f "$rdir/$role.claude.json" ] || die "role file missing: $rdir/$role.claude.json"
@@ -2293,6 +2293,12 @@ cmd_launch() {
             || die "direct MCP (agy lane agent): ${agytext#FAIL }"
           selected_profile=$agyagent; rflags=" --agent $agyagent"
         fi
+        # issue #436: agy runs the hooks.json of an --add-dir's .agents/ before each tool call (agy 1.6.4, observed), so
+        # the role guard rides in the same per-lane dir. Over ACP the host's policy answers each call instead (#320).
+        if [ "$transport" != acp ]; then
+          agyadir=$ldir/$name.agy-agent
+          agyhooks=$(python3 "$ROOT/lib/fleet_agy_guard.py" hooks-json "$role") || die "agy role guard: could not build the hooks for role $role"
+        fi
       fi ;;
   esac
   if [ "$resume" = 0 ]; then first=" \"\$(cat $q_txt)\""; fi
@@ -2433,7 +2439,7 @@ cmd_launch() {
       # capped at 200000 (#700).
       exports="export AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_CLI_AUTO_COMPACT_OVERRIDE=$agycompact"
       cmd="$q_bin --dangerously-skip-permissions --settings $(printf '%q' "$agyset") --log-file $(printf '%q' "$agylog")$rflags"
-      [ -z "$agyadir" ] || cmd="$cmd --add-dir $(printf '%q' "$agyadir")"  # issue #666: the lane agent's dir
+      [ -z "$agyadir" ] || cmd="$cmd --add-dir $(printf '%q' "$agyadir")"  # the lane agent (#666) and the role guard's hook (#436)
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
       cmd="$cmd$eflag"
       if [ "$resume" = 1 ]; then
@@ -2765,7 +2771,8 @@ EOF
       "$([ "$cli" != opencode ] || echo ', unless the system takes the whole text as an argument')"
     [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$resume_text"
     if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir" "$agyadir"; fi
-    [ -z "$agyadir" ] || printf '## agy agent %s\n%s\n' "$agyadir/.agents/agents/$agyagent.md" "$agytext"
+    [ -z "$agyhooks" ] || printf '## agy hooks %s\n%s\n' "$agyadir/.agents/hooks.json" "$agyhooks"
+    [ -z "$agyagent" ] || printf '## agy agent %s\n%s\n' "$agyadir/.agents/agents/$agyagent.md" "$agytext"
     [ "$cli" != claude ] || printf '## settings %s\n%s\n' "$rset" "$rsetjson"
     [ -z "$mcpfilejson" ] || [ "$transport" = acp ] || printf '## mcp config %s (0600; env values hidden here)\n%s\n' "$mcpfile" \
       "$(jq -c '.mcpServers |= map_values(if has("env") then .env |= map_values("<hidden>") else . end)' <<< "$mcpfilejson")"
@@ -2781,7 +2788,11 @@ EOF
   fi
   local goal_launch_at
   goal_launch_at=$(python3 -c 'import time; print(time.time())') || goal_launch_at=null
-  if [ -n "$agyadir" ]; then # issue #666: rebuilt on every launch and resume, so an mcp.json edit reaches the next start
+  if [ -n "$agyhooks" ]; then # issue #436: agy lets a call through when its hook fails, so a guard that can't answer stops the launch
+    local gwhy; gwhy=$(python3 "$ROOT/lib/fleet_agy_guard.py" check "$role" 2>&1) || die "agy role guard: ${gwhy#FAIL }; $name not started"
+    mkdir -p "$agyadir/.agents" && printf '%s\n' "$agyhooks" > "$agyadir/.agents/hooks.json" || die "could not write $agyadir/.agents/hooks.json"
+  fi
+  if [ -n "$agyagent" ]; then # issue #666: rebuilt on every launch and resume, so an mcp.json edit reaches the next start
     mkdir -p "$agyadir/.agents/agents" && printf '%s\n' "$agytext" > "$agyadir/.agents/agents/$agyagent.md" \
       || die "could not write $agyadir/.agents/agents/$agyagent.md"
   fi

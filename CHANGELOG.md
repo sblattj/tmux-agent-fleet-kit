@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- An agy lane or desk in tmux now asks the same role guard as Claude before each tool call (refs #436). A command its role denies is refused on its own, inside a compound command and in `sh -c`, and so are a desk's file writes and edits.
+  - Lanes that already run get it at their next start. `fleet doctor` names the ones without it.
+  - The launch, the installer and `fleet doctor` check that the guard answers. A launch stops when it doesn't.
+  - agy lets a call through when its hook times out. The guard answers "denied" well before that, but this is an accident guard, not a security boundary. README, known limits, says what is left.
+  - agy over ACP is unchanged: the lane host already answers each call there.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added
