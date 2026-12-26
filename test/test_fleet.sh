@@ -448,7 +448,8 @@ t "agy window script exports FLEET_AGY_HOME and FLEET_AGY_BIN" bash -c 'printf "
 t "agy window script truncates the lane log before agy starts" bash -c 'printf "%s" "$1" | grep -Eq "^: > [^ ]*/log/A0\.agy\.log$"' _ "$out"
 mkdir -p "$FLEET_AGY_HOME/config/agents"; printf -- '---\nname: fleet-worker\n---\nx\n' > "$FLEET_AGY_HOME/config/agents/fleet-worker.md"
 out=$(dry agy --dir "$T" --model m1 A0 prompt "$T/prompt.txt")
-t "agy dry-run with the agent file has --agent fleet-worker --model m1" has "$out" '--agent fleet-worker --model m1 -i "$(cat '
+t "agy dry-run with the agent file has --agent fleet-worker, the role guard's --add-dir (#436), --model m1" bash -c \
+  'printf "%s" "$1" | grep -Eq -- "--agent fleet-worker --add-dir [^ ]*/launch/A0\.agy-agent --model m1 -i \"\\$\(cat "' _ "$out"
 t "agy dry-run with the agent file does not warn" bash -c '! printf "%s" "$1" | grep -q "^warn:"' _ "$out"
 out=$(dry agy --dir "$T" A0 goal "$T/good.txt")
 t "agy goal mode passes no -i (agy would send /goal as plain text)" bash -c '! printf "%s" "$1" | grep -q -- " -i "' _ "$out"
