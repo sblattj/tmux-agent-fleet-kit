@@ -350,10 +350,16 @@ mix 496 'git push && gh pr create --fill 2>&1 | tail -3' "$W/970\n$W/496\n\n[exi
 mix 497 'git commit -qm x && gh pr create --fill 2>/dev/null | tail -3' "$W/970\n\n[exited with code 0]\n"
 mix 498 'git commit -qm x && timeout 9 gh pr create --fill | tail -3' "$W/970\n\n[exited with code 0]\n"
 mix 499 'git push && gh pr create --fill' "$W/970\n !499 x\n $W/499\n\n[exited with code 0]\n"
+G=https://gitlab.com/acme/widgets/-/merge_requests
+mix 500 'glab mr create --fill --yes' "$G/970\n$G/500\n\n[exited with code 0]\n"   # --fill pushes: its hook prints first
+mix 501 'glab mr create --fill --yes' "$G/970\n\n[exited with code 1]\n"
+mix 502 'git push && gh pr create --fill && gh pr create -B v2 --fill 2>&1 | tail -3' "$W/970\n$W/502\n$AE$W/502\n\n[exited with code 0]\n"
+call t503 'git push && gh pr create --fill && gh pr checks --watch'; moved t503  # over 1 MB in bytes, not in characters
+python3 -c 'import sys; w = sys.argv[1]; print(w + "/970"); print("  \u2713 parses a url (2 ms)\n" * 42000 + w + "/503"); print("x" * 79 + "\n" + ("y" * 79 + "\n") * 1100 + "\n[exited with code 0]")' "$W" > "$tmp/tasks/t503.output"
 mix 450 'git push 2>&1 && gh pr create --fill 2>&1 | tail -3' "$AE$W/970\n\n[exited with code 0]\n"
 mix 451 'cd "$W" && git add -A && git commit -q -m "Fix it (#12); see <<EOF" && git push -u origin b && gh pr create -R acme/widgets --title "Don'"'"'t stop" --body-file /tmp/b.md 2>&1 | tail -5' "$W/451\n\n[exited with code 0]\n"
 bf; eq "nor any of these; the new PR's own line and a usual tail are read" \
-  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451,480,481,482,484,485,486,488,491,496"
+  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451,480,481,482,484,485,486,488,491,496,500"
 python3 - "$SRC/lib" <<'PY' || fails=$((fails + 1))
 import sys, time
 sys.path.insert(0, sys.argv[1])

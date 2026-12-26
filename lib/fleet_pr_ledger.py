@@ -522,7 +522,7 @@ def tracked(cmd):
     Before the create run only cd, assignments and git. After it, && alone goes on, so a create that failed ends the
     command; or the output goes through `tail -3` or more, last, which keeps both lines of gh's `already exists`.
     "first": nothing before the create prints an address. A git step can (a hook prints what it likes: the commit message, the
-    PR this one is stacked on), so after one the command's end must tell: "last" when the create is the last step, "only"
+    PR this one is stacked on), and `glab mr create --fill` pushes, so after one the command's end must tell: "last" when the create is the last step, "only"
     when more steps follow, "end" when tail hides how the create ended. The gh shim knows exactly what a lane opened, so a
     missing row here is better than a wrong one."""
     if len(cmd) > 1 << 17 or builds_address(cmd):
@@ -530,7 +530,7 @@ def tracked(cmd):
     steps, git = shell_steps(cmd) or [], False
     for i, (joint, raw, words) in enumerate(steps):
         if is_create(raw, words):
-            rest = steps[i + 1:]
+            rest, git = steps[i + 1:], git or any(os.path.basename(w) == "glab" for w in words)
             if rest and rest[0][0] == "|":
                 m = re.fullmatch(r"tail (?:-n ?|-)(\d{1,6})", " ".join(rest[0][2]))
                 if len(rest) > 1 or not m or int(m.group(1)) < 3:
@@ -604,8 +604,9 @@ def opened_by(text, said=(), how="first"):
         return [urls[x]] if x in urls else []
     if how == "last":
         found = [t for line in body.split("\n") for t in all_urls(line)][-1:]
-    else:  # output_ends leaves out the middle of a longer output
-        found = list(urls.values()) if len(text) <= 1 << 20 else []
+    else:  # output_ends leaves out the middle of an output with more bytes
+        rest = {t[3]: t for t in all_urls(text) if key(*t[:3]) not in said}
+        found = list(rest.values()) if len(text.encode("utf-8", "replace")) <= 1 << 20 else []
     return found if len(found) == 1 and found[0][3] in urls and found[0][3] in lines else []
 
 

@@ -3561,7 +3561,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     `toolUseResult.backgroundOutputPath`: the PR URL is a line of that output file that is only a URL. It is strict, as the
     shim has the exact one for a lane: a command is read only when plain `cd`, `git` and assignments run before its one
     create, and only `&&` steps, or one last `| tail -3` or more, come after it. With no `git` step the first such line
-    counts, also when a later step failed or the command was killed. After a `git` step, whose hooks can print any URL, the
+    counts, also when a later step failed or the command was killed. After a `git` step, whose hooks can print any URL, and for glab, which can push by itself, the
     command must have ended with exit 0 (`how` in the cursor): `last`, the create is the last step, so the last URL is its;
     `only`, more steps follow, so there must be one URL in all; `end`, `| tail` hides the create's exit code, so its URL
     must be the last line (not read with `timeout` or `2>/dev/null`). Never a PR that gh says `already exists`, nor a URL
