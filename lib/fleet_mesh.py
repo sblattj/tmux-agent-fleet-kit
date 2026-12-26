@@ -2468,13 +2468,13 @@ def _paste_lost(pane, lane, age, note):
             and age >= _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)
             and e.get("cli") == "claude" and claude_at_prompt(e.get("session_id"))
             and wb.inserting(me, pane)  # in vim NORMAL mode it could land inside the first one
-            # a person's Left in a box that draws nothing puts it inside the first one; the hold is as old as the end of
-            # the echo wait, the first typing is older
-            and not human_active(pane, age + _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT) + 3)
+            # a person's Left in a box that draws nothing puts it inside the first one. Counted from just before the first
+            # typing: the hold itself is written later, how much later depends on the machine
+            and isinstance(hold.get("typed"), (int, float)) and not human_active(pane, time.time() - hold["typed"] + 3)
             and _shows_two(pane, note))
 
 
-def _set_inflight(pane, on, lane=None, again=False):
+def _set_inflight(pane, on, lane=None, again=False, typed=None):
     path = _inflight_path(pane)
     try:
         if on:
@@ -2485,7 +2485,7 @@ def _set_inflight(pane, on, lane=None, again=False):
                             sid=(load_roster().get(lane) or {}).get("session_id"))
                 ran = _process_age(pid) if pid and not again else None
                 if ran is not None and ran < _env_float("FLEET_WAKE_YOUNG", WAKE_YOUNG):
-                    hold["young"] = True
+                    hold.update(young=True, typed=typed)
             _atomic_write(path, json.dumps(hold) + "\n")
         elif os.path.exists(path):
             os.remove(path)
@@ -2926,13 +2926,14 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
         _set_inflight(pane, True, lane, again=True)  # before the paste: whatever happens now, no third one
         # no Backspaces for a first one the box may hold unseen: a person's words could stand there too. Both pointers show
         # up once it draws, and what is seen is cleared
+    typed = time.time()
     size = _wraps(pane, note) if cli == "claude" else None
     if size and is_ptr and len(note) <= (size[0] - 6) * max(3, size[1] // 2 - 5):
         size = None  # the box shows all of it: one paste, read back whole
     if size:
         res = _type_long(pane, note, size, still, brief)
         if is_ptr and res[0] is None and res[1].startswith("in flight"):
-            _set_inflight(pane, True, lane)
+            _set_inflight(pane, True, lane, typed=typed)
         return res
     paste = cli == "claude"
     if cli is None:
@@ -2964,7 +2965,7 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
         if got is not None and not _squash(got):
             # nothing drawn yet: the paste is in flight, not eaten. Pasting again is how two pointers piled up in one
             # box (issue #150); the next look (a waker, or the leftover path above) submits or clears it instead
-            _set_inflight(pane, True, lane if is_ptr else None, again)
+            _set_inflight(pane, True, lane if is_ptr else None, again, typed)
             log("type_wake %s: the input still reads empty %gs after typing; in flight, not typed again"
                 % (pane, _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT)))
             return None, "typed, but the input has not drawn it yet (in flight); not typed again"

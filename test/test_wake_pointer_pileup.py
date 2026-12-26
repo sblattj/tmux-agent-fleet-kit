@@ -353,11 +353,12 @@ class NarrowBoxTest(WakePointerPileupTest):
     def test_a_wrapped_pointer_the_box_held_unseen_is_taken_out_whole(self):
         os.environ["FLEET_WAKE_DEFER_MAX"] = "60"
         self.narrow()
-        # the pointer names this test's dir: 120 columns wrap it with a short one and show two of it with run_all's long one
-        self.tm("resize-window", "-t", "w", "-x", "120", "-y", "30")
+        # the pointer names this test's dir, so its length depends on the temp path: three rows each, two of them in the box
+        n = len(POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read %s/inbox/cl.jsonl)" % self.state)
+        self.tm("resize-window", "-t", "w", "-x", str(n // 3 + 14), "-y", "30")
         mesh.deliver("alpha", "cl", "first")
         self.assertTrue(_wait(lambda: len(self.lines("PASTE")) > 1, timeout=9), "control: it is typed once more")
-        self.assertGreater(len(self.lines("PASTE")[0]), 114, "control: it wraps")
+        self.assertGreater(len(self.lines("PASTE")[0]), 2 * (n // 3 + 8), "control: it wraps into three rows")
         self.show()
         self.assertTrue(_wait(lambda: self.lines("SUBMIT"), timeout=15), "a piece of the first one keeps every wake out:\n"
                         + self.tm("capture-pane", "-p", "-t", self.pane))
@@ -407,6 +408,12 @@ class NarrowBoxTest(WakePointerPileupTest):
 
     def test_no_second_typing_after_a_key_in_the_echo_wait_of_the_first(self):
         os.environ["FLEET_WAKE_ECHO_WAIT"] = "4"
+        self.key_pressed(early=True)
+
+    def test_no_second_typing_after_a_key_when_the_hold_is_written_late(self):
+        real = mesh._process_age  # read while the hold is made: a slow machine can take seconds there
+        self.addCleanup(setattr, mesh, "_process_age", real)
+        mesh._process_age = lambda pid: (time.sleep(5), real(pid))[1]
         self.key_pressed(early=True)
 
     def key_pressed(self, early):
