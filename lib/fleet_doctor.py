@@ -9,7 +9,8 @@ installed one while CLAUDE_CODE_EXECUTABLE / CODEX_PATH is unset. Asks the npm r
 One line per kit file the installers place, with a verdict:
   linked    a symlink into this kit checkout (always current)
   copied    a copy identical to this kit
-  stale     a copy identical to an older kit release (vX.Y.Z or an rc), a codex CLI whose catalog lacks the model a
+  stale     a copy identical to an older kit release (vX.Y.Z or an rc), a CLI whose kit files an older kit wrote
+            last (cli-files, issue #542: fleet update could not refresh it; fix with fleet install CLI), a codex CLI whose catalog lacks the model a
             codex lane would get (issue #669), or a live desk running role text older than the
             kit's roles/<role>.md (issue #590: fix with fleet desks restart NAME), or a whosaid older than the
             version outbox.json needs (issue #599: 1.64.0 for send --approval-file, 1.65.0 for drafts stage-file or
@@ -323,6 +324,30 @@ def cli_in_use(cli):
     if fp:
         return True, "kit files found: " + fp
     return False, "no install marker, no %s lane in the roster, no kit files in its config" % cli
+
+
+def check_cli_files():
+    """Issue #542: a CLI whose kit files were last written by an older kit than this one. The installers and every
+    refresh (install/rules.sh) write that version to installed/<cli>; a marker with no version says nothing."""
+    out, listed, kit = [], setting_clis(), version_tuple(kit_version())
+    for cli in ("claude", "codex", "opencode", "kiro", "agy"):
+        path = os.path.join(config_dir(), "installed", cli)
+        if listed is not None and cli not in listed:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                have = (f.read().split() or [""])[0]
+        except OSError:
+            continue
+        if kit and version_tuple(have) and version_tuple(have) < kit:
+            out.append(item("cli-files", "%s files" % cli, path, "stale", "fleet install %s --no-desks" % cli,
+                            "last written by %s; this kit is v%s" % (have, kit_version())))
+    return out
+
+
+def version_tuple(v):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", v)
+    return tuple(int(x) for x in m.groups()) if m else None
 
 
 def unused_item(cli, path, why):
@@ -1716,7 +1741,7 @@ def doctor():
     agy, why = cli_in_use("agy")
     if not agy and os.path.isdir(agy_config()):
         items.append(unused_item("agy", agy_config(), why))
-    items += check_skills() + check_rules(claude) + check_bins()
+    items += check_cli_files() + check_skills() + check_rules(claude) + check_bins()
     items += check_desk_layout()  # issue #674
     items += check_cred_env()  # issue #875
     if claude:

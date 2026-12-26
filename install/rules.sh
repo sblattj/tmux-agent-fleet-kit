@@ -6,7 +6,10 @@
 #              Then the fleet role files are re-rendered where they are installed, in either scope (issue #625;
 #              in lanes scope they carry the rules, issue #94): the Codex role profiles, the OpenCode fleet
 #              agents, the Kiro and agy fleet agents. Last the agy skill copies, where any kit skill is installed
-#              there (a --link install stays linked; issue #625)
+#              there (a --link install stays linked; issue #625), Codex's outbox deny rules and the pinned OpenCode
+#              plugins (issue #542). A CLI that can't be refreshed doesn't stop the others: it is named in a
+#              "STILL OLD:" line with the command to run, and the exit code is 4. A file you had edited is replaced,
+#              named, and kept as a copy
 #              --rules-scope lanes|global saves a new scope and moves the rules: lanes takes out the home-config
 #              copies (Claude import, Codex block, OpenCode instructions entry, Kiro steering, agy rule); global
 #              puts back the ones that refresh can (Codex block, OpenCode entry, Claude import) and says which
@@ -39,7 +42,7 @@ while [ $# -gt 0 ]; do
     --cli) [ $# -ge 2 ] || fc_die "--cli needs a list"; CLIS=$2; shift 2 ;;
     --rules-scope) [ $# -ge 2 ] || fc_die "--rules-scope needs global or lanes"; fc_check_scope "$2"; NEW_SCOPE=$2; shift 2 ;;
     --human|--decide|--route) fc_name_flag "$@"; shift 2 ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -61,27 +64,27 @@ oc_agents() { [ -f "$OC/opencode.json" ] && jq -e '(.agent // {}) | keys | any(s
 
 # issue #94: the role prompts that carry the rules in lanes scope, re-rendered where a CLI's fleet roles are installed
 # (in global scope this writes them without the rules, so a move back to global cleans them up)
-# issue #625: `roles_refresh every` (refresh) runs in every scope. The role files are copies of the kit's roles/ (the
-# Codex profiles, the Kiro agents with the role text inline, the agy agents, the OpenCode agent entries), so a global
-# install that skipped this kept the old release's roles after fleet update. A hand edit is rewritten, as an installer
-# rerun does, and kept in the .fleet-bak.<run> copy fc_commit makes. Without `every` (uninstall) only when lanes scope
-# is involved, and the lanes-scope prompt dir is removed only on a move out of lanes scope.
-roles_refresh() {
-  local lanes=0
-  if [ "$FC_RULES_SCOPE" = lanes ] || [ "$OLD_SCOPE" = lanes ]; then lanes=1; fi
-  [ "$lanes" = 1 ] || [ "${1:-}" = every ] || return 0
-  if want codex && some "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_install_codex_roles; fi
-  if want opencode && oc_agents; then fc_install_opencode_roles "$OC/opencode.json"; fi
-  if want kiro && some "$KIRO_AGENTS"/fleet-*.json; then fc_install_kiro_roles "$KIRO_AGENTS"; fi
-  if want agy && some "$AGY_AGENTS"/fleet-*.md; then fc_install_agy_roles "$AGY_AGENTS"; fi
-  if [ "$lanes" = 1 ] && [ "$FC_RULES_SCOPE" != lanes ] && [ -d "$FC_LANES_DIR" ] && { want opencode || ! oc_agents; }; then fc_rm_dir "$FC_LANES_DIR"; fi
+# issue #625: a refresh re-renders them in every scope. The role files are copies of the kit's roles/ (the Codex profiles,
+# the Kiro agents with the role text inline, the agy agents, the OpenCode agent entries), so a global install that skipped
+# this kept the old release's roles after fleet update. A hand edit is replaced, as an installer rerun does, and named with
+# its copy (issue #542, fc_replaced).
+roles_one() { # cli
+  case $1 in
+    codex) if some "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_install_codex_roles; fi ;;
+    opencode) if oc_agents; then fc_install_opencode_roles "$OC/opencode.json"; fi ;;
+    kiro) if some "$KIRO_AGENTS"/fleet-*.json; then fc_need jq; fc_install_kiro_roles "$KIRO_AGENTS"; fi ;;
+    agy) if some "$AGY_AGENTS"/fleet-*.md; then fc_install_agy_roles "$AGY_AGENTS"; fi ;;
+  esac
+}
+# the lanes-scope prompt dir is removed only on a move out of lanes scope
+lanes_dir_done() {
+  if [ "$OLD_SCOPE" = lanes ] && [ "$FC_RULES_SCOPE" != lanes ] && [ -d "$FC_LANES_DIR" ] && { want opencode || ! oc_agents; }; then fc_rm_dir "$FC_LANES_DIR"; fi
 }
 # issue #625: agy is the one CLI that gets the kit skills as copies (install/agy.sh, fc_copy_skills); the Claude plugin
 # loads them from the checkout. Refresh them where any kit skill is installed, so fleet update moves them too, new
 # skills included. A --link install (every kit skill there a symlink) stays linked; a symlink to another tree is
-# left alone. Never fatal: a refusal (the dir is in a git repo, issue #81) is a WARN with the rerun command.
+# left alone. A refusal (the dir is in a git repo, issue #81) is a WARN with the rerun command.
 skills_refresh() {
-  want agy || return 0
   local d n any=0 link=1
   for d in "$FC_REPO"/skills/*/; do
     [ -d "$d" ] || continue
@@ -91,8 +94,106 @@ skills_refresh() {
     fi
   done
   [ "$any" = 1 ] || return 0
-  ( FC_LINK=$link; fc_guard_skills "$AGY_SKILLS"; fc_copy_skills "$AGY_SKILLS" ) \
-    || fc_warn "the agy skills in $AGY_SKILLS were not refreshed; rerun: fleet install agy --no-desks (add --allow-git-dir for a dir in a git repo)"
+  FC_LINK=$link
+  if ! (fc_guard_skills "$AGY_SKILLS"); then
+    fc_warn "the agy skills in $AGY_SKILLS were not refreshed; rerun: fleet install agy --no-desks (add --allow-git-dir for a dir in a git repo)"
+    exit 5  # refresh_every: the command needs --allow-git-dir
+  fi
+  fc_copy_skills "$AGY_SKILLS"
+}
+# issue #542: Codex's `outbox send` deny rules, with the bin dir they were installed with (--prefix is not saved)
+codex_outbox_refresh() {
+  local f=$CODEX_HOME_DIR/rules/fleet-outbox.rules bins=
+  some "$CODEX_HOME_DIR"/fleet-*.config.toml || return 0
+  if [ -f "$f" ]; then bins=$(sed -n 's/^host_executable(name = "fleet", paths = \[".*", "\(.*\)\/fleet"\])$/\1/p' "$f" | head -1); fi
+  fc_install_codex_outbox_rules "$bins"
+}
+# issue #542: the goal and compact plugins at the kit's pins, and the /goal entry, where the installer put them
+opencode_plugins_refresh() {
+  local bad=0
+  . "$FC_REPO/install/opencode_plugins.sh"
+  if jq -e --arg p "file://$PLUGIN_DIR" '[(.plugin // [])[] | if type == "array" then .[0] else . end] | index($p) != null' "$OC/opencode.json" >/dev/null; then
+    fc_jq_edit "$OC/opencode.json" "/goal command in opencode.json" "$oc_goal_cmd"
+  fi
+  . "$FC_REPO/lib/fleet_cli_bin.sh"
+  if ! fleet_cli_bin opencode >/dev/null; then
+    fc_say "note: the opencode command was not found, so no plugin was downloaded"; return 0
+  fi
+  oc_plugin_refresh "goal plugin" "$URL" "$REF" "$PLUGIN_DIR" || bad=1
+  oc_plugin_refresh "compact plugin" "$C_URL" "$C_REF" "$C_DIR" || bad=1
+  [ "$bad" = 0 ] || exit 1
+}
+# issue #542: a CLI removed since its install: say where its kit files are; nothing is deleted
+gone_note() { # cli
+  local at
+  [ -f "$FC_FLEET_DIR/installed/$1" ] || return 0
+  . "$FC_REPO/lib/fleet_cli_bin.sh"
+  if fleet_cli_bin "$1" >/dev/null; then return 0; fi
+  case $1 in
+    claude) at="$CLAUDE_MD (the fleet-rules block) and the fleet plugin entry in settings.json" ;;
+    codex) at="$CODEX_HOME_DIR/fleet-*.config.toml, $CODEX_HOME_DIR/rules/fleet-outbox.rules and the fleet block in $CODEX_MD" ;;
+    opencode) at="the fleet-* agents in $OC/opencode.json" ;;
+    kiro) at="$KIRO_AGENTS/fleet-*.json and $KIRO_STEER" ;;
+    agy) at="$AGY_AGENTS/fleet-*.md, $AGY_RULE and the kit skills in $AGY_SKILLS" ;;
+  esac
+  fc_say "note: the $1 command was not found on this machine; its kit files are kept: $at"
+}
+
+# Everything one CLI has from the kit, in one go. It runs in a subshell of its own (refresh_every), so a problem with one
+# CLI never keeps the next one old.
+refresh_one() { # cli
+  local cli=$1 mark
+  if [ "$cli" = opencode ] && [ -f "$OC/opencode.json" ] && grep -q '"fleet-' "$OC/opencode.json"; then
+    # without this check oc_agents says "no fleet agents" and OpenCode would be skipped without a word
+    fc_need jq
+    jq -e . "$OC/opencode.json" >/dev/null 2>&1 || fc_die "$OC/opencode.json is not plain JSON (comments?), so the kit can't edit it; make it plain JSON"
+  fi
+  if [ "$FC_RULES_SCOPE" = lanes ]; then
+    # issue #94: no home config keeps a copy; each fleet lane gets the rules with its role prompt
+    case $cli in
+      claude) fc_claude_unimport "$CLAUDE_MD" ;;
+      codex) fc_remove_block "$CODEX_MD" ;;
+      opencode) fc_opencode_unlist "$OC/opencode.json" ;;
+      kiro) fc_rm "$KIRO_STEER" "fleet rules (Kiro steering; rules scope lanes)" ;;
+      agy) fc_rm "$AGY_RULE" "fleet rules (agy global rule; rules scope lanes)" ;;
+    esac
+  elif [ "$OLD_SCOPE" = lanes ]; then  # back to global: put back what refresh can
+    case $cli in
+      claude) fc_claude_import "$CLAUDE_MD" ;;
+      codex) if some "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_upsert_rules "$CODEX_MD"; fi ;;
+      opencode) if oc_agents; then fc_opencode_rules "$OC"; fi ;;
+      kiro) if some "$KIRO_AGENTS"/fleet-*.json; then fc_say "note: rerun install/kiro.sh to put its global rule file back"; fi ;;
+      agy) if some "$AGY_AGENTS"/fleet-*.md; then fc_say "note: rerun install/agy.sh to put its global rule file back"; fi ;;
+    esac
+  else
+    case $cli in
+      codex) if has_block "$CODEX_MD"; then fc_upsert_rules "$CODEX_MD"; fi ;;
+      kiro) if [ -f "$KIRO_STEER" ]; then fc_render_rules; fc_commit "$FC_TMP" "$KIRO_STEER" "fleet rules (Kiro steering)"; fi ;;
+      agy) if [ -f "$AGY_RULE" ]; then agy_render; fi ;;
+    esac
+  fi
+  roles_one "$cli"
+  case $cli in
+    codex) codex_outbox_refresh ;;
+    opencode) if oc_agents; then opencode_plugins_refresh; fi ;;
+    agy) skills_refresh ;;
+  esac
+  gone_note "$cli"
+  # the version fleet doctor compares with the kit; only for a CLI an installer marked, and only when all of it worked
+  mark=$FC_FLEET_DIR/installed/$cli
+  if [ "$FC_DRY" = 0 ] && [ -f "$mark" ] && [ "$(cut -d' ' -f1 "$mark")" != "v$(tr -d ' \n' < "$FC_REPO/VERSION")" ]; then fc_mark_installed "$cli"; fi
+}
+BEHIND="" GIT_DIR_FLAG="" FC_NOTE_LATER=1
+refresh_every() {
+  local cli rc
+  fc_gone_roles  # once, not once per CLI
+  for cli in claude codex opencode kiro agy; do
+    want "$cli" || continue
+    set +e  # not `( ... ) ||`: bash ignores set -e inside that, and a failed step would pass
+    ( set -e; refresh_one "$cli" ); rc=$?
+    set -e
+    case $rc in 0) ;; 5) BEHIND="$BEHIND $cli"; GIT_DIR_FLAG=" --allow-git-dir" ;; *) BEHIND="$BEHIND $cli" ;; esac
+  done
 }
 fc_rm_dir() {
   if [ "$FC_DRY" = 1 ]; then fc_say "would remove: lanes-scope prompts ($1)"; return 0; fi
@@ -169,29 +270,16 @@ case $cmd in
     fi
     [ -z "$NEW_SCOPE" ] || FC_RULES_SCOPE=$NEW_SCOPE
     fc_write_fleet_md
-    if [ "$FC_RULES_SCOPE" = lanes ]; then
-      # issue #94: no home config keeps a copy; each fleet lane gets the rules with its role prompt
-      if want claude; then fc_claude_unimport "$CLAUDE_MD"; fi
-      if want codex; then fc_remove_block "$CODEX_MD"; fi
-      if want opencode; then fc_opencode_unlist "$OC/opencode.json"; fi
-      if want kiro; then fc_rm "$KIRO_STEER" "fleet rules (Kiro steering; rules scope lanes)"; fi
-      if want agy; then fc_rm "$AGY_RULE" "fleet rules (agy global rule; rules scope lanes)"; fi
-    else
-      if [ "$OLD_SCOPE" = lanes ]; then  # back to global: put back what refresh can
-        if want claude; then fc_claude_import "$CLAUDE_MD"; fi
-        if want codex && some "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_upsert_rules "$CODEX_MD"; fi
-        if want opencode && oc_agents; then fc_opencode_rules "$OC"; fi
-        if { want kiro && some "$KIRO_AGENTS"/fleet-*.json; } || { want agy && some "$AGY_AGENTS"/fleet-*.md; }; then
-          fc_say "note: rerun install/kiro.sh or install/agy.sh to put their global rule files back"
-        fi
-      else
-        if want codex && has_block "$CODEX_MD"; then fc_upsert_rules "$CODEX_MD"; fi
-        if want kiro && [ -f "$KIRO_STEER" ]; then fc_render_rules; fc_commit "$FC_TMP" "$KIRO_STEER" "fleet rules (Kiro steering)"; fi
-        if want agy && [ -f "$AGY_RULE" ]; then agy_render; fi
-      fi
+    refresh_every
+    lanes_dir_done
+    fc_unknown_note
+    if [ -n "$BEHIND" ]; then
+      for cli in $BEHIND; do
+        flag=; [ "$cli" != agy ] || flag=$GIT_DIR_FLAG
+        printf 'STILL OLD: %s has files from an older kit; fix what the WARN or error line above names, then run: fleet install %s --no-desks%s\n' "$cli" "$cli" "$flag" >&2
+      done
+      exit 4
     fi
-    roles_refresh every
-    skills_refresh
     fc_say "done: fleet rules refreshed ($FC_FLEET_MD, scope $FC_RULES_SCOPE)"
     ;;
   uninstall)
@@ -208,7 +296,11 @@ case $cmd in
     fi
     if want kiro; then fc_rm "$KIRO_STEER" "fleet rules (Kiro steering)"; fi
     if want agy; then fc_rm "$AGY_RULE" "fleet rules (agy global rule)"; fi
-    FC_RULES_SCOPE=global roles_refresh  # issue #94: role prompts lose the rules they carried in lanes scope
+    if [ "$OLD_SCOPE" = lanes ]; then  # issue #94: role prompts lose the rules they carried in lanes scope
+      FC_RULES_SCOPE=global
+      for cli in codex opencode kiro agy; do if want "$cli"; then roles_one "$cli"; fi; done
+      lanes_dir_done
+    fi
     if [ "$CLIS" = claude,codex,opencode,kiro,agy ]; then
       fc_rm "$FC_FLEET_MD" "AGENTS.fleet.md"
       fc_rm "$FLEET_CONFIG_DIR/rules.env" "fleet rules placeholder values"

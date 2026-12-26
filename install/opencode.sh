@@ -38,12 +38,7 @@ done
 fc_require_python
 fc_guard_inherited  # issue #615: no write to the live config through a lane-inherited override
 fc_need jq
-URL=${FLEET_OC_GOAL_PLUGIN_URL:-https://github.com/sblattj/opencode-goal-pro-max-complete-plugin}
-REF=${FLEET_OC_GOAL_PLUGIN_REF:-v1.6.0}
-PLUGIN_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/opencode-goal-pro-max-complete-plugin
-C_URL=${FLEET_OC_COMPACT_PLUGIN_URL:-https://github.com/sblattj/opencode-compact-at-token-limit}
-C_REF=${FLEET_OC_COMPACT_PLUGIN_REF:-v0.1.2}
-C_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/opencode-compact-at-token-limit
+. "$FC_REPO/install/opencode_plugins.sh"  # the pins (URL, REF, PLUGIN_DIR, C_*), oc_plugin, oc_goal_cmd
 C_LIMIT=${FLEET_OC_COMPACT_LIMIT-}
 CONF=${FLEET_OC_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}
 STATE_OC=${XDG_STATE_HOME:-$HOME/.local/state}/opencode
@@ -52,39 +47,6 @@ STATE_OC=${XDG_STATE_HOME:-$HOME/.local/state}/opencode
 if [ -n "$C_LIMIT" ] && ! printf '%s' "$C_LIMIT" | grep -Eq '^[0-9]+(\.[0-9]+)?[kKmM]?$'; then
   fc_die "FLEET_OC_COMPACT_LIMIT=$C_LIMIT is not a token count (150000, 150k, 1.5m, 0 = off)"
 fi
-
-# oc_plugin LABEL URL REF DIR: clone a plugin at REF into DIR, or reuse what is there
-oc_plugin() {
-  local label=$1 url=$2 ref=$3 dir=$4
-  if [ -d "$dir/.git" ]; then
-    # issue #801: a clone at an older pin moves to the new one (the goal plugin needs v1.6.0 on OpenCode v2), unless
-    # someone changed files in it: those are left alone, with a warning
-    local old; old=$(git -C "$dir" describe --tags --always 2>/dev/null || echo "unknown ref")
-    if [ "$old" = "$ref" ]; then
-      fc_say "unchanged: $label already cloned at $dir ($old)"
-    elif [ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]; then
-      fc_warn "$label at $dir has local changes, so it stays at $old (wanted $ref); commit or drop them and run this again"
-    elif [ "$FC_DRY" = 1 ]; then
-      fc_say "would run: git -C $dir fetch --depth 1 origin tag $ref && git -C $dir checkout $ref (now $old)"
-    else
-      git -C "$dir" fetch --depth 1 origin tag "$ref" && git -C "$dir" -c advice.detachedHead=false checkout --quiet "$ref" \
-        || fc_die "could not move $label at $dir from $old to $ref"
-      fc_say "updated: $label $old -> $ref"
-    fi
-  elif [ -f "$dir/package.json" ]; then
-    # installed by the plugin's own installer (no .git): use it as is, never clone over it
-    fc_say "unchanged: $label already installed at $dir (not a git clone; wanted $ref)"
-  elif [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
-    fc_die "$dir exists, is not empty and holds no plugin; move it aside or set XDG_DATA_HOME"
-  elif [ "$FC_DRY" = 1 ]; then
-    fc_say "would run: git clone --depth 1 --branch $ref $url $dir"
-  else
-    fc_need git
-    mkdir -p "$(dirname "$dir")"
-    git clone --depth 1 --branch "$ref" "$url" "$dir"
-    fc_say "cloned: $label $ref -> $dir"
-  fi
-}
 
 fc_link_bins
 
@@ -112,12 +74,6 @@ oc_plugins='
   | .plugin |= upsert($c; [ref, (opts
       | if $l != "" then .limit = ($l | if test("^[0-9]+$") then tonumber else . end)
         elif has("limit") then . else .limit = 175000 end)])'
-
-# The goal plugin's /goal command (#801): on OpenCode v1 the server knows /goal only from this config entry, so without
-# it a command call for goal fails (500) and a lane's goal can't be armed over the session command API (#794). The
-# plugin's own installer writes the same entry; a kit-only box had none. OpenCode v2 reads /goal through the plugin
-# and runs the same with or without it. One the user already has is kept as it is.
-oc_goal_cmd='.command.goal = (.command.goal // {description: "Set a session-scoped goal and auto-continue until complete.", template: "$ARGUMENTS", agent: "build"})'
 
 mesh_path="$FC_REPO/lib/fleet_mesh.py"
 filter="$oc_plugins | $oc_goal_cmd | .mcp.fleet = {type:\"local\",command:[\"python3\",\$m,\"serve\"],enabled:true}"

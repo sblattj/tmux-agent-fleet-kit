@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- After `fleet update` every installed CLI has the new version's files, or the update names the CLI that doesn't (fixes #542).
+  - Codex's outbox deny rules and the OpenCode goal and compact plugins (with the `/goal` entry) stayed on the old version. They are refreshed now, only for a CLI the kit was installed for.
+  - A CLI that can't be refreshed, for example because `opencode.json` has a comment in it or a download fails, no longer goes unnoticed or stops the others: a `STILL OLD:` line gives the command to run, and `fleet update` exits 4. The very first update to this version is still run by the old updater, so it prints that line and a WARN, but exits 0.
+  - A kit file you had edited is still replaced, but the update names it and where your text is kept. That now covers the Antigravity skill copies, which were overwritten with no copy.
+  - A CLI you removed since keeps its files, and a note says where they are. Nothing is downloaded for it.
+  - `fleet doctor install` says when a CLI's files were last written by an older kit.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added

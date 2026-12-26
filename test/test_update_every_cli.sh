@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# test_update_every_cli.sh: issue #542. After `fleet update` every installed CLI's kit files are on the new version, or
+# that CLI is named with the command to run and the update does not end like a plain success (exit 4).
+# test_update_refreshes_copies.sh (#625) covers the role files and the agy skills; this covers what was still old after
+# it: Codex's outbox deny rules, OpenCode's goal plugin and /goal entry, the installed/<cli> version markers; one CLI
+# that can't be refreshed (it used to be skipped without a word, or to stop the CLIs after it); a hand-edited file (kept
+# as a copy and named); a Claude-only box (no other CLI is run or written for); a CLI removed since (no download for it).
+# Decoy releases vA (this tree) and vB, scratch HOMEs, a local git repo as the goal plugin's origin. No network.
+set -u
+. "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
+for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_UI_PAGES=off  # never fetch the Fleet UI page from GitHub (#1021)
+. "$(dirname "$0")/no_host_roles.sh"  # issue #255
+unset CODEX_HOME KIRO_HOME CLAUDE_CONFIG_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME TMUX TMUX_PANE
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-everycli.XXXXXX")
+tmp=$(cd "$tmp" && pwd -P)
+cleanup() { local rc=$?; rm -rf "${tmp:?}"; exit "$rc"; }
+trap cleanup EXIT
+fails=0
+pass() { printf 'PASS %s\n' "$1"; }
+fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
+eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (want '$3' got '$2')"; fi; }
+has() { if grep -qE -- "$2" "$3"; then pass "$1"; else fail "$1 (no '$2' in: $(tail -4 "$3"))"; fi; }
+hasnt() { if grep -qE -- "$2" "$3"; then fail "$1 ($(grep -E -- "$2" "$3" | head -2))"; else pass "$1"; fi; }
+command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required for this test"; exit 1; }
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 FLEET_AGY_BIN=$tmp/no-agy FLEET_NO_DESKS=1 FLEET_CDP_INSTALL=0
+M=decoy542
+
+# Every CLI is a stub that only logs its call.
+mkdir -p "$tmp/bin"
+for c in claude codex opencode kiro-cli; do
+  printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$c" "$tmp/calls.log" > "$tmp/bin/$c"; chmod +x "$tmp/bin/$c"
+done
+export PATH="$tmp/bin:$PATH"
+: > "$tmp/calls.log"
+
+A=$(tr -d ' \n' < "$ROOT/VERSION")
+B=${A%.*}.$((${A##*.} + 1))
+src=$tmp/src
+mkdir -p "$src"
+(cd "$ROOT" && tar --exclude ./.git -cf - .) | (cd "$src" && tar -xf -)
+git -C "$src" init -q -b main
+git -C "$src" add -A && git -C "$src" commit -qm "v$A" && git -C "$src" tag "v$A"
+for f in roles/decide.md roles/codex-outbox-deny.rules roles/decide.codex.toml skills/running-the-decisions-desk/SKILL.md; do
+  printf '\n# %s\n' "$M" >> "$src/$f"
+done
+jq --arg m "$M" '.description += " " + $m' "$src/roles/decide.opencode.json" > "$tmp/oc.json" && mv "$tmp/oc.json" "$src/roles/decide.opencode.json"
+git -C "$src" rm -q skills/running-the-decisions-desk/desk.sh  # a file the new release no longer has
+echo "$B" > "$src/VERSION"
+git -C "$src" commit -qam "v$B" && git -C "$src" tag "v$B"
+
+PIN=$(sed -n 's/.*FLEET_OC_GOAL_PLUGIN_REF:-\(v[0-9.]*\)}.*/\1/p' "$ROOT"/install/*.sh | head -1)
+eq "the goal plugin's pin is readable (control)" "$(printf '%s' "$PIN" | grep -cE '^v[0-9]+\.[0-9]+\.[0-9]+$')" 1
+plug=$tmp/plug
+git init -q -b main "$plug"
+printf '{"name":"fixture"}\n' > "$plug/package.json"
+git -C "$plug" add -A && git -C "$plug" commit -qm old && git -C "$plug" tag v0.0.1
+echo new > "$plug/new.js"
+git -C "$plug" add -A && git -C "$plug" commit -qm pin && git -C "$plug" tag "$PIN"
+
+# new_home NAME: a scratch HOME with its own kit clone at vA. Sets H, K and P (the goal plugin's dir).
+new_home() {
+  H=$tmp/$1/home K=$tmp/$1/kit
+  mkdir -p "$H/.local/share/opencode-compact-at-token-limit"
+  git clone -q "$src" "$K" && git -C "$K" checkout -q -B main "v$A"
+  printf '{"name":"fixture"}\n' > "$H/.local/share/opencode-compact-at-token-limit/package.json"
+  P=$H/.local/share/opencode-goal-pro-max-complete-plugin
+  git clone -q "$plug" "$P"
+}
+inst() { HOME=$H FLEET_PREFIX=$H/.local bash "$K/install/$1.sh" --no-desks "${@:2}" > "$tmp/install.log" 2>&1 \
+  || { fail "install $1 ($(tail -1 "$tmp/install.log"))"; }; }
+fleet() { HOME=$H FLEET_PREFIX=$H/.local "$K/bin/fleet" "$@"; }
+update() { fleet update --to "v$B" > "$tmp/update.log" 2>&1; rc=$?; }
+all() { local c; new_home "$1"; for c in codex opencode kiro agy; do inst "$c"; done; }
+older_opencode() {  # as an older release left it: the plugin at an older tag, no /goal entry
+  git -C "$P" -c advice.detachedHead=false checkout -q v0.0.1
+  jq 'del(.command)' "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+}
+state() { if [ ! -e "$1" ]; then echo absent; elif grep -q "$M" "$1"; then echo fresh; else echo stale; fi; }
+marker() { cut -d' ' -f1 "$H/.config/fleet/installed/$1" 2>/dev/null || echo none; }
+doc() { fleet doctor install --json 2>/dev/null | jq -r --arg n "$1 files" '[.items[] | select(.name == $n) | .verdict + " " + (.fix // "")][0] // "none"'; }
+
+# 1. what was still old
+all all; OC=$H/.config/opencode/opencode.json
+older_opencode
+eq "before: codex outbox rules" "$(state "$H/.codex/rules/fleet-outbox.rules")" stale
+update
+eq "update exits 0" "$rc" 0
+has "a full refresh ends in the plain line" "^updated: v$A -> v$B \([^)]*\)\$" "$tmp/update.log"
+eq "codex outbox rules" "$(state "$H/.codex/rules/fleet-outbox.rules")" fresh
+eq "opencode goal plugin at the pin" "$(git -C "$P" describe --tags)" "$PIN"
+eq "opencode /goal entry" "$(jq -r '.command.goal.template' "$OC")" '$ARGUMENTS'
+for c in codex opencode kiro agy; do eq "$c marker" "$(marker "$c")" "v$B"; done
+eq "a skill file the release dropped is gone" "$([ -e "$H/.gemini/config/skills/running-the-decisions-desk/desk.sh" ] && echo there || echo gone)" gone
+hasnt "no edit is reported when nothing was edited" "had changed" "$tmp/update.log"
+eq "doctor: codex files fine" "$(doc codex)" none
+printf 'v0.0.1 2026-01-01T00:00:00Z\n' > "$H/.config/fleet/installed/codex"
+eq "doctor: codex files older than the kit" "$(doc codex)" "stale fleet install codex --no-desks"
+printf 'v0.0.1 2026-01-01T00:00:00Z\n' > "$H/.config/fleet/installed/codex"
+fleet rules refresh > "$tmp/again.log" 2>&1
+eq "a second refresh writes no file" "$(grep -cE '^(wrote|copied|linked|updated):' "$tmp/again.log")" 0
+eq "a refresh moves the marker" "$(marker codex)" "v$B"
+
+# 2. hand edits: replaced, named, and the text is kept
+all edits; OC=$H/.config/opencode/opencode.json
+E=mine542
+SK=$H/.gemini/config/skills/running-the-decisions-desk/SKILL.md
+for f in "$H/.codex/fleet-decide.config.toml" "$H/.codex/rules/fleet-outbox.rules" "$H/.gemini/config/agents/fleet-decide.md" "$SK"; do
+  printf '\n# %s\n' "$E" >> "$f"
+done
+for f in "$H/.kiro/agents/fleet-decide.json" "$OC"; do
+  jq --arg e "$E" 'if .agent then .agent["fleet-decide"].description = $e | .model = "mine/model" else .description = $e end' "$f" > "$tmp/x.json" && cat "$tmp/x.json" > "$f"
+done
+update
+eq "edits: update exits 0" "$rc" 0
+for w in fleet-decide.config.toml fleet-outbox.rules fleet-decide.md fleet-decide.json running-the-decisions-desk 'opencode.json \(agent fleet-decide\)'; do
+  has "edits: names $w" "^WARN: you had changed .*$w.*; .* is in " "$tmp/update.log"
+done
+eq "edits: only the edited ones are named" "$(grep -c 'you had changed' "$tmp/update.log")" 6
+bad=
+while IFS= read -r c; do grep -rq "$E" "$c" 2>/dev/null || bad="$bad $c"; done < <(sed -n 's/^WARN: you had changed .* is in //p' "$tmp/update.log")
+eq "edits: every named copy holds the edit" "${bad:-none}" none
+eq "edits: the user's own opencode.json key stays" "$(jq -r .model "$OC")" mine/model
+
+# 3. one CLI can't be refreshed: named with its command, the others are refreshed, no plain success
+all broken; OC=$H/.config/opencode/opencode.json
+{ echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+cp "$OC" "$tmp/oc.before"
+update
+eq "broken: update exits 4" "$rc" 4
+has "broken: names opencode and its command" '^STILL OLD: opencode.*fleet install opencode --no-desks' "$tmp/update.log"
+hasnt "broken: only opencode is named" '^STILL OLD: (codex|kiro|agy|claude)' "$tmp/update.log"
+has "broken: the last word is not a plain success" "^updated: v$A -> v$B .*but .*STILL OLD" "$tmp/update.log"
+eq "broken: the file is left as it was" "$(cmp "$OC" "$tmp/oc.before" && echo same)" same
+eq "broken: codex refreshed" "$(state "$H/.codex/fleet-decide.config.toml")" fresh
+eq "broken: kiro refreshed" "$(state "$H/.kiro/agents/fleet-decide.json")" fresh
+eq "broken: agy refreshed" "$(state "$H/.gemini/config/agents/fleet-decide.md")" fresh
+eq "broken: opencode marker stays old" "$(marker opencode)" "v$A"
+eq "broken: doctor names it" "$(doc opencode)" "stale fleet install opencode --no-desks"
+cat "$tmp/oc.before" | sed 1d > "$OC"
+fleet update --to "v$B" > "$tmp/update.log" 2>&1; eq "broken, then fixed: a rerun exits 0" "$?" 0
+eq "broken, then fixed: opencode marker" "$(marker opencode)" "v$B"
+
+# 4. the goal plugin's origin is gone (offline): named, and the rest of OpenCode and the other CLIs are refreshed
+all offline; OC=$H/.config/opencode/opencode.json
+older_opencode; git -C "$P" remote set-url origin "$tmp/nowhere"; git -C "$P" tag -d "$PIN" >/dev/null
+update
+eq "offline: update exits 4" "$rc" 4
+has "offline: names opencode" '^STILL OLD: opencode.*fleet install opencode --no-desks' "$tmp/update.log"
+eq "offline: opencode agent refreshed" "$(jq -r '.agent["fleet-decide"].description' "$OC" | grep -c "$M")" 1
+eq "offline: agy refreshed" "$(state "$H/.gemini/config/agents/fleet-decide.md")" fresh
+
+# 5. a plugin clone with the user's own commits, or newer than the pin, is never moved
+all own; OC=$H/.config/opencode/opencode.json
+git -C "$P" commit -q --allow-empty -m mine; at=$(git -C "$P" rev-parse HEAD)
+update
+eq "own plugin commit: exits 0" "$rc" 0
+eq "own plugin commit: left alone" "$(git -C "$P" rev-parse HEAD)" "$at"
+
+# 6. OpenCode was removed since: nothing is downloaded for it
+all removed; OC=$H/.config/opencode/opencode.json
+older_opencode
+FLEET_OPENCODE_BIN=$tmp/no-opencode fleet update --to "v$B" > "$tmp/update.log" 2>&1; rc=$?
+eq "removed: update exits 0" "$rc" 0
+eq "removed: its files stay" "$(jq -r '.agent | has("fleet-decide")' "$OC")" true
+eq "removed: the plugin is not fetched" "$(git -C "$P" describe --tags)" v0.0.1
+has "removed: says so" '^note: the opencode command was not found on this machine; its kit files are kept: ' "$tmp/update.log"
+
+# 7. Claude only: no other CLI is run, asked for or written for, and no plugin is fetched
+new_home claudeonly
+mkdir -p "$H/.claude"; inst claude
+git -C "$P" -c advice.detachedHead=false checkout -q v0.0.1
+: > "$tmp/calls.log"
+update
+eq "claude only: update exits 0" "$rc" 0
+eq "claude only: no CLI is run" "$(cat "$tmp/calls.log")" ""
+for d in .codex .kiro .gemini .config/opencode; do eq "claude only: no $d written" "$([ -e "$H/$d" ] && echo written || echo none)" none; done
+eq "claude only: no plugin fetched" "$(git -C "$P" describe --tags)" v0.0.1
+eq "claude only: one marker, moved" "$(ls "$H/.config/fleet/installed" | grep -v '^\.' | tr '\n' ' ')$(marker claude)" "claude v$B"
+hasnt "claude only: no other CLI is mentioned" 'codex|opencode|kiro|agy' "$tmp/update.log"
+
+[ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAILED"
+[ "$fails" = 0 ]
