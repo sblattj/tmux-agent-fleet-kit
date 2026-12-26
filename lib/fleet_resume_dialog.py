@@ -200,7 +200,10 @@ def main(argv):
             print("resume-dialog: no pane for %s" % argv[1])
             return 2
         if argv[0] == "shows":
-            d = _look(pane)[0]
+            d, _why, s = _look(pane)
+            if s is None:
+                print("resume-dialog %s: could not read the pane" % pane)
+                return 3
             print("resume-dialog %s: %s" % (pane, ("on the dialog, cursor on %s" % d["cursor"]) if d else "no dialog"))
             return 0 if d else 1
         if not on():

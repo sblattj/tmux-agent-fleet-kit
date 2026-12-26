@@ -52,6 +52,23 @@ def _ps(pid, fields, env=None):
         return ""
 
 
+def runs(pid, name):
+    """Does pid live with name in its command? After a power cut the pid a lock names can be a later program's. A command
+    ps can't tell counts as a yes."""
+    try:
+        if int(pid) <= 1:
+            return False
+        out = _ps(pid, "stat=,command=")
+        if out:
+            return not out.startswith("Z") and name in out
+        os.kill(int(pid), 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
+        return False
+    return True
+
+
 def is_runner(pid):
     """Is pid a live `fleet_tmux_socket_move.sh --restart` process (never a zombie or a reused pid)?"""
     out = _ps(pid, "stat=,command=")
