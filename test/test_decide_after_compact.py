@@ -163,6 +163,8 @@ class AfterCompact(Base):
         self.assertNotIn("Q902", out)
         listed = self.run_ok([FLEET, "decisions", "undelivered"]).stdout
         self.assertEqual(re.findall(r"(?m)^  (Q\d+)  ", listed), ["Q901", "Q902"])
+        self.save(self.amended("Q903", 1, relayedTo=["lane-b"]))  # sent to one lane only: the asker is still named
+        self.assertIn("  Q903  to lane-b, lane-a\n", self.run_hook())
         self.save(self.amended("Q902", 25))
         self.assertIn("no answer changed in the last 24 hours", self.run_hook())
         self.save(*(self.amended("Q%d" % (900 + n), 1) for n in range(8)))
@@ -353,6 +355,7 @@ class AfterCompact(Base):
                     self.assertRegex(out, r"(?m)^1 part of the record is damaged, .*; status not known: Q903$")
         self.save(*(self.call("Q%d" % (900 + n), status="x") for n in range(7)))
         self.unknown("7 parts; status not known: Q900, Q901, Q902, Q903, Q904, …)")
+        self.assertRegex(self.run_ok([FLEET, "decisions", "undelivered"]).stdout, r"Q904, Q905, Q906\n$")  # all of them
 
     def test_a_call_only_one_reader_can_use_is_never_dropped_in_silence(self):
         self.save(self.call("Q901", at=5))  # the strict reader drops it, the lenient one lists it

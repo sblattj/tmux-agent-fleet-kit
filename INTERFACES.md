@@ -722,7 +722,7 @@ fleet decisions recent [--json] [--limit N] [--width N]   read-only, any role (#
 fleet decisions undelivered              read-only, any role (#1126): "Answers not delivered yet: N", then "  <id>  to <lanes>"
                                          per answered call with a lane whose inbox does not have the current answer, from
                                          decisions.jsonl alone. Then, when there are any, "Answers changed after they were given: N"
-                                         and "  <id>  <when>  to <lanes>": the desk relays such a change by hand, so the record
+                                         and "  <id>  <when>  to <lanes>": the desk relays such a change by hand to every asker, so the record
                                          doesn't say if it arrived. Damaged parts of the record are counted on a last line, with
                                          the ids of calls whose status the kit doesn't know.
 fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
@@ -1222,13 +1222,13 @@ message(s), latest from X. Run peer_inbox ...`, which Claude Code shows as a sys
 the time, a line saying it is data and no card was shown, `Open calls: N` with `  <id>  <asker>  <age>[ STALE]
 <question>` oldest first, and `Answers not delivered yet: N` with `  <id>  to <lanes>` (a lane whose `answerDelivery`
 step has neither `inbox` nor `handoff`). An answer amended in the store keeps no such step and the desk relays it by hand,
-so those of the last 24 hours follow as `Answers changed in the last 24 hours: N` with `  <id>  to <lanes>`, never as
-delivered. At most 6000 UTF-16 units, 10 answers and 5 changed ones; `N more: fleet decisions lc` (or `undelivered`) counts the rest. Nothing open is one
+so those of the last 24 hours follow, with every asker and every lane the change named, as `Answers changed in the last 24 hours: N` with `  <id>  to <lanes>`, never as
+delivered. A change saved only in the decisions log is not read here until `fleet decisions retry <id>` puts it in the store. At most 6000 UTF-16 units, 10 answers and 5 changed ones; `N more: fleet decisions lc` (or `undelivered`) counts the rest. Nothing open is one
 line. It reads the store once under its shared lock, changes no file, and never counts a showing or issues a receipt. A
 missing, unreadable or locked store, or a damaged one with nothing readable to list, is one line saying the open calls are
 unknown, about 3 seconds after the start at the latest; beside a list, damaged parts and a possibly lost write are counted
 on a last line. A row only one of the kit's readers can use, or with a status the kit doesn't know, counts as damaged, and the
-latter is named (`status not known: <id>`); a
+latter is named (`status not known: <id>`, at most 5; `undelivered` names all); a
 damaged goal file gets its own line, since a call it closed may then be listed. Silent for any other `source`, role or name, and in a side run. Codex, OpenCode, Kiro and Antigravity
 DECIDEs get no such print: the kit wires it for Claude Code only.
 **The doorbell carries the lines (issue #971).** A wake used to cost two full-context requests, one only to call
