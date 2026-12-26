@@ -878,6 +878,22 @@ def own_activity(name, e, launched):
     return last, turn
 
 
+def desk_command_runs(e, launched):
+    """Issue #1124: True when a claude desk has a background command running that its idle park would end. A desk keeps
+    Monitors on purpose, so only those is False. Status shell with nothing readable to say why is True."""
+    if e.get("cli") != "claude" or not claude_bg_shell(e.get("session_id")):
+        return False
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if lib and lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_pause
+        tasks = fleet_pause.tasks_of({"session_id": e["session_id"], "launchedAt": launched})
+        return not tasks or any(t.get("tool") != "Monitor" for t in tasks)
+    except Exception:
+        return True
+
+
 def claude_bg_shell(sid):
     """issue #390: True when the session's newest status is `shell`: idle with a background command (or a Monitor)
     running, which ends with the session."""
@@ -1267,8 +1283,11 @@ def facts(name, e, act):
             last = max(last, probe_turn_last(e, own, launched) if role == "probe" else NOW)
         elif turn is None:                      # can't tell from its records: the window's time, which errs to active
             last = max(last, act[pane].activity if pane in (act or {}) else 0)
-    # issue #390: workers only. A desk's standing Monitor is status shell too, and a desk is parked with it on purpose
+    # issue #390: a desk's standing Monitor is status shell too, and a desk is parked with it on purpose; a command it
+    # runs holds it (#1124), looked at only where idle_park can park it
     shell = bool(alive and role == "worker" and e.get("cli") == "claude" and claude_bg_shell(e.get("session_id")))
+    if alive and desk_idle_park_secs(role):
+        shell = desk_command_runs(e, launched)
     action = "-"
     if status == "live" and role == "worker":
         if gs == "none":
@@ -1283,7 +1302,7 @@ def facts(name, e, act):
     elif status == "live" and alive and not turn and young == 0 and last and desk_idle_park_secs(role) \
             and NOW - last >= desk_idle_park_secs(role) \
             and not desk_cron_wake_due(name, role, last) and not pane_owner().paneless_adopted(e):
-        action = "park"                         # issue #143: a desk idle past its roles.toml idle_park, nothing unread;
+        action = "keep-shell" if shell else "park"  # issue #143: a desk idle past its roles.toml idle_park, nothing unread;
                                                 # #782: not on the tick its cron wake is due (the park would cut that turn);
                                                 # #836: never a desk adopted by pid, which has no pane to park
     elif status == "live" and role == "probe" and alive and last and NOW - last > probe_limits()[0]:
@@ -2777,8 +2796,8 @@ cmd_park() {
     if [ -n "$prl" ] && ! pyh goalwait "$name" >/dev/null 2>&1; then
       die "$name owns pr-loop ${prl#* } whose PR waits on us; not parked (fleet park $name --force parks it anyway)"
     fi
-    # issue #390: ending the session ends its background commands (a test, a CI watch)
-    if [ "$(pyh facts "$name" | jq -r .bgShell)" = true ]; then
+    # issue #390: ending the session ends its background commands (a test, a CI watch). A desk a person turned off goes
+    if ! desk_is_off "$name" && [ "$(pyh facts "$name" | jq -r .bgShell)" = true ]; then
       die "$name has a background command running in its session, which a park would kill; not parked (wait for it, or fleet park $name --force parks it anyway)"
     fi
   fi

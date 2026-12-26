@@ -28,6 +28,8 @@ Setting: roles.toml, top level, `account_dialog`:
   continue  Claude's own 'Continue, and don't ask again for A -> B' where the dialog offers it (same session id; Claude
             saves the approval and shares the session's history with the signed-in account), else as fresh; between
             two personal gmail accounts, Copy
+Exit ends the session's background commands, so one that still runs (a Monitor doesn't count) holds the lane at the
+dialog, up to the account rollover's move bound (issue #1124); past it the new session's first message names the command.
 
 Vault: ${MACSUB_HOME:-~/.macsub}/accounts/*.json; only oauthAccount.accountUuid and organizationUuid are read (plus
 whether emailAddress is a personal gmail address, kept as a yes or no), compared with the last session-owner row of
@@ -91,7 +93,7 @@ PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_RO
             "XDG_CONFIG_HOME", "MACSUB_HOME", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON", "CLAUDE_CONFIG_DIR",
             "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_PROOF_TIMEOUT",
             "FLEET_ACCOUNT_DIALOG_POLL", "FLEET_ACCOUNT_DIALOG_WOKE", "FLEET_ACCOUNT_DIALOG_COPY_WAIT",
-            "FLEET_ACCOUNT_DIALOG_WINDOW",
+            "FLEET_ACCOUNT_DIALOG_WINDOW", "FLEET_ROLLOVER_MOVE",
             "FLEET_GH_BIN") + limit.PASS_ENV
 
 
@@ -571,6 +573,36 @@ def _relay_parent(name, home):
         return False
 
 
+def _commands(entry, sid):
+    """The background commands of the session that still run, from its transcript, on one line. A Monitor is none: it is
+    started again on purpose. "" also when that can't be told, so a transcript nobody can read holds no lane."""
+    try:
+        import fleet_bg_tasks
+        since = max(entry.get("at") or "", entry.get("resumedAt") or "")
+        tasks = fleet_bg_tasks.live(mesh._claude_transcript(sid), since=since or None)
+        named = [t.get("description") or t.get("command") or t["task_id"] for t in tasks if t["tool"] != "Monitor"]
+        return "; ".join(" ".join(str(n).split())[:120] for n in named)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _command_holds(name, entry, sid, pane):
+    """issue #1124: Exit ends the session's background commands, so one that runs holds the lane as an open turn does, but
+    never past the rollover's move bound: a lane at its usage limit must still move. "busy: ..." while it holds."""
+    runs = _commands(entry, sid)
+    if not runs:
+        return None
+    import fleet_account_rollover
+    row = _row(name, sid, pane)
+    if not row.get("commandSince"):
+        row["commandSince"] = time.time()
+        _save_try(name, row)
+        mesh.log("account-dialog %s: waits for a background command before Exit: %s" % (name, runs))
+    if time.time() - row["commandSince"] >= fleet_account_rollover.move_secs():
+        return None
+    return "busy: a background command still runs, which Exit would end: %s" % runs
+
+
 def fresh(name, entry, sid, pane):
     """Write the handoff (and the goal line), pick Exit, reopen fresh. Nothing is pressed unless both are on disk."""
     why = refusal(sid)
@@ -593,6 +625,7 @@ def fresh(name, entry, sid, pane):
     except Exception as e:
         return "failed: %s, so nothing was pressed" % e
     relays = [pick for pick, home in _relay_homes() if _relay_parent(name, home)]
+    runs = _commands(entry, sid)
     res = press(pane, sid, "exit")
     if res != "exited":
         return res
@@ -609,8 +642,9 @@ def fresh(name, entry, sid, pane):
         return "stopped: Exit was picked and the handoff is %s, but the fresh start failed (%s)" % (hp, out)
     try:
         mesh.deliver(FROM, name, "You are a fresh start of %s: the Claude login changed and the old session was closed. "
-                     "Your predecessor's handoff is %s. Read it and your unread inbox, then go on. %s"
-                     % (name, hp, mesh.CHECK_FIRST))
+                     "Your predecessor's handoff is %s. Read it and your unread inbox, then go on. %s%s"
+                     % (name, hp, mesh.CHECK_FIRST, " A background command still ran there and was ended with it: %s. "
+                        "Look at what it left before you start it again." % runs if runs else ""))
     except Exception as e:
         mesh.log("account-dialog %s: the fresh-start note was not sent: %s" % (name, e))
     return "fresh: new session from %s%s" % (hp, ", goal set again" if cond else "")
@@ -798,7 +832,9 @@ def handle(name, how, only_continue=False, explicit=False):
             else:
                 res = "not-offered"
             if res == "not-offered" and not only_continue:
-                res = fresh(name, e, sid, pane)
+                # a typed --mode goes on at once, and so does one with the setting off: no watcher would look again
+                hold = None if explicit or mode() not in MODES else _command_holds(name, e, sid, pane)
+                res = hold or fresh(name, e, sid, pane)
     if res.startswith(("busy", "gone", "not-offered")):
         return res
     mesh.log("account-dialog %s: %s" % (name, res))

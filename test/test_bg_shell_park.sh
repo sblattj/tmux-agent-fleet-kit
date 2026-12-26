@@ -2,7 +2,8 @@
 # Issue #390: a worker whose Claude session has a background command running (sessions/<pid>.json status `shell`) is not
 # parked: ending the session kills the command. `fleet tick` shows keep-shell, `fleet park` refuses without --force,
 # `fleet cleanup` does not list it as quiet, and `fleet night` leaves such a loop lane up. Controls: the same lane with
-# status idle is parked as before, a dead pane's leftover `shell` file counts for nothing, and a desk is not affected.
+# status idle is parked as before, a dead pane's leftover `shell` file counts for nothing, a desk with only a Monitor is parked by
+# idle_park as before, and one with a command running is not (issue #1124).
 # Private tmux server, temp state and homes. Exit 1 on any FAIL.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -78,11 +79,34 @@ out=$(FLEET_NOW=$later "$LC" cleanup 2>&1)
 t "control: a quiet goal-less worker is listed" has "$out" "QUIET q4 " || printf '    %s\n' "$out"
 t "one with a background shell is not" hasnt "$out" "QUIET q5 "
 
-# ---- a desk past its idle_park: a standing Monitor is status shell too, so a desk is not held by it
+# ---- a desk past its idle_park: a standing Monitor is status shell too and does not hold it, a command does (#1124)
 printf '[idle_park]\nlearn = "10m"\n' > "$T/desk-roles.toml"
+task() { # N id tool words input-json: a background task of session N that starts now
+  jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg i "$2" --arg n "$3" --arg w "$4" --argjson in "$5" \
+    '{type:"assistant",timestamp:$ts,message:{role:"assistant",content:[{type:"tool_use",id:$i,name:$n,input:$in}]}}, {type:"user",timestamp:$ts,message:{role:"user",content:[{type:"tool_result",tool_use_id:$i,content:$w}]}}' \
+    >> "$FLEET_CLAUDE_HOME/projects/slug/$(uid "$1").jsonl"
+}
+learn() { FLEET_ROLES_FILE=$T/desk-roles.toml FLEET_NOW=$later "$LC" tick --json --no-hooks 2>/dev/null | jq -r '.[]|select(.name=="LEARN")|.action'; }
 p6=$(mkwin LEARN); addlane LEARN claude learn "$(uid 6)" "$p6"; sess 6 shell
-eq "a desk past idle_park is still park with status shell" park \
-  "$(FLEET_ROLES_FILE=$T/desk-roles.toml FLEET_NOW=$later "$LC" tick --json --no-hooks 2>/dev/null | jq -r '.[]|select(.name=="LEARN")|.action')"
+task 6 mon1 Monitor "Monitor started (task mon1, persistent)" '{"command":"tail -f x","description":"Watch x","persistent":true}'
+eq "a desk past idle_park with only a Monitor is still park" park "$(learn)"
+task 6 cmd1 Bash "Command running in background with ID: cmd1" '{"command":"make all","description":"Build it all","run_in_background":true}'
+eq "with a command running too it is kept" keep-shell "$(learn)"
+FLEET_ROLES_FILE=$T/desk-roles.toml FLEET_NOW=$later "$LC" cleanup --apply > "$T/cleanup.out" 2>&1
+eq "cleanup --apply leaves it up" live "$(lstat LEARN)" || cat "$T/cleanup.out"
+out=$(FLEET_ROLES_FILE=$T/desk-roles.toml "$LC" park LEARN --no-compact 2>&1); rc=$?
+eq "and park refuses it" "1 live" "$rc $(lstat LEARN)"
+t "saying why" has "$out" "background command running" || printf '    %s\n' "$out"
+eq "the cost mode's idle park keeps it the same way" keep-shell \
+  "$(FLEET_COST_MODE=on FLEET_ROLES_FILE=/dev/null FLEET_NOW=$later "$LC" tick --json --no-hooks 2>/dev/null | jq -r '.[]|select(.name=="LEARN")|.action')"
+printf '{"type":"user","message":{"role":"user","content":"<task-notification><task-id>cmd1</task-id><status>completed</status></task-notification>"}}\n' >> "$FLEET_CLAUDE_HOME/projects/slug/$(uid 6).jsonl"
+eq "once the command ended it is park again" park "$(learn)"
+printf '[idle_park]\noutbox = "10m"\n' > "$T/off-roles.toml"
+p77=$(mkwin OUTBOX); addlane OUTBOX claude outbox "$(uid 77)" "$p77"; sess 77 shell
+task 77 cmd9 Bash "Command running in background with ID: cmd9" '{"command":"make all","run_in_background":true}'
+eq "control: this desk is held as well" true "$(FLEET_ROLES_FILE=$T/off-roles.toml "$LC" tick --json --no-hooks 2>/dev/null | jq -r '.[]|select(.name=="OUTBOX")|.bgShell')"
+out=$(FLEET_ROLES_FILE=$T/off-roles.toml "$FLEET" desks off OUTBOX --no-compact 2>&1); rc=$?
+eq "a desk that a person turns off is not held by it" "0 parked" "$rc $(lstat OUTBOX)" || printf '    %s\n' "$out"
 
 # ---- night
 cfix claude-achieved "$(uid 7)"; p7=$(mkwin loopA); addlane loopA claude worker "$(uid 7)" "$p7"; sess 7 idle
