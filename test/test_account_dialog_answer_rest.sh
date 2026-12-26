@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Part 2 of 3 of the issue #374 account dialog tests: (D), (E), (F), (G). Setup is in account_dialog_answer_common.sh.
+# Part 2 of 3 of the issue #374 account dialog tests: (D), (E), (E2), (F), (G). Setup is in account_dialog_answer_common.sh.
 . "$(dirname "$0")/account_dialog_answer_common.sh"
 setting continue  # the state (C2) left in part 1
 export FLEET_ACCOUNT_DIALOG_WINDOW=8  # one try at a dialog; the stub takes keys at once, and (G) has three tries (issue #611)
@@ -37,6 +37,18 @@ t "E: the new session is pointed at the handoff" grep -qF "$FLEET_STATE/handoff/
 t "E: the handoff has only the goal file and inbox pointers (issue #792)" bash -c 'grep -qF "$2" "$1" && grep -qF "/inbox/acda-goal.jsonl" "$1" && ! grep -q "Last assistant messages\|Files touched\|Last goal" "$1"' _ "$FLEET_STATE/handoff/acda-goal.md" "$G"
 t "E: the lane has the note in its inbox" until_ok 40 grep -q "fresh start of acda-goal" "$FLEET_STATE/inbox/acda-goal.jsonl"
 t "E: Exit only, never Copy" test "$(picks acda-goal)" = "exit "
+
+# --- (E2) a background command that runs is not ended by Exit
+login a; out=$(lane acda-cmd); s2=$(sid acda-cmd); TR=$FLEET_CLAUDE_HOME/projects/slug/$s2.jsonl; ts=$(date -u -v+5S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+5 seconds' +%Y-%m-%dT%H:%M:%SZ)
+jq -cn --arg ts "$ts" '{type:"assistant",timestamp:$ts,message:{role:"assistant",content:[{type:"tool_use",id:"t1",name:"Bash",input:{command:"sleep 900",description:"The long build",run_in_background:true}}]}}, {type:"user",timestamp:$ts,message:{role:"user",content:[{type:"tool_result",tool_use_id:"t1",content:"Command running in background with ID: bcmd1"}]}}' >> "$TR"
+login b; dialog acda-cmd exit login copy
+t "E2: a lane whose background command runs waits at the dialog" until_ok 80 jq -e '."acda-cmd".commandSince' "$FLEET_STATE/account-dialog/tries.json"
+sleep 2  # four more rounds of the watcher
+t "E2: and is not exited" test -z "$(picks acda-cmd)"
+jq -cn '{type:"user",message:{role:"user",content:"<task-notification><task-id>bcmd1</task-id><status>completed</status></task-notification>"}}' >> "$TR"
+t "E2: once the command ended, Exit is picked" until_ok 120 grep -qx exit "$ACCT_STUB/acda-cmd.picks"
+rm -f "$ACCT_STUB/acda-cmd.dialog"
+t "E2: and a fresh start follows" until_ok 160 grep -q "account-dialog acda-cmd: fresh: " "$FLEET_STATE/log/fleet.log"
 
 # --- (F)
 login a; "$FLEET" launch --dir "$W" acda-lost goal "$T/cond.txt" >/dev/null 2>&1

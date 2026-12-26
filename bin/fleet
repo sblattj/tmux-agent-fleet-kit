@@ -1279,7 +1279,8 @@ desktop_lock_take() { # a lock whose pid is no fleet launch any more (or an empt
   d=$(desktop_lock_dir); mkdir -p "$STATE/desktop"
   old=$(cat "$d/pid" 2>/dev/null || true)
   pid=$(dir_lock_take "$d" "$DESKTOP_LOCK_CMD" 60) \
-    || die "another --needs desktop launch holds the lock (pid $pid, $d); one desktop lane at a time"
+    || { dir_lock_named "$pid" || die "could not take the lock $d"
+         die "another --needs desktop launch holds the lock (pid $pid, $d); one desktop lane at a time"; }
   [ -z "$old" ] || flog "desktop lock: took over a stale lock (pid $old)"
   printf '%s\n' "$$" > "$d/pid"
   DESKTOP_LOCK=$d DESKTOP_LOCK_PID=${BASHPID:-$$}

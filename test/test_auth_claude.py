@@ -461,6 +461,15 @@ class ClaudeLoginCase(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(cli.done())
 
+    def test_a_kit_started_without_stdin_and_stdout_still_hears_the_cli(self):
+        code = ("import os, sys; sys.path.insert(0, %r); import fleet_auth_claude as c; "
+                "cli = c._Login(argv=[sys.executable, '-c', 'print(\"heard\")'])\n"
+                "while cli.read(5): pass\n"
+                "cli.kill(); sys.stderr.write(cli.buf)" % os.path.join(ROOT, "lib"))
+        r = subprocess.run(["bash", "-c", 'exec "$0" -c "$1" <&- >&-', sys.executable, code], stderr=subprocess.PIPE,
+                           text=True, timeout=60)
+        self.assertIn("heard", r.stderr)
+
     def test_the_line_picked_from_what_the_cli_printed(self):
         c = load_kit().claude
         pick = lambda text: c.last_error(text, WRONG)

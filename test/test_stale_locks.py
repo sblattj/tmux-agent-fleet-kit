@@ -87,6 +87,20 @@ class Locks(unittest.TestCase):
         os.utime(lock, (1, 1))
         self.assertIn("runner pid", self.desk(*args)[1])
 
+    def test_a_lock_that_can_not_be_taken_is_no_restart(self):
+        """An update takes "already pending" for a restart that will come."""
+        lock = os.path.join(self.state, "locks", "desk-restart-DECIDE")
+        with open(lock, "w"):  # not a directory: nobody holds it and nobody can take it
+            pass
+        shim = os.path.join(self.tmp, "bin", "rm")
+        with open(shim, "w") as f:
+            f.write('#!/bin/sh\ncase "$*" in *desk-restart-DECIDE) exit 1 ;; esac\nexec /bin/rm "$@"\n')
+        os.chmod(shim, 0o755)
+        rc, out = self.desk("DECIDE", "--no-proof", "--wait", "--timeout", "1", "--poll", "0.1")
+        self.assertEqual(1, rc, out)
+        self.assertNotIn("already pending", out)
+        self.assertIn("could not take the lock", out)
+
     def test_desk_move_recover(self):
         lock = os.path.join(self.state, "locks", "desk-restart-DECIDE")
         rec = os.path.join(self.state, "desks", "DECIDE.move.json")

@@ -141,5 +141,83 @@ class FreshHandoff(unittest.TestCase):
             self.assertIn(s, h)
 
 
+class RunningCommand(unittest.TestCase):
+    """Exit ends the session's background commands: one that runs holds the lane, up to the rollover's move bound."""
+    SID = "33333333-3333-3333-3333-333333333333"
+
+    def setUp(self):
+        self.said, self.pressed = [], []
+        transcript(self.SID)
+        self.row = dict(lane("acfh-cmd", self.SID), at="2026-01-01T00:00:00Z")
+        roster({"acfh-cmd": self.row})
+        real = ad._fleet_run
+        self.p = [mock.patch.object(ad, "_fleet_run", lambda *a, **k: real(*a, **k) if a[0] == "handoff" else (True, "OK")),
+                  mock.patch.object(ad, "refusal", lambda sid: None),
+                  mock.patch.object(ad, "entry_of", lambda n: (self.row, self.SID, "%99")),
+                  mock.patch.object(ad, "_shows", lambda pane: True),
+                  mock.patch.object(ad, "press", lambda pane, sid, want: self.pressed.append(want) or "exited"),
+                  mock.patch.object(ad, "goal_condition", lambda n, e, s: None),
+                  mock.patch.object(ad, "mode", lambda: "fresh"),
+                  mock.patch.object(mesh, "deliver", lambda frm, to, text, **k: self.said.append(text))]
+        for p in self.p:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in self.p])
+        self.addCleanup(ad._save_try, "acfh-cmd", None)
+
+    def record(self, *rows):
+        with open(os.path.join(CHOME, "projects", "-acfh", self.SID + ".jsonl"), "a") as f:
+            for typ, c in rows:
+                f.write(json.dumps({"type": typ, "timestamp": "2026-01-02T00:00:00Z",
+                                    "message": {"role": typ, "content": c}}) + "\n")
+
+    def start(self, tool="Bash", words="Command running in background with ID: b1", **inp):
+        self.record(("assistant", [{"type": "tool_use", "id": "t1", "name": tool, "input": inp}]),
+                    ("user", [{"type": "tool_result", "tool_use_id": "t1", "content": words}]))
+
+    def command(self):
+        self.start(command="make all", description="Build it all", run_in_background=True)
+
+    def test_a_running_command_holds_the_lane_until_it_ends(self):
+        self.command()
+        res = ad.handle("acfh-cmd", "fresh")
+        self.assertTrue(res.startswith("busy: "), res)
+        self.assertIn("Build it all", res)
+        self.assertEqual(self.pressed, [])
+        self.record(("user", "<task-notification><task-id>b1</task-id><status>completed</status></task-notification>"))
+        res = ad.handle("acfh-cmd", "fresh")
+        self.assertTrue(res.startswith("fresh"), res)
+        self.assertNotIn("Build it all", self.said[0], "it ended by itself: nothing was cut")
+        self.assertNotIn("acfh-cmd", ad.load_tries())
+
+    def test_past_the_bound_it_goes_on_and_names_the_command(self):
+        self.command()
+        with mock.patch.dict(os.environ, FLEET_ROLLOVER_MOVE="1000"):
+            t = ad.time.time()
+            self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("busy"))
+            with mock.patch.object(ad.time, "time", lambda: t + 990):
+                self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("busy"), "the clock starts once")
+            self.assertEqual(self.pressed, [])
+            with mock.patch.object(ad.time, "time", lambda: t + 1010), mock.patch.object(ad.os.path, "getmtime", lambda p: t + 1010):
+                res = ad.handle("acfh-cmd", "fresh")
+        self.assertTrue(res.startswith("fresh"), res)
+        self.assertEqual(self.pressed, ["exit"])
+        self.assertIn("Build it all", self.said[0])
+
+    def test_a_monitor_holds_nothing(self):
+        self.start("Monitor", "Monitor started (task b1", command="tail -f x", description="Watch x", persistent=True)
+        self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("fresh"))
+
+    def test_a_typed_mode_goes_on_at_once_and_names_the_command(self):
+        self.command()
+        self.assertTrue(ad.handle("acfh-cmd", "fresh", explicit=True).startswith("fresh"))
+        self.assertIn("Build it all", self.said[0])
+
+    def test_with_the_setting_off_nobody_would_look_again_so_it_goes_on(self):
+        self.command()
+        with mock.patch.object(ad, "mode", lambda: "off"):
+            self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("fresh"))
+        self.assertIn("Build it all", self.said[0])
+
+
 if __name__ == "__main__":
     unittest.main()
