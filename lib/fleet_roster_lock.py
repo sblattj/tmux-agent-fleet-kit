@@ -15,8 +15,9 @@ locks makes a plain FILE of that name, writes, and removes it before it lets go.
 TERM, INT and HUP wait until the file is gone, so only kill -9 or a power cut leaves it (or a signal that ends a program
 with more threads at once). Local disks only: a network folder may not have these locks.
 
-bash opens the two and passes the open files: `fleet_roster_lock.py take STATE SECS FD FD` locks them. The locks belong to
-the open files, so they stay with the shell when this ends. It starts on every bash write: keep the imports few.
+bash opens the two and passes the open files: `fleet_roster_lock.py take STATE SECS FD FD` locks them and prints `locked`,
+or why not. The locks belong to the open files, so they stay with the shell when this ends. It starts on every bash
+write: keep the imports few.
 Python 3.9+ stdlib only.
 """
 import errno
@@ -363,6 +364,7 @@ def main(argv):
         except RosterLockTimeout as e:
             print(e)
             return 1
+        print("locked", flush=True)
         return 0  # the signals stay held to the end of this process: the shell has the lock now
     if len(argv) == 2 and argv[0] == "clear":
         if clear(argv[1]):

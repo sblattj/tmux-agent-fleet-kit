@@ -215,6 +215,29 @@ class OneHolder(Case):
         self.assertEqual(p.wait(30), 0)
         self.ok(self.write("bash", "later"))
 
+    def test_bash_needs_the_helpers_own_word(self):
+        """Going back to an older kit deletes the helper: a command that has loaded its code can still write. A helper
+        that is missing, empty or cut off when the code loads means no lock, so no write."""
+        lib = self.t / "kit" / "lib"
+        shutil.copytree(ROOT / "lib", lib, ignore=shutil.ignore_patterns("__pycache__"))
+        helper, whole = lib / "fleet_roster_lock.py", (ROOT / "lib/fleet_roster_lock.py").read_text()
+        self.libs["copy"] = lib
+        self.addCleanup(self.libs.pop, "copy")
+        script = '. "$1/fleet_roster.sh"; rm "$1/fleet_roster_lock.py"; die() { echo "$*" >&2; exit 1; }; roster_merge gone "{}"'
+        got = subprocess.run(["bash", "-c", script, "_", str(lib)], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.ok((got.returncode, got.stderr))
+        self.assertIn("gone", self.rows())
+        for what, text in (("missing", None), ("empty", ""), ("cut off", whole[:whole.index("def main(")])):
+            with self.subTest(what):
+                if text is not None:
+                    helper.write_text(text)
+                rc, said = self.write("bash", "no", "copy")
+                self.assertNotEqual(rc, 0)
+                self.assertRegex(said, "the lock helper did not run; not written")
+                self.assertNotIn("no", self.rows())
+        helper.write_text(whole)
+        self.ok(self.write("bash", "yes", "copy"))  # control
+
     def test_an_error_that_is_not_busy_is_said_at_once(self):
         self.lock.mkdir()
         before = self.roster.read_text()

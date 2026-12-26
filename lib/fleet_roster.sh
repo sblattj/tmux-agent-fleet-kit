@@ -8,6 +8,8 @@
 #   FLEET_ROSTER_LOCK_TIMEOUT=SECS  how long a writer waits for the lock (default 30), then fails without writing
 
 ROSTER_LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# read now, not at the write: a command that runs while the kit goes back to a version without this file can still write
+ROSTER_LOCK_PY=$(cat "$ROSTER_LIB/fleet_roster_lock.py" 2>/dev/null) || ROSTER_LOCK_PY=
 
 roster_write_owner() { # file: write this (sub)shell's own pid. $$ is the parent's in a ( ... ) subshell, bash 3.2
   # has no BASHPID, and $(...) would report its own short-lived subshell, so sh is forked straight from this shell.
@@ -18,7 +20,9 @@ roster_lock() { # -> 0 holding the lock; else nothing held and ROSTER_LOCK_WHY s
   ROSTER_LOCK_WHY="could not lock $ROSTER: the lock can't be opened in $STATE"
   mkdir -p "$STATE" || return 1
   { exec 8< "$STATE" 9>> "$STATE/roster.lock"; } || return 1
-  ROSTER_LOCK_WHY=$(python3 -ISB "$ROSTER_LIB/fleet_roster_lock.py" take "$STATE" "${FLEET_ROSTER_LOCK_TIMEOUT:-30}" 8 9 < /dev/null) && return 0
+  # only the word "locked" counts: python also ends with 0 on an empty or cut-off file
+  ROSTER_LOCK_WHY=$(python3 -ISB - take "$STATE" "${FLEET_ROSTER_LOCK_TIMEOUT:-30}" 8 9 <<< "$ROSTER_LOCK_PY")
+  [ "$ROSTER_LOCK_WHY" != locked ] || return 0
   : "${ROSTER_LOCK_WHY:=could not lock $ROSTER: the lock helper did not run}"
   exec 8<&- 9>&-
   return 1
