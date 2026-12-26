@@ -317,7 +317,8 @@ class CallUpkeep(TtlBase):
         with patch.object(mesh, "wake", return_value=("stub", True, "ok")) as wake:
             mesh.retry_decision_delivery(cid, retry_wakes=True)
             mesh.retry_decision_delivery(cid, retry_wakes=True)
-        self.assertEqual([args.args[1] for args in wake.call_args_list], ["lane-b"])
+        # The asker's answer goes first, then DECIDE's one "was this you?" (issue #1093); a second retry sends neither.
+        self.assertEqual([args.args[1] for args in wake.call_args_list], ["lane-b", "DECISIONS"])
         self.assertEqual(len(self.answers_in("lane-b")), 1)
 
     @patch.object(mesh, "answer_fence", lambda **_: "decide")  # DECIDE answers: no #1045 ask, so no wake of its own
@@ -358,7 +359,8 @@ class CallUpkeep(TtlBase):
                 mesh.retry_decision_delivery(cid, retry_wakes=True)
                 self.assertIsNotNone(overlapping_retry)
                 overlapping_retry.result(timeout=5)
-        self.assertEqual(attempts, ["lane-b", "lane-b"])
+        # DECIDE's "was this you?" (issue #1093) wakes the desk too; this is about the asker's wakes.
+        self.assertEqual([to for to in attempts if to != "DECISIONS"], ["lane-b", "lane-b"])
         self.assertFalse(mesh.get_decision(cid)["answerDelivery"]["lanes"]["lane-b"]["wake"])
         with patch.object(mesh, "wake", return_value=("stub", True, "ok")) as wake:
             mesh.retry_decision_delivery(cid, retry_wakes=True)
@@ -1136,7 +1138,7 @@ m.retry_decision_delivery({cid!r})
 
     def test_seeded_answer_delivery_state_machine(self):
         rng = random.Random(458_002)
-        deadline = time.monotonic() + 18
+        deadline = time.monotonic() + 90  # a hang guard: a busy machine takes 20 s
         current = {}
         expected = {}
         wakes = []

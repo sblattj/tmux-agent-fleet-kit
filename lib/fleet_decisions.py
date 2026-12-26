@@ -572,7 +572,7 @@ def tell_decide_answered_elsewhere(cid, option, kind, frontend, caller=None, ver
     The pick may run under DECIDE's own name (no FLEET_NAME), so the wake is wake_self. No dedup key: a reopened call
     answered again keeps its rev, and each answer is news to DECIDE. Issue #1045: when the caller is one the kit can't be
     sure of, the line also has DECIDE ask the human once; a stored answer queued that line with its own write."""
-    if caller in mesh.DOUBTFUL_CALLERS:
+    if mesh.asks_was_it_you(caller):
         if stored:
             sent = mesh.flush_was_it_you(caller).get((cid, mesh.HUMAN))
             if sent:

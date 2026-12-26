@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- DECIDE asks once, "was this you?", in one more doubtful case (fixes #1093). roles.toml `decide_was_this_you = "off"` turns that off; it is `on` by default.
+
 ### Changed
 
 - The PR checker (`fleet pr-loop poll`, the schedule's `pr-poll`) no longer raises false alarms over single reads (fixes #1107).

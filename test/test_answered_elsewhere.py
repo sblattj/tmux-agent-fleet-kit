@@ -9,6 +9,7 @@ reaches a live fleet. Run: python3 -m unittest test/test_answered_elsewhere.py
 import importlib.util
 import os
 import re
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -96,9 +97,13 @@ class AnsweredElsewhere(TD.Base):
         self.assertEqual(self.told(), ["ANSWERED-ELSEWHERE Q2 own (info-pane)"])
 
     def test_decides_own_pick_sends_no_notice(self):
-        p = self.fleet("pick", "Q2", "a", env=DECIDE_ENV)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # A DECIDE session the roster knows; one it can't vouch for is asked once (issue #1093).
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "test", "fleet_as.py"), "lane:decide:DECISIONS", "--",
+                            TD.FLEET, "decisions", "pick", "Q2", "a"], env=dict(os.environ, **DECIDE_ENV), text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout)
         self.assertEqual(self.answers_in("lane-a"), ["[answer Q2] a: alone"])
+        self.assertEqual(self.rows()["Q2"]["answerCaller"], "decide")
         self.assertEqual(self.notices(), [])
 
     def test_in_process_pick_with_a_frontend_tells_decide(self):  # the web page and the curses TUI call pick()
