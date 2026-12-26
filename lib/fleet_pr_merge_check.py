@@ -18,7 +18,7 @@ import subprocess
 import time
 
 import fleet_pr_gh as gh
-from fleet_shell_read import CLOSE, OPEN, TOP, commands
+from fleet_shell_read import CLOSE, OPEN, TOKEN, commands
 
 KEY = "pr_merge_check"
 MARK = "built-in: %s is on" % KEY
@@ -135,49 +135,104 @@ def inside(place, repo=None):
                 os.environ["GH_REPO"] = was
 
 
-def moved(place, path):
-    """The directory after `cd PATH`, or None when the text doesn't say or it isn't there yet."""
-    if path == TOP:
-        return place
-    if "$" in path or path == "-":
-        return None
-    path = os.path.expanduser(path)
-    if not os.path.isabs(path):
+class Dirs:
+    """Where a command line is and which branch each worktree is on, as it goes. A `cd` ends with its subshell; a
+    checkout doesn't."""
+
+    def __init__(self, cwd):
+        self.place, self.last, self.stack, self.outer = cwd, None, [], []
+        self.heads, self.before = {}, {}  # worktree: the branch this line put it on, and the one before that
+        self.made, self.tops = {}, {}  # a worktree this line adds: a directory of its repo that is there already
+
+    def open(self):
+        self.outer.append((self.place, self.last, list(self.stack)))
+
+    def close(self):
+        self.place, self.last, self.stack = self.outer.pop()
+
+    def added(self, place):
+        return next((m for m in self.made if place and (place + "/").startswith(m + "/")), None)
+
+    def repo_dir(self, place):
+        """A directory to run git in for PLACE."""
+        return self.made.get(self.added(place), place)
+
+    def tree(self, place):
+        if self.added(place):
+            return self.added(place)
+        if place not in self.tops:
+            with inside(place):
+                top = gh.git("rev-parse", "--show-toplevel") if place else None
+            self.tops[place] = os.path.realpath(top) if top else place
+        return self.tops[place]
+
+    def head(self, place):
+        """The branch PLACE is on, "" for none, `$` when that can't be known."""
         if place is None:
+            return UNKNOWN
+        if self.tree(place) in self.heads:
+            return self.heads[self.tree(place)]
+        with inside(self.repo_dir(place)):
+            return gh.git("branch", "--show-current") or ""
+
+    def switch(self, place, branch):
+        self.before[self.tree(place)], self.heads[self.tree(place)] = self.head(place), branch
+
+    def path(self, place, to):
+        """The directory TO names from PLACE, or None when the text doesn't say or it isn't there."""
+        to = os.path.expanduser(to)
+        if "$" in to or (place is None and not os.path.isabs(to)):
             return None
-        path = os.path.join(place, path)
-    return path if os.path.isdir(path) else None
+        new = os.path.normpath(os.path.join(place or "/", to))
+        return new if os.path.isdir(new) or self.added(new) else None
+
+    def cd(self, ws):
+        to = next((w for w in ws[1:] if w == "-" or not w.startswith("-")), None)
+        was = self.place
+        if ws[0] == "popd" or (ws[0] == "pushd" and to is None):
+            self.place = self.stack.pop() if self.stack else None
+            if ws[0] == "pushd":
+                self.stack.append(was)
+        else:
+            if ws[0] == "pushd":
+                self.stack.append(was)
+            self.place = self.last if to == "-" else self.path(was, to or "~")
+        self.last = was
 
 
-def git_words(raw, place):
+def git_words(raw, dirs):
     """(words from the git subcommand on, directory)."""
+    place = dirs.place
     i = next((n for n, w in enumerate(raw) if os.path.basename(w) == "git"), len(raw)) + 1
     while i < len(raw) and raw[i].startswith("-"):
         if raw[i] == "-C" and i + 1 < len(raw):
-            place = moved(place, raw[i + 1])
+            place = dirs.path(place, raw[i + 1])
         elif raw[i].startswith("--git-dir"):
             place = None
         i += 2 if raw[i] in GIT_VALUED + ("-C",) else 1
     return raw[i:], place
 
 
-def checked_out(args, now):
-    """The branch after `git checkout|switch ARGS`; `now` when it only touches files."""
+def checked_out(args, before):
+    """The branch that `git checkout|switch ARGS` goes to, or None when it only touches files."""
     if "--" in args:
-        return now
+        return None
     for i, a in enumerate(args):
-        if a in ("-b", "-B", "-c", "-C", "--orphan") and i + 1 < len(args):
-            return args[i + 1]
+        m = re.match(r"-[qftdlm]*[bBcC](.*)|--orphan$", a)
+        if m and (m.group(1) or i + 1 < len(args)):
+            return m.group(1) or args[i + 1]
     names = [a for a in args if a == "-" or not a.startswith("-")]
     if len(names) != 1:  # none, or files of another branch
-        return now
+        return None
     name = names[0]
-    if name == "-" or "$" in name:
+    if name == "-":
+        return before or gh.git("rev-parse", "--abbrev-ref", "@{-1}") or UNKNOWN
+    if "$" in name:
         return UNKNOWN
     if "-t" in args or "--track" in args:
         return name.partition("/")[2] or name
     known = gh.git("for-each-ref", "--format=%(refname)", "refs/heads/" + name, "refs/remotes/*/" + name)
-    return name if known else now
+    return name if known else None
 
 
 def new_worktree(args, place):
@@ -196,7 +251,7 @@ def new_worktree(args, place):
     return path, branch or (names[1] if len(names) > 1 else os.path.basename(path))
 
 
-def push_targets(args, branch):
+def push_targets(args, here):
     """(remote or None, [(source, branch written)]) of a `git push`, or None when it writes no branch."""
     words, every, tags, delete, remote, i = [], False, False, False, None, 0
     while i < len(args):
@@ -220,7 +275,6 @@ def push_targets(args, branch):
     remote, specs = (words[0], words[1:]) if words else (remote, [])
     if every:
         return remote, [("", EVERY)]
-    here = branch or gh.git("branch", "--show-current")
     if not specs:
         if tags or not here:
             return None
@@ -248,10 +302,9 @@ def push_targets(args, branch):
     return remote, out
 
 
-def pushed_repo(remote, branch):
+def pushed_repo(remote, here):
     """owner/name on a host, None for a plain path, UNKNOWN when the text or the repo doesn't say."""
     if remote is None:
-        here = branch or gh.git("branch", "--show-current")
         remote = gh.git("config", "branch.%s.pushRemote" % here) or gh.git("config", "remote.pushDefault") \
             or gh.git("config", "branch.%s.remote" % here) or "origin"
     if "$" in remote:
@@ -259,7 +312,10 @@ def pushed_repo(remote, branch):
     url = remote if ":" in remote or "/" in remote else gh.git("remote", "get-url", "--push", remote)
     if not url:
         return UNKNOWN
-    return gh.repo_name(url) if ":" in url else None
+    if ":" not in url or url.startswith("file:"):
+        return None
+    alias = re.fullmatch(r"[^/:@]+:/*([^/:]+/[^/:]+?)(\.git)?/*", url)  # a host name of ~/.ssh/config
+    return gh.repo_name(url) or (alias.group(1) if alias else UNKNOWN)
 
 
 def named_pr(call, branch, bare, lane):
@@ -310,6 +366,7 @@ def gh_act(args, branch, lane):
     path = re.sub(r"^https?://[^/]+/(api/(v3/)?)?", "", named[0]).split("?")[0].strip("/")
     if path == "graphql":
         text = values.get("query", "")
+        text = re.sub(r'"(\\.|[^"\\])*"', '""', text)  # a comment that mentions a merge
         if not re.search(r"\bmutation\b", text):
             return None
         if PR_MUTATION.search(text):
@@ -378,52 +435,67 @@ def how_to_grant(key, state, lane):
             "`fleet pr-grant grant %s --call QN`, then this again" % (lane.lanes.grant_call(key, row), key))
 
 
+def answer(ws, place, dirs):
+    """What `$(git branch --show-current)`, `$(git rev-parse --show-toplevel)` or `$(pwd)` prints."""
+    return (dirs.tree(place) if ws[-1] == "--show-toplevel" else place if ws[0] == "pwd" else dirs.head(place)) or UNKNOWN
+
+
+def pr_branch(args, lane):
+    """The branch that `gh pr checkout ARGS` goes to, when the lane's own row says."""
+    repo = gh.repo_here()[0]
+    if len(args) == 1 and args[0].isdigit() and repo:
+        for k, r in lane.rows.items():
+            if k.casefold() == ("%s#%s" % (repo, args[0])).casefold():
+                return r.get("branch") or UNKNOWN
+    return UNKNOWN
+
+
 def refusal(acts, cwd, lane):
-    place, branch, outer, made = cwd, None, [], {}
+    dirs, printed = Dirs(cwd), {}
+
+    def fill(words):
+        return [TOKEN.sub(lambda m: printed.get(m.group(), UNKNOWN), w) for w in words]
+
     for act in acts:
-        if act == OPEN:
-            outer.append((place, branch))
+        if act in (OPEN, CLOSE):
+            dirs.open() if act == OPEN else dirs.close()
             continue
-        if act == CLOSE:
-            place, branch = outer.pop()
-            continue
-        raw, ws = act
+        raw, ws = fill(act.raw), fill(act.ws)
         if ws[0] in ("cd", "pushd", "popd"):
-            to = next((w for w in ws[1:] if w == "-" or not w.startswith("-")), "~" if ws[0] == "cd" else "-")
-            new = os.path.normpath(os.path.join(place, os.path.expanduser(to))) if place else None
-            if new in made:  # a worktree this command line adds: the same repo, on its own branch
-                branch = made[new]
-            else:
-                place, branch = moved(place, to), branch if to == TOP else None
+            dirs.cd(ws)
         elif ws[0] == "git":
-            words, there = git_words(raw, place)
-            now = branch if there == place else None
-            if there is None:
-                now = now or UNKNOWN
-            with inside(there):
-                if words[:1] in (["checkout"], ["switch"]) and there == place:
-                    branch = checked_out(words[1:], branch)
-                added = new_worktree(words[2:], there) if words[:2] == ["worktree", "add"] else None
+            words, place = git_words(raw, dirs)
+            if act.token:
+                printed[act.token] = answer(ws, place, dirs)
+            with inside(dirs.repo_dir(place)):
+                if words[:1] in (["checkout"], ["switch"]):
+                    to = checked_out(words[1:], dirs.before.get(dirs.tree(place)))
+                    if to:
+                        dirs.switch(place, to)
+                added = new_worktree(words[2:], place) if words[:2] == ["worktree", "add"] else None
                 if added:
-                    made[added[0]] = added[1]
-                pushed = push_targets(words[1:], now) if words[:1] == ["push"] else None
+                    dirs.made[added[0]] = dirs.repo_dir(place)
+                    dirs.heads[added[0]] = added[1]
+                here = dirs.head(place) if words[:1] == ["push"] else None
+                pushed = push_targets(words[1:], here) if words[:1] == ["push"] else None
                 if pushed:
-                    repo = pushed_repo(pushed[0], now)
+                    repo = pushed_repo(pushed[0], here)
                     for src, target in pushed[1]:
                         key = ungranted_base(repo, src, target, lane)
                         if key:
                             return key, "push to the branch %s merges into" % key
         elif ws[0] == "gh":
-            env = [w[len("GH_REPO="):] for w in raw if w.startswith("GH_REPO=")]
-            with inside(place, env[-1] if env else None):
-                did = gh_act(ws[1:], branch, lane)
+            with inside(dirs.repo_dir(dirs.place), fill([act.repo])[0] if act.repo else None):
+                did = gh_act(ws[1:], dirs.heads.get(dirs.tree(dirs.place)), lane)
                 if did and did[0] == "merge" and lane.grant(did[1]) != "active":
                     return did[1], "merge %s" % did[1]
                 key = ungranted_base(*did[1:], lane) if did and did[0] == "write" else None
                 if key:
                     return key, "write to the branch %s merges into" % key
-            if ws[1:3] in (["pr", "checkout"], ["pr", "co"]):
-                branch = UNKNOWN
+                if ws[1:3] in (["pr", "checkout"], ["pr", "co"]):
+                    dirs.switch(dirs.place, pr_branch(ws[3:], lane))
+        elif act.token:
+            printed[act.token] = answer(ws, dirs.place, dirs)
     return None
 
 
@@ -437,7 +509,7 @@ def look(command, cwd=None):
         return None, None
     try:
         acts = list(commands(command))
-        if not any((a[1][0] == "gh" and MERGEISH.search(" ".join(a[1]))) or (a[1][0] == "git" and "push" in a[1])
+        if not any((a.ws[0] == "gh" and MERGEISH.search(" ".join(a.ws))) or (a.ws[0] == "git" and "push" in a.ws)
                    for a in acts if a not in (OPEN, CLOSE)):
             return None, None
         lane = Lane(name)
@@ -445,6 +517,9 @@ def look(command, cwd=None):
             return None, None
         if not on:
             return None, note
+        if not cwd:
+            with contextlib.suppress(OSError):
+                cwd = os.getcwd()
         hit = refusal(acts, cwd, lane)
         if not hit:
             return None, note

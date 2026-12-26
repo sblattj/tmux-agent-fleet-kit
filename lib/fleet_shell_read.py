@@ -4,18 +4,25 @@ lib/fleet_role_guard.py's word_lists splits too much on purpose: its deny rules 
 many. A check that reads arguments needs the real ones, so this drops redirections and comments, joins continued lines,
 strips `if`, `then`, `do`, `!` and `{`, takes a heredoc body as text (as commands for a shell), and fills in a variable
 that the same text sets once or the environment holds. Text nobody can know ahead keeps a `$` in its word.
+
+A command is a Command. When it is all of a `$(...)` that asks git for the current branch or the top directory (or runs
+`pwd`), `token` is the text that stands for its output in later words; the caller, which knows the directory, fills it in.
 """
+import collections
 import os
 import re
 
 OPEN, CLOSE = "(", ")"  # a subshell's start and end: a `cd` inside it ends with it
-TOP = "$toplevel"  # `$(git rev-parse --show-toplevel)`
+# raw: every word. ws: from the program on, without its wrappers. repo: the GH_REPO it runs with, or None
+Command = collections.namedtuple("Command", "raw ws token repo")
 KEYWORDS = ("if", "then", "elif", "else", "while", "until", "do", "!", "{", "}")
 ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 CHANGING = ("PWD", "OLDPWD", "RANDOM", "SECONDS", "LINENO")
-KNOWN = {"git branch --show-current": "HEAD", "git rev-parse --abbrev-ref HEAD": "HEAD",
-         "git symbolic-ref --short HEAD": "HEAD", "git rev-parse --show-toplevel": TOP}
+ASKS = ("git branch --show-current", "git rev-parse --abbrev-ref HEAD", "git symbolic-ref --short HEAD",
+        "git rev-parse --show-toplevel", "pwd")
+TOKEN = re.compile("\\$\0\\d+\0")
+EXPORTED = "export GH_REPO"
 REDIRECT = re.compile(r"&>>?|<<<|<>|[<>]&|>>|>\||[<>]")
 SEPARATOR = re.compile(r"&&|\|\||;;|\|&|[;|&\n]")
 DEPTH = 4
@@ -36,7 +43,7 @@ class Reader:
 
     def assign(self, name, value):
         # set twice, which one counts depends on the run
-        self.known[name] = None if name in self.known or ("$" in value and value != TOP) else value
+        self.known[name] = None if name in self.known or "$" in TOKEN.sub("", value) else value
 
     def until(self, end):
         k = self.i
@@ -61,16 +68,18 @@ class Reader:
                 self.i += 2
                 self.run(")")
             self.out.append(CLOSE)
-            ran = self.out[at + 1:-1]
-            return KNOWN.get(" ".join(ran[0][1]), "$") if len(ran) == 1 else "$"
+            if len(self.out) == at + 3 and " ".join(self.out[at + 1].ws) in ASKS:
+                token = "$\0%d\0" % at
+                self.out[at + 1] = self.out[at + 1]._replace(token=token)
+                return token
+            return "$"
         m = VARIABLE.match(s, self.i)
         if m:
             self.i = m.end()
             return self.value(m)
         if s.startswith("${", self.i):
-            start = self.i
             self.until("}")
-            return s[start:self.i]
+            return "$"
         self.i += 1
         return "$"
 
@@ -203,7 +212,7 @@ class Reader:
         self.i = min(self.i, len(self.s))
         import fleet_role_guard as G
         ws, body = G.program_words(words), "\n".join(lines)
-        if ws and ws[0] in G.SHELLS and all(w.startswith("-") for w in ws[1:]):
+        if ws and ws[0] in G.SHELLS and shell_script(ws) == (False, []):
             self.nested(body)
         elif not quoted:
             Reader(body, self.out, self.known, self.depth).double(None)
@@ -221,29 +230,45 @@ class Reader:
         sets = words[1:] if words[:1] in (["export"], ["local"], ["declare"], ["readonly"], ["typeset"]) else words
         if sets and all(ASSIGN.fullmatch(w) for w in sets):
             for w in sets:
-                self.assign(*ASSIGN.fullmatch(w).groups())
+                name, value = ASSIGN.fullmatch(w).groups()
+                self.assign(name, value)
+                if name == "GH_REPO" and words[0] == "export":
+                    self.known[EXPORTED] = value
             return
         if words[:1] in (["for"], ["read"], ["select"]):
             self.known.update((w, None) for w in words[1:] if w.isidentifier())
         ws = G.program_words(words)
         if not ws:
             return
-        if ws[0] in ("cd", "pushd", "popd") or ws[:2] in (["git", "checkout"], ["git", "switch"]):
-            for name, value in self.known.items():  # what named the place or branch before names another now
-                if value in ("HEAD", TOP):
-                    self.known[name] = None
         if any(os.path.basename(w) == "xargs" for w in words[:len(words) - len(ws)]):
             words, ws = words + ["$"], ws + ["$"]  # arguments that only the run knows
-        self.out.append((words, ws))
-        inner = G.nested_script(ws)
-        if inner and ws[0] == "eval" and self.depth < DEPTH:
-            Reader(inner, self.out, self.known, self.depth + 1).run()
-        elif inner:
-            self.nested(inner)
+        was = self.known.get(EXPORTED)
+        repo = next((w[len("GH_REPO="):] for w in reversed(words) if w.startswith("GH_REPO=")), was)
+        self.out.append(Command(words, ws, None, repo))
+        if ws[0] == "eval" and self.depth < DEPTH:
+            Reader(" ".join(ws[1:]), self.out, self.known, self.depth + 1).run()
+        elif ws[0] in G.SHELLS:
+            is_text, rest = shell_script(ws)
+            if is_text and rest:
+                self.known[EXPORTED] = repo
+                self.nested(rest[0])
+                self.known[EXPORTED] = was
+
+
+def shell_script(ws):
+    """(whether `bash ... WORDS` runs WORDS[0] as text, WORDS after the options). -o in a cluster takes a word too."""
+    i, is_text = 1, False
+    while i < len(ws) and ws[i][:1] in ("-", "+") and len(ws[i]) > 1:
+        if ws[i][:2] == "--":
+            i += 1
+            continue
+        is_text = is_text or "c" in ws[i]
+        i += 2 if ws[i][-1] in "oO" else 1
+    return is_text, ws[i:]
 
 
 def commands(text):
-    """OPEN, CLOSE and (raw words, words from the program on) in order. Text whose quotes don't close is split the
+    """OPEN, CLOSE and Commands in order. Text whose quotes don't close is split the
     guard's way, which sees too much rather than too little."""
     out = []
     try:
@@ -251,4 +276,4 @@ def commands(text):
         return out
     except Unclosed:
         import fleet_role_guard as G
-        return list(G.word_lists(text))
+        return [Command(raw, ws, None, None) for raw, ws in G.word_lists(text)]

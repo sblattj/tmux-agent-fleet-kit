@@ -57,6 +57,10 @@ MERGES = [
     'N=12; gh pr merge "$N" --squash',
     'echo "$(gh pr merge 12)"',
     "bash <<'EOF'\ngh pr merge 12\nEOF",
+    "bash -euo pipefail <<'EOF'\ngh pr merge 12\nEOF",
+    "bash -euo pipefail -c 'gh pr merge 12 --squash'",
+    'gh pr merge "$(git branch --show-current)" --squash',
+    "gh pr checkout 12 && gh pr merge --squash",
 ]
 PUSHES = [
     "git push origin feature/a:main",
@@ -68,7 +72,6 @@ PUSHES = [
     "git push origin main",
     "git push origin :main",
     "git push origin --delete main",
-    "git checkout main && git merge feature/a && git push",
     "git push --all origin",
     "git push --mirror",
     "git push origin :",
@@ -83,6 +86,22 @@ PUSHES = [
     "if true; then git push origin HEAD:main; fi",
     'b=feature/a; git push origin "${b}:main"',
     'git push origin "$(git branch --show-current):main"',
+    "git push gh-work:example-lab/fixture.git HEAD:main",
+    'git push origin "$(git -C {other} branch --show-current)"',
+    'cd "$(git -C {other} rev-parse --show-toplevel)" && git push origin HEAD',
+    "cd /tmp && cd {other} && cd - && cd - && git push",
+]
+# The same, with main free to check out in the lane's own checkout.
+LOCAL_MERGES = [
+    "git checkout main && git merge feature/a && git push",
+    "git checkout main && cd . && git merge feature/a && git push origin HEAD",
+    "git checkout main && cd {work} && git merge feature/a && git push origin HEAD",
+    "(git checkout main && git merge feature/a) && git push origin HEAD",
+    "bash -c 'git checkout main && git merge feature/a' && git push",
+    "git -C . checkout main && git -C . merge feature/a && git -C . push",
+    "cd /tmp && git -C {work} checkout main && git -C {work} merge feature/a && git -C {work} push origin HEAD",
+    "git switch -q main && git merge feature/a && git push",
+    "git checkout -qB main && git push",
 ]
 # On, each stays free without a grant.
 FREE = [
@@ -104,6 +123,7 @@ FREE = [
     "gh pr comment 12 --body 'please merge'",
     "gh api repos/example-lab/fixture/pulls/12/merge",
     "gh api -X PATCH repos/example-lab/fixture/git/refs/heads/feature/a -f sha=abc",
+    "gh api graphql -f query='mutation{addComment(input:{subjectId:\"x\",body:\"mergePullRequest\"}){clientMutationId}}'",
     "gh api graphql -f query='query{viewer{login}}' -f note=mergePullRequest",
     "echo gh pr merge 12",
     "git push origin feature/a 2>&1 | tail -5",
@@ -112,6 +132,14 @@ FREE = [
     'cd "$(git rev-parse --show-toplevel)" && git push -u origin HEAD',
     "git worktree add ../wt9 -b n9 && cd ../wt9 && git push -u origin HEAD",
     "(cd {other} && git status); git push",
+    "git worktree add ../wt9 -b n9 && git -C ../wt9 push -u origin HEAD",
+    "gh pr checkout 12 && git commit -m x && git push",
+    "git checkout main && git pull && git checkout - && git push",
+    "cd {other} && git status; cd - && git push",
+    "pushd {other} && git status; popd && git push",
+    'cd "$(git rev-parse --show-toplevel)/web" && git push -u origin HEAD',
+    'B=$(git branch --show-current); cd web && git push -u origin "$B"',
+    "git checkout -b n10 && cd web && git push -u origin HEAD",
     "git checkout main f.txt && git commit -m x && git push",
     "git commit -F - <<'EOF'\ngit push origin main\nEOF",
     "gh pr comment 12 -R example-lab/fixture --body-file - <<'EOF'\ngh pr merge 12\nEOF",
@@ -132,6 +160,8 @@ UNCLEAR = [
     "for n in 12 13; do gh pr merge $n; done",
     'git push origin "${branch}:$BASE"',
     'cd "$WT" && git push',
+    'git push origin "${BASE:-main}"',
+    "export GH_REPO=$R; gh pr merge 12",
     'cd "$WT" && git push -u origin HEAD',
 ]
 
@@ -170,6 +200,7 @@ class MergeCheck(Box, unittest.TestCase):
         self.git("worktree", "add", "-q", str(self.other), "-b", "spare")
         self.git("checkout", "-q", "-b", "feature/a")
         self.edit_row(PR, headSha=self.commit("a"))
+        (self.work / "web").mkdir()
         self.git("checkout", "-q", "main", cwd=self.other)
         self.stub()
 
@@ -199,7 +230,7 @@ class MergeCheck(Box, unittest.TestCase):
     def run_hook(self, command, lane=AUTHORED, role="worker", cwd=None):
         """(stdout, stderr, exit code) of the hook for one shell command."""
         env = dict(self.env, FLEET_ROLE=role, **({"FLEET_NAME": lane} if lane else {}))
-        call = {"tool_name": "Bash", "tool_input": {"command": command.replace("{other}", str(self.other))},
+        call = {"tool_name": "Bash", "tool_input": {"command": command.replace("{other}", str(self.other)).replace("{work}", str(self.work))},
                 "cwd": str(cwd or self.work)}
         p = subprocess.run([sys.executable, str(GUARD), "hook", role], input=json.dumps(call), env=env, cwd=str(self.root),
                            text=True, capture_output=True, timeout=60)
@@ -235,6 +266,13 @@ class MergeCheck(Box, unittest.TestCase):
         self.set('"on"')
         self.refused(MERGES + PUSHES, PR, "fleet pr-grant grant " + PR, "Authorize standing PR actions for " + PR)
 
+    def test_a_merge_made_here_and_pushed_is_refused(self):
+        self.set('"on"')
+        self.git("checkout", "-q", "spare", cwd=self.other)
+        self.refused(LOCAL_MERGES, PR)
+        self.grant_pr()
+        self.silent(LOCAL_MERGES)
+
     def test_on_leaves_everything_else_alone(self):
         self.set('"on"')
         self.silent(FREE)
@@ -243,7 +281,9 @@ class MergeCheck(Box, unittest.TestCase):
         self.set('"on"')
         self.grant_pr()
         self.silent(MERGES + PUSHES + FREE)
-        self.refused(["gh pr merge 13 -R " + REPO, "gh pr merge 12 -R example-lab/other"], "Grant: none")
+        self.refused(["gh pr merge 13 -R " + REPO, "gh pr merge 12 -R example-lab/other",
+                      "export GH_REPO=example-lab/other; gh pr merge 12",
+                      "GH_REPO=example-lab/other bash -c 'gh pr merge 12'"], "Grant: none")
 
     def test_what_cannot_be_read_is_refused(self):
         self.set('"on"')
