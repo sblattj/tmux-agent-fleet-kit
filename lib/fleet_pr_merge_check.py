@@ -143,6 +143,7 @@ class Dirs:
         self.place, self.last, self.stack, self.outer = cwd, None, [], []
         self.heads, self.before = {}, {}  # worktree: the branch this line put it on, and the one before that
         self.made, self.tops = {}, {}  # a worktree this line adds: a directory of its repo that is there already
+        self.new = set()  # directories this line makes
 
     def open(self):
         self.outer.append((self.place, self.last, list(self.stack)))
@@ -155,13 +156,16 @@ class Dirs:
 
     def repo_dir(self, place):
         """A directory to run git in for PLACE."""
-        return self.made.get(self.added(place), place)
+        place = self.made.get(self.added(place), place)
+        while place and not os.path.isdir(place):
+            place = os.path.dirname(place)
+        return place
 
     def tree(self, place):
         if self.added(place):
             return self.added(place)
         if place not in self.tops:
-            with inside(place):
+            with inside(self.repo_dir(place)):
                 top = gh.git("rev-parse", "--show-toplevel") if place else None
             self.tops[place] = os.path.realpath(top) if top else place
         return self.tops[place]
@@ -184,7 +188,7 @@ class Dirs:
         if "$" in to or (place is None and not os.path.isabs(to)):
             return None
         new = os.path.normpath(os.path.join(place or "/", to))
-        return new if os.path.isdir(new) or self.added(new) else None
+        return new if os.path.isdir(new) or self.added(new) or new in self.new else None
 
     def cd(self, ws):
         to = next((w for w in ws[1:] if w == "-" or not w.startswith("-")), None)
@@ -214,7 +218,7 @@ def git_words(raw, dirs):
 
 
 def checked_out(args, before):
-    """The branch that `git checkout|switch ARGS` goes to, or None when it only touches files."""
+    """The branch that `git checkout|switch ARGS` goes to, "" for none, or None when it only touches files."""
     if "--" in args:
         return None
     for i, a in enumerate(args):
@@ -231,8 +235,12 @@ def checked_out(args, before):
         return UNKNOWN
     if "-t" in args or "--track" in args:
         return name.partition("/")[2] or name
-    known = gh.git("for-each-ref", "--format=%(refname)", "refs/heads/" + name, "refs/remotes/*/" + name)
-    return name if known else None
+    if gh.git("for-each-ref", "--format=%(refname)", "refs/heads/" + name, "refs/remotes/*/" + name):
+        return name
+    if os.path.exists(name) or gh.git("ls-files", "--", name):
+        return None
+    # a commit or tag is no branch; any other name is a branch this line fetches or makes first
+    return "" if gh.git("rev-parse", "-q", "--verify", name + "^{commit}") else name
 
 
 def new_worktree(args, place):
@@ -313,6 +321,9 @@ def pushed_repo(remote, here):
     if not url:
         return UNKNOWN
     if ":" not in url or url.startswith("file:"):
+        return None
+    path = re.sub(r"^(\w+://)?[^/:]+(:\d+(?=/))?[:/]+", "", url).strip("/")
+    if path.count("/") > 1:  # a GitHub repo is owner/name
         return None
     alias = re.fullmatch(r"[^/:@]+:/*([^/:]+/[^/:]+?)(\.git)?/*", url)  # a host name of ~/.ssh/config
     return gh.repo_name(url) or (alias.group(1) if alias else UNKNOWN)
@@ -442,10 +453,21 @@ def answer(ws, place, dirs):
 
 def pr_branch(args, lane):
     """The branch that `gh pr checkout ARGS` goes to, when the lane's own row says."""
-    repo = gh.repo_here()[0]
-    if len(args) == 1 and args[0].isdigit() and repo:
+    named, repo, i = [], None, 0
+    while i < len(args):
+        if args[i] in ("-R", "--repo", "-b", "--branch"):
+            if args[i] in ("-b", "--branch"):
+                return args[i + 1] if i + 1 < len(args) else UNKNOWN
+            repo = args[i + 1] if i + 1 < len(args) else None
+            i += 1
+        elif not args[i].startswith("-"):
+            named.append(args[i])
+        i += 1
+    url = re.fullmatch(r"https?://[^/]+/([^/]+/[^/]+)/pull/(\d+)/?", named[0]) if len(named) == 1 else None
+    repo, number = url.groups() if url else (repo or gh.repo_here()[0], named[0] if len(named) == 1 else None)
+    if repo and number:
         for k, r in lane.rows.items():
-            if k.casefold() == ("%s#%s" % (repo, args[0])).casefold():
+            if k.casefold() == ("%s#%s" % (repo, number)).casefold():
                 return r.get("branch") or UNKNOWN
     return UNKNOWN
 
@@ -470,7 +492,7 @@ def refusal(acts, cwd, lane):
             with inside(dirs.repo_dir(place)):
                 if words[:1] in (["checkout"], ["switch"]):
                     to = checked_out(words[1:], dirs.before.get(dirs.tree(place)))
-                    if to:
+                    if to is not None:
                         dirs.switch(place, to)
                 added = new_worktree(words[2:], place) if words[:2] == ["worktree", "add"] else None
                 if added:
@@ -486,7 +508,8 @@ def refusal(acts, cwd, lane):
                             return key, "push to the branch %s merges into" % key
         elif ws[0] == "gh":
             with inside(dirs.repo_dir(dirs.place), fill([act.repo])[0] if act.repo else None):
-                did = gh_act(ws[1:], dirs.heads.get(dirs.tree(dirs.place)), lane)
+                now = dirs.heads.get(dirs.tree(dirs.place))
+                did = gh_act(ws[1:], UNKNOWN if now == "" else now, lane)
                 if did and did[0] == "merge" and lane.grant(did[1]) != "active":
                     return did[1], "merge %s" % did[1]
                 key = ungranted_base(*did[1:], lane) if did and did[0] == "write" else None
@@ -494,6 +517,10 @@ def refusal(acts, cwd, lane):
                     return key, "write to the branch %s merges into" % key
                 if ws[1:3] in (["pr", "checkout"], ["pr", "co"]):
                     dirs.switch(dirs.place, pr_branch(ws[3:], lane))
+        elif ws[0] == "mkdir" and dirs.place:
+            for w in ws[1:]:
+                if not w.startswith("-") and "$" not in w:
+                    dirs.new.add(os.path.normpath(os.path.join(dirs.place, os.path.expanduser(w))))
         elif act.token:
             printed[act.token] = answer(ws, dirs.place, dirs)
     return None

@@ -58,6 +58,7 @@ MERGES = [
     'echo "$(gh pr merge 12)"',
     "bash <<'EOF'\ngh pr merge 12\nEOF",
     "bash -euo pipefail <<'EOF'\ngh pr merge 12\nEOF",
+    "bash - <<'EOF'\ngh pr merge 12\nEOF",
     "bash -euo pipefail -c 'gh pr merge 12 --squash'",
     'gh pr merge "$(git branch --show-current)" --squash',
     "gh pr checkout 12 && gh pr merge --squash",
@@ -87,6 +88,9 @@ PUSHES = [
     'b=feature/a; git push origin "${b}:main"',
     'git push origin "$(git branch --show-current):main"',
     "git push gh-work:example-lab/fixture.git HEAD:main",
+    "git push ssh://git@ssh.github.com:443/example-lab/fixture.git HEAD:main",
+    "cd {other} && git checkout gone.txt && git push",
+    "mkdir -p new/dir && cd new/dir && git push origin HEAD:main",
     'git push origin "$(git -C {other} branch --show-current)"',
     'cd "$(git -C {other} rev-parse --show-toplevel)" && git push origin HEAD',
     "cd /tmp && cd {other} && cd - && cd - && git push",
@@ -135,6 +139,14 @@ FREE = [
     "git worktree add ../wt9 -b n9 && git -C ../wt9 push -u origin HEAD",
     "gh pr checkout 12 && git commit -m x && git push",
     "git checkout main && git pull && git checkout - && git push",
+    "cd {other} && git fetch origin && git checkout fix/z && git commit -m x && git push",
+    "cd {other} && git branch fix/y && git checkout fix/y && git push -u origin HEAD",
+    "gh pr checkout 12 -R example-lab/fixture --force && git push",
+    "gh pr checkout https://github.com/example-lab/fixture/pull/12 && git push",
+    "mkdir -p build && cd build && cmake .. && cd .. && git push",
+    'cd "$PWD" && git push',
+    'TOP=$(git rev-parse --show-toplevel 2>/dev/null || pwd); cd "$TOP" && git push',
+    "git push git@gitlab.example.com:team/sub/repo.git HEAD:main",
     "cd {other} && git status; cd - && git push",
     "pushd {other} && git status; popd && git push",
     'cd "$(git rev-parse --show-toplevel)/web" && git push -u origin HEAD',
@@ -201,6 +213,9 @@ class MergeCheck(Box, unittest.TestCase):
         self.git("checkout", "-q", "-b", "feature/a")
         self.edit_row(PR, headSha=self.commit("a"))
         (self.work / "web").mkdir()
+        (self.other / "gone.txt").touch()
+        self.git("add", "gone.txt", cwd=self.other)
+        (self.other / "gone.txt").unlink()
         self.git("checkout", "-q", "main", cwd=self.other)
         self.stub()
 

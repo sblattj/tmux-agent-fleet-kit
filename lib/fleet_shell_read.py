@@ -38,6 +38,10 @@ class Reader:
 
     def value(self, m):
         name = m.group(1) or m.group(2)
+        if name == "PWD" and name not in self.known:
+            token = "$\0%d\0" % len(self.out)
+            self.out.append(Command(["pwd"], ["pwd"], token, None))
+            return token
         got = self.known[name] if name in self.known else None if name in CHANGING else os.environ.get(name)
         return "$" + name if got is None else got
 
@@ -68,7 +72,8 @@ class Reader:
                 self.i += 2
                 self.run(")")
             self.out.append(CLOSE)
-            if len(self.out) == at + 3 and " ".join(self.out[at + 1].ws) in ASKS:
+            ran = [" ".join(c.ws) for c in self.out[at + 1:-1] if c not in (OPEN, CLOSE)]
+            if ran[:1] and ran[0] in ASKS and ran[1:] in ([], ["pwd"]):  # `... || pwd` only matters outside a repo
                 token = "$\0%d\0" % at
                 self.out[at + 1] = self.out[at + 1]._replace(token=token)
                 return token
@@ -264,7 +269,7 @@ def shell_script(ws):
             continue
         is_text = is_text or "c" in ws[i]
         i += 2 if ws[i][-1] in "oO" else 1
-    return is_text, ws[i:]
+    return is_text, ws[i:] if ws[i:] != ["-"] else []
 
 
 def commands(text):
