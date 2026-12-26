@@ -38,6 +38,7 @@ import fleet_inbox_sources as sources  # noqa: E402
 import fleet_info_glance as glance  # noqa: E402
 import fleet_pr_repos as pr_repos  # noqa: E402
 import fleet_reground as reground  # noqa: E402
+import fleet_ui as ui  # noqa: E402
 import fleet_watch_repos as watch_repos  # noqa: E402
 
 mesh, DESK = TD.mesh, TD.DESK
@@ -349,6 +350,60 @@ class Rows(Base):
         self.upkeep()
         self.assertEqual(self.line()["where"], "a call")
         self.assertEqual(self.rows()["Q2"]["status"], KIND)
+
+    def test_a_held_back_report_never_clears_damage_after_a_typed_answer(self):
+        undo = self.broken_log()
+        self.elsewhere("Q2", "a: alone")
+        mesh.update_decision("Q2", mesh.reopen_decision)
+        self.edit_goal(lambda items: next(i for i in items if i["id"] == "Q2").update(status="open", answer=None))
+        self.answer("a: alone")
+        undo()
+        with open(mesh.decisions_log_path(), "a") as f:
+            f.write('{"id": "Q2", "amend": true, "verbatim": "a: alone | amended: no\n')
+        for run in range(3):
+            with self.subTest(upkeeps=run), self.assertRaises(mesh.UnverifiedDecisionAnswer):
+                mesh.effective_answer_row(mesh.get_decision("Q2"))
+            self.upkeep()
+        self.assertEqual([bool(r.get("takenBack")) for r in mesh.answer_log().rows], [False, True])
+
+    def test_a_report_after_its_own_torn_line_is_still_read(self):
+        with open(mesh.decisions_log_path(), "a") as f:
+            f.write('{"id": "Q2", "verbatim": "a: al\n')
+        self.elsewhere("Q2", "a: alone")
+        self.assertEqual(mesh.effective_answer_row(mesh.get_decision("Q2"))["answer"], "a: alone")
+        self.assertEqual(decisions.latest_log()["Q2"]["kind"], KIND)
+
+    def test_a_damaged_id_beside_the_answer_does_not_stop_a_reopen(self):
+        for bad in (5, ["Q2"], {}, "Q1", None):
+            with self.subTest(bad):
+                row = {"id": "Q2", "from": "lane-a", "status": KIND, "answer": "a: alone", "answeredAt": mesh.now(),
+                       "answerElsewhere": dict(mesh.elsewhere_facts(), loggedAs=bad)}
+                mesh.reopen_decision(row)
+                self.assertEqual([line["id"] for line in row["pendingAnswerLog"]], ["Q2"])
+                self.assertTrue(mesh._valid_recovery(row))
+
+    def test_a_saved_desk_row_of_another_call_is_not_written(self):
+        self.desk_only()
+        undo = self.broken_log()
+        self.elsewhere("Q2", "a: alone")
+        undo()
+        self.edit_goal(lambda items: next(i for i in items if i["id"] == "Q2")["elsewhereLine"].update(id="Q1"))
+        self.upkeep()
+        self.assertEqual(self.log_lines(), [])
+        self.elsewhere("Q2", "b: another answer")
+        self.upkeep()
+        self.assertEqual(self.lines("Q1"), [])
+        self.assertEqual(self.line()["verbatim"], "b: another answer")
+
+    def test_the_board_and_the_info_pane_mark_it(self):
+        self.elsewhere("Q2", "a: alone", "--where", "a <call>")
+        self.assertEqual([r["reported"] for r in ui.route_state()["log"]], ["a <call>"])
+        self.assertIn("a: alone (answered elsewhere: a &lt;call&gt;)", ui.route_page("t"))
+        self.assertEqual(glance.answers()["Q2"][1], "a: alone (answered elsewhere)")
+        self.run_ok([DESK, "take", "Q1"])
+        self.answer("a", "Q1")
+        self.assertEqual([r["reported"] for r in ui.route_state()["log"] if r["id"] == "Q1"], [None])
+        self.assertNotIn("elsewhere", glance.answers()["Q1"][1])
 
     def test_lists_show_it_as_answered_elsewhere(self):
         self.elsewhere("Q2", "a", "--where", "a call")

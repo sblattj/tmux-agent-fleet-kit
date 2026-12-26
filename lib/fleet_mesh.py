@@ -8436,10 +8436,14 @@ def record_elsewhere_log(row):
 
 def desk_elsewhere_line(item):
     """The saved line of the answer that a desk item now shows, or None."""
+    line = _own_elsewhere_line(item)
+    return line if line and item.get("status") == ELSEWHERE and line["verbatim"] == item.get("answer") else None
+
+
+def _own_elsewhere_line(item):
+    """The line saved in a desk item, or None when it is damaged or about another call."""
     line = item.get("elsewhereLine")
-    if item.get("status") == ELSEWHERE and valid_elsewhere_line(line) and line["verbatim"] == item.get("answer"):
-        return line
-    return None
+    return line if valid_elsewhere_line(line) and line["id"] in _decision_identities(item) else None
 
 
 def _recover_desk_elsewhere_lines(rows):
@@ -8621,9 +8625,12 @@ def reopen_decision(row, stamp=None, why=None, by=None):
         if isinstance(row.get("answerDelivery"), dict) and row["answerDelivery"].get("key"):
             earlier["deliveryId"] = row["answerDelivery"]["key"]
         row.setdefault("earlierAnswers", []).append(earlier)
-        held = dict(row.get("answerElsewhere") or {})
+        held = row.get("answerElsewhere")
+        held = dict(held) if isinstance(held, dict) else {}
         if row.get("status") == ELSEWHERE and (held or amended):
-            logged = held.pop("loggedAs", row["id"])
+            logged = held.pop("loggedAs", None)
+            if not isinstance(logged, str) or logged not in _decision_identities(row):  # none, or damaged
+                logged = row["id"]
             facts = dict(held or elsewhere_facts(), reportedBy=by or "unknown", takenBack=True,
                          takenBackAnswer=earlier["answer"], text="taken back: the call is open again")
             if why:
@@ -8769,6 +8776,7 @@ class AnswerLog:
         self.damaged_count = len(damaged)
         self.amendments = [line for line in rows if line.get("amend")]
         self.answers = {}
+        self.typed = {}  # the same without the lines that are only a report
         self.positions = {}
         self.damage = {}
         self.damages = []
@@ -8779,6 +8787,8 @@ class AnswerLog:
             if (isinstance(did, str) and not line.get("action") and not line.get("retry") and "amend" not in line
                     and isinstance(line.get("verbatim"), str)):
                 self.answers[did] = position
+                if not is_elsewhere(line):
+                    self.typed[did] = position
         for position, raw, info in damaged:
             ids = damaged_decision_ids([(position, raw, info)])
             self.unread.append((position, raw.rstrip(b"\n"), info["line"], ids))
@@ -8789,9 +8799,12 @@ class AnswerLog:
                     self.damage[did] = (position, marker)
 
     def unresolved_damage(self, row, amendment=None):
+        """The marker of a damaged line that may hide a change to the row's answer, or None. A later answer line settles
+        older damage, but a report can be written late, so it settles nothing about an answer the human typed."""
         ids = _decision_identities(row)
+        answers = self.typed if row.get("status") == "answered" else self.answers
         answered = max(self.positions.get(id(amendment), 0),
-                       max((self.answers.get(did, 0) for did in ids), default=0))
+                       max((answers.get(did, 0) for did in ids), default=0))
         newest = max((self.damage[did] for did in ids if did in self.damage), default=None)
         if newest and newest[0] >= answered and newest[1] != row.get("answerLogDamageBefore"):
             return newest[1]
@@ -10784,7 +10797,7 @@ def _desk_elsewhere_answer(did, answer, options, caller):
     if held and held["verbatim"] == answer and (not _elsewhere_said(parsed) or all(
             held.get(key) == facts.get(key) for key in ("where", "how", "derivedFrom"))):
         return held
-    if valid_elsewhere_line(item.get("elsewhereLine")):  # its place in the item is about to be taken
+    if _own_elsewhere_line(item):  # its place in the item is about to be taken
         append_once(decisions_log_path(), item["elsewhereLine"], "elsewhereId")
     return elsewhere_line(item["id"], item.get("from"), answer, now(), facts)
 
