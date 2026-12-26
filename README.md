@@ -2560,7 +2560,7 @@ export FLEET_STATE=$(mktemp -d) FLEET_TMUX_SOCKET=fleet-test-$$
 - When the kit can't tell which copy is installed, it goes on and says so once. A linked git worktree is refused then too.
 - To run a work copy as your fleet's kit, install from it first. A worktree's installer is refused while another copy is installed.
 
-This stops accidents; it is no sandbox. It doesn't see a plain shell command, another program, or a `tmux -L fleet` you type yourself. A fleet on tmux's default socket or on a socket with another name isn't recognised as live, and a work copy older than this change has no check in it.
+This stops accidents; it is no sandbox. It checks the kit's own commands, not every program a lane runs, and it knows the live tmux server only when the fleet runs on the kit's standard socket. A work copy older than this change has no check in it.
 
 ### Running suites side by side: test slots (#675)
 

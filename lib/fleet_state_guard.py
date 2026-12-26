@@ -30,8 +30,7 @@ FLEET_REAL_RECORDS=read lets a work copy read the real records, never write them
 
 The live tmux server is guarded the same way, since a test folder alone does not keep a work copy off it: a lookup, a new
 window or a kill on `tmux -L fleet` in the user's own socket folder is refused before tmux starts (the shell asks in
-lib/fleet_tmux_socket.sh, Python in the hook). A fleet kept on tmux's default socket or a name of its own is not known
-here. FLEET_LIVE_TMUX_SOCKET (tests) is the socket path of the made-up fleet FLEET_LOGIN_HOME names; it adds one.
+lib/fleet_tmux_socket.sh, Python in the hook). Only the kit's standard socket is known here. FLEET_LIVE_TMUX_SOCKET (tests) is the socket path of the made-up fleet FLEET_LOGIN_HOME names; it adds one.
 """
 import json
 import os

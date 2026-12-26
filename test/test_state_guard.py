@@ -19,6 +19,8 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+from own_tmux import guard_own_tmux, reap_dead_owners, unguard_own_tmux  # noqa: E402
 ROOT = os.path.realpath(os.environ.get("FLEET_TEST_ROOT") or os.path.dirname(HERE))
 CANARY = "canary-only-the-installed-kit-reads"
 NOT_INSTALLED, UNSURE = "is not the installed one", "can't tell whether this copy"
@@ -56,7 +58,9 @@ def snapshot(folder):
 class Base(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "fleet-test-state-guard.*"))  # what a killed run left
         cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="fleet-test-state-guard."))
+        guard_own_tmux(None, None, [cls.tmp])  # a run that is cut off removes it too
         cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
         cls.home = os.path.join(cls.tmp, "home")
         cls.state = os.path.join(cls.home, ".local", "state", "fleet")
@@ -243,19 +247,29 @@ class LiveTmux(Base):
     """A test state folder does not keep a work copy off the live fleet's tmux server; the check does. The live one here
     is a throwaway server in its own socket folder."""
 
+    @classmethod
+    def setUpClass(cls):
+        reap_dead_owners("/tmp/fsg.*")
+        super().setUpClass()
+
     def setUp(self):
         super().setUp()
         self.sock = tempfile.mkdtemp(prefix="fsg.", dir="/tmp")  # a socket path has room for about 100 characters
         self.addCleanup(shutil.rmtree, self.sock, True)
+        guard_own_tmux("fleet", self.sock, [self.sock])
         self.live = os.path.join(self.sock, "tmux-%d" % os.getuid(), "fleet")
         self.t = dict(TMUX_TMPDIR=self.sock, FLEET_TMUX_SOCKET=None, FLEET_LIVE_TMUX_SOCKET=self.live,
                       FLEET_STATE=tempfile.mkdtemp(dir=self.tmp), FLEET_SCHEDULE_SPAWN=None)
-        self.addCleanup(self.tmux, "kill-server")
+        self.addCleanup(self.stop)
         self.assertEqual(self.tmux("new-session", "-d", "-s", "fleet", "sleep 300").returncode, 0)
 
     def tmux(self, *args):
         env = {k: v for k, v in os.environ.items() if k != "TMUX"}
         return subprocess.run(["tmux", "-L", "fleet"] + list(args), env=dict(env, TMUX_TMPDIR=self.sock), capture_output=True, text=True, timeout=20)
+
+    def stop(self):
+        self.tmux("kill-server")
+        unguard_own_tmux("fleet")
 
     def panes(self):
         return self.tmux("list-panes", "-a", "-F", "#{session_name} #{pane_id} #{pane_start_command}").stdout
