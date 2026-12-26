@@ -5884,8 +5884,9 @@ Not used by any launch yet. Later parts build on these three.
   there is not switched off in `config` either, so pass the whole list. Both must be a list or tuple; a denied entry
   that is no server name (a stray space, `mcp:NAME`, unsplit JSON) or is the fleet's own server is a `ToolsError`.
 - `own_env` (`{name: value}`) is the env the person set themselves, in their shell or their Claude settings files. A
-  skills budget there is kept. Never pass the cap of an earlier start of the lane or of a desk as the person's: on a
-  reopen or an add, read it from the person's own files, and write the env from the new result, so an old cap goes.
+  skills budget there is kept; `None` counts as not set. Never pass the cap of an earlier start of the lane or of a desk
+  as the person's: on a reopen or an add, read it from the person's own files, and write the env from the new result, so
+  an old cap goes.
 - Errors: `ToolsError` (unknown, blocked or missing name, empty answer, a role file it can't read; the text lists what can
   be named) and its subclass `NotOnThisCli` with `.cli` and `.names` (fall back or refuse as `--needs` does). An answer
   nobody gave is the caller's case. `saved=True`, for an answer read back from the roster: a name that is unknown,
@@ -5916,10 +5917,11 @@ Not used by any launch yet. Later parts build on these three.
 - `skills` never takes the Skill tool away and is never in `out`. On Claude, without it `set.env` has
   `SLASH_COMMAND_TOOL_CHAR_BUDGET=3000` (`SKILLS_CAP`): every skill's name stays in the list, nearly all descriptions
   go, and `notes` says so. With `skills` or `all` there is no cap from the kit. On Codex and OpenCode skills stay as they
-  are, with a note. A role file that denies `Skill` still wins.
-- For ROUTE's guide: "Workers see every skill's name but almost no descriptions. Name the skill in the goal when you
-  know it. Add `skills` when the work may need one you can't name. Unsure: `all`." In a trial, 3 capped lanes missed a
-  vaguely named skill and reported DONE with a wrong result.
+  are, with a note. A role file that denies the whole tool (`Skill` in any case, `Skill(*)`; on OpenCode `skill`) still
+  wins, and the cap and the note go. A deny of one skill, `Skill(name)`, leaves both.
+- For ROUTE's guide: "Claude workers see every skill's name but almost no descriptions. Name the skill in the goal when
+  you know it. Add `skills` when the work may need one you can't name. Unsure: `all`." In a trial, 3 capped lanes missed
+  a vaguely named skill and reported DONE with a wrong result.
 - UNPROVEN: what Codex does with `enabled = false` for a server it doesn't have. `resolve` writes it only for names in
   `servers`; prove it before any launch writes one for another name.
 - If an add is already there is the caller's check: compare `names`.

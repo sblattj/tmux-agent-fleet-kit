@@ -4,7 +4,7 @@
 
 ### Added
 
-- Groundwork for lanes that start with only the tools they need. Nothing uses it yet, so every lane, probe and desk gets what it got before.
+- Groundwork for lanes that start with only the tools they need (refs #1135). Nothing uses it yet, so every lane, probe and desk gets what it got before.
   - `lib/fleet_tools.py` turns an answer such as `base,agents` into the exact tool set of a worker or a probe on each CLI. The role's denies, the tools that ask a human and `[mcp_deny]` go on last, so no answer can lift them.
   - `fleet roles mcp-deny --strict worker|probe` fails with the line that is wrong where plain `mcp-deny` prints an empty list: a file that can't be read, or a mistake that could hide a `[mcp_deny]` entry. It also reads a `probe` key, which does nothing yet.
 

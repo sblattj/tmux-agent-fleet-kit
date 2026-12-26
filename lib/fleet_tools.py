@@ -50,6 +50,7 @@ NOT_YET = {("probe", "advisor"): "not shown to reach a probe, whose tools are an
 
 _norm = fleet_roles.norm_server
 _TOOL = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+_ALL_SKILLS = re.compile(r"skill(\(\*\))?", re.I)  # a deny of the whole Skill tool; Skill(name) is one skill
 
 
 class ToolsError(ValueError):
@@ -146,6 +147,10 @@ def _merge(base, top):
             base[k] = v
 
 
+def _drop_skills_note(r):
+    r["notes"] = [n for n in r["notes"] if not n.startswith("skills")]
+
+
 def _put_blocks_last(result, role, cli, servers, denied):
     """Every block, on the finished result. Nothing may change the result after this."""
     r, got = result, result["set"]
@@ -158,9 +163,9 @@ def _put_blocks_last(result, role, cli, servers, denied):
     if cli == "claude":
         blocks = list(HUMAN_TOOLS) + _role_part(name, "permissions", "deny")
         got["deny"] = _uniq(blocks + got["deny"])
-        if "Skill" in got["deny"]:  # no list left to cap or to talk about
+        if any(_ALL_SKILLS.fullmatch(d) for d in got["deny"]):  # no list left to cap or to talk about
             got["env"] = {}
-            r["notes"] = [n for n in r["notes"] if not n.startswith("skills:")]
+            _drop_skills_note(r)
         if got["tools"] is not None:
             low = {b.lower() for b in blocks}
             got["tools"] = [t for t in got["tools"] if t.lower() not in low]
@@ -179,6 +184,9 @@ def _put_blocks_last(result, role, cli, servers, denied):
             if on is False and key != "*":
                 got["tools"].pop(key, None)
                 got["tools"][key] = False
+        rule = got["permission"].get("skill")
+        if got["tools"].get("skill") is False or "deny" in (rule, rule.get("*") if isinstance(rule, dict) else None):
+            _drop_skills_note(r)
         if role == "probe":
             got["tools"] = dict({"*": False}, **{k: v for k, v in got["tools"].items() if k != "*"})
     elif cli == "kiro":
@@ -297,7 +305,7 @@ def _worker_set(r, cli, have, box, wanted, own_env):
     if cli == "claude":
         r["set"] = {"tools": None, "deny": [t for n, ts in CLAUDE.items() if not have(n) for t in ts], "env": {}}
         if not have("skills"):
-            if set(SKILLS_CAP) & set(own_env):
+            if any(own_env.get(k) is not None for k in SKILLS_CAP):
                 r["notes"].append("skills: the list follows your own " + ", ".join(SKILLS_CAP))
             else:
                 r["set"]["env"] = dict(SKILLS_CAP)

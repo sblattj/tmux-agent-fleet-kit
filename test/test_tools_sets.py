@@ -348,17 +348,49 @@ class Sets(unittest.TestCase):
             with self.subTest(bad), self.assertRaisesRegex(ft.ToolsError, "own_env"):
                 resolve("worker", "claude", "base", own_env=bad)
 
-    def test_a_role_that_blocks_the_skill_tool_wins(self):
+    def test_a_none_in_own_env_is_not_set(self):
+        r = resolve("worker", "claude", "base", own_env={"SLASH_COMMAND_TOOL_CHAR_BUDGET": None})
+        self.assertEqual((r["set"]["env"], r["notes"]), (self.CAP, [self.NAMES_ONLY]))
+
+    @staticmethod
+    def role_with(file, key, value):
+        """The role files, with value put into file's `key` part."""
         real = ft._role_part
 
-        def blocked(name, *path):
-            return real(name, *path) + (["Skill"] if (name, path[-1]) == ("worker.claude.json", "deny") else [])
-        with mock.patch.object(ft, "_role_part", blocked):
-            for answer in ("base", "skills", "all"):
-                with self.subTest(answer):
-                    r = resolve("worker", "claude", answer)
-                    self.assertIn("Skill", r["set"]["deny"])
-                    self.assertEqual((r["set"]["env"], r["notes"]), ({}, []))  # no list left to cap or to talk about
+        def part(name, *path):
+            got = real(name, *path)
+            if (name, path[-1]) != (file, key):
+                return got
+            return got + value if isinstance(got, list) else dict(got, **value)
+        return mock.patch.object(ft, "_role_part", part)
+
+    def test_a_role_that_blocks_the_skill_tool_wins(self):
+        for rule in ("Skill", "skill", "SKILL", "Skill(*)", "skill(*)"):
+            with self.role_with("worker.claude.json", "deny", [rule]):
+                for answer in ("base", "skills", "all"):
+                    with self.subTest(rule=rule, answer=answer):
+                        r = resolve("worker", "claude", answer)
+                        self.assertIn(rule, r["set"]["deny"])
+                        self.assertEqual((r["set"]["env"], r["notes"]), ({}, []))  # no list to cap or to talk about
+                    own = resolve("worker", "claude", "base", own_env={"SLASH_COMMAND_TOOL_CHAR_BUDGET": "9"})
+                    self.assertEqual(own["notes"], [])
+
+    def test_a_role_that_blocks_one_skill_keeps_the_cap(self):
+        for rule in ("Skill(deploy)", "Skill(deploy:*)", "Skills"):
+            with self.subTest(rule), self.role_with("worker.claude.json", "deny", [rule]):
+                r = resolve("worker", "claude", "base")
+                self.assertIn(rule, r["set"]["deny"])
+                self.assertEqual((r["set"]["env"], r["notes"]), (self.CAP, [self.NAMES_ONLY]))
+
+    def test_an_opencode_role_that_blocks_skills_has_no_skills_note(self):
+        for key, value, whole in (("permission", {"skill": "deny"}, True), ("permission", {"skill": {"*": "deny"}}, True),
+                                  ("tools", {"skill": False}, True), ("permission", {"skill": "allow"}, False),
+                                  ("permission", {"skill": {"deploy": "deny"}}, False), ("tools", {"skill": True}, False)):
+            with self.subTest(key=key, value=value), self.role_with("worker.opencode.json", key, value):
+                r = resolve("worker", "opencode", "base")
+                self.assertEqual("skills stay" in " ".join(r["notes"]), not whole)
+                if whole:
+                    self.assertEqual(r["set"][key]["skill"], value["skill"])
 
     def test_other_clis_keep_their_skills_and_say_so(self):
         for cli in ("codex", "opencode"):
