@@ -711,7 +711,8 @@ test_wake_from_background_job.py	32.0
 test_outbox_snooze.py	107.7
 test_idle_compact.py	300.0
 test_display_defaults.py	40.0
-test_fleet_sleep.py	540.0
+test_fleet_sleep.py	273.1
+test_fleet_sleep_killed_or_paused.py	266.9
 test_fleet_wake_fails.py	60.0
 test_keep_warm.py	90.0
 test_step_watch.sh	55.0
