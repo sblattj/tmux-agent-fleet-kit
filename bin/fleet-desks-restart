@@ -158,6 +158,10 @@ command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
 command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 . "$ROOT/lib/fleet_desks_lock.sh"  # issue #228: the fleet-wide desks layout lock (needs STATE)
 LOCK_CMD='*desk*-restart*'  # what runs under $LOCK/pid: this script, or launch/desk-restart-DESK.sh on its way to it
+lock_refused() { # what a holder means; the update takes "already pending" for a restart that will come, so only for a holder
+  dir_lock_named "$op" || die "could not take the lock $LOCK"
+  die "$1 (runner pid $op, log $LOG)"
+}
 
 # ------------------------------------------------------------------ the runner (in the fleet-bg window, or --wait)
 log() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$LOG"; }
@@ -887,7 +891,7 @@ recover_move() { # issue #660: finish or undo a move whose runner stopped half w
   if [ -n "$rpid" ] && [ "$rpid" != $$ ] && kill -0 "$rpid" 2>/dev/null && ps -p "$rpid" -o args= 2>/dev/null | grep -q fleet-desks-restart; then
     die "the move of $desk is still running (runner pid $rpid, log $LOG)"
   fi
-  mkdir -p "$STATE/locks" "$STATE/log"; op=$(dir_lock_take "$LOCK" "$LOCK_CMD" 30) || die "a restart or move of $desk is still running (runner pid $op, log $LOG)"
+  mkdir -p "$STATE/locks" "$STATE/log"; op=$(dir_lock_take "$LOCK" "$LOCK_CMD" 30) || lock_refused "a restart or move of $desk is still running"
   echo $$ > "$LOCK/pid"; trap 'rm -rf "${LOCK:?}"' EXIT
   move_lock || die "$mlock_err"
   mode=$(python3 "$MOVE_PY" get "$desk" mode || true)
@@ -999,7 +1003,7 @@ if [ "$dry" = 1 ]; then
   exit 0
 fi
 mkdir -p "$STATE/locks" "$STATE/log" "$STATE/launch"
-op=$(dir_lock_take "$LOCK" "$LOCK_CMD" 30) || die "a restart of $desk is already pending (runner pid $op, log $LOG)"
+op=$(dir_lock_take "$LOCK" "$LOCK_CMD" 30) || lock_refused "a restart of $desk is already pending"
 touch "$LOCK/started"  # the relaunched launch script must be newer than this stamp (ROLE-CURRENT, compared by newer())
 : > "$LOG"
 if [ "$wait" = 1 ]; then echo $$ > "$LOCK/pid"; runner; exit $?; fi

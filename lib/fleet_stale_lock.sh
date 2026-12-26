@@ -38,3 +38,7 @@ dir_lock_take() { # dir glob grace -> 0 when taken (the caller writes dir/pid); 
     mkdir "$1" 2>/dev/null || { printf 'another start'; exit 1; }
   ) 9>> "${1%/*}/.take.${1##*/}"
 }
+
+dir_lock_named() { # what a refused dir_lock_take printed -> 0 when that names a holder, 1 when the lock could not be taken at all
+  case $1 in starting|[1-9]*) return 0 ;; *) return 1 ;; esac
+}
