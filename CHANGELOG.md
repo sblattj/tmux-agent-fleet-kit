@@ -62,7 +62,7 @@
 - AUTH asks a question that needs your answer as a numbered call, never as a plain message (fixes #1123).
 - A background command (a test run, a build) is no longer ended unannounced in two more places (fixes #1124).
   - A Claude desk idle past its `idle_park`, from roles.toml or the cost mode, stays up while one runs, and is parked once it is over. A desk that only has Monitors is parked as before.
-  - When the account-dialog watcher or the account rollover would pick Exit, a lane whose command still runs waits at the dialog, for at most 30 minutes (`FLEET_ROLLOVER_MOVE`). Past that it goes on, and the new session's first message names the command that was ended. An `answer --mode` typed by hand doesn't wait.
+  - When the account-dialog watcher or the account rollover would pick Exit, a lane whose command still runs waits at the dialog, for at most 30 minutes (`FLEET_ROLLOVER_MOVE`). Past that it goes on, and the new session's first message names the command that was ended. The rollover goes on with the other lanes meanwhile. An `answer --mode` typed by hand doesn't wait.
 - Outbox: the last word about a send counts. A `not sent N` typed after `sent N` now stays, on every app.
   - One `not sent N` is enough.
   - The draft itself can be shown and approved again. Its new card, and the card of any other draft with the same text for the same place, says when a draft was called not sent and that this may arrive as a second one. Only a `send N` on that card sends. A card or an approval from before the `not sent` stops once and asks for a new card. Other text and other places are not held up. One person in Messages is one place, whether a draft names the number or address or the chat id.

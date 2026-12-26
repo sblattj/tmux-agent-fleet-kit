@@ -574,17 +574,27 @@ def _relay_parent(name, home):
 
 
 def _commands(entry, sid):
-    """The background commands of the session that still run, from its transcript, on one line. A Monitor is none: it is
+    """The names of the session's background commands that still run, from its transcript, on one line. A Monitor is none: it is
     started again on purpose. "" also when that can't be told, so a transcript nobody can read holds no lane."""
     try:
         import fleet_bg_tasks
         import fleet_pause
         since = max(entry.get("at") or "", entry.get("resumedAt") or "")
         tasks = fleet_pause.tasks_of({"session_id": sid, "launchedAt": fleet_bg_tasks.epoch(since)})
-        named = [t.get("description") or t.get("command") or t["task_id"] for t in tasks if t["tool"] != "Monitor"]
-        return "; ".join(" ".join(str(n).split())[:120] for n in named)
+        return "; ".join(dict.fromkeys(t["name"] for t in tasks if t["tool"] != "Monitor"))
     except Exception:  # noqa: BLE001
         return ""
+
+
+# what holds a lane alone: the account rollover goes on with the others meanwhile
+COMMAND_RUNS = "busy: a background command still runs"
+
+
+def _command_over(name, sid, pane):
+    """The dialog is gone or nothing runs now: the next command gets its own full wait."""
+    row = _row(name, sid, pane)
+    if row.pop("commandSince", None):
+        _save_try(name, row if any(v for k, v in row.items() if k not in ("sid", "pane")) else None)
 
 
 def _command_holds(name, entry, sid, pane):
@@ -592,6 +602,7 @@ def _command_holds(name, entry, sid, pane):
     never past the rollover's move bound: a lane at its usage limit must still move. "busy: ..." while it holds."""
     runs = _commands(entry, sid)
     if not runs:
+        _command_over(name, sid, pane)
         return None
     import fleet_account_rollover
     row = _row(name, sid, pane)
@@ -601,7 +612,7 @@ def _command_holds(name, entry, sid, pane):
         mesh.log("account-dialog %s: waits for a background command before Exit: %s" % (name, runs))
     if time.time() - row["commandSince"] >= fleet_account_rollover.move_secs():
         return None
-    return "busy: a background command still runs, which Exit would end: %s" % runs
+    return COMMAND_RUNS + ", which Exit would end: %s" % runs
 
 
 def fresh(name, entry, sid, pane):
@@ -640,7 +651,8 @@ def fresh(name, entry, sid, pane):
         rok, rout = _fleet_run("relay", "start", "--parent", name, *pick, timeout=60)
         mesh.log("account-dialog %s: relay agent start: %s" % (name, "ok" if rok else rout))
     if not ok:
-        return "stopped: Exit was picked and the handoff is %s, but the fresh start failed (%s)" % (hp, out)
+        return "stopped: Exit was picked and the handoff is %s, but the fresh start failed (%s)%s" % (
+            hp, out, ". Exit ended a background command that still ran: %s" % runs if runs else "")
     try:
         mesh.deliver(FROM, name, "You are a fresh start of %s: the Claude login changed and the old session was closed. "
                      "Your predecessor's handoff is %s. Read it and your unread inbox, then go on. %s%s"
@@ -800,6 +812,8 @@ def handle(name, how, only_continue=False, explicit=False):
     stop = None
     already = None
     if not _shows(pane):
+        if _row(name, sid, pane).get("commandSince") and _pane_there(pane):
+            _command_over(name, sid, pane)
         stop = None if only_continue or not _pane_there(pane) else _refused_turn(sid)
         if not stop:
             if "copy" in (asked, how) and _pane_there(pane):  # adopting a fork that exists presses no Copy

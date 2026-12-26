@@ -338,6 +338,20 @@ class Move(Steps):
             lanes = [json.loads(x).get("lane") for x in f]
         self.assertEqual([x for x in lanes if x], ["w1", "w2", "AUTH", "ROUTE", "DECIDE"])
 
+    def test_a_lane_whose_command_runs_holds_back_only_itself(self):  # issue #1124
+        import fleet_account_dialog as ad
+        ro.save_state({"phase": "moving", "target": "beta", "source": "alpha", "swappedAt": NOW, "done": {},
+                       "order": [["w1", "idle workers"], ["AUTH", "desks"], ["DECIDE", "DECIDE"]]})
+        facts, runs = [fact("w1"), fact("AUTH", "auth"), fact("DECIDE", "decide")], [ad.COMMAND_RUNS + ", which Exit would end: x"]
+        handle = lambda n: runs[0] if n == "w1" and runs else "fresh: new session"  # noqa: E731
+        st = self.run_step(facts, t=NOW + 5, handle=handle)
+        self.assertEqual(sorted(st["done"]), ["AUTH", "DECIDE"])
+        self.assertEqual(st["phase"], "moving")
+        self.assertTrue(ro.holds("w1", t=NOW + 6))
+        runs.clear()
+        st = self.run_step(facts, t=NOW + 10, handle=handle)
+        self.assertEqual((sorted(st["done"]), st["phase"]), (["AUTH", "DECIDE", "w1"], "done"))
+
     def test_a_lane_with_no_dialog_is_released_to_move_on_its_next_turn(self):
         ro.save_state({"phase": "moving", "target": "beta", "source": "alpha", "swappedAt": NOW, "order": [["w1", "idle workers"]],
                        "done": {}})

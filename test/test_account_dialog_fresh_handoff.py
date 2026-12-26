@@ -214,6 +214,37 @@ class RunningCommand(unittest.TestCase):
         self.assertEqual(self.pressed, ["exit"])
         self.assertIn("Build it all", self.said[0])
 
+    def test_a_command_with_no_description_is_never_quoted(self):
+        self.start(command="deploy --token made-up-secret", run_in_background=True)
+        with mock.patch.object(mesh, "log", lambda text, *a, **k: self.said.append(text)):
+            res = ad.handle("acfh-cmd", "fresh")
+            self.assertIn("deploy (task b1)", res)
+            self.assertTrue(ad.handle("acfh-cmd", "fresh", explicit=True).startswith("fresh"))
+        self.assertIn("deploy (task b1)", "\n".join(self.said))
+        self.assertNotIn("made-up-secret", res + "\n".join(self.said))
+
+    def test_a_failed_fresh_start_names_the_command_that_exit_ended(self):
+        self.command()
+        run = ad._fleet_run
+        with mock.patch.object(ad, "_fleet_run", lambda *a, **k: (False, "no start") if a[0] == "reopen" else run(*a, **k)), \
+                mock.patch.object(ad.time, "sleep", lambda s: None):
+            res = ad.handle("acfh-cmd", "fresh", explicit=True)
+        self.assertTrue(res.startswith("stopped: "), res)
+        self.assertIn("Build it all", res)
+        self.assertTrue(any("Build it all" in s for s in self.said), "whoever is asked to look reads it too")
+
+    def test_the_next_dialog_gives_a_command_its_own_full_wait(self):
+        self.command()
+        t = ad.time.time()
+        self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("busy"))
+        with mock.patch.object(ad, "_shows", lambda pane: False), mock.patch.object(ad, "_pane_there", lambda pane: True), \
+                mock.patch.object(ad, "_refused_turn", lambda sid: None):
+            self.assertEqual(ad.handle("acfh-cmd", "fresh"), "none")
+        self.assertNotIn("acfh-cmd", ad.load_tries())
+        with mock.patch.object(ad.time, "time", lambda: t + 90000):
+            self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("busy"))
+        self.assertEqual(self.pressed, [])
+
     def test_a_monitor_holds_nothing(self):
         self.start("Monitor", "Monitor started (task b1", command="tail -f x", description="Watch x", persistent=True)
         self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("fresh"))

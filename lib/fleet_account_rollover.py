@@ -541,8 +541,8 @@ def _moved(sid):
 
 
 def _move(st, facts, emit, tell, t, handle):
+    import fleet_account_dialog
     if handle is None:
-        import fleet_account_dialog
         handle = fleet_account_dialog.handle
     by = {f["name"]: f for f in claude_lanes(facts)}
     done = st.setdefault("done", {})
@@ -555,6 +555,7 @@ def _move(st, facts, emit, tell, t, handle):
         return
     mode = account_dialog_mode()
     rows = st.get("order") or []
+    alone = set()  # issue #1124: a lane whose background command runs is asked again next time, and nobody waits for it
     for g in GROUPS:
         members = [n for n, gg in rows if gg == g and n not in done]
         for n in members:
@@ -568,6 +569,8 @@ def _move(st, facts, emit, tell, t, handle):
                     res = handle(n, mode)
                 except Exception as e:  # noqa: BLE001
                     res = "error: %s" % e
+                if res.startswith(fleet_account_dialog.COMMAND_RUNS):
+                    alone.add(n)
                 if res.startswith("busy"):
                     continue
                 if res == "none":
@@ -575,9 +578,12 @@ def _move(st, facts, emit, tell, t, handle):
             done[n] = res
             _append("lanes.jsonl", {"at": t, "episode": st.get("episode"), "lane": n, "group": g, "result": res})
             emit("ROLLOVER %s (%s): %s" % (n, g, res))
-        if any(gg == g and n not in done for n, gg in rows):
+        if any(gg == g and n not in done and n not in alone for n, gg in rows):
             save_state(st)
             return  # this group waits on a lane's idle point; the next group starts after it
+    if alone:
+        save_state(st)
+        return
     _finish(st, emit, tell, "every lane through")
 
 

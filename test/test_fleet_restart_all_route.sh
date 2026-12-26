@@ -68,8 +68,8 @@ for n in ROUTE DECIDE $OK FAILR; do turn "$n" busy; done
 export FLEET_BIN=$T/bin/signin
 # --wait 1 is over before the turn of GOAL: a lane that is then taken for busy at one look, as can happen on a busy machine, is
 # left alone, and keeps its session id. That is no fault, and not what is tested here: such a run is done again
+rm -f "$T/typed/GOAL"
 for i in 1 2 3; do
-  rm -f "$T/typed/GOAL"
   run "$FLEET" restart --all --wait 1 --no-proof
   case $(state GOAL) in skipped|-) echo "    run $i left GOAL alone: $(jq -r '.lanes.GOAL.why // .untouched.GOAL' "$ROLL")" ;; *) break ;; esac
 done
