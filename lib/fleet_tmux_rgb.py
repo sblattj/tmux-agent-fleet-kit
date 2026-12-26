@@ -26,6 +26,9 @@ import os
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_rows  # noqa: E402
+
 ENTRY = "xterm-256color:RGB"
 OPTION = "terminal-features"
 ON = "on"
@@ -43,7 +46,7 @@ class Server:
 
     def _subprocess(self, argv):
         try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+            p = fleet_rows.run(argv, capture_output=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired) as err:
             return 127, "", str(err)
         return p.returncode, p.stdout, p.stderr
@@ -72,7 +75,7 @@ def parse(text):
     """`terminal-features[2] xterm-256color:RGB` lines -> [(2, 'xterm-256color:RGB')]; tmux quotes a value with * in
     it ("xterm*:clipboard:..."), so the quotes go."""
     rows = []
-    for line in text.splitlines():
+    for line in fleet_rows.split(text):
         name, _, value = line.strip().partition(" ")
         if not name.startswith(OPTION + "[") or not name.endswith("]"):
             continue

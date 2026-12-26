@@ -50,6 +50,7 @@ if HERE not in sys.path:
 
 import fleet_left_running as left_running  # noqa: E402
 import fleet_pause as fp  # noqa: E402
+import fleet_rows  # noqa: E402
 import fleet_restart as fr  # noqa: E402
 import fleet_sleep_timer as timer  # noqa: E402
 import fleet_wake_fails as fails  # noqa: E402
@@ -325,7 +326,7 @@ def processes(pane):
     import fleet_mesh as mesh
     root = int(fp._lines(mesh._tmux_argv("display-message", "-p", "-t", pane, "#{pane_pid}"), timeout=15).strip())
     kids, cmds = {}, {}
-    for ln in fp._lines(["ps", "-axww", "-o", "pid=,ppid=,stat=,command="]).splitlines():
+    for ln in fleet_rows.split(fp._lines(["ps", "-axww", "-o", "pid=,ppid=,stat=,command="])):
         a = ln.split(None, 3)
         if len(a) == 4 and a[0].isdigit() and a[1].isdigit() and not a[2].startswith("Z"):
             kids.setdefault(int(a[1]), []).append(int(a[0]))

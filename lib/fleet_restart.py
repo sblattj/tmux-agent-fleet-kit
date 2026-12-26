@@ -40,6 +40,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_pause as fp  # noqa: E402
+import fleet_rows  # noqa: E402
 
 DESKS = ("DECIDE", "AUTH", "OUTBOX", "INBOX", "WATCH", "LEARN", "BROWSE", "LISTEN", "ROUTE")  # the order they stop in
 NEVER_CUT = {"send": "a send ends by itself within minutes and must be recorded",
@@ -159,7 +160,7 @@ def _panes(mesh):
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         text = fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{window_index}\t#{window_layout}\t#{window_name}"),
                          timeout=15)
-    for ln in sorted(text.splitlines(), key=lambda ln: ln.split("\t", 1)[0] == session):
+    for ln in sorted(fleet_rows.split(text), key=lambda ln: ln.split("\t", 1)[0] == session):
         a = ln.split("\t", 4)[1:]
         if len(a) == 4 and a[1].isdigit():
             out[a[0]] = (int(a[1]), a[3], a[2])
@@ -597,7 +598,7 @@ def order_windows(want):
     if out is None:
         return
     pane, idx = {}, {}
-    for p, w, i in (ln.split("\t") for ln in out.splitlines()):
+    for p, w, i in (ln.split("\t") for ln in fleet_rows.split(out)):
         pane[p], idx[w] = w, int(i)
     roster = mesh.load_roster()
     theirs = {pane.get((roster.get(x["name"]) or {}).get("pane")) for x in want if is_desk(x)}
@@ -608,8 +609,8 @@ def order_windows(want):
             wins.append(w)
     # swap-window can move the focus, even with -d: the fleet's session, and any grouped with it, get back the window
     # they showed. No other session on the server is touched.
-    rows = [ln.split("\t") for ln in (mesh._tmux_out(
-        "list-sessions", "-F", "#{session_id}\t#{window_id}\t#{session_name}\t#{session_group}") or "").splitlines()]
+    rows = [ln.split("\t") for ln in fleet_rows.split(mesh._tmux_out(
+        "list-sessions", "-F", "#{session_id}\t#{window_id}\t#{session_name}\t#{session_group}"))]
     group = next((r[3] for r in rows if r[2] == session), "")
     shown = [r[:2] for r in rows if r[2] == session or (group and r[3] == group)]
     moved = False

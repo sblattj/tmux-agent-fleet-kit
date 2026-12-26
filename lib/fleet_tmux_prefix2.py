@@ -32,6 +32,7 @@ import subprocess
 import sys
 
 from fleet_tmux_keys import table_key
+import fleet_rows
 
 KEY = "`"
 OFF = "off"
@@ -59,7 +60,7 @@ class Server:
 
     def _subprocess(self, argv):
         try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+            p = fleet_rows.run(argv, capture_output=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired) as err:
             return 127, "", str(err)
         return p.returncode, p.stdout, p.stderr

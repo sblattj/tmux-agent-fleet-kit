@@ -48,6 +48,7 @@ if _lib not in sys.path:
     sys.path.insert(0, _lib)
 import fleet_decision_store as decision_store
 import fleet_inbox_text
+import fleet_rows
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-06-18"
@@ -905,8 +906,7 @@ def _run(argv):
     """Run argv (no shell) with a 15 s timeout. Returns (ok, detail)."""
     try:
         # stdin off the caller's tty: a tmux client checks TERM on a tty stdin and fails under TERM=unknown (#833)
-        p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
-                           universal_newlines=True)
+        p = fleet_rows.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
     except subprocess.TimeoutExpired:
         return False, "timeout after 15s"
     except OSError as e:
@@ -2040,8 +2040,7 @@ def stopped(entry, name=None):
 
 def _tmux_out(*args):
     try:
-        p = subprocess.run(_tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
-                           universal_newlines=True)
+        p = fleet_rows.run(_tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
     except (subprocess.TimeoutExpired, OSError):
         return None
     return p.stdout if p.returncode == 0 else None
@@ -10019,12 +10018,12 @@ class _Lines:
 def _ps_rows():
     """(pid, ppid, start epoch, command) for every process, via ps."""
     try:
-        out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,lstart=,command="], capture_output=True, text=True, errors="replace",
+        out = fleet_rows.run(["ps", "-axww", "-o", "pid=,ppid=,lstart=,command="], capture_output=True,
                              timeout=10, env=dict(os.environ, LC_ALL="C")).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     rows = []
-    for ln in out.splitlines():
+    for ln in fleet_rows.split(out):
         parts = ln.split(None, 7)
         if len(parts) < 8:
             continue

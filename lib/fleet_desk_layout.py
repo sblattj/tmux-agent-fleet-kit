@@ -12,6 +12,7 @@ import time
 
 import fleet_cred_env as cred_env
 import fleet_pane_owner as owner
+import fleet_rows
 from fleet_tmux_keys import table_key
 from fleet_tmux_layout import checksum, plain_layout
 
@@ -107,7 +108,7 @@ def saved():
 def tm(*args, stdin=None):
     socket = os.environ.get("FLEET_TMUX_SOCKET")
     command = ["tmux", *(["-uL", socket] if socket else ["-u"]), *args]
-    return subprocess.run(command, check=True, capture_output=True, text=True,
+    return fleet_rows.run(command, check=True, capture_output=True,
                           timeout=10, input=stdin).stdout.removesuffix("\n")
 
 
@@ -122,7 +123,7 @@ def fmt(target, expression):
 
 
 def panes_in(window):
-    return tm("list-panes", "-t", window, "-F", "#{pane_id}").splitlines()
+    return fleet_rows.split(tm("list-panes", "-t", window, "-F", "#{pane_id}"))
 
 
 def cell(width, height, left, top, pane):
@@ -281,7 +282,7 @@ def session_windows():
     rows = tm("list-windows", "-a", "-F",
               "#{session_id}:#{session_group}:#{window_id}:#{window_index}")
     indexes, groups = {}, {}
-    for row in rows.splitlines():
+    for row in fleet_rows.split(rows):
         session, group_name, window, index = row.split(":", 3)
         indexes.setdefault(session, {})[int(index)] = window
         groups[session] = group_name
@@ -632,7 +633,7 @@ def layout_summary(target, requested, shown):
 def shown_desks(window, desks, zoom):
     usable = set()
     active = fmt(window, "#{pane_id}") if zoom else None
-    for row in tm("list-panes", "-t", window, "-F", "#{pane_id} #{pane_width} #{pane_height}").splitlines():
+    for row in fleet_rows.split(tm("list-panes", "-t", window, "-F", "#{pane_id} #{pane_width} #{pane_height}")):
         pane, width, height = row.split()
         if (not zoom or pane == active) and int(width) >= MIN_ROUTE_WIDTH and int(height) >= POPUP_HEIGHT:
             usable.add(pane)
@@ -1055,7 +1056,7 @@ def watch(target, state, server_pid):
 def reapply_snapshot(target):
     """What `enable` can put back on a new server (#674), for its desk-layout.log line."""
     try:
-        windows = tm("list-windows", "-t", target, "-F", "#{window_name}").splitlines()
+        windows = fleet_rows.split(tm("list-windows", "-t", target, "-F", "#{window_name}"))
     except subprocess.CalledProcessError:
         windows = []
     try:

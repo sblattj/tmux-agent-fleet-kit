@@ -33,6 +33,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_rows  # noqa: E402
 
 SEP = "\t"
 FIELDS = ["client_tty", "client_pid", "client_session", "client_width", "client_height", "client_activity",
@@ -46,7 +47,7 @@ def tmux_argv(*args):
 
 
 def tmux(*args):
-    return subprocess.run(tmux_argv(*args), capture_output=True, text=True)
+    return fleet_rows.run(tmux_argv(*args), capture_output=True)
 
 
 def norm_tty(t):
@@ -85,9 +86,9 @@ def classify(ancestors, who_host):
 
 def process_table():
     """{pid: (ppid, command basename)} from ps; {} when ps fails."""
-    r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, errors="replace")
+    r = fleet_rows.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True)
     table = {}
-    for line in r.stdout.splitlines():
+    for line in fleet_rows.split(r.stdout):
         parts = line.split(None, 2)
         if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
             table[int(parts[0])] = (int(parts[1]), os.path.basename(parts[2].strip()))
@@ -133,7 +134,7 @@ def list_clients():
     now = time.time()
     table, who = process_table(), who_hosts()
     rows = []
-    for line in r.stdout.splitlines():
+    for line in fleet_rows.split(r.stdout):
         v = line.split(SEP)
         if len(v) != len(FIELDS) or not v[0]:
             continue

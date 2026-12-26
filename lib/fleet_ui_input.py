@@ -22,6 +22,7 @@ import fleet_claude_box
 import fleet_images
 import fleet_names
 import fleet_pane_owner
+import fleet_rows
 from fleet_ui_api import ApiError
 
 STUBS = ()
@@ -65,8 +66,7 @@ def _tmux(ctx, *args):
     """(ok, stdout) for one tmux call (no shell, 15 s timeout)."""
     import subprocess
     try:
-        p = subprocess.run(ctx.mesh._tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
-                           universal_newlines=True)
+        p = fleet_rows.run(ctx.mesh._tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
     except (subprocess.TimeoutExpired, OSError) as e:
         return False, str(e)
     return p.returncode == 0, (p.stdout if p.returncode == 0 else (p.stderr or p.stdout or "").strip()[:200])

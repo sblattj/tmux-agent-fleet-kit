@@ -11,6 +11,7 @@ import sys
 import time
 
 import fleet_mesh as mesh
+import fleet_rows
 
 ROLLOUT_ID = re.compile(r"^rollout-.*-([0-9a-f-]{36})\.jsonl$")
 PLACEHOLDER = "› Ask Codex to do anything"
@@ -598,10 +599,10 @@ def _open_files(root):
     else:
         if not shutil.which("lsof"):
             raise RuntimeError("lsof is required to identify the Codex session on this host")
-        out = subprocess.run(["lsof", "-nP", "-Ffan", "-p", ",".join(map(str, pids))],
-                             capture_output=True, text=True, timeout=4).stdout
+        out = fleet_rows.run(["lsof", "-nP", "-Ffan", "-p", ",".join(map(str, pids))],
+                             capture_output=True, timeout=4).stdout
         writable = False
-        for line in out.splitlines():
+        for line in fleet_rows.split(out):
             if line.startswith(("f", "p")):
                 writable = False
             elif line.startswith("a"):

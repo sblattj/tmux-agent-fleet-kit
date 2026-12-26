@@ -222,6 +222,8 @@ resume_cmd() { # name -> native command that resumes the lane's session
 
 IFS= read -r -d '' PYLIB <<'PY' || true
 import os, sys, json, re, time, glob, calendar, subprocess, sqlite3, urllib.request
+sys.path.insert(0, os.environ["FLEET_KIT_LIB"])
+import fleet_rows
 
 STATE = os.environ["FLEET_STATE"]
 ROSTER = STATE + "/roster.json"
@@ -242,8 +244,8 @@ STALE = int(os.environ.get("FLEET_STALE_SECS", "86400"))  # cleanup (7): a finis
 def tm(*a):
     cmd = ["tmux"] + (["-uL", SOCK] if SOCK else ["-u"]) + list(a)
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
-        return p.returncode, p.stdout
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return p.returncode, p.stdout.decode("utf-8", "replace")  # not fleet_rows: test_tmux_locale runs tm() alone
     except OSError:
         return 1, ""
 
@@ -1911,14 +1913,14 @@ def cmd_scan(args):
     rc, out = tm("list-panes", "-s", "-t", "=" + SESSION + ":", "-F", "#{window_id}\t#{window_name}\t#{pane_id}")
     wins = {}
     if rc == 0:
-        for ln in out.splitlines():
+        for ln in fleet_rows.split(out):
             p = ln.split("\t")
             if len(p) == 3:
                 wins.setdefault(p[0], (p[1], set()))[1].add(p[2])
     # desk panes that may never write the roster (fleet listen, fleet desks up) carry `@fleet-desk <role>`
     rc2, out2 = tm("list-panes", "-s", "-t", "=" + SESSION + ":", "-F", "#{pane_id}\t#{@fleet-desk}")
     desk_panes = set()
-    for ln in (out2.splitlines() if rc2 == 0 else []):
+    for ln in (fleet_rows.split(out2) if rc2 == 0 else []):
         p = ln.split("\t")
         if len(p) == 2 and p[1]:
             desk_panes.add(p[0])
@@ -1929,8 +1931,7 @@ def cmd_scan(args):
     procs = []
     me = set([os.getpid(), os.getppid()])
     try:
-        ps = subprocess.run(["ps", "-axo", "pid=,args="], stdout=subprocess.PIPE, universal_newlines=True,
-                            errors="replace").stdout  # issue #860: another process's argv need not be UTF-8
+        ps = fleet_rows.run(["ps", "-axo", "pid=,args="], stdout=subprocess.PIPE).stdout  # issue #860: another process's argv need not be UTF-8
     except OSError:
         ps = ""
     # The move transaction owns cleanup of its provisional pane while the roster still points at the source.
@@ -1959,7 +1960,7 @@ def cmd_scan(args):
             return any(a.endswith("/launch/%s.sh" % name) and fnh.canon(a) == want for a in pa[0])
         return any(a.endswith("/launch/%s.sh" % name) and fnh.canon(a) == want for a in args_.split())
 
-    for ln in ps.splitlines():
+    for ln in fleet_rows.split(ps):
         m = re.match(r"\s*(\d+)\s+(.*)$", ln)
         if not m:
             continue

@@ -70,7 +70,7 @@ inside=()
 pid=$PPID
 for _ in $(seq 1 40); do
   [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null || break
-  comm=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's/^ *//') || break
+  comm=$(ps -o comm= -p "$pid" 2>/dev/null | LC_ALL=C sed 's/^ *//') || break  # another program's name, maybe not UTF-8
   case ${comm##*/} in tmux|tmux:*) inside+=("an ancestor process ($pid) is tmux"); break ;; esac
   pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || break
 done

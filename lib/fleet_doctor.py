@@ -87,6 +87,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_rules_env  # noqa: E402
+import fleet_rows  # noqa: E402
 
 ROOT = os.path.realpath(os.path.dirname(HERE))
 KIT_SKILLS = os.path.join(ROOT, "skills")
@@ -1226,11 +1227,11 @@ CLAUDE_CRED_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")  # bin/fleet CL
 def _process_rows():
     """{pid: (ppid, command line)} of every process, {} when ps does not answer."""
     try:
-        ps = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True,
-                            errors="replace", timeout=5, stdin=subprocess.DEVNULL).stdout
+        ps = fleet_rows.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, timeout=5,
+                            stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
-    rows = [r for r in (line.split(None, 2) for line in ps.splitlines()) if len(r) == 3]
+    rows = [r for r in (line.split(None, 2) for line in fleet_rows.split(ps)) if len(r) == 3]
     return {int(r[0]): (int(r[1]), r[2].strip()) for r in rows if r[0].isdigit() and r[1].isdigit()}
 
 
@@ -1254,7 +1255,7 @@ def check_cred_env():
     try:
         for scope, args in (("global", ["-g"]), ("session " + session, ["-t", "=" + session])):
             for k in SERVER_CRED_VARS:  # the API-key twins may be another CLI's own key: lanes drop them
-                r = subprocess.run(tmux + ["show-environment", *args, k], capture_output=True, text=True, timeout=5,
+                r = fleet_rows.run(tmux + ["show-environment", *args, k], capture_output=True, timeout=5,
                                    env=env, stdin=subprocess.DEVNULL)
                 if r.returncode == 0 and r.stdout.startswith(k + "="):
                     held.append((scope, k))

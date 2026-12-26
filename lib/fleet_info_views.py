@@ -573,11 +573,12 @@ def pane_tmux(*args):
     """tmux on the info pane's own server, from its $TMUX; the output, or None."""
     import subprocess
     import fleet_burn_pane as bp
+    import fleet_rows
     argv = bp.own_tmux(*args)
     if not argv:
         return None
     try:
-        p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        p = fleet_rows.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout if p.returncode == 0 else None

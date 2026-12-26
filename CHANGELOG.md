@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- An odd character in some program's command line, process name, path or window name no longer makes a kit step fail or read the process or pane list wrong. A row of `ps`, `lsof` or a tmux list now ends at a newline only: a Unicode line separator, a next-line, vertical tab, form feed or carriage return stays inside its row, and bytes that are not UTF-8 no longer stop the read (fixes #1103).
+
 ## v1.0.48 (2026-12-25)
 
 ### Added

@@ -10,10 +10,14 @@ read gave, so markers recorded from it before still match.
 """
 import sys
 
+import os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_rows  # noqa: E402
+
 
 def table_key(listing, table, key):
     """The line of LISTING (tmux list-keys output) that binds KEY in TABLE, whitespace folded, or ""."""
-    for raw in listing.splitlines():
+    for raw in fleet_rows.split(listing):
         words = raw.split()
         if not words or words[0] != "bind-key" or "-T" not in words:
             continue
@@ -27,7 +31,7 @@ def main(argv):
     if len(argv) != 3:
         sys.stderr.write("usage: tmux list-keys | fleet_tmux_keys.py TABLE KEY\n")
         return 2
-    line = table_key(sys.stdin.read(), argv[1], argv[2])
+    line = table_key(fleet_rows.decode(sys.stdin.buffer.read()), argv[1], argv[2])
     if line:
         print(line)
     return 0
