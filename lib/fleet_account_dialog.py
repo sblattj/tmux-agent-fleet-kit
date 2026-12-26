@@ -591,12 +591,12 @@ COMMAND_RUNS = "busy: a background command still runs"
 
 
 def _dialog_gone(pane):
-    """Two readable screens without the dialog: a failed read or a half-drawn screen proves nothing."""
+    """Two readable screens without the dialog: a failed read, a blank or a half-drawn screen proves nothing."""
     for again in (False, True):
         if again:
             time.sleep(0.5)
         got = mesh._read_screen(pane)
-        if not got or got[0] is None or mesh.account_dialog(got[0]):
+        if not got or not (got[0] or "").strip() or mesh.account_dialog(got[0]):
             return False
     return True
 

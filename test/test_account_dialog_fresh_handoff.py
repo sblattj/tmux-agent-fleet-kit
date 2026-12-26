@@ -251,7 +251,9 @@ class RunningCommand(unittest.TestCase):
         self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("busy"))
         since = ad.load_tries()["acfh-cmd"]["commandSince"]
         self.look_without_dialog(None)
-        self.look_without_dialog(("", 0, 0, False), None)
+        self.look_without_dialog(("> ", 0, 0, False), None)
+        for blank in "", "\n\n\n":
+            self.look_without_dialog((blank, 0, 0, False))
         self.assertEqual(ad.load_tries()["acfh-cmd"]["commandSince"], since)
 
     def test_the_next_dialog_gives_a_command_its_own_full_wait(self):
