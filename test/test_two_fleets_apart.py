@@ -401,6 +401,15 @@ class TwoFleets(unittest.TestCase):
         old.ok("login-start", "off")
         self.assertNotIn("another entry", new.ok("login-start", "status"))
 
+    def test_off_removes_both_entries_of_folders_that_became_one(self):
+        a, b = Fleet(self, "a"), Fleet(self, "b")
+        a.ok("login-start", "on")
+        b.ok("login-start", "on")
+        shutil.rmtree(a.state)
+        os.symlink(b.state, a.state)
+        b.ok("login-start", "off")
+        self.assertEqual(self.entries(), [])
+
     def test_sign_in_entry_of_a_fleet_that_is_gone_is_taken_over(self):
         a, b = Fleet(self, "a"), Fleet(self, "b")
         a.ok("login-start", "on")

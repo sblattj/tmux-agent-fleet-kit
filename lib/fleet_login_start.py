@@ -173,11 +173,12 @@ def cmd_on():
 
 
 def cmd_off():
-    try:
-        os.unlink(plist_path(replace_gone=True))
-        print("OK login-start is off: nothing starts at sign-in. A fleet that runs goes on.")
-    except FileNotFoundError:
-        print("OK login-start was off already")
+    ours = {plist_path(replace_gone=True)} | {p for p, state in entries() if same_dir(state, rh.state_dir())}
+    there = [p for p in ours if os.path.lexists(p)]
+    for p in there:
+        os.unlink(p)
+    print("OK login-start is off: nothing starts at sign-in. A fleet that runs goes on." if there else
+          "OK login-start was off already")
     say_others()
     return 0
 
