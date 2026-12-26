@@ -537,7 +537,7 @@ def tracked(cmd):
                 if len(rest) > 1 or not m or int(m.group(1)) < 3:
                     return ""
                 # glab's own push is in the pipe; its error is too only with 2>&1, else the hook's address comes after it
-                if glab and not re.search(r"2>&1\s*\|\s*tail\b[^|]*$", cmd):
+                if glab and not re.search(r"2>&1[\s\\]*\|[\s\\]*tail\b[^|]*$", cmd):
                     return ""
                 # a create that fails without a word leaves a hook's address as the last line
                 return "first" if not git else "" if "2>/dev/null" in cmd or "timeout" in words else "end"
