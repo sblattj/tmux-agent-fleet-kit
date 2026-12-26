@@ -143,6 +143,33 @@ norm() {
   sed -e "s#$BASEKIT#KIT#g; s#$THISKIT#KIT#g; s#$TESTKIT#KIT#g" -e 's/20[0-9-]*T[0-9:]*Z/TIME/g' \
     -e 's/[0-9a-f]\{8\}-[0-9a-f-]\{27\}/UUID/g' -e 's/port [0-9]*/port N/; s/[0-9]\{5\}/N/g' -e '/^## tools /,/^(nothing/d'
 }
+cl --tools all "$L" prompt "$P"; eq "a dash starts no option of ours: control" 0 "$RC"
+cl "$L" prompt "--do=x"; eq "a prompt that starts with a dash" 0 "$RC"
+printf '{broken' > "$W/.mcp.json.bad"; mv "$W/.mcp.json" "$T/mcp.keep"; mv "$W/.mcp.json.bad" "$W/.mcp.json"
+cl --tools all "$L" prompt "$P"; eq "all leaves nothing out, so an unreadable server file doesn't stop it" 0 "$RC"
+mv "$T/mcp.keep" "$W/.mcp.json"
+# every place a plugin's server can come from
+off() { settings | jq -r '[.deniedMcpServers[].serverName] | join(",")'; }
+one() { mkdir -p "$1/.claude-plugin"; printf '{"name":"%s","mcpServers":{"%s":{"command":"x"}}}' "$2" "$3" > "$1/.claude-plugin/plugin.json"; }
+one "$FLEET_CLAUDE_HOME/skills/us" us usksrv; one "$W/.claude/skills/ps" ps psksrv; one "$T/pdir" pd pdsrv
+mkdir -p "$T/root2/zp" "$T/shop/.claude-plugin" "$T/shop/noman" "$T/home2" "$T/bun/.claude-plugin"
+one "$T/root2/zp" zp zsrv
+printf '{"plugins":{"zp@m":[{"installPath":"%s"}]}}' "$T/root2/zp" > "$T/root2/installed_plugins.json"
+printf '{"shop":{"installLocation":"%s"}}' "$T/shop" > "$T/root2/known_marketplaces.json"
+printf '{"name":"shop","plugins":[{"name":"noman","source":"./noman","mcpServers":{"entrysrv":{"command":"x"}}}]}' > "$T/shop/.claude-plugin/marketplace.json"
+jq '.plugins["noman@shop"]=[{installPath:"/nowhere"}] | .plugins["bun@m"]=[{installPath:$b}]' --arg b "$T/bun" "$T/root2/installed_plugins.json" > "$T/r" && cp "$T/r" "$T/root2/installed_plugins.json"
+printf '{"name":"bun","mcpServers":"./s.mcpb"}' > "$T/bun/.claude-plugin/plugin.json"
+python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "w").writestr("manifest.json", "{\"name\": \"bunsrv\"}")' "$T/bun/s.mcpb"
+cl --env "CLAUDE_CODE_PLUGIN_CACHE_DIR=$T/root2" --env "CLAUDE_CODE_PLUGIN_DIRS=$T/pdir" --tools base "$L" prompt "$P"; o=$(off)
+for s in plugin:us:usksrv plugin:ps:psksrv plugin:pd:pdsrv plugin:zp:zsrv plugin:noman:entrysrv plugin:bun:bunsrv; do
+  t "left out: $s" has ",$o," ",$s,"
+done
+printf '{"mcpServers":{"home2srv":{"command":"x"}}}' > "$T/home2/.claude.json"
+cl --env "HOME=$T/home2" --tools base "$L" prompt "$P"; t "left out: a server of the lane's own HOME" has ",$(off)," ",home2srv,"
+printf '{"name":"bun","mcpServers":"https://example.com/s.mcpb"}' > "$T/bun/.claude-plugin/plugin.json"
+cl --env "CLAUDE_CODE_PLUGIN_CACHE_DIR=$T/root2" --tools base "$L" prompt "$P"; eq "a bundle behind a link has no name to leave out: refused" 1 "$RC"
+rm -r "$T/root2" "$FLEET_CLAUDE_HOME/skills" "$W/.claude"
+
 # ---- (3) the other CLIs: checked and recorded, started as before
 mkdir -p "$W/.codex"; printf '[mcp_servers.cx]\ncommand = "x"\n' > "$W/.codex/config.toml"
 for c in codex opencode kiro agy; do
@@ -153,6 +180,8 @@ for c in codex opencode kiro agy; do
   eq "$c: starts as before" "$a" "$(norm <<< "$OUT")"
   run --cli "$c" --tools base,tool:Workflow "$L" prompt "$P"; eq "$c: a Claude-only name is refused" 1 "$RC"
 done
+run --cli codex --tools base,browser "$L" prompt "$P"; a=$RC
+run --cli codex --tools base,mcp:cdp-toolkit "$L" prompt "$P"; eq "codex: the browser under its server's name gets the same check" "$a" "$RC"
 run --cli codex --tools mcp:cx,base "$L" prompt "$P"; eq "codex: its own server can be named" 0 "$RC"
 printf '[cli]\nworker = "codex"\n[mcp_deny]\nworker = ["denied"]\n' > "$ROLES"
 run --tools base,tool:Workflow "$L" prompt "$P"
@@ -170,11 +199,13 @@ for text in '[mcp_deny]\nworker = "denied"\n' '[keep_tools]\nworker = ["denied"]
   run --cli claude --transport acp "$L" prompt "$P"; eq "broken, ACP: refused" 1 "$RC"
   cl "$L" resume 11111111-2222-3333-4444-555555555555; eq "broken: a reopen's resume too" 1 "$RC"
   cl "$L" desk; eq "broken: a desk starts" 0 "$RC"
+  cl --role worker "$L" desk; eq "broken: a worker in desk mode is refused" 1 "$RC"
   cl --role route "$L" prompt "$P"; eq "broken: ROUTE starts" 0 "$RC"
 done
 eq "a dry run tells nobody" "0 0" "$(msgs ROUTE) $(msgs DECIDE)"
 live --cli claude "$L" prompt "$P"; eq "broken: the launch is refused" 1 "$RC"
 eq "ROUTE and DECIDE are told once" "1 1" "$(msgs ROUTE) $(msgs DECIDE)"
+echo "# a comment" >> "$ROLES"
 live --cli claude "${L}b" prompt "$P"
 eq "a second lane sends no second message" "1 1" "$(msgs ROUTE) $(msgs DECIDE)"
 eq "the lanes that wait are kept" "$L,${L}b" "$(jq -r '.lanes | keys | join(",")' "$FLEET_STATE/roles-broken.json")"
@@ -212,6 +243,10 @@ mkdir -p "$FLEET_STATE/handoff"; goal '["all"]'; cp "$T/c.txt" "$FLEET_STATE/han
 cl "$L" goal "$FLEET_STATE/handoff/$L.goal.txt"
 eq "an edited goal file changes nothing on a fresh reopen" '["base","web"]' "$(rec | jq -c .answer)"
 t "and says so" has "$ERR" "goal file's tools are not used"
+FLEET_STATE=$FLEET_STATE/ cl "$L" goal "$FLEET_STATE//handoff/$L.goal.txt"
+eq "nor with the folder spelled another way" '["base","web"]' "$(rec | jq -c .answer)"
+goal '["all"]'; jq '.tools=[7]' "$T/g.json" > "$T/r" && cp "$T/r" "$T/g.json"
+cl "$L" goal "$FLEET_STATE/handoff/$L.goal.txt"; eq "nor does nonsense in it stop the lane" 0 "$RC"
 live --cli claude "${L}n" prompt "$P"
 eq "no answer: marked, with what is out" '"unanswered" ["tool:Workflow","tool:ScheduleWakeup","tool:ReportFindings"]' "$(row "${L}n" .tools.answer) $(row "${L}n" .tools.out)"
 jq --arg n "${L}n" 'del(.[$n].tools)' "$ROSTER" > "$T/r" && cp "$T/r" "$ROSTER"

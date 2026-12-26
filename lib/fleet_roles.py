@@ -1259,7 +1259,7 @@ def _mcp_deny_findings(text):
                     value.startswith("[") or bare in ROLES + ("probe", "default"))):
                 bad.append(RolesError(n, key, "this may be a misspelled [mcp_deny]: the list goes in that table, one "
                                               "key per role"))
-            elif table not in (None, "mcp_deny") and value.startswith("[") and (
+            elif table not in (None, "mcp_deny") and value.startswith("[") and value.strip("[], \t") and (
                     bare in STRICT_ROLES or (bare == "default" and not has_deny)) and not _about_keep_tools(value):
                 bad.append(RolesError(n, "%s.%s" % (table, bare), "this may be [mcp_deny]'s list without its header: "
                                                                   "the list goes in that table, one key per role"))

@@ -448,6 +448,7 @@ t "#920 --env beats the desk's advisor switch and skills budget in the settings"
 t "#920 --env: the budget given is exported" has "$out" 'export SLASH_COMMAND_TOOL_CHAR_BUDGET=9000'
 t "#920 --env: the advisor value given is exported" has "$out" 'export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0'
 t "#920 --env beats DECIDE's advisor switch too" set_ok "$(dry --cli claude --role decide --dir "$T" --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0 N1 desk)" '.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "0"'
+: > "$rf920"  # a worker does not start on a [mcp_deny] with a mistake in it (#1135)
 # the settings env reaches the commands a desk runs: an ACP lane it launches starts from that env, so it is unset there. The desk's
 # settings name what they set there in FLEET_DESK_TRIM: a reopen clears FLEET_ROLE before it launches, so the role can't tell
 strips() { printf '%s\n' "$1" | grep '^unset CLAUDE_CODE_CHILD_SESSION ' | grep -q 'SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL FLEET_DESK_TRIM'; }

@@ -29,6 +29,7 @@ import os
 import re
 import sys
 import time
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -85,32 +86,115 @@ def _ups(d):
 
 # ---- what this box has -------------------------------------------------------------------------------------------
 
-def _plugin_servers(root, name, unread):
-    """The MCP servers of the plugin in a directory, as Claude names them: plugin:PLUGIN:SERVER."""
-    doc = _load(os.path.join(root, ".claude-plugin", "plugin.json"), unread)
-    name = doc.get("name") if isinstance(doc.get("name"), str) else name
-    given = doc.get("mcpServers")
-    files, found = [".mcp.json"], []
-    for x in given if isinstance(given, list) else [given]:
-        if isinstance(x, str) and x.endswith(".json"):
-            files.append(x)
-        else:
-            found += _names(x)
+def _bundle_server(root, spec, unread):
+    """The server of an MCP bundle (.mcpb, .dxt) has the name in the bundle's own manifest."""
+    path = os.path.join(root, spec)
+    try:
+        with zipfile.ZipFile(path) as z:
+            name = json.loads(z.read("manifest.json").decode("utf-8"))["name"]
+        if isinstance(name, str) and name:
+            return [name]
+    except FileNotFoundError:
+        if "://" not in spec:
+            return []
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, zipfile.BadZipFile):
+        pass
+    unread.append(spec if "://" in spec else path)
+    return []
+
+
+def _plugin_servers(root, name, unread, entry=None):
+    """The MCP servers of the plugin in a directory, as Claude names them: plugin:PLUGIN:SERVER. entry is what its
+    marketplace says of it, which is the manifest of a plugin without one."""
+    own = _load(os.path.join(root, ".claude-plugin", "plugin.json"), unread)
+    names, files, found = [name], [".mcp.json"], []
+    if isinstance(own.get("name"), str) and own["name"]:
+        names = [own["name"]]
+    for doc in (own, entry or {}):
+        given = doc.get("mcpServers")
+        for x in given if isinstance(given, list) else [given]:
+            if not isinstance(x, str):
+                found += _names(x)
+                continue
+            x = x.replace("${CLAUDE_PLUGIN_ROOT}/", "")
+            if x.endswith((".mcpb", ".dxt")):
+                found += _bundle_server(root, x, unread)
+            else:
+                files.append(x)
     for f in files:
         doc = _load(os.path.join(root, f), unread)
         found += _names(doc.get("mcpServers", doc))
-    return ["plugin:%s:%s" % (name, s) for s in found]
+    return ["plugin:%s:%s" % (n, s) for n in names for s in dict.fromkeys(found)]
+
+
+def _plugins(home, cwd, env, unread):
+    """(directory, name, marketplace entry) of every plugin Claude Code could load: installed or switched on, in place
+    from a local marketplace, from a seed, in a skills folder, synced, or named in CLAUDE_CODE_PLUGIN_DIRS."""
+    out, on = [], []
+    for f in fleet_claude_mesh.settings_files(cwd) + [os.path.join(home, "settings.json")]:
+        doc = _load(f, [])  # a broken one is reported when the lane's own settings are built
+        on += _names(doc.get("enabledPlugins"))
+        more = doc.get("env") if isinstance(doc.get("env"), dict) else {}
+        env = dict({k: v for k, v in more.items() if isinstance(v, str)}, **env)
+
+    def paths(key):
+        both = [env.get(key), os.environ.get(key)]
+        return [os.path.expanduser(p) for v in dict.fromkeys(both) if v for p in v.split(":") if p]
+
+    seeds = paths("CLAUDE_CODE_PLUGIN_SEED_DIR")
+    for base in dict.fromkeys(paths("CLAUDE_CODE_PLUGIN_CACHE_DIR") + [os.path.join(home, "plugins")] + seeds):
+        shops, keys = {}, {k: [] for k in on}
+        for f in ("known_marketplaces.json", "known_marketplaces_claudeai.json"):
+            for shop, x in _load(os.path.join(base, f), unread).items():
+                at = x.get("installLocation") if isinstance(x, dict) else None
+                if not isinstance(at, str):
+                    continue
+                if base in seeds and not os.path.exists(at):  # a seed can be mounted elsewhere than it was built
+                    at = os.path.join(base, "marketplaces", shop)
+                if at.endswith(".json"):
+                    doc, top = _load(at, unread), os.path.dirname(at)
+                    top = os.path.dirname(top) if os.path.basename(top) == ".claude-plugin" else top
+                else:
+                    doc, top = _load(os.path.join(at, ".claude-plugin", "marketplace.json"), unread), at
+                meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
+                sub = meta.get("pluginRoot") if isinstance(meta.get("pluginRoot"), str) else ""
+                for e in doc.get("plugins") if isinstance(doc.get("plugins"), list) else []:
+                    if isinstance(e, dict) and isinstance(e.get("name"), str):
+                        shops["%s@%s" % (e["name"], shop)] = (e, top, sub)
+        got = _load(os.path.join(base, "installed_plugins.json"), unread).get("plugins")
+        for key, installs in (got.items() if isinstance(got, dict) else ()):
+            for x in installs if isinstance(installs, list) else [installs]:
+                if isinstance(x, dict) and isinstance(x.get("installPath"), str):
+                    keys.setdefault(key, []).append(x["installPath"])
+        for key, dirs in keys.items():
+            name, _, shop = key.partition("@")
+            entry, top, sub = shops.get(key, ({}, "", ""))
+            if isinstance(entry.get("source"), str):  # its files in the marketplace itself, which load in place
+                dirs = dirs + [os.path.join(top, entry["source"]), os.path.join(top, sub, entry["source"])]
+            dirs = dirs + glob.glob(os.path.join(glob.escape(base), "cache", glob.escape(shop), glob.escape(name), "*"))
+            out += [(d, name, entry) for d in dirs or [os.path.join(base, "none")]]
+    for f in glob.glob(os.path.join(glob.escape(home), "plugins", "synced", "**", ".claude-plugin", "plugin.json"),
+                       recursive=True):
+        out.append((os.path.dirname(os.path.dirname(f)), "", None))
+    for d in [home] + [os.path.join(d, ".claude") for d in _ups(cwd)]:
+        for f in glob.glob(os.path.join(glob.escape(d), "skills", "*", ".claude-plugin", "plugin.json")):
+            out.append((os.path.dirname(os.path.dirname(f)), "", None))
+    for d in paths("CLAUDE_CODE_PLUGIN_DIRS"):
+        if os.path.isfile(d):
+            unread.append(d)  # a .zip
+        out.append((d, "", None))
+    return [(d, name or os.path.basename(os.path.normpath(d)), e) for d, name, e in out]
 
 
 def claude_servers(cwd, env, unread):
     """(names, others): every MCP server a Claude lane in cwd could load, from every place Claude Code reads one, and
     those another directory has under its own name. One missed here stays on in a `base` lane, so a doubt adds a name.
     env is the lane's own --env set."""
-    own = env.get("CLAUDE_CONFIG_DIR") or ""
+    own = env.get("CLAUDE_CONFIG_DIR") or (os.path.join(env["HOME"], ".claude") if env.get("HOME") else "")
     home = own or os.environ.get("FLEET_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR") \
         or os.path.expanduser("~/.claude")
     if own:
-        conf = os.path.join(own, ".claude.json")
+        conf = os.path.join(env.get("CLAUDE_CONFIG_DIR") or env["HOME"], ".claude.json")
     else:
         conf = os.environ.get("FLEET_CLAUDE_JSON") or os.path.join(
             os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~"), ".claude.json")
@@ -131,18 +215,8 @@ def claude_servers(cwd, env, unread):
     managed = os.environ.get("FLEET_CLAUDE_MANAGED_DIRS")
     for d in fleet_claude_mesh.MANAGED_DIRS if managed is None else [d for d in managed.split(":") if d]:
         names += _names(_load(os.path.join(d, "managed-mcp.json"), unread).get("mcpServers"))
-    roots = [(ROOT, "fleet")]
-    plugins = _load(os.path.join(home, "plugins", "installed_plugins.json"), unread).get("plugins")
-    for key, installs in (plugins.items() if isinstance(plugins, dict) else ()):
-        for x in installs if isinstance(installs, list) else [installs]:
-            if isinstance(x, dict) and isinstance(x.get("installPath"), str):
-                roots.append((x["installPath"], key.split("@")[0]))
-    for f in glob.glob(os.path.join(glob.escape(home), "plugins", "synced", "**", ".claude-plugin", "plugin.json"),
-                       recursive=True):
-        d = os.path.dirname(os.path.dirname(f))
-        roots.append((d, os.path.basename(d)))
-    for d, name in roots:
-        names += _plugin_servers(d, name, unread)
+    for d, name, entry in [(ROOT, "fleet", None)] + _plugins(home, cwd, env, unread):
+        names += _plugin_servers(d, name, unread, entry)
     return names, others
 
 
@@ -206,16 +280,19 @@ def _row(o):
     state, stage = state_dir(), os.environ.get("FLEET_MOVE_STAGE")
     moving = bool(stage) and os.path.realpath(stage) == os.path.realpath(
         os.path.join(state, "moves", o.name, "roster.json"))
-    row = None
+    row, unread = None, []
     for p in ([stage] if moving else []) + [os.path.join(state, "roster.json")]:
-        row = _load(p, []).get(o.name)
+        row = _load(p, unread).get(o.name)
         if isinstance(row, dict) and "tools" in row:
             break
     row = row if isinstance(row, dict) else None
-    handoff = os.path.join(state, "handoff", o.name)
-    again = moving or o.mode == "resume" or (o.mode, o.arg) in (("prompt", handoff + ".md"),
-                                                                ("goal", handoff + ".goal.txt"))
-    # a launch that failed after its row was written, tried again: the launcher keeps the lane's identity too
+    handoff = os.path.join(os.path.realpath(state), "handoff", o.name)
+    again = moving or o.mode == "resume" or (o.mode, os.path.realpath(o.arg)) in (
+        ("prompt", handoff + ".md"), ("goal", handoff + ".goal.txt"))
+    if again and unread:
+        raise ToolsError("can't read %s, so what %s had is unknown" % (", ".join(unread), o.name))
+    # a launch that failed after its row was written, tried again: the launcher keeps the lane's identity too. ROUTE may
+    # give another --tools with it: that lane never ran
     retry = bool(row) and row.get("launchPending") is True and row.get("launchWasContinuation") is not True
     return row, bool(row) and (again or (retry and o.tools is None))
 
@@ -231,6 +308,8 @@ def _goal_file(o):
     except (OSError, ValueError):
         return None, None
     doc = _load(os.path.expanduser(path), []) if path else {}
+    if "tools" in doc and doc["tools"] is None:
+        return path, []  # refused as an answer without names
     return path, doc.get("tools")
 
 
@@ -249,6 +328,14 @@ def _same(role, given):
     return sorted(set(known) | set(names))
 
 
+def _differs(role, given, answer):
+    """A goal file a worker edited since: whatever is in it, the lane starts again."""
+    try:
+        return _same(role, given) != _same(role, answer)
+    except ToolsError:
+        return True
+
+
 def _spelled(answer):
     return ",".join(answer) if isinstance(answer, list) else str(answer)
 
@@ -265,7 +352,7 @@ def read_answer(o):
         given = not old and answer != UNANSWERED
         if o.tools is not None and (not given or _same(o.role, o.tools) != _same(o.role, answer)):
             raise ToolsError("--tools is for a first launch; %s starts again with %s" % (o.name, _spelled(answer)))
-        if goal is not None and (not given or _same(o.role, goal) != _same(o.role, answer)):
+        if goal is not None and (not given or _differs(o.role, goal, answer)):
             out["notes"].append("the goal file's tools are not used: %s starts again with %s" % (o.name, _spelled(answer)))
         out.update(given=given, source="old" if old else "row", answer=answer if given else None,
                    record=None if old else rec, saved=True)
@@ -299,6 +386,7 @@ def _caller():
 def pick(o):
     a = read_answer(o)
     names = fleet_tools._split(a["answer"]) if a["given"] else []
+    names = ["browser" if n == "mcp:" + BROWSER else n for n in names]
     needs = [n for n in ("browser", "desktop") if n in names]
     only = [] if a["saved"] else [n for n in names if n == "desktop" or n in fleet_tools.CLAUDE_ONLY]
     return {"given": a["given"], "needs": ",".join(n for n in needs if n not in _csv(o.needs)),
@@ -341,8 +429,8 @@ def make(o):
     box, deny, browsers, others = _servers(o.cli, o.dir, lane_env, denied, unread)
     if unread:
         why = "can't read %s, so an MCP server in it can't be left out" % ", ".join(dict.fromkeys(unread))
-        if not a["saved"]:
-            raise ToolsError(why + "\nmend it, or start with --tools all" if a["answer"] != ["all"] else why)
+        if not a["saved"] and "all" not in a["answer"]:
+            raise ToolsError(why + "\nmend it, or start with --tools all")
         out["notes"].append(why)
     rec = a["record"] or dict(fresh, by=_caller(), at=_now())
     r = fleet_tools.resolve(o.role, o.cli, a["answer"], adds=rec.get("adds") or [], servers=box, denied=deny,
@@ -445,12 +533,7 @@ class _lock:
 def _tell(note, lane, error):
     import fleet_mesh
     os.makedirs(state_dir(), exist_ok=True)
-    try:
-        with open(error.file, "rb") as f:
-            body = f.read()
-    except OSError:
-        body = b""
-    what = hashlib.sha256(("%s\0%s\0" % (error.file, error)).encode() + body).hexdigest()[:16]
+    what = hashlib.sha256(("%s\0%s" % (error.file, error)).encode()).hexdigest()[:16]
     with _lock(note):
         st = _load(note, [])
         if st.get("what") != what:
@@ -465,8 +548,11 @@ def _tell(note, lane, error):
         "[mcp_deny] block. %s. Waiting: %s. Next: mend that line (fleet roles check), then start or reopen them." % (
             st["file"], "; ".join(st["findings"]), ", ".join(sorted(st["lanes"])))
     for desk, env in (("ROUTE", "FLEET_ROUTE"), ("DECIDE", "FLEET_DECIDE")):
-        fleet_mesh.deliver("fleet", os.environ.get(env) or desk, text, reopen=False,
-                           message_key="roles-broken-%s-%d" % (what, int(st["since"])))
+        try:
+            fleet_mesh.deliver("fleet", os.environ.get(env) or desk, text, reopen=False,
+                               message_key="roles-broken-%s-%d" % (what, int(st["since"])))
+        except Exception as x:  # noqa: BLE001  one desk that can't be told must not keep the other from hearing it
+            sys.stderr.write("WARN could not tell %s about it: %s\n" % (desk, x))
 
 
 # ---- the command line --------------------------------------------------------------------------------------------

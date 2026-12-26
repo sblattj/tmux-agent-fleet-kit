@@ -80,12 +80,15 @@ t "broken file: the kit notice still shows" has "$ERR" 'kit default'
 
 printf '\377\376[model]\nworker = "sonnet"\n' > "$FILE"  # not UTF-8: a bad file like any other (warn, kit defaults)
 t "non-UTF-8 file: fleet roles get gives the kit default" bash -c 'test "$(python3 "$1/lib/fleet_roles.py" get model worker --cli claude --source 2>/dev/null)" = "opus	kit"' _ "$HERE/.."
-dry claude W1 prompt "$T/prompt.txt"; rc=$?
-t "non-UTF-8 file: the launch still succeeds" test "$rc" = 0
-t "non-UTF-8 file: a claude lane gets --model opus" has "$OUT" '--model opus'
+dry claude --role route R1 prompt "$T/prompt.txt"; rc=$?
+t "non-UTF-8 file: a desk still starts" test "$rc" = 0
+t "non-UTF-8 file: a claude desk gets --model opus" has "$OUT" '--model opus'
 t "non-UTF-8 file: the roles warning is on stderr" has "$ERR" "can't read"
-dry codex C1 prompt "$T/prompt.txt"
-t "non-UTF-8 file: a Codex worker gets the kit model" has "$OUT" ' -m gpt-6.2-sol '
+for c in claude codex; do  # it can hide an [mcp_deny] entry, so no worker starts on it (#1135)
+  dry $c W1 prompt "$T/prompt.txt"; rc=$?
+  t "non-UTF-8 file: a $c worker is refused" test "$rc" = 1
+  t "non-UTF-8 file: and is told why ($c)" has "$ERR" "roles.toml may hide an [mcp_deny] entry"
+done
 # the same with a valid file: a python3 shim makes only `fleet_roles.py get model` fail (exit 3), then print nothing (exit 0)
 printf '[model]\nworker = "sonnet"\n' > "$FILE"
 REALPY=$(command -v python3)

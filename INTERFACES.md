@@ -5969,18 +5969,20 @@ Part 4 below is how a launch uses the first two.
   start. The text is in one place, `line()` and `HOW_TO_ASK`. On the other CLIs (not in `APPLIED`) the answer is checked
   and recorded, `out` is empty, a note says so, and the lane starts as before.
 - Which servers a Claude lane could load is read from every place Claude Code reads one (user, folder and its parents,
-  plugins, managed, connectors, `mcp.json`). A file there that can't be read refuses a first launch with an answer. A
+  plugins from every source, managed, connectors, `mcp.json`). A file there that can't be read, or a plugin's bundle
+  behind a link, refuses a first launch with an answer other than `all`. A
   connector the box hasn't connected yet has no name to deny: `ENABLE_CLAUDEAI_MCP_SERVERS=false` keeps those out unless
   one is named. A server that only an agent file's front matter starts isn't seen.
 - **Row field `tools`:** `{answer, out, by, at, adds, asks}`. `answer` is a list, or `"unanswered"`. `adds` and `asks` are
   empty until something writes them; names in `adds` count at the next start. A row without the field is a lane from
   before: it starts as it did, and no field is written. A desk has none (`null` when the name was a worker's).
 - The flag and the goal file count at the first launch only. Every later start (resume, a fresh start from the handoff,
-  a move, a failed first launch tried again) reads the row: a goal file that differs is a note, `--tools` that differs is
-  refused.
+  a move) reads the row: a goal file that differs is a note, `--tools` that differs is refused. So does a failed first
+  launch tried again, unless it is given a new `--tools`.
 - `$FLEET_STATE/tools-log.jsonl`: one line per first launch, `{at, event: "launch", lane, cli, role, source, answer, out,
   by}`; `source` is `flag`, `goal` or `none`.
 - **Before the CLI is chosen, every worker and probe start checks `[mcp_deny]`** (`gate ROLE LANE`), reopens and ACP too.
   When it can't be trusted the start is refused, and ROUTE and DECIDE get one `ROLES-BROKEN` message per broken file.
   `$FLEET_STATE/roles-broken.json` has the file, the findings, `since` and the lanes that wait; the next good read
-  removes it. A dry run refuses too and tells nobody. A desk starts as before.
+  removes it. A dry run refuses too and tells nobody. A desk starts as before. `fleet restart --all` leaves a worker
+  running that such a file would keep from starting again.
