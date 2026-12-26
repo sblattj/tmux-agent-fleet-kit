@@ -12,6 +12,7 @@ import http.server
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -434,6 +435,31 @@ class ClaudeLoginCase(unittest.TestCase):
         out = self.during_the_wait(lambda: None, FAKE_CLAUDE_EXIT_AFTER="3",
                                    FAKE_CLAUDE_FAIL="Error: connect ECONNREFUSED")
         self.assertIn("claude auth login ended early; nothing authorized; it said: Error: connect ECONNREFUSED", out)
+
+    def test_what_it_said_right_before_it_ended_is_kept(self):
+        """#1123: nobody reads for two seconds after it printed its error and ended; macOS drops unread output sooner."""
+        c = load_kit().claude
+        cli = c._Login(argv=[sys.executable, "-c", "print('\\nError: connect ECONNREFUSED', flush=True)"])
+        try:
+            time.sleep(2)
+            cli.drain()
+            end = time.time() + 20
+            while not cli.done() and time.time() < end:
+                time.sleep(0.05)
+            self.assertTrue(cli.done(), "it never ended")
+            self.assertEqual(c.last_error(cli.said()), ("Error: connect ECONNREFUSED", False))
+        finally:
+            cli.kill()
+
+    def test_a_cli_with_unread_output_can_be_ended(self):
+        c = load_kit().claude
+        cli = c._Login(argv=[sys.executable, "-c", "print('x' * 9000, flush=True); import time; time.sleep(600)"])
+        self.assertTrue(select.select([cli.fd], [], [], 20)[0], "it printed nothing")
+        cli.kill()
+        end = time.time() + 20
+        while not cli.done() and time.time() < end:
+            time.sleep(0.05)
+        self.assertTrue(cli.done())
 
     def test_the_line_picked_from_what_the_cli_printed(self):
         c = load_kit().claude

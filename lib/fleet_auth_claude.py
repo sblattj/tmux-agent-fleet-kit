@@ -63,6 +63,7 @@ answers like whoami. authorize also gets FLEET_AUTH_CLAUDE_EMAIL and FLEET_AUTH_
 accepted (first 3 characters @ domain), and must not click when the page shows another. Output shaped like a secret fails the step unread. Once whoami has run, every exit calls close (best effort, output ignored), so an
 aborted login never leaves the consent page open.
 """
+import fcntl
 import json
 import os
 import pty
@@ -70,9 +71,11 @@ import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import unicodedata
 import time
 import urllib.parse
@@ -418,22 +421,22 @@ class _Login:
         env.update(env_extra or {})
         self.buf = ""
         self.tail, self.cut = "", False  # what it printed since mark(), for the reason of a failure
-        self.pid, self.fd = pty.fork()
+        # The kit keeps the CLI's end of the pty open too. Without that, macOS throws away what the CLI printed right
+        # before it ended, the reason of a failure, when nobody reads it within a second.
+        self.fd, self.theirs = pty.openpty()
+        self.pid = os.fork()
         if self.pid == 0:  # child
             try:
                 os.setsid()
-            except OSError:
-                pass
-            try:
+                fcntl.ioctl(self.theirs, termios.TIOCSCTTY, 0)
+                for n in (0, 1, 2):
+                    os.dup2(self.theirs, n)
                 os.execvpe(argv[0], argv, env)
             finally:
                 os._exit(127)
         try:
-            import fcntl
-            import struct
-            import termios
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
-        except (ImportError, OSError):
+        except OSError:
             pass
 
     def read(self, secs):
@@ -466,7 +469,7 @@ class _Login:
 
     def drain(self, quiet=0.0):
         """Read what is waiting on the pty, until nothing comes for `quiet` seconds (a second at most). On macOS a CLI
-        that prints and exits does not end until its output is read, and unread output is lost."""
+        that prints and exits does not end until its output is read."""
         end = time.time() + 1
         while time.time() < end and select.select([self.fd], [], [], quiet)[0]:
             try:
@@ -516,6 +519,10 @@ class _Login:
         return os.waitstatus_to_exitcode(st) if hasattr(os, "waitstatus_to_exitcode") else st >> 8
 
     def kill(self):
+        try:
+            os.close(self.theirs)  # first: with it open, a CLI with unread output never ends on macOS
+        except OSError:
+            pass
         if not self.done():
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 try:

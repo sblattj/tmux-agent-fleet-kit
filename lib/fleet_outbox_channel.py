@@ -99,7 +99,7 @@ def from_add(a):
         return None
     if len(given) != 3 or bool(a.new_post) == (a.reply_to is not None):
         raise ob.Fail("a Teams channel needs --channel-id, --team and --channel, and either --new-post or --reply-to "
-                      "ROOT-ID (the root post's message id)")
+                      "ROOT-ID (the root post's message id). A chat needs none of these: leave --reply-to out")
     if a.thread is not None or a.member is not None:
         raise ob.Fail("--channel-id goes without --thread and --member; a draft goes to one place")
     target = {"kind": POST if a.new_post else REPLY, "team": a.team, "channel": a.channel, "channelId": a.channel_id}

@@ -29,7 +29,8 @@
 # - Tools the tests use are installed, then checked: a missing one fails the job here instead of letting the tests
 #   that need it skip.
 # - run_all.py keeps its per-file timeout. Logs of every file that did not pass go up as the artifact
-#   test-logs-<os>-<part>.
+#   test-logs-<os>-<part>. The test step has a time limit a few minutes below the job's, and the log steps run even
+#   after a cancel, so a part that ran out of time leaves its logs too (every log it had, when there are no results yet).
 # - Every part runs run_all.py --retry-failed (#941): up to 5 failed files get one retry each, alone. A file that
 #   passes it is FLAKY: the part stays green, the job summary lists it under "Flaky files", and its first and retry
 #   logs go up as test-logs-<os>-<part> too. "suite complete" lists every flaky file per system and fails a system
@@ -199,6 +200,9 @@ jobs:
           git config --global init.defaultBranch main
 
       - name: Test suite
+        id: suite
+        # below the job's limit: what is left is for the steps before it and for the logs
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 40 || 16 }}
         env:
           OUT: ${{ runner.temp }}/tafk-tests
           PART: ${{ matrix.part }}
@@ -295,7 +299,7 @@ jobs:
 
       - name: Collect logs of failing files
         id: collect
-        if: failure() || steps.flaky.outputs.any == '1'
+        if: always() && (steps.suite.outcome != 'success' || steps.flaky.outputs.any == '1')
         env:
           OUT: ${{ runner.temp }}/tafk-tests
         run: |
@@ -308,7 +312,7 @@ jobs:
           ls -l "$RUNNER_TEMP/failed"
 
       - uses: actions/upload-artifact@v7
-        if: failure() || steps.collect.outcome == 'success'
+        if: always() && steps.collect.outcome != 'skipped'
         with:
           name: test-logs-${{ matrix.os }}-${{ matrix.id }}
           path: ${{ runner.temp }}/failed/
