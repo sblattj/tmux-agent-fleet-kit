@@ -9,28 +9,35 @@
     fleet pr-ledger tick                       the daily backfill `fleet tick` runs (prints a line only on news)
     fleet pr-ledger path | ls [--json]
 
-The ledger is $FLEET_STATE/pr-ledger.jsonl (mode 0600), one JSON row per (PR, session, source):
+The ledger is $FLEET_STATE/pr-ledger.jsonl (mode 0600), one JSON row per (PR, session, source), where
+hook and shim count as one source and a backfill adds nothing to a PR the hook or shim already gave that session:
     {"at", "host", "repo", "number", "url", "lane", "cli", "session_id", "transcript", "source"}
 It is private and local: nothing here pushes it, and it never goes into a repo. Rows let a PR be traced to the agent
 session and transcript behind it without writing a session id into any public commit or PR text.
 
 Sources, strongest first:
-  hook      a claude lane's `gh pr create` (or `glab mr create`) printed the PR URL (roles/<role>.claude.json,
-            PostToolUse matcher Bash); session id and transcript path come from the hook JSON, the lane from FLEET_NAME
-  shim      a codex, opencode, kiro or agy lane's `gh pr create` (or `glab mr create`) exited 0 and printed the PR URL
+  shim      a lane's `gh pr create` (or `glab mr create`) exited 0 and printed the PR URL
             (issue #232): every lane's wrapper puts lib/pr-shim first on PATH, and that gh runs the next gh on PATH
             (a user's own gh wrapper included) with stdout, stderr and the exit code passed through. The lane is
-            FLEET_NAME, the CLI and session id its roster entry. A claude lane is skipped (its hook is the writer).
+            FLEET_NAME, the CLI and session id its roster entry; in a claude lane the session id is the one Claude gives
+            its commands (CLAUDE_CODE_SESSION_ID). The shim runs until gh ends, so it also records a command that Claude
+            moved to the background, whatever became of the turn or the session meanwhile (issue #1094).
+  hook      a claude lane's create printed the PR URL and the shim did not run (gh called by its full path, say):
+            roles/<role>.claude.json, PostToolUse matcher Bash; session id and transcript path come from the hook JSON,
+            the lane from FLEET_NAME. For a command moved to the background it runs too early and finds no URL.
   manual    `fleet pr-ledger record URL`: by hand, for a PR the hook or shim missed; the lane is FLEET_NAME (or --lane)
             and the session id comes from the roster (or --session)
   backfill  Claude Code's own transcript records, {"type":"pr-link","sessionId","prNumber","prUrl","prRepository",
             "timestamp"} in <projects>/<project>/<sessionId>.jsonl. Claude Code writes one whenever a session links a PR,
             which is usually the session that opened it but not always (a review session can link it too), so a backfill
             row says "linked", and who-opened ranks hook and manual rows first, then the earliest link.
+            A create that ran in the background, moved there or started there, has no pr-link record: its PR URL is
+            taken from the command's output file (issue #1094). A subagent's transcript is read for these too.
 
 Backfill is incremental: $FLEET_STATE/pr-ledger-scan.json keeps a byte offset per transcript file, only complete
-lines are read, a line is parsed only when its raw bytes hold "type":"pr-link", and a run stops at its time budget
-(the next run continues). A file that shrank is read again from the start. The lane of a backfill row is the roster
+lines are read, a line is parsed only when its raw bytes hold "type":"pr-link", "pr create", or the result of a create
+that is waited for, and a run stops at its time budget (the next run continues). "wait" in there holds a file's
+background creates that have not ended, for WAIT_DAYS at most. A file that shrank is read again from the start. The lane of a backfill row is the roster
 entry ($FLEET_STATE/roster.json, then archive/roster-*.json) with that session id, else empty.
 
 Projects dir: --projects, else FLEET_CLAUDE_PROJECTS, else $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects.
@@ -48,9 +55,27 @@ import time
 
 PR_LINK = b'"type":"pr-link"'
 # github style owner/repo/pull/N, gitlab group/sub/repo/-/merge_requests/N, bitbucket owner/repo/pull-requests/N
-URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+(?::\d+)?)/((?:[\w.-]+/)+?[\w.-]+?)(?:/-)?/(?:pull|pulls|merge_requests|pull-requests)/(\d+)")
+URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+(?::\d+)?)/((?:[\w.-]+/)+?[\w.-]+?)(?:/-)?/(?:pull|pulls|merge_requests|pull-requests)/(\d{1,15})(?!\d)")
 REF_RE = re.compile(r"^(?:([A-Za-z0-9.-]+\.[A-Za-z]{2,})/)?([\w.-]+(?:/[\w.-]+)+)#(\d+)$")
-CREATE_RE = re.compile(r"\b(?:gh\s+pr\s+create|glab\s+mr\s+create)\b")
+EXISTS_RE = re.compile(r"already exists:\s*" + URL_RE.pattern)  # gh's words for a create that failed: the older PR
+_REPO = r"(?:[\s\\]+(?:-R|--repo)[\s\\=]*[^\s;&|]+)?"
+CREATE_RE = re.compile(r"\b(?:gh%s[\s\\]+pr|glab%s[\s\\]+mr)%s[\s\\]+(?:create|new)\b" % (_REPO, _REPO, _REPO))
+RAW_CREATE_RE = re.compile(rb"[pm]r[ \\nt]+(?:-(?:R|-repo).{1,120}?)?(?:create|new)\b")  # the same in a raw JSON line, roughly
+# The shell text a backfill reads (tracked). It is a list of what is known, not of what is dangerous: a character or a
+# form that is not here (a comment, a loop, $'..', a backslash, a heredoc of its own) means the command is not read.
+GAP_RE = re.compile(r"(?:[ \t]|\\\n)+")
+OP_RE = re.compile(r"&&|\|(?![|&])|;(?!;)|\n")
+REDIRECT_RE = re.compile(r"2>&1(?![\w&])|2>/dev/null(?![\w./-])")
+WORD_RE = re.compile(r"""(?:[\w./:=@%+,~-]+|'[^']*'|"(?:[^"\\`$]|\\.|\$[A-Za-z_]\w*|\$\{\w+\})*"|\$[A-Za-z_]\w*"""
+                     r"""|\$\(gh[ ]auth[ ]token(?:[ ][\w.-]+)*\)"""
+                     r"""|"\$\(cat[ ]<<[ ]?(['"]?)(?P<tag>\w+)\1\n(?:(?!(?P=tag)\n)[^\n]*\n)*(?P=tag)\n[ \t]*\)")+""", re.S | re.A)
+OPEN_HEREDOC_RE = re.compile(r"<<[ ]?\w")  # without quotes on its marker the shell runs what is in it
+# a variable that changes only who runs the create and where, never what git, gh or the shell print
+ASSIGN_RE = re.compile(r"(?:(?:GH|GITHUB|GITLAB|GLAB)_(?:TOKEN|REPO|HOST)|GH_CONFIG_DIR|GH_PROMPT_DISABLED)=.*", re.S)
+NOT_OPENED_RE = re.compile(r"--(?:dry-run|web|help)\b.*|-[A-Za-z]*[wh].*", re.S)  # create opens nothing, or only a browser
+EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
+WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
+OPENED = ("hook", "shim")
 RANK = {"hook": 0, "shim": 0, "manual": 1, "backfill": 2}
 
 
@@ -115,6 +140,13 @@ def all_urls(text):
             seen.add(k)
             out.append(t)
     return out
+
+
+def created_urls(text):
+    """The PR URLs in a create's output, without a PR that gh names there because it already exists."""
+    text = text or ""
+    old = {key(*pr_tuple(m.group(1), m.group(2), m.group(3))[:3]) for m in EXISTS_RE.finditer(text)}
+    return [t for t in all_urls(text) if key(*t[:3]) not in old]
 
 
 def parse_ref(ref):
@@ -188,17 +220,20 @@ def read_rows():
     return rows
 
 
-def row_id(r):
-    return key(r.get("host") or "github.com", r["repo"], r["number"]) + (r.get("session_id") or "", r.get("source") or "")
+def row_id(r, source=None):
+    source = source or r.get("source") or ""
+    return key(r.get("host") or "github.com", r["repo"], r["number"]) + (
+        r.get("session_id") or "", "opened" if source in OPENED else source)
 
 
 def append_rows(rows):
-    """Append rows not already in the ledger (same PR, session and source). Caller holds the lock. Returns the count."""
+    """Append rows not already in the ledger (same PR, session and source; hook and shim are one, and a backfill row
+    is not needed next to either). Caller holds the lock. Returns the count."""
     have = set(row_id(r) for r in read_rows())
     new = []
     for r in rows:
         rid = row_id(r)
-        if rid in have:
+        if rid in have or (r.get("source") == "backfill" and row_id(r, "shim") in have):
             continue
         have.add(rid)
         new.append(r)
@@ -276,7 +311,7 @@ def cmd_hook(_args):
         out = "%s\n%s" % (resp.get("stdout") or "", resp.get("stderr") or "")
     else:
         out = resp if isinstance(resp, str) else json.dumps(resp or "")
-    urls = all_urls(out)
+    urls = created_urls(out)
     if not urls:
         return 0
     lane = os.environ.get("FLEET_NAME") or ""
@@ -287,13 +322,13 @@ def cmd_hook(_args):
     return 0
 
 
-# ---- shim (codex, opencode, kiro and agy lanes: lib/pr-shim/gh) ---------------------------------------------------
+# ---- shim (every lane: lib/pr-shim/gh) ---------------------------------------------------------------------------
 
 def cmd_shim(args):
     """The lane gh shim's recorder (issue #232). args[0] is a file holding the stdout of a `gh pr create` (or `glab mr
     create`) that exited 0 in the lane FLEET_NAME. One shim row per PR URL in it; the CLI and session id are the lane's
-    roster entry at this moment (codex and opencode ids reach the roster only after the launch proof). A claude lane
-    is skipped: its PostToolUse hook is the one writer for that kind, with the exact session id and transcript path.
+    roster entry at this moment (codex and opencode ids reach the roster only after the launch proof). In a claude lane
+    CLAUDE_CODE_SESSION_ID, which Claude sets for each command, is the exact session and wins over the roster.
     With --last (issue #238: a terminal run's typescript, which also holds stderr, echoed typing and an editor's
     screen) only the last PR URL counts: gh prints the new PR's URL last. Never fails, prints nothing."""
     try:
@@ -315,9 +350,13 @@ def cmd_shim(args):
             return 0
         e = lane_entry(lane)
         cli = e.get("cli") or ""
-        if cli == "claude":
-            return 0
-        rows = [make_row(t, lane, cli, e.get("session_id"), "", "shim", iso(now())) for t in urls]
+        sid = e.get("session_id") or ""
+        tr = ""
+        if cli in ("", "claude"):  # no roster entry: Claude's own variable still says whose command this is
+            cli = cli or ("claude" if os.environ.get("CLAUDE_CODE_SESSION_ID") else "")
+            sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or sid
+            tr = (find_transcript(sid) if sid and cli else None) or ""
+        rows = [make_row(t, lane, cli, sid, tr, "shim", iso(now())) for t in urls]
         with Locked(wait=10):
             append_rows(rows)  # a lock timeout appends anyway: O_APPEND keeps a line whole, a repeat row is harmless
     except Exception:  # bookkeeping: never reaches the caller of gh
@@ -390,7 +429,16 @@ def save_cursor(c):
 
 
 def transcripts(pdir):
-    return sorted(glob.glob(os.path.join(glob.escape(pdir), "*", "*.jsonl")))
+    """Each session's transcript, and those of its subagents (<session id>/subagents/), which have no pr-link records."""
+    d = glob.escape(pdir)
+    return sorted(glob.glob(os.path.join(d, "*", "*.jsonl"))
+                  + glob.glob(os.path.join(d, "*", "*", "subagents", "**", "*.jsonl"), recursive=True))
+
+
+def main_transcript(p):
+    """The session's own transcript for a file of transcripts()."""
+    head, sep, _ = p.partition(os.sep + "subagents" + os.sep)
+    return head + ".jsonl" if sep else p
 
 
 def find_transcript(sid, pdir=None):
@@ -398,8 +446,199 @@ def find_transcript(sid, pdir=None):
     return sorted(hits)[0] if hits else None
 
 
-def scan_file(path, off):
-    """Read complete lines from byte off; return (new_off, [pr-link dicts])."""
+def shell_steps(cmd):
+    """The steps of a plain command: [(joint before it, [words], [words without quotes])], or None for any text that
+    is not surely read the way a shell does."""
+    text, i, steps = cmd.strip(" \t\n"), 0, [("", [], [])]
+    while i < len(text):
+        m = GAP_RE.match(text, i) or REDIRECT_RE.match(text, i)
+        if m:
+            i = m.end()
+            continue
+        m = OP_RE.match(text, i)
+        if m:
+            i = m.end()
+            if steps[-1][1]:
+                steps.append((m.group(0), [], []))
+            elif m.group(0) != "\n":
+                return None
+            continue
+        m = WORD_RE.match(text, i)
+        # a word ends at a blank, an operator or the end
+        if not m or not (m.end() == len(text) or GAP_RE.match(text, m.end()) or OP_RE.match(text, m.end())):
+            return None
+        i, word = m.end(), m.group(0)
+        if OPEN_HEREDOC_RE.search(word) and (word.count("$(") > 1 or "`" in word):
+            return None
+        steps[-1][1].append(word)
+        steps[-1][2].append(re.sub(r"['\"\\]", "", word))
+    return steps if steps[-1][1] else None
+
+
+def is_create(raw, words):
+    """True for one plain `gh pr create` or `glab mr create` that does open a PR when it works."""
+    n = next((n for n, w in enumerate(words) if not ASSIGN_RE.fullmatch(w)), len(words))
+    raw, words = raw[n:], words[n:]
+    if words[:1] == ["timeout"]:
+        raw, words = raw[2:], words[2:]
+    name, names = os.path.basename(words[0]) if words else "", []
+    k = 1
+    while k < len(words) and len(names) < 2:
+        if words[k] in ("-R", "--repo"):
+            k += 1
+        else:
+            names.append(words[k])
+        k += 1
+    if (name, *names) not in {(n, t, c) for n, t in (("gh", "pr"), ("glab", "mr")) for c in ("create", "new")}:
+        return False
+    # a variable can hold any flag; the text of a heredoc is only a text
+    return not any(NOT_OPENED_RE.fullmatch(w) or ("$" in r and not r.startswith('"$(cat ')) for r, w in zip(raw, words))
+
+
+def one_line(raw):
+    """True for a word that can't put an address on a line of its own: no line break in it, and none written as $'\\n'."""
+    return "\n" not in raw and "$'" not in raw
+
+
+def builds_address(cmd):
+    """True when an address in the command has a variable, a quote or a backslash inside, so that `said` can't know it."""
+    for word in cmd.split():
+        rest = word[word.find("://"):] if "://" in word else ""
+        path = rest[:max(rest.rfind("/pull/"), rest.rfind("/merge_requests/"), 0)]
+        if "$" in rest or any(c in path for c in "\"'`\\"):
+            return True
+    return False
+
+
+def is_quiet(raw, words):
+    """True for a step before the create that never prints an address on a line of its own: cd, and the assignments of
+    ASSIGN_RE. An error prints the words again, with what a variable in them holds, so each is on one line."""
+    sets = words[words[0] == "export":]  # `export` alone prints every variable
+    return all(map(one_line, raw)) and (words[0] == "cd" or bool(sets) and all(ASSIGN_RE.fullmatch(w) for w in sets))
+
+
+def tracked(cmd):
+    """How to find the PR that this command's one create opened in its output (see opened_by), or "" when that is not sure.
+    Before the create run only cd, assignments and git. After it, && alone goes on, so a create that failed ends the
+    command; or the output goes through `tail -3` or more, last, which keeps both lines of gh's `already exists`.
+    "first": nothing before the create prints an address. A git step can (a hook prints what it likes: the commit message, the
+    PR this one is stacked on), and `glab mr create --fill` pushes, so after one the command's end must tell: "last" when the create is the last step, "only"
+    when more steps follow, "end" when tail hides how the create ended. The gh shim knows exactly what a lane opened, so a
+    missing row here is better than a wrong one."""
+    if len(cmd) > 1 << 17 or builds_address(cmd):
+        return ""
+    steps, git = shell_steps(cmd) or [], False
+    for i, (joint, raw, words) in enumerate(steps):
+        if is_create(raw, words):
+            rest, glab = steps[i + 1:], any(os.path.basename(w) == "glab" for w in words)
+            git = git or glab
+            if rest and rest[0][0] == "|":
+                m = re.fullmatch(r"tail (?:-n ?|-)(\d{1,6})", " ".join(rest[0][2]))
+                if len(rest) > 1 or not m or int(m.group(1)) < 3:
+                    return ""
+                # glab's own push is in the pipe; its error is too only with 2>&1, else the hook's address comes after it
+                if glab and not re.search(r"2>&1[\s\\]*\|[\s\\]*tail\b[^|]*$", cmd):
+                    return ""
+                # a create that fails without a word leaves a hook's address as the last line
+                return "first" if not git else "" if "2>/dev/null" in cmd or "timeout" in words else "end"
+            if not all(j in ("&&", "|") for j, _, _ in rest):
+                return ""
+            return "first" if not git else "only" if rest else "last"
+        if joint == "|" or not (words[0] == "git" or is_quiet(raw, words)):
+            return ""
+        git = git or words[0] == "git"
+    return ""
+
+
+def note_call(d, wait):
+    """Keep in wait each background create that has not been looked at yet: {tool_use id: {"at", "sid", "out", "how", "said"}}.
+    how is tracked()'s answer; said has the addresses in the command itself: an error or a trace can print them again. A
+    create that ran in the foreground is dropped again when its result comes."""
+    msg = d.get("message")
+    parts = msg.get("content") if isinstance(msg, dict) else None
+    for c in parts if isinstance(parts, list) else []:
+        if not isinstance(c, dict):
+            continue
+        if c.get("type") == "tool_use" and c.get("name") == "Bash" and c.get("id") and isinstance(d.get("sessionId") or "", str):
+            cmd = str((c.get("input") or {}).get("command") or "")
+            how = tracked(cmd)
+            if how:
+                said = [key(*t[:3]) for t in all_urls(cmd)]
+                wait[c["id"]] = dict({"at": d.get("timestamp") or "", "sid": d.get("sessionId") or "", "how": how}, **({"said": said} if said else {}))
+        elif c.get("type") == "tool_result" and c.get("tool_use_id") in wait:
+            r = d.get("toolUseResult")
+            out = r.get("backgroundOutputPath") if isinstance(r, dict) else None
+            if isinstance(out, str) and out:
+                wait[c["tool_use_id"]].update(out=out, at=d.get("timestamp") or "")
+            else:
+                del wait[c["tool_use_id"]]
+
+
+def output_ends(path):
+    """An output file without its middle: gh prints the URL early, and Claude Code writes how the command ended last."""
+    with open(path, "rb") as f:
+        text = f.read(1 << 20)
+        size = os.fstat(f.fileno()).st_size
+        if size > len(text):
+            f.seek(max(len(text), size - (1 << 16)))
+            text += b"\n" + f.read(1 << 16)
+    return text.decode("utf-8", "replace")
+
+
+def opened_by(text, said=(), how="first"):
+    """The PR a tracked create opened, from its output: an address alone on its line, which is how gh and glab print the PR
+    they just opened, and not one the command itself names (said). how is tracked()'s answer:
+    first: the first such line. What became of the rest does not matter: a later step failed, it was killed, or Claude was,
+    and nobody wrote how it ended.
+    The others need a recorded exit 0. last: the create worked, so the last address is its. only: it worked, but which
+    address is its is sure only when there is one. end: tail's exit code says nothing about the create, but its address is
+    then the last line, and an error's never is (created_urls leaves out the PR of `already exists`)."""
+    said = {tuple(k) for k in said}
+    urls = {t[3]: t for t in created_urls(text) if key(*t[:3]) not in said}
+    # gh and glab indent nothing here, so an indented address is a line of a file or a diff
+    lines = [x.rstrip() for x in text.split("\n")]
+    if how == "first":
+        return next(([urls[x]] for x in lines if x in urls), [])
+    m = EXIT_RE.search(text)
+    if not m or m.group(1) != "0":
+        return []
+    body = text[:m.start()]
+    if how == "end":
+        x = (body.rstrip().rsplit("\n", 1) or [""])[-1]
+        return [urls[x]] if x in urls else []
+    if how == "last":
+        found = [t for line in body.split("\n") for t in all_urls(line)][-1:]
+    else:  # output_ends leaves out the middle of an output with more bytes
+        rest = {t[3]: t for t in all_urls(text) if key(*t[:3]) not in said}
+        found = list(rest.values()) if len(text.encode("utf-8", "replace")) <= 1 << 20 else []
+    return found if len(found) == 1 and found[0][3] in urls and found[0][3] in lines else []
+
+
+def ended_calls(wait):
+    """Take the creates that are through out of wait; return [(pr tuple, at, session id)] of those that opened a PR. A
+    create stays in wait until its end is known (append_rows drops a repeat); one whose
+    output file is gone, or without an end after WAIT_DAYS, is dropped."""
+    done = []
+    for i, w in list(wait.items()):
+        try:
+            old = now() - calendar.timegm(time.strptime(w["at"][:19], "%Y-%m-%dT%H:%M:%S")) > WAIT_DAYS * 86400
+            text = ""
+            if w.get("out"):
+                try:
+                    text = output_ends(w["out"])
+                except OSError:
+                    old = True
+            done += [(t, w["at"], w["sid"]) for t in opened_by(text, w.get("said") or (), w.get("how"))]
+        except (KeyError, TypeError, ValueError, AttributeError):  # odd times, paths or numbers: nothing to follow
+            del wait[i]
+            continue
+        if old or EXIT_RE.search(text[-200:]) or text.rstrip().endswith("[killed]"):
+            del wait[i]
+    return done
+
+
+def scan_file(path, off, wait):
+    """Read complete lines from byte off; return (new_off, [pr-link dicts]) and note background creates in wait."""
     found = []
     with open(path, "rb") as f:
         f.seek(off)
@@ -408,14 +647,22 @@ def scan_file(path, off):
     if end < 0:
         return off, found
     for line in buf[:end].split(b"\n"):
-        if PR_LINK not in line:
+        link = PR_LINK in line
+        if not link and not (RAW_CREATE_RE.search(line) or (wait and b'"tool_use_id"' in line)):
             continue
         try:
             d = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
-        if isinstance(d, dict) and d.get("type") == "pr-link":
+        if not isinstance(d, dict):
+            continue
+        if d.get("type") == "pr-link":
             found.append(d)
+        else:
+            try:
+                note_call(d, wait)
+            except (AttributeError, TypeError):  # a record of another shape: no create to follow
+                pass
     return off + end + 1, found
 
 
@@ -430,6 +677,12 @@ def backfill(pdir=None, budget=None):
         files = transcripts(pdir)
         lanes = lane_by_session()
         earliest = {}
+
+        def seen(t, at, sid, p):
+            k = key(t[0], t[1], t[2]) + (sid,)
+            if k not in earliest or (at and at < earliest[k][1]):
+                earliest[k] = (t, at, sid, p)
+
         scanned, complete = 0, True
         for p in files:
             if budget is not None and time.monotonic() - t0 > budget:
@@ -440,29 +693,35 @@ def backfill(pdir=None, budget=None):
             except OSError:
                 continue
             c = cur["files"].get(p) or {}
-            off = c.get("off", 0)
+            off, wait = c.get("off", 0), c.get("wait") or {}
             if st.st_size < off or c.get("ino") not in (None, st.st_ino):
-                off = 0  # rewritten or replaced: read it again from the start
-            if st.st_size == off:
+                off, wait = 0, {}  # rewritten or replaced: read it again from the start
+            if st.st_size == off and not wait:
                 continue
-            try:
-                new_off, recs = scan_file(p, off)
-            except OSError:
-                continue
-            scanned += 1
-            cur["files"][p] = {"off": new_off, "ino": st.st_ino}
+            recs = []
+            if st.st_size != off:
+                try:
+                    off, recs = scan_file(p, off, wait)
+                except OSError:
+                    continue
+                scanned += 1
             sid_file = os.path.basename(p)[:-len(".jsonl")]
+            for t, at, sid in ended_calls(wait):
+                main = main_transcript(p)
+                seen(t, at, sid or os.path.basename(main)[:-len(".jsonl")], main)
+            cur["files"][p] = dict({"off": off, "ino": st.st_ino}, **({"wait": wait} if wait else {}))
             for d in recs:
+                if not all(isinstance(d.get(k) or "", str) for k in ("sessionId", "prUrl", "timestamp", "prRepository")):
+                    continue
                 t = parse_url(d.get("prUrl") or "")
                 if not t and d.get("prRepository") and d.get("prNumber") is not None:
-                    t = pr_tuple("github.com", d["prRepository"], d["prNumber"])
+                    try:
+                        t = pr_tuple("github.com", d["prRepository"], d["prNumber"])
+                    except (TypeError, ValueError, OverflowError):
+                        continue
                 if not t:
                     continue
-                sid = d.get("sessionId") or sid_file
-                k = key(t[0], t[1], t[2]) + (sid,)
-                at = d.get("timestamp") or ""
-                if k not in earliest or (at and at < earliest[k][1]):
-                    earliest[k] = (t, at, sid, p)
+                seen(t, d.get("timestamp") or "", d.get("sessionId") or sid_file, p)
         rows = []
         for t, at, sid, p in earliest.values():
             lane, cli = lanes.get(sid, ("", "claude"))
