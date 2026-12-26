@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Right after DECIDE's chat was shortened, by hand or automatically, the kit prints its open calls (id, asker, age or STALE, the question clipped) and the answers no lane has received yet, from the saved records (fixes #1126). It is a read: no call counts as shown, and a letter still needs a card that was shown. The list is at most 6000 characters and says how many calls are left out. A missing, damaged or locked record gives one line within 3 seconds. Claude Code DECIDE only.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added

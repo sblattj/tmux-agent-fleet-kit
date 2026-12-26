@@ -1211,6 +1211,16 @@ DECIDE never read WATCH's `fleet send` lines. `roles/decide.claude.json` runs `f
 is idle; when an inbox line needs a wake (unread past `max(cursor, woken)`, not self-sent, not delivered natively,
 outside the native grace) it records the wake (`wake/<name>.woken`) and exits 2 with `[fleet] DECIDE has N unread inbox
 message(s), latest from X. Run peer_inbox ...`, which Claude Code shows as a system reminder and answers with a turn.
+**Open calls after a compaction (issue #1126).** A second SessionStart entry in `roles/decide.claude.json`, matcher
+`compact`, runs `lib/fleet_decide_after_compact.py hook` (payload on stdin, timeout 10). Its stdout reaches the model:
+the time, a line saying it is data and no card was shown, `Open calls: N` with `  <id>  <asker>  <age>[ STALE]
+<question>` oldest first, and `Answers not delivered yet: N` with `  <id>  to <lanes>` (a lane whose `answerDelivery`
+step has neither `inbox` nor `handoff`; an amended answer keeps no such step, so it is not listed). At most 6000
+characters and 10 answers; `N more: fleet decisions lc` (or `state`) counts the rest. Nothing open is one line. It takes
+the store's shared lock, repairs, logs and writes nothing, and never counts a showing or issues a receipt. A missing,
+unreadable or locked store is one line saying the open calls are unknown, after at most 3 seconds; damaged parts are
+counted. Silent for any other `source`, role or name, and in a side run. Codex, OpenCode, Kiro and Antigravity DECIDEs
+get no such print: the kit wires it for Claude Code only.
 **The doorbell carries the lines (issue #971).** A wake used to cost two full-context requests, one only to call
 `peer_inbox`. Now the wake text holds every unread row past the read cursor as `peer_inbox` prints them (`inbox_text`,
 natively delivered rows as stubs), says they are already read and not to call `peer_inbox`, frames them as peer
