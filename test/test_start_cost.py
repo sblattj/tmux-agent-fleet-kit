@@ -28,6 +28,9 @@ size = 1000
 if "--append-system-prompt-file" in a:
     size += len(open(a[a.index("--append-system-prompt-file") + 1]).read()) // 3
 size += 100 * len(mcp) + 10 * len(skills)
+if "--verbose" not in a:  # Claude Code then prints the result alone, not the list of events
+    print(json.dumps({"type": "result", "subtype": "success"}))
+    sys.exit(0)
 print(json.dumps([
     {"type": "system", "subtype": "init", "mcp_servers": [{"name": n, "status": "connected"} for n in mcp], "skills": skills},
     {"type": "assistant", "message": {"usage": {"input_tokens": 2, "cache_creation_input_tokens": 0, "cache_read_input_tokens": size - 2}}},

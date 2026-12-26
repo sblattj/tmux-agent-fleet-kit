@@ -135,7 +135,7 @@ t "claude --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=150k: kept (control)" has "$OUT"
 dry CL7 --cli claude
 S=$(lane_settings)
 t "claude tmux: --settings is the lane's own file" has "$OUT" "--settings $FLEET_STATE/launch/CL7.settings.json"
-t "  its env sets the window 208000 and both switches off" bash -c 'jq -e ".env | {CLAUDE_CODE_AUTO_COMPACT_WINDOW, DISABLE_AUTO_COMPACT, DISABLE_COMPACT} == {CLAUDE_CODE_AUTO_COMPACT_WINDOW: \"208000\", DISABLE_AUTO_COMPACT: \"0\", DISABLE_COMPACT: \"0\"}" <<< "$1"' _ "$S"
+t "  its env sets the window 233000 and both switches off" bash -c 'jq -e ".env | {CLAUDE_CODE_AUTO_COMPACT_WINDOW, DISABLE_AUTO_COMPACT, DISABLE_COMPACT} == {CLAUDE_CODE_AUTO_COMPACT_WINDOW: \"233000\", DISABLE_AUTO_COMPACT: \"0\", DISABLE_COMPACT: \"0\"}" <<< "$1"' _ "$S"
 t "  autoCompactEnabled is true" bash -c 'jq -e ".autoCompactEnabled == true" <<< "$1"' _ "$S"
 t "  the rest is the role file" bash -c 'jq -e --slurpfile r "$2" "del(.env, .autoCompactEnabled) == \$r[0]" <<< "$1"' _ "$S" "$ROOT/roles/worker.claude.json"
 t "  a dry run writes no settings file" test ! -e "$FLEET_STATE/launch/CL7.settings.json"

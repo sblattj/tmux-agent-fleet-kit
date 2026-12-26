@@ -724,3 +724,4 @@ test_move_rollback_truth.sh	280.0
 test_outbox_approval_row.py	120.0
 test_outbox_last_word.py	200.0
 test_outbox_last_word_kept.py	330.0
+test_claude_background_default.py	40.0

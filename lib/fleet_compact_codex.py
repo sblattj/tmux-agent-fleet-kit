@@ -12,8 +12,8 @@
                                         stdin a CODEX_CONFIG JSON object, stdout it with both keys set (ACP: codex-acp
                                         has no -c passthrough)
 
-Precedence (issue #700, Q995), highest first; the winner is then capped at 200000 (Q996: no lane grows past it, a
-setting can only go lower):
+Precedence (issue #700, Q995), highest first; the winner is then capped at 200000 (Q996: no lane is
+told to compact later, a setting can only go lower):
   1. roles.toml [compact.codex] threshold          the box's codex-only choice
   2. the user's own codex config                   model_auto_compact_token_limit in the selected profile file
                                                    (<codex home>/<profile>.config.toml), <codex home>/config.toml or

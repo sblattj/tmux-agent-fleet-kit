@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Q844 (core + Claude): every lane and desk the kit launches compacts at a configurable token threshold.
 #   The reader: fleet roles get compact threshold [--cli C] -> [compact.C] threshold, else [compact] threshold, else
-#   175000 (#700), and any value above 200000 is capped to 200000 with a warning on stderr. fleet roles check validates
+#   175000, Claude 200000 (#700, #1099), and any value above 200000 is capped to 200000 with a warning on stderr. fleet roles check validates
 #   both tables (whole tokens, threshold the only key, Claude's 67000 floor).
 #   The Claude wiring (issue #603): Claude Code compacts 33000 tokens under CLAUDE_CODE_AUTO_COMPACT_WINDOW, so a
 #   claude lane's and desk's script exports that threshold plus 33000 (an --env, a raw window, wins but is capped at
@@ -65,10 +65,10 @@ stubenv() { # wait (bounded) for the stub's env file of lane NAME, then print it
 
 # ---- 1. the reader
 nofile
-t "no file: claude threshold is the kit default 175000" eq "$(roles get compact threshold --cli claude)" 175000
-t "no file: source kit" eq "$(roles get compact threshold --cli claude --source)" "$(printf '175000\tkit')"
+t "#1099: no file: claude threshold is the kit default 200000" eq "$(roles get compact threshold --cli claude)" 200000
+t "no file: source kit" eq "$(roles get compact threshold --cli claude --source)" "$(printf '200000\tkit')"
 t "no file: no --cli gives 175000 too" eq "$(roles get compact threshold)" 175000
-t "no file: every CLI's default is 175000 (#700)" eq "$(for c in claude codex kiro agy opencode; do roles get compact threshold --cli $c; done | tr '\n' ' ')" "175000 175000 175000 175000 175000 "
+t "no file: every other CLI's default is 175000 (#700, #1099)" eq "$(for c in claude codex kiro agy opencode; do roles get compact threshold --cli $c; done | tr '\n' ' ')" "200000 175000 175000 175000 175000 "
 put '[compact]\nthreshold = 180000\n'
 t "global [compact] 180000 reaches claude" eq "$(roles get compact threshold --cli claude --source)" "$(printf '180000\tfile')"
 t "global [compact] 180000 reaches codex" eq "$(roles get compact threshold --cli codex)" 180000
@@ -88,7 +88,7 @@ t "roles show lists each CLI's threshold" has "$(roles show)" "compact threshold
 t "roles show --json carries compact" eq "$(roles show --json | jq -r .compact.claude.value)" 150000
 t "#603: claude-window is the claude threshold plus 33000" eq "$(roles claude-window)" 183000
 nofile
-t "#603: no file: claude-window 208000, the threshold reader 175000" eq "$(roles claude-window) $(roles get compact threshold --cli claude)" "208000 175000"
+t "#603: no file: claude-window 233000, the threshold reader 200000" eq "$(roles claude-window) $(roles get compact threshold --cli claude)" "233000 200000"
 
 # ---- 2. fleet roles check
 chk() { "$FLEET" roles check 2>&1; }
@@ -116,9 +116,9 @@ t "check: a table twice fails" has "$(chk)" "table defined twice"
 # ---- 3. the Claude wiring (dry-run scripts)
 nofile
 dry claude C1 prompt "$T/prompt.txt"
-t "no file: claude lane exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=208000 (compacts at 175000)" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 208000
+t "no file: claude lane exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=233000 (compacts at 200000)" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 233000
 dry claude D1 desk
-t "no file: claude desk exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=208000" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 208000
+t "no file: claude desk exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=233000" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 233000
 put '[compact]\nthreshold = 300000\n'
 dry claude C2 prompt "$T/prompt.txt"
 t "[compact] 300000: claude lane exports 233000 (capped to a 200000 threshold, #700)" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 233000
@@ -132,7 +132,7 @@ t "#700: --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000 is capped to 233000" eq "$
 t "#700: the capped --env window warns" has "$(cat "$T/err")" "CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000"
 put '[compact]\nthreshold = "bad"\n'
 dry claude C5 prompt "$T/prompt.txt"
-t "a roles.toml that fails check still launches at 175000 (exports 208000)" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 208000
+t "a roles.toml that fails check still launches at 200000 (exports 233000)" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 233000
 nofile
 dry codex X1 prompt "$T/prompt.txt"
 t "codex lane: no Claude compact env" hasnt "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW
