@@ -12,6 +12,7 @@ Each odd row carries a fake row behind every separator (pid 998, pane %998): a r
 
 Run: env -u FLEET_ROLE python3 -m unittest test/test_program_list_rows.py
 """
+# own-tmux: starts no tmux server; kill-server appears only inside made-up list-keys rows
 import contextlib
 import io
 import json
