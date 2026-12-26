@@ -9,5 +9,6 @@ no_host_tick() {
   export HOME=$1/nohost-home FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$1/nohost-cdp
   export FLEET_ROLES_FILE=$1/nohost-roles.toml  # never written
   export FLEET_SCHEDULE_SPAWN=0  # a 1.x tick starts the timer jobs, which outlive the test
+  export FLEET_RESUME_LOAD_WAIT=0  # each wave of a resume or restore waits up to 30 s for the HOST's load to drop (#1095)
   mkdir -p "$HOME"
 }

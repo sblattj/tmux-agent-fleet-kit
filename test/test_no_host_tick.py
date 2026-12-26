@@ -133,7 +133,21 @@ class TestShield(HostBase):
         sh = dict(x.split("=", 1) for x in p.stdout.split("\0") if "=" in x)
         py = no_host_tick(dict(host), root)
         skip = ("_", "PWD", "OLDPWD", "SHLVL")
-        self.assertEqual({k: v for k, v in sh.items() if k not in skip}, {k: v for k, v in py.items() if k not in skip})
+        # names only: a whole environment in a failure would print its tokens
+        self.assertEqual(sorted(k for k in {*sh, *py} - set(skip) if sh.get(k) != py.get(k)), [])
+
+    def test_a_restore_does_not_wait_for_the_hosts_load(self):
+        """Issue #1095: on a busy host each wave waited up to 30 s, and test_fleet_restart.sh ran past its limit."""
+        code = ("import os, sys, time; sys.path.insert(0, sys.argv[1]); os.getloadavg = lambda: (1e6, 0, 0)\n"
+                "import fleet_pause; slept = []; time.sleep = slept.append; now = time.monotonic\n"
+                "time.monotonic = lambda: now() + sum(slept); fleet_pause.wait_load([]); print(round(sum(slept)))")
+
+        def waited(env, state):
+            return int(subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "lib")], env=dict(env, **self.own(state)),
+                                      text=True, capture_output=True, check=True, timeout=60).stdout)
+        host = {k: v for k, v in self.host.items() if k != "FLEET_RESUME_LOAD_WAIT"}
+        self.assertGreaterEqual(waited(host, "state-host"), 29, "control: a busy host holds a wave")
+        self.assertEqual(waited(no_host_tick(dict(host), os.path.join(self.tmp, "own-load")), "state-own"), 0)
 
 
 class TestRelayFixtures(HostBase):
