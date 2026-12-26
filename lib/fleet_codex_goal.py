@@ -392,8 +392,14 @@ def turn_running(pane):
 
 def _composer_empty(pane):
     """An empty input box, also while a turn runs."""
-    state, lines, x, y = _screen(pane)
-    return state == "empty" or (state == "other" and x == 2 and lines[y] == PLACEHOLDER and _running_rows(lines, y))
+    got = mesh._read_screen(pane)
+    if not got or not got[0] or got[3]:
+        return False
+    screen, x, y, _ = got
+    state, lines, x, y = classify(screen, x, y)
+    # classify() calls a running turn "other"; the placeholder must still be Codex's dim one, not a person's text
+    return state == "empty" or (state == "other" and x == 2 and lines[y] == PLACEHOLDER and _running_rows(lines, y)
+                                and not mesh._solid(mesh.screen_cells(screen.split("\n")[y])[2:]))
 
 
 def _draft(pane):

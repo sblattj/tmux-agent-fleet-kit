@@ -216,7 +216,12 @@ printf '{"type":"attachment","attachment":{"type":"goal_status","met":true,"cond
 eq "an ended goal in the lane's own home is not cleared" 0 "$(grep -c 'clearing the /goal' "$T/err")"
 mkdir -p "$FLEET_CLAUDE_HOME/projects/p"; ln -sfn "$T/nowhere" "$FLEET_CLAUDE_HOME/projects/p/$(sid 10).jsonl"
 "${L[@]}" --dry-run --role decide DECIDE resume "$(sid 10)" >"$T/out" 2>"$T/err"; rc=$?
-eq "a conversation file that cannot be read stops nothing" 0 "$rc"
+eq "a conversation file that cannot be read stops nothing, and the line says to check it" "0 1" "$rc $(grep -c 'could not be read' "$T/err")"
+old_row DECIDE decide "$(sid 12)" desk; rset DECIDE '{"goalFile":null}'; held "$(sid 12)"
+mkdir -p "$T/cfg3/projects/p"
+printf '{"type":"attachment","attachment":{"type":"goal_status","met":true,"condition":"x"}}\n' > "$T/cfg3/projects/p/$(sid 12).jsonl"
+CLAUDE_CONFIG_DIR="$T/cfg3" "${L[@]}" --dry-run --role decide DECIDE resume "$(sid 12)" >"$T/out" 2>"$T/err"
+eq "an ended copy in the caller's home does not hide an active goal" 1 "$(grep -c 'clearing the /goal' "$T/err")"
 
 # the row's role counts only for a resume with no --role
 old_row W5 route "$(sid 11)" goal

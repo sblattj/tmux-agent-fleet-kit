@@ -1921,15 +1921,17 @@ cmd_launch() {
   # issue #1125: never leave a desk down over an old goal; say in one line what happens to it. Claude Code restores an
   # active /goal with the conversation, so such a resume gets /goal clear as its first prompt (Codex: after the start)
   if [ "$deskno" != no ]; then
-    local oldline= held= h i
+    local oldline= held= unread= h i
     if [ "$resume" = 1 ] && [ "$cli" = claude ]; then
       local laneconf=
       for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CONFIG_DIR ] || laneconf=${ENVV[$i]}; done
-      for h in "$laneconf" "${CLAUDE_CONFIG_DIR:-}" "${FLEET_CLAUDE_HOME:-}" "$HOME/.claude"; do
+      local homes=("${CLAUDE_CONFIG_DIR:-}" "${FLEET_CLAUDE_HOME:-}" "$HOME/.claude") one
+      [ -z "$laneconf" ] || homes=("$laneconf")
+      for h in "${homes[@]}"; do
         [ -n "$h" ] && compgen -G "$h/projects/*/$sid.jsonl" >/dev/null || continue
-        held=$(FLEET_CLAUDE_HOME="$h" PYTHONPATH="$ROOT/lib" python3 -c \
-          'import sys, fleet_mesh as m; print(m.transcript_goal(sys.argv[1])[0])' "$sid" 2>/dev/null) || held=
-        break
+        one=$(FLEET_CLAUDE_HOME="$h" PYTHONPATH="$ROOT/lib" python3 -c \
+          'import sys, fleet_mesh as m; print(m.transcript_goal(sys.argv[1])[0])' "$sid" 2>/dev/null) || { unread=1; continue; }
+        [ "$one" != active ] || held=active
       done
     fi
     [ -z "$oldgoal" ] || oldline="started without its old goal ($oldgoal)"
@@ -1937,6 +1939,8 @@ cmd_launch() {
       oldline=${oldline:-started without its old goal}
       if [ "$transport" = acp ]; then oldline="$oldline; its conversation still holds a /goal that could not be cleared over ACP"
       else deskclear=1; resume_text="/goal clear"; oldline="$oldline, clearing the /goal its conversation held"; fi
+    elif [ "$unread" = 1 ]; then
+      oldline="${oldline:-started without a goal}; its conversation could not be read, so check it for a /goal"
     elif [ -n "$oldline" ] && [ "$resume" = 1 ]; then
       case $cli:$transport in claude:*|codex:tmux) ;; *) oldline="$oldline; its $cli session may still hold one of its own, so check it" ;; esac
     fi
