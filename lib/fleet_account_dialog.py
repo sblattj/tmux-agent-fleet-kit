@@ -66,6 +66,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_goal_owner  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_roles  # noqa: E402
 import fleet_roster  # noqa: E402
@@ -527,6 +528,11 @@ def goal_path(name):
     return os.path.join(mesh.state_dir(), "handoff", mesh._check_name(name) + ".goal.txt")
 
 
+def wants_goal(name, entry):
+    """A fresh start carries a worker's goal. A standing desk never holds one (issue #1125)."""
+    return (entry.get("role") or "worker") == "worker" and not fleet_goal_owner.holds_no_goal(name, entry)
+
+
 def goal_condition(name, entry, sid):
     """The /goal line a fresh start of this lane needs, or None when it has no active goal. Raises when the goal is
     active but its goal file can't be found: exiting then would lose the goal."""
@@ -633,7 +639,7 @@ def fresh(name, entry, sid, pane):
         return "refused: " + why
     hp = handoff_path(name)
     try:
-        cond = goal_condition(name, entry, sid) if (entry.get("role") or "worker") == "worker" else None
+        cond = goal_condition(name, entry, sid) if wants_goal(name, entry) else None
         if os.path.exists(hp):
             shutil.copy2(hp, hp[:-3] + ".prev.md")
         t0 = time.time()
@@ -1123,7 +1129,7 @@ def check(name):
            "copy %s" % ("the default: both accounts are personal gmail" if gmail_pair(sid) else
                         "not used: the accounts are not two personal gmail ones")]
     try:
-        cond = goal_condition(name, e, sid) if (e.get("role") or "worker") == "worker" else None
+        cond = goal_condition(name, e, sid) if wants_goal(name, e) else None
         goal = "would be set again" if cond else "none active"
     except Exception as x:
         goal = "fresh would press nothing: %s" % x

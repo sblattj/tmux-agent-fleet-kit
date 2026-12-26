@@ -1611,6 +1611,10 @@ cmd_launch() {
   case $costtag in *[[:space:],=]*) die "--cost-tag must not contain spaces, commas or =: $costtag" ;; esac
   case $cachettl in ''|5m|1h|auto) ;; *) die "--cache-ttl must be 5m, 1h or auto (Claude Code takes only 5m or 1h): $cachettl" ;; esac
 
+  # issue #1125: a standing desk (by name or role) never holds a goal
+  local deskno
+  deskno=$(python3 "$ROOT/lib/fleet_goal_owner.py" is-desk "$name" "$role") || die "could not tell whether $name is a desk"
+
   local sid= text= resume=0
   case $mode in
     goal)
@@ -1644,7 +1648,7 @@ cmd_launch() {
     desk)
       if [ -n "$arg" ]; then text=$(read_arg "$arg")
       else text="You are $name, the standing decisions desk for $HUMAN. Load the running-the-decisions-desk skill (fleet:running-the-decisions-desk in Claude Code) and run it; its desk.sh is always: fleet decisions desk VERB, never a copy. Never set a /goal."; fi
-      case $text in "/goal"*) die "desk sessions never start with /goal (a standing desk cannot meet one)" ;; esac ;;
+      case $text in "/goal"*) [ "$deskno" != no ] || die "desk sessions never start with /goal (a standing desk cannot meet one)" ;; esac ;;
     resume)
       [ -n "$arg" ] || die "resume needs a session id"
       if [ "$cli" = claude ]; then
@@ -1665,9 +1669,7 @@ cmd_launch() {
     [ -s "$rpin" ] || die "--resume-prompt $rpin: no such file, or empty"
   fi
 
-  # issue #1125: a standing desk (by name or role) never holds a goal. Refused here, before anything starts or is written.
-  local deskno
-  deskno=$(python3 "$ROOT/lib/fleet_goal_owner.py" is-desk "$name" "$role") || die "could not tell whether $name is a desk"
+  # issue #1125: a desk's goal is refused here, before anything starts or is written
   if [ "$deskno" != no ]; then
     local goaltext=$text
     [ -z "$rpin" ] || goaltext=$(cat "$rpin")
@@ -1699,11 +1701,18 @@ cmd_launch() {
     fi
     gpath=${gpath:-$previous_goal}
   fi
-  # issue #1125: a desk whose row still carries an old goal comes back without it, and says so; never leave it down
+  # issue #1125: a desk whose row still carries an old goal comes back without it, and says so; never leave it down.
+  # Claude Code restores an active /goal with the conversation, so a resume of one gets /goal clear as its first prompt.
+  local deskclear=0
   if [ "$deskno" != no ]; then
-    local oldgoal=${gpath:-$(roster_get "$name" goalFile)}
-    if [ -n "$oldgoal" ]; then
-      local oldline="$name is a standing desk and a desk never holds a goal: started without its old goal ($oldgoal)"
+    local oldgoal=${gpath:-$(roster_get "$name" goalFile)} oldline=
+    if [ "$resume" = 1 ] && [ "$cli" = claude ] && [ "$(PYTHONPATH="$ROOT/lib" python3 -c \
+        'import sys, fleet_mesh as m; print(m.transcript_goal(sys.argv[1])[0])' "$sid")" = active ]; then deskclear=1; fi
+    if [ -n "$oldgoal" ]; then oldline="started without its old goal ($oldgoal)"; fi
+    if [ "$deskclear" = 1 ]; then oldline="${oldline:-started without its old goal}, clearing the /goal its conversation held"
+    elif [ -n "$oldline" ] && [ "$resume" = 1 ] && [ "$cli" != claude ]; then oldline="$oldline; its $cli session may still hold one of its own, so check it"; fi
+    if [ -n "$oldline" ]; then
+      oldline="$name is a standing desk and a desk never holds a goal: $oldline"
       printf 'fleet: %s\n' "$oldline" >&2
       [ "$dry" = 1 ] || flog "$oldline"
     fi
@@ -1726,6 +1735,8 @@ cmd_launch() {
     # issue #1063, fleet restart --all: a lane whose goal waits or is over comes back with no first prompt, so it takes no turn
     if [ "${FLEET_RESUME_QUIET:-}" = 1 ] && [ -z "$move_resume" ]; then resume_text=; fi
     if [ -n "$rpin" ]; then resume_text="${goal_note:+$goal_note$'\n\n'}$(cat "$rpin")"; fi
+    # issue #1125: the one first prompt goes to /goal clear; desks restart's re-arm prompt then goes to the inbox
+    [ "$deskclear" = 0 ] || resume_text="/goal clear"
   fi
   # issue #152: one lane per independent item. A new worker launch (goal or prompt, not a relaunch) whose goal statement
   # or prompt names 2+ issue/PR refs is refused without --bundle-reason (or the goal JSON's bundleReason), dry runs too.
@@ -2921,6 +2932,10 @@ EOF
     die "the $cli CLI of $name could not be started (rc 126 or 127 in $STATE/log/fleet.log); run bash $sh to see why"
   fi
   roster_merge "$name" '{"launchPending":false}'
+  if [ "$deskclear" = 1 ] && [ -n "$rpin" ]; then  # issue #1125
+    PYTHONPATH="$ROOT/lib" python3 -c 'import sys, fleet_mesh as m; m.deliver("fleet", sys.argv[1], open(sys.argv[2]).read())' \
+      "$name" "$rpin" || printf 'fleet: WARN %s: its resume prompt did not reach its inbox; it is in %s\n' "$name" "$rpin" >&2
+  fi
   printf 'OK %s cli=%s mode=%s pane=%s session=%s goal=%s\n' "$name" "$cli" "$mode" "$pane" "${sid:-pending}" "$goal"
 }
 

@@ -96,6 +96,7 @@ refused "goal launch, FLEET_DECIDE's name" deskx env FLEET_DECIDE=deskx "${L[@]}
 refused "goal launch, dry run" DECIDE "${L[@]}" --dry-run --role decide DECIDE goal "$T/cond.txt"
 refused "prompt text that starts /goal" DECIDE "${L[@]}" --role decide DECIDE prompt "$T/slash.txt"
 refused "desk text that starts with blanks and /goal" DECIDE "${L[@]}" --role decide DECIDE desk "$T/slash.txt"
+refused "desk text that starts /goal" DECIDE "${L[@]}" --role decide DECIDE desk "/goal x"
 refused "--resume-prompt that starts /goal" DECIDE "${L[@]}" --role decide --resume-prompt "$T/slash.txt" DECIDE resume "$(sid 9)"
 
 rset DECIDE "{\"name\":\"DECIDE\",\"cli\":\"claude\",\"role\":\"decide\",\"mode\":\"desk\",\"status\":\"parked\",\"session_id\":\"$(sid 1)\",\"dir\":\"$T/work\"}"
@@ -125,8 +126,11 @@ gone w1
 "${L[@]}" w2 prompt "$T/slash.txt" >/dev/null 2>"$T/err"; rc=$?
 eq "worker prompt starting /goal launches as before" 0 "$rc"
 gone w2
-out=$("${L[@]}" --dry-run --role probe p1 goal "$T/cond.txt" 2>&1); rc=$?
-eq "probe goal launch is not the desk refusal" 0 "$(grep -c 'never holds a goal' <<< "$out")"
+"${L[@]}" --dry-run DECISIONS goal "$T/cond.txt" >"$T/out" 2>&1; rc=$?
+eq "a worker with a retired desk name still takes a goal" "0 0" "$rc $(grep -c 'never holds a goal' "$T/out")"
+eq "a retired desk name with a desk role does not" 1 \
+  "$(python3 "$KIT/lib/fleet_goal_owner.py" is-desk DECISIONS decide | grep -c 'never holds a goal')"
+eq "a probe is not a desk" no "$(python3 "$KIT/lib/fleet_goal_owner.py" is-desk p1 probe)"
 
 # ---- a desk with an old goal in its row comes back without it
 old_row() { # name role sid mode
@@ -162,6 +166,52 @@ old_row ROUTE route "$(sid 5)" goal
 "$LC" reopen --no-proof ROUTE >"$T/err" 2>&1
 came_back "fleet reopen" ROUTE
 gone ROUTE
+
+# a desk-named worker row that never ran: a reopen starts it on its handoff instead of dying
+old_row AUTH worker "" goal
+"$LC" reopen --no-proof AUTH >"$T/err" 2>&1
+came_back "reopen of a desk that never ran" AUTH
+gone AUTH
+
+# ---- the /goal Claude keeps in the conversation: a resume clears it, and a resume prompt goes to the inbox
+held() { # sid -> a transcript with an active goal, as Claude Code writes it
+  mkdir -p "$FLEET_CLAUDE_HOME/projects/p"
+  printf '{"type":"attachment","attachment":{"type":"goal_status","met":false,"condition":"x"}}\n' > "$FLEET_CLAUDE_HOME/projects/p/$1.jsonl"
+}
+prompted() { jq -r '.argv[]' "$FLEET_STATE/$1.seen" | grep -cxF -- "$2"; }
+old_row DECIDE decide "$(sid 6)" goal; held "$(sid 6)"
+"${L[@]}" --role decide DECIDE resume "$(sid 6)" >"$T/out" 2>"$T/err"
+came_back "resume of a conversation holding a goal" DECIDE
+eq "it is cleared by the first prompt" 1 "$(prompted DECIDE '/goal clear')"
+gone DECIDE
+old_row DECIDE decide "$(sid 7)" desk; rset DECIDE '{"goalFile":null}'; held "$(sid 7)"
+printf 're-arm the watchers\n' > "$T/rearm.txt"
+"${L[@]}" --role decide --resume-prompt "$T/rearm.txt" DECIDE resume "$(sid 7)" >"$T/out" 2>"$T/err"
+seen DECIDE
+eq "goal only in the conversation: cleared" 1 "$(prompted DECIDE '/goal clear')"
+eq "goal only in the conversation: one line" 1 "$(grep -c 'never holds a goal' "$T/err")"
+eq "the resume prompt reaches the inbox" 1 "$(grep -c 're-arm the watchers' "$FLEET_STATE/inbox/DECIDE.jsonl" 2>/dev/null)"
+gone DECIDE
+rm -f "$FLEET_CLAUDE_HOME/projects/p/$(sid 1).jsonl"
+"${L[@]}" w3 goal "$T/cond.txt" >/dev/null 2>&1; seen w3; ws=$(rget w3 session_id); held "$ws"; gone w3
+"${L[@]}" w3 resume "$ws" >/dev/null 2>"$T/err"; seen w3
+eq "a worker's held goal is left alone" 0 "$(prompted w3 '/goal clear')"
+gone w3
+
+# ---- account-dialog fresh restart and restart --all
+out=$(cd "$KIT/lib" && python3 -c '
+import fleet_account_dialog as a
+for n, e in (("AUTH", {"role": "worker"}), ("DECIDE", {"role": "decide"}), ("w1", {"role": "worker"})):
+    print(n, a.wants_goal(n, e))
+' 2>&1)
+eq "a fresh account restart carries only a worker's goal" $'AUTH False\nDECIDE False\nw1 True' "$out"
+out=$(cd "$KIT/lib" && python3 -c '
+import fleet_restart as r
+def row(role, desk): return {"role": role, "desk": desk, "goalState": "active", "goalWait": False}
+print(",".join(sorted(r.goals_owed({"AUTH": row("worker", True), "W5": row("route", True), "w1": row("worker", False),
+                                    "DECISIONS": row("worker", True)}, ["AUTH", "W5", "w1", "DECISIONS"]))))
+' 2>&1)
+eq "restart --all rows: only workers are owed a goal" "DECISIONS,w1" "$out"
 
 # ---- restore neither waits on a desk's old goal nor calls its absence a difference
 out=$(cd "$KIT/lib" && python3 -c '

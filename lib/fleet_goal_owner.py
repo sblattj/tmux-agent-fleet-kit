@@ -37,6 +37,12 @@ def is_desk(name, entry=None):
     return name in names or (entry or {}).get("role") in DESK_ROLES
 
 
+def holds_no_goal(name, entry=None):
+    """The start rule (issue #1125): a current desk name or a desk role. A retired desk name alone is not one, since a
+    worker so named started with its goal up to v1.0.48."""
+    return is_desk(name, entry) and (name not in RETIRED or (entry or {}).get("role") in DESK_ROLES)
+
+
 def desk_refusal(name, role):
     """The one line a launch or reopen dies with when it would give a standing desk a goal (issue #1125)."""
     return ("%s is a standing desk (role %s), and a desk never holds a goal: start desks with 'fleet desks up'; "
@@ -76,7 +82,7 @@ def main(argv):
     if len(argv) != 3 or argv[0] != "is-desk":
         sys.stderr.write("usage: fleet_goal_owner.py is-desk NAME ROLE\n")
         return 2
-    print(desk_refusal(argv[1], argv[2]) if is_desk(argv[1], {"role": argv[2]}) else "no")
+    print(desk_refusal(argv[1], argv[2]) if holds_no_goal(argv[1], {"role": argv[2]}) else "no")
     return 0
 
 

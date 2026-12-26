@@ -494,7 +494,7 @@ def goals_owed(rows, names):
     """The lanes of names whose goal must run again. A standing desk never holds one (issue #1125): a row from an older
     kit can still say its goal was active, and the desk comes back without it."""
     return {n for n in names if rows[n].get("goalState") == "active" and not rows[n].get("goalWait")
-            and not fleet_goal_owner.is_desk(n, rows[n])}
+            and not fleet_goal_owner.holds_no_goal(n, rows[n])}
 
 
 def compare(rec, snap, without=()):
@@ -521,7 +521,7 @@ def compare(rec, snap, without=()):
             if y.get(k) != x.get(k):
                 out.append("%s: %s is %s, it was %s" % (n, k, y.get(k), x.get(k)))
         if (x.get("talked") and x.get("goalState") == "active" and y.get("goalState") not in ("active", "achieved")
-                and not fleet_goal_owner.is_desk(n, x)):
+                and not fleet_goal_owner.holds_no_goal(n, x)):
             out.append("%s: its goal is %s, it was active" % (n, y.get("goalState")))
         if x.get("goalWait") and not y.get("goalWait"):
             out.append("%s: its goal waited for an answer, and that note is gone" % n)

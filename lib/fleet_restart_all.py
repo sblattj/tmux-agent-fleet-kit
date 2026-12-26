@@ -215,7 +215,7 @@ def row(mesh, n, e, f):
     waits = bool(mesh.read_goal_wait(n) or mesh.read_owed(n))
     return {"state": "pending", "cli": f.get("cli") or "claude", "session_id": f.get("session_id"), "pane": f.get("pane") or "",
             "server": server(mesh) if f.get("pane") else "",
-            "pid": e.get("pid"), "acp": e.get("transport") == "acp", "desk": is_desk(n, e), "goalState": f.get("goalState"),
+            "pid": e.get("pid"), "acp": e.get("transport") == "acp", "desk": is_desk(n, e), "role": e.get("role"), "goalState": f.get("goalState"),
             "goalWait": waits, "begun": begun(e)}
 
 
@@ -487,7 +487,7 @@ def confirm(rec, names):
     """The goals of this batch run again: armed once more where the CLI did not bring one back by itself. One that ran
     again and then stopped is not: that was the lane's own doing (Codex marks a goal it can't finish `blocked`)."""
     rows = {n: rec["lanes"][n] for n in names if rec["lanes"][n]["owe"] == "all"}
-    goals, out, ended = {n for n, x in rows.items() if x.get("goalState") == "active" and not x.get("goalWait")}, [], set()
+    goals, out, ended = set(fr.goals_owed(rows, rows)), [], set()
 
     def now():
         got = facts(goals)
