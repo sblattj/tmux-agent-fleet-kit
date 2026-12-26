@@ -33,8 +33,7 @@ GIT_VALUED = ("--git-dir", "--work-tree", "--namespace", "--exec-path", "-c")
 PUSH_VALUED = ("-o", "--push-option", "--receive-pack", "--exec", "--repo")
 PR_MUTATION = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest")
 REF_MUTATION = re.compile(r"mergeBranch|updateRefs?\b")
-PATCHES = ("log", "-p", "--no-merges", "--no-color", "--no-ext-diff", "--format=commit %H")
-MERGE_VALUED = ("-m", "--message", "-F", "--file", "--strategy", "-X", "--strategy-option", "--into-name", "--onto", "--exec")
+LOOKS = ("fetch", "status", "log", "diff", "show", "rev-parse", "push")  # git commands that change no local branch
 TOO_SLOW = "git took too long to answer; try again, or push in a command of its own"
 WRITE_IT_OUT = "it can't tell which %s this is; write it out, as in `%s`"
 
@@ -64,20 +63,20 @@ def spent():
     return time.monotonic() - START
 
 
-def run_git(*args, text=None):
+def run_git(*args):
     """git's CompletedProcess, inside the time this check has."""
     if spent() > DONE_BY:
         raise CantTell(TOO_SLOW)
     try:
         return subprocess.run(["git", *args], capture_output=True, encoding="utf-8", errors="replace",
-                              timeout=max(0.1, DONE_BY - spent()), **({"input": text} if text else {"stdin": subprocess.DEVNULL}))
+                              timeout=max(0.1, DONE_BY - spent()), stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise CantTell(TOO_SLOW)
 
 
-def git(*args, text=None):
+def git(*args):
     """What git prints, "" when it fails."""
-    r = run_git(*args, text=text)
+    r = run_git(*args)
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
@@ -420,64 +419,24 @@ def gh_act(args, branch, lane):
 
 # ---------------------------------------------------------------- the answer
 
-def lands(row, src):
-    """Does pushing SRC land this PR: its branch by name, or its last known commit is in it?"""
+def heads(row, target):
+    """The commits known as this PR's head on GitHub: the registry's, and its branch as last pushed or fetched."""
+    b = row.get("branch")
+    refs = git("for-each-ref", "--format=%(objectname)", "refs/remotes/*/" + b).splitlines() if b and b != target else []
+    return {row.get("headSha"), *refs} - {None, ""}
+
+
+def lands(row, src, target):
+    """Does pushing SRC land this PR: its branch by name, or its head is in it?"""
     if not src or "$" in src:
         return False
-    head = row.get("headSha")
-    if row.get("branch") == src:
+    if src == row.get("branch") != target:
         return True
-    if not head:
-        return False
-    return run_git("merge-base", "--is-ancestor", head, src).returncode == 0
+    return any(run_git("merge-base", "--is-ancestor", h, src).returncode == 0 for h in heads(row, target))
 
 
-def named(row, src):
-    return bool(row.get("branch")) and (src == row["branch"] or src.endswith("/" + row["branch"]))
-
-
-def patch_ids(text):
-    return {line.split()[0] for line in git("patch-id", "--stable", text=text).splitlines()} if text else set()
-
-
-def base_ref(repo, target):
-    """The remote branch TARGET of REPO, as last fetched, or ""."""
-    for ref in git("for-each-ref", "--format=%(refname)", "refs/remotes/*/" + target).splitlines():
-        if repo == UNKNOWN or (pushed_repo(ref[len("refs/remotes/"):-len(target) - 1], "") or "").casefold() == repo.casefold():
-            return ref
-    return ""
-
-
-def commits(tip, base):
-    """The patch ids of TIP's commits that BASE doesn't have. A squash or a pick keeps the change, not the commit's id."""
-    return patch_ids(git(*PATCHES, tip, "--not", base))
-
-
-def changes(row, base):
-    """The patch ids of a PR: its commits, and all of it as one squash, as last seen and as they are here now."""
-    b, found = row.get("branch"), set()
-    refs = git("for-each-ref", "--format=%(objectname)", "refs/heads/" + b, "refs/remotes/*/" + b).splitlines() if b else []
-    for tip in {row.get("headSha"), *refs} - {None}:
-        found |= commits(tip, base) | patch_ids(git("diff", "--no-color", "--no-ext-diff", base + "..." + tip))
-    return found
-
-
-def merged_here(words):
-    """What `git merge|cherry-pick|rebase|pull|reset --hard WORDS` brings into the branch."""
-    names, i = [], 1
-    while i < len(words):
-        if words[i] in MERGE_VALUED or (words[i] in ("-s", "-x") and words[0] != "cherry-pick"):
-            i += 1
-        elif not words[i].startswith("-"):
-            names.append(words[i])
-        i += 1
-    if words[0] == "pull":
-        names = [n.split(":")[0].lstrip("+") for n in names[1:]]
-    return [n.split("..")[-1].lstrip(".") or "HEAD" for n in names]
-
-
-def ungranted_base(repo, src, target, lane, merged=()):
-    """The PR of this lane whose base branch this writes without a grant, or None."""
+def ungranted_base(repo, src, target, lane, moved=False):
+    """The PR of this lane whose base branch this writes without a grant, or None. MOVED: the line may have changed SRC."""
     mine = {k: r for k, r in lane.rows.items()
             if repo == UNKNOWN or k.rsplit("#", 1)[0].casefold() == (repo or "").casefold()}
     if not mine:
@@ -497,25 +456,18 @@ def ungranted_base(repo, src, target, lane, merged=()):
     left = [k for k in sorted(onto) if lane.grant(k) != "active"]
     if not left:
         return None
-    sources = [src, *merged]
-    landed = {k for k, r in onto.items() if any(named(r, s) or lands(r, s) for s in sources)}
-    if landed.intersection(left):
-        return next(k for k in left if k in landed)
-    base = base_ref(repo, target) if len(left) < len(onto) else ""
-    pushed = set().union(*(commits(s, base) for s in sources if s and "$" not in s)) if base else set()
-    if pushed:  # every commit has to be from a PR with a grant
-        rest = pushed.difference(*(changes(r, base) for k, r in onto.items() if k not in left))
-        whose = next((k for k in left if rest & changes(onto[k], base)), None) if rest else None
-        if whose:
-            return whose
-        if rest and landed:
-            raise CantTell("this pushes %d commit(s) that it can't match to a PR with a grant; land that PR alone, as in "
-                           "`gh pr merge NUMBER -R OWNER/REPO`" % len(rest))
-        landed = landed or not rest
-    if landed and any("$" in s or not (git("rev-parse", "-q", "--verify", s + "^{commit}") or any(named(r, s) for r in onto.values()))
-                      for s in merged):
-        raise CantTell(WRITE_IT_OUT % ("branch", "git merge BRANCH"))
-    return None if landed else left[0]
+    if len(onto) == 1:
+        return left[0]
+    whose = next((k for k in left if lands(onto[k], src, target)), None)
+    if whose:
+        return whose
+    # What a merge, a squash or a fixed conflict left on a branch can't be told apart, so only a PR's own head passes.
+    tip = git("rev-parse", "-q", "--verify", src + "^{commit}") if src and "$" not in src and not moved else ""
+    if tip and any(tip in heads(r, target) for k, r in onto.items() if k not in left):
+        return None
+    raise CantTell("it can't tell that this lands only a PR with a grant (none for %s). Land one with `gh pr merge NUMBER -R "
+                   "OWNER/REPO`, or push its branch to GitHub and then, as a command of its own, run `git push origin "
+                   "BRANCH:%s`" % (", ".join(left), "BASE" if target == EVERY else target))
 
 
 def how_to_grant(key, state, lane):
@@ -555,7 +507,7 @@ def pr_branch(args, lane):
 
 
 def refusal(acts, cwd, lane):
-    dirs, printed, merged, fetched, reset = Dirs(cwd), {}, [], [], None
+    dirs, printed, moved = Dirs(cwd), {}, False
 
     def fill(words):
         return [TOKEN.sub(lambda m: printed.get(m.group(), UNKNOWN), w) for w in words]
@@ -580,19 +532,15 @@ def refusal(acts, cwd, lane):
                 if added:
                     dirs.made[added[0]] = dirs.repo_dir(place)
                     dirs.heads[added[0]] = added[1]
-                if words[:1] == ["fetch"]:
-                    fetched = [w.split(":")[0].lstrip("+") for w in words[1:] if not w.startswith("-")][1:]
-                if words[:1] == ["reset"] and "--hard" in words:  # drops what the branch had
-                    merged, reset = [], dirs.head(place)
-                if words[:1] in (["merge"], ["cherry-pick"], ["rebase"], ["pull"]) or (words[:1] == ["reset"] and "--hard" in words):
-                    for name in merged_here(words):
-                        merged += (fetched or [UNKNOWN]) if name == "FETCH_HEAD" else [name]
+                if words and words[0] not in LOOKS and words != ["branch", "--show-current"] or \
+                        words[:1] == ["fetch"] and ":" in " ".join(words):
+                    moved = True
                 here = dirs.head(place) if words[:1] == ["push"] else None
                 pushed = push_targets(words[1:], here) if words[:1] == ["push"] else None
                 if pushed:
                     repo = pushed_repo(pushed[0], here)
                     for src, target in pushed[1]:
-                        key = ungranted_base(repo, "" if merged and src == reset else src, target, lane, merged)
+                        key = ungranted_base(repo, src, target, lane, moved)
                         if key:
                             return key, "push to the branch %s merges into" % key
         elif ws[0] == "gh":
@@ -601,11 +549,12 @@ def refusal(acts, cwd, lane):
                 did = gh_act(ws[1:], UNKNOWN if now == "" else now, lane)
                 if did and did[0] == "merge" and lane.grant(did[1]) != "active":
                     return did[1], "merge %s" % did[1]
-                key = ungranted_base(*did[1:], lane) if did and did[0] == "write" else None
+                key = ungranted_base(*did[1:], lane, moved) if did and did[0] == "write" else None
                 if key:
                     return key, "write to the branch %s merges into" % key
                 if ws[1:3] in (["pr", "checkout"], ["pr", "co"]):
                     dirs.switch(dirs.place, pr_branch(ws[3:], lane))
+                    moved = True
         elif ws[0] == "mkdir" and dirs.place:
             for w in ws[1:]:
                 if not w.startswith("-") and "$" not in w:

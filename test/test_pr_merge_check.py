@@ -335,74 +335,83 @@ class MergeCheck(Box, unittest.TestCase):
         self.git("add", name, cwd=place)
         return self.commit(name, cwd=place)
 
-    def test_a_grant_does_not_carry_another_pr_along(self):
-        self.git("update-ref", "refs/remotes/origin/main", "main")
-        self.edit_row(PR, headSha=self.change("a.txt"))
-        self.start(TWO)
-        self.git("checkout", "-q", "feature/b", cwd=self.other)
-        first = self.change("b.txt", self.other)
-        self.edit_row(TWO, branch="feature/b", headSha=self.change("b2.txt", self.other))
-        self.git("checkout", "-q", "main", cwd=self.other)
-        self.git("merge", "-q", "--no-ff", "-m", "a", "feature/a", cwd=self.other)
-        self.set('"on"')
-        self.grant_pr()
-        self.silent(["git push", "git push origin main", "git pull && git push", "git merge feature/a && git push",
-                     "git merge --squash feature/a && git commit -m \"$MSG\" && git push"], cwd=self.other)
-        self.refused(["git merge feature/b && git push", "git merge -m x origin/feature/b && git push",
-                      "git merge --squash feature/b && git commit -m b && git push origin main",
-                      "git pull origin feature/b && git push", "git cherry-pick main..feature/b && git push",
-                      "git cherry-pick %s && git push" % first,
-                      "git fetch origin feature/b && git merge FETCH_HEAD && git push"], TWO, cwd=self.other)
-        self.refused(["git merge feature/b && git push origin HEAD:main"], TWO)
-        self.refused(["git fetch origin pull/13/head:pr13 && git merge pr13 && git push",
-                      "git fetch origin pull/13/head && git merge FETCH_HEAD && git push",
-                      "git merge \"$B\" && git push"], "can't tell", cwd=self.other)
-        self.git("merge", "--squash", "feature/b", cwd=self.other)
-        self.commit("b", cwd=self.other)
-        self.refused(["git push", "git push origin main"], TWO, cwd=self.other)
-        self.git("reset", "-q", "--hard", "origin/main", cwd=self.other)
-        self.git("merge", "--squash", "feature/a", cwd=self.other)
-        self.commit("a", cwd=self.other)
-        self.silent(["git push"], cwd=self.other)
-
-    def test_commits_that_fit_no_granted_pr_are_refused(self):
-        def line(text, cwd=None):
-            (Path(cwd or self.work) / "LOG").write_text(text)
+    def two_prs(self):
+        """#12 on feature/a has a grant, #13 on feature/b has none; both change the same line. self.other is on main."""
+        def line(cwd):
+            (cwd / "LOG").write_text(cwd.name + "\n")
             self.git("add", "LOG", cwd=cwd)
-            return self.commit(text.strip(), cwd=cwd)
+            return self.commit("log", cwd=cwd)
         self.git("update-ref", "refs/remotes/origin/main", "main")
-        self.edit_row(PR, headSha=line("a\n"))
+        self.edit_row(PR, headSha=line(self.work))
         self.start(TWO)
         self.git("checkout", "-q", "feature/b", cwd=self.other)
-        self.edit_row(TWO, branch="feature/b", headSha=line("b\n", self.other))
+        self.edit_row(TWO, branch="feature/b", headSha=line(self.other))
         self.git("checkout", "-q", "main", cwd=self.other)
-        self.git("merge", "-q", "--no-ff", "-m", "a", "feature/a", cwd=self.other)
         self.set('"on"')
         self.grant_pr()
-        self.silent(["git push"], cwd=self.other)
-        line("a\nb\n", self.other)  # the other PR, its conflict fixed by hand
-        self.refused(["git push", "git add LOG && git commit -m b && git push"], "gh pr merge NUMBER", cwd=self.other)
-        self.silent(["git reset --hard origin/main && git merge feature/a && git push"], cwd=self.other)
-        self.refused(["git reset --hard origin/main && git merge feature/b && git push"], TWO, cwd=self.other)
-        self.git("branch", "-f", "feature/b", "main")  # the same as a rebase of the other PR
-        self.refused(["git push"], TWO, cwd=self.other)
+
+    def test_with_several_prs_a_granted_one_lands_as_it_is_on_github(self):
+        self.two_prs()
+        plain = ["git push origin feature/a:main", "git fetch origin && git push origin feature/a:main", "gh pr merge 12"]
+        self.silent(plain, cwd=self.other)
+        self.silent(["git push origin HEAD:main"])
+        self.git("merge", "-q", "--ff-only", "feature/a", cwd=self.other)
+        self.silent(["git push", "git push origin main"], cwd=self.other)
+        self.change("more.txt")  # not on GitHub yet
+        self.refused(["git push origin feature/a:main"], TWO, "git push origin BRANCH:main")
+        self.git("update-ref", "refs/remotes/origin/feature/a", "feature/a")  # what a push of the branch does
+        self.silent(plain)
+        self.git("merge", "-q", "-s", "ours", "-m", "both", "feature/b")
+        self.git("update-ref", "refs/remotes/origin/feature/a", "feature/a")
+        self.refused(["git push origin feature/a:main"], TWO)
+
+    def test_a_grant_does_not_carry_another_pr_along(self):
+        self.two_prs()
+        self.refused(["git merge feature/b && git push", "git merge feature/a && git merge feature/b && git push",
+                      "git merge --squash feature/b && git commit -m b && git push origin main",
+                      "git pull origin feature/b && git push", "git cherry-pick feature/b && git push",
+                      "git fetch origin pull/13/head && git merge FETCH_HEAD && git push", "git merge \"$B\" && git push",
+                      "git checkout feature/a && git merge feature/b && git push origin HEAD:main",
+                      "git fetch origin +feature/b:feature/a && git push origin feature/a:main",
+                      "git branch -f feature/a feature/b && git push origin feature/a:main",
+                      "git push origin feature/b:main"], TWO, cwd=self.other)
+        self.git("merge", "-q", "--no-ff", "-m", "a", "feature/a", cwd=self.other)
+        for how in (["merge", "--squash"], ["merge", "--no-ff"], ["cherry-pick"]):  # all stop on the conflict
+            subprocess.run(["git", *how, "feature/b"], cwd=self.other, capture_output=True)
+            (self.other / "LOG").write_text("work\nother\n")
+            self.refused(["git add LOG && git commit -m b && git push", "git add LOG && git merge --continue && git push",
+                          "git add LOG && git cherry-pick --continue && git push origin main"], TWO, cwd=self.other)
+            self.git("add", "LOG", cwd=self.other)
+            self.refused(["git commit -m b && git push"], TWO, cwd=self.other)
+            self.commit("b", cwd=self.other)
+            self.refused(["git push", "git push origin main", "git reset --hard HEAD && git push"], TWO, cwd=self.other)
+            self.git("reset", "-q", "--hard", "HEAD~1", cwd=self.other)
+
+    def test_a_detached_worktree_is_read_too(self):
+        self.two_prs()
+        land = Path(self.work).parent / "land"
+        self.git("worktree", "add", "-q", "--detach", str(land), "feature/b")
+        self.refused(["git merge feature/a && git push origin HEAD:main", "git push origin HEAD:main"], TWO, cwd=land)
+        self.git("checkout", "-q", "--detach", "feature/a", cwd=land)
+        self.refused(["git push origin HEAD:main"], "git push origin BRANCH:main", cwd=land)
+        self.silent(["git push origin feature/a:main"], cwd=land)
+
+    def test_a_pr_from_the_main_branch_of_a_fork(self):
+        self.two_prs()
+        self.edit_row(TWO, branch="main")
+        self.silent(["git push origin feature/a:main"], cwd=self.other)
+        self.edit_row(TWO, branch="feature/b")
+        self.edit_row(PR, branch="main")
+        self.git("merge", "-q", "--squash", "feature/b", cwd=self.other)
+        self.commit("b", cwd=self.other)
+        self.refused(["git push", "git push origin HEAD:main"], TWO, cwd=self.other)
 
     def test_a_fork_that_is_behind_does_not_refuse_a_granted_pr(self):
-        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.two_prs()
         self.git("remote", "set-url", "origin", "https://github.com/someone/fixture.git")
         self.git("remote", "add", "upstream", "https://github.com/example-lab/fixture.git")
-        self.edit_row(PR, headSha=self.change("a.txt"))
-        self.change("newer.txt", self.other)
-        self.git("update-ref", "refs/remotes/upstream/main", "main")
-        self.git("checkout", "-q", "-B", "feature/b", cwd=self.other)
-        self.start(TWO)
-        self.edit_row(TWO, branch="feature/b", headSha=self.change("b.txt", self.other))
-        self.git("checkout", "-q", "main", cwd=self.other)
-        self.set('"on"')
-        self.grant_pr()
-        self.silent(["git merge feature/a && git push upstream main", "git rebase -x 'make test' upstream/main feature/a && "
-                     "git push upstream feature/a:main"], cwd=self.other)
-        self.refused(["git merge feature/b && git push upstream main"], TWO, cwd=self.other)
+        self.silent(["git push upstream feature/a:main"], cwd=self.other)
+        self.refused(["git push upstream feature/b:main"], TWO, cwd=self.other)
 
     def test_slow_git_calls_stay_inside_the_hook_limit(self):
         self.set('"on"')
