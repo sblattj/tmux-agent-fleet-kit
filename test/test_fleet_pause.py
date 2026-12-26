@@ -539,6 +539,21 @@ class Scan(Base):
         self.lane("A", turn="open")
         self.assertEqual([("turn", "A")], self.kinds("ROUTE"))
 
+    def test_tasks_of_reads_the_subagents_too(self):
+        def started(i, tool):
+            at = "2026-12-21T10:00:00Z"
+            return "".join(json.dumps(r) + "\n" for r in (
+                {"type": "assistant", "timestamp": at, "message": {"content": [
+                    {"type": "tool_use", "id": i, "name": tool, "input": {"command": "sleep " + i, "persistent": True}}]}},
+                {"type": "user", "timestamp": at, "toolUseResult": {"backgroundTaskId": "t" + i}, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": i, "content": "x"}]}}))
+        self.put("claude/projects/p/s1.jsonl", started("1", "Bash"))
+        self.put("claude/projects/p/s1/subagents/agent-a.jsonl", started("2", "Monitor") + started("3", "Bash"))
+        with mock.patch.dict(os.environ, {"FLEET_CLAUDE_HOME": os.path.join(self.st, "claude")}):
+            tasks = fp.tasks_of({"name": "D", "session_id": "s1"})
+        self.assertEqual([("t1", "Bash", None), ("t2", "Monitor", True), ("t3", "Bash", True)],
+                         sorted((t["task_id"], t["tool"], t.get("sub")) for t in tasks))
+
     def test_background_command_of_a_lane_whose_turn_ended(self):
         self.lane("A", shell=True)
         self.assertEqual([("background", "A")], self.kinds())

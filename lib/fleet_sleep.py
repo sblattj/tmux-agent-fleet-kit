@@ -362,7 +362,7 @@ def runs(pid):
         return fp._alive(pid)
 
 
-WHAT = ("tool", "input", "task_id")
+WHAT = ("tool", "input", "task_id", "sub")
 
 
 def note_stopped(x, t, over=True):
@@ -866,21 +866,24 @@ def tell_stopped(rec, coming=()):
         return
     roster, up = mesh.load_roster(), {f["name"] for f in fp._facts() if f.get("paneAlive")} | set(coming)
     for n, x in sorted(rec["lanes"].items()):
-        tasks = [] if x.get("told") else x.get("stopped") or []
-        part = ["%s (process %s)" % (task_name(t), ", ".join(map(str, t["still"]))) for t in tasks if t.get("still")]
-        if not tasks or n not in roster:
+        # a subagent's Monitor is not the session's to start again
+        stopped = [] if x.get("told") else x.get("stopped") or []
+        tasks = [t for t in stopped if not (t.get("sub") and t.get("tool") == "Monitor")]
+        part = ["%s (process %s)" % (task_name(t), ", ".join(map(str, t["still"]))) for t in stopped if t.get("still")]
+        if not (tasks or part) or n not in roster:
             continue
-        text = ("The fleet was asleep and is awake. These background tasks of yours were stopped for it. Start again each Monitor "
-                "and each command that is a standing watch, never a one-time job such as a push: ") + "; ".join(
-                    "%s %s" % (t.get("tool"), json.dumps(t.get("input"), ensure_ascii=False, sort_keys=True)) for t in tasks)
+        text = "The fleet was asleep and is awake. Background tasks of yours were stopped for it."
+        if tasks:
+            text += (" Start again each Monitor and each command that is a standing watch, never a one-time job such as a push: "
+                     + "; ".join("%s %s" % (t.get("tool"), json.dumps(t.get("input"), ensure_ascii=False, sort_keys=True)) for t in tasks) + ".")
         if part:
-            text += ". Look first at what ended only in part, or two of it may run: " + "; ".join(part)
+            text += " Look first at what ended only in part, or two of it may run: " + "; ".join(part)
         # wake_duplicate: a run killed between the inbox line and its marker left a message nobody is pointed at
         try:
             mesh.deliver("fleet", n, text, record_only=n not in up, wake_duplicate=True, message_id="sleep-stopped-%s-%s-%s" % (
                 rec["id"], n, hashlib.sha256(text.encode()).hexdigest()[:8]))
         except Exception as e:  # noqa: BLE001  one session's trouble never holds up the wake
-            say("WARN %s could not be told what was stopped (%s): %s" % (n, e, "; ".join(map(task_name, tasks))))
+            say("WARN %s could not be told what was stopped (%s): %s" % (n, e, "; ".join([task_name(t) for t in tasks if not t.get("still")] + part)))
             continue
         x["told"] = True
         save(rec)

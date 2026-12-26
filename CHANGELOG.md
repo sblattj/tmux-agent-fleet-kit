@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- A pull request opened by a `gh pr create` that Claude moved to the background, or started there, is in the PR ledger (fixes #1094). The row is written when `gh` ends, also when the turn or the session ended first, and `fleet who-opened` finds it. A create that was not moved still gets one row, and one that failed gets none, also behind `|| true`.
+  - The daily backfill finds such a create when the lane's `gh` shim did not see it (`gh` called by its full path), from the command's output file.
+  - A lane that already runs has it as soon as the kit checkout it was started from is updated: the `gh` shim and the hook are read from there at each command.
+- `fleet park` no longer kills a background command of a lane that is in the middle of a turn, and its refusal says which command runs (fixes #1096). That includes a command that Claude moved to the background itself, and one that a subagent of the lane started. A lane in a turn whose transcript can't be read is refused too, since nothing can say what runs; an ACP lane with no transcript parks as before. A lane whose Claude is gone still parks. `--force` still parks.
+- A transcript record with an impossible date no longer stops `fleet tick`, `fleet cleanup` and `fleet park` (refs #1096).
+- `fleet desks restart` also lists a command that Claude moved to the background among the tasks that stopped with the old pane (refs #1096). It first waits for such a command to end, for no longer than the command's own timeout, so a restart doesn't cut off a one-shot. A task with no description is named by its program and task id, not by its text.
+
 ## v1.0.48 (2026-12-25)
 
 ### Added
