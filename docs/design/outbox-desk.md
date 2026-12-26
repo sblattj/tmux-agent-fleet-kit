@@ -134,6 +134,15 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    older record, verified or staged when its text is still the verified one, else drafted), the undo is kept on the
    draft (`unsent`) and logged (`unsent`), and its card, `send N` and `add` with the same id work again. An approval
    given before the undo is void (a new send revision), so OUTBOX sends nothing until a new card and a new `send N`.
+   The last word counts: when the kit itself had pressed Send, the undo settles that press as not sent at once (journal
+   and hold record), and the tick never applies the older `sent` again. The text stays watched for 30 days: each card
+   with the same text for the same place says `You said on TIME that ID was not sent. If it did arrive, this sends the
+   same text a second time.`, and a card or approval that doesn't say it yet is refused once (`told_on_card`),
+   and so is one that says it about a draft he called sent since. Only
+   his words count for that, never a chat lookup. The ledger keeps the word too (`saidNotSent`: text, place and card), so
+   when `holds.json` can't be written, the text stays held until `not sent N` is typed again, also after
+   an edit, a join or a drop. The reply to an answer that couldn't be recorded in full says so.
+   A `saidNotSent` that can't be read stops every send and says why.
    Sync does not flip an undone draft back to sent from the whosaid list. Whosaid's copy, closed when the send was
    recorded, stays closed (whosaid has no reopen), so while whosaid lists it sent (`whosaidClosed`) the card is a
    copy card: copy it, paste it, type `sent N`. When that close never happened the card stays a send card.

@@ -81,6 +81,16 @@ def place(src):
             "members": list(src.get("members") or []), "name": name}
 
 
+def recipient(x):
+    """Who a thread names. One person in Messages has a chat id per service besides the bare number or address, and the
+    order and case of mail addresses mean nothing."""
+    app, thread = x.get("app"), x["thread"]
+    if app == "messages":
+        got = ob.living.messages.target(thread)
+        return (got[0], got[1].casefold() if got[0] == "person" else got[1]) if got else thread
+    return app == "outlook" and ob.living.outlook.recipients(thread) or thread
+
+
 def same_place(a, b):
     """False only when the two are known to differ."""
     if a.get("app") and b.get("app") and a["app"] != b["app"]:
@@ -93,7 +103,7 @@ def same_place(a, b):
             return other["thread"].split(";")[0] == target["channelId"]
         return True
     if a.get("thread") and b.get("thread"):
-        return a["thread"] == b["thread"]
+        return a["thread"] == b["thread"] or a.get("app") == b.get("app") and recipient(a) == recipient(b)
     if a.get("members") and b.get("members"):
         return ob.replies.member_set(a["members"]) == ob.replies.member_set(b["members"])
     if not any(x.get("thread") or x.get("members") for x in (a, b)) and a.get("name") and b.get("name"):
@@ -150,6 +160,21 @@ def matches(row, digest, keys, where):
             and any(same_place(x, where) for x in row["places"]))
 
 
+def has_text(row, parts, exact=False):
+    """One of these joined texts is this row's text, whatever id it came in with. Unless exact, formatting and spaces don't
+    count: "now here" is "nowhere" then too, which is fine for a sentence on a card but not for holding a join. A text
+    that can't be read may be this one, so the card says it."""
+    if any(p.get("sha") in row["hashes"] for p in parts):
+        return True
+    for p in () if exact else parts:
+        try:
+            if set(text_keys(ob.living.read_part(p))) & set(row["keys"]):
+                return True
+        except ob.Fail:
+            return True
+    return False
+
+
 def covers(row, binding):
     return matches(row, binding["bodyHash"], _KEYS.get(binding["bodyHash"], []), place(binding))
 
@@ -160,11 +185,18 @@ def path():
     return os.path.join(ob.ODIR, "holds.json")
 
 
+def place_ok(x):
+    return (isinstance(x, dict) and all(isinstance(x.get(k), (str, type(None))) for k in ("app", "thread", "name"))
+            and isinstance(x.get("members") or [], list) and all(isinstance(y, str) for y in x.get("members") or [])
+            and (x.get("channel") is None or ob.channel.problem(x["channel"]) is None))
+
+
 def row_ok(r):
     return (isinstance(r, dict) and isinstance(r.get("key"), str) and isinstance(r.get("id"), str)
             and isinstance(r.get("reason"), str)
             and all(isinstance(r.get(k), list) for k in ("hashes", "keys", "places"))
-            and bool(r["places"]) and all(isinstance(x, dict) for x in r["places"]) and isinstance(r.get("card"), dict))
+            and all(isinstance(x, (str, type(None))) for x in r["hashes"] + r["keys"])
+            and bool(r["places"]) and all(place_ok(x) for x in r["places"]) and isinstance(r.get("card"), dict))
 
 
 def load():
@@ -204,6 +236,16 @@ def journal_rows():
     return ob.approval_history()[0]
 
 
+def older_sent(r, m):
+    """Is the ledger's `sent` an older word than this row's `not sent`? A run that died after it wrote the row leaves that,
+    and so does a tick of v1.0.48, which put the answer he had taken back into the ledger again, with a new time."""
+    at, sent = ob.parse_iso(r.get("answeredAt")), ob.parse_iso(m.get("sentAt"))
+    if r.get("answer") != NOT_SENT or m.get("sentBy") not in ob.BY_WORD or at is None:
+        return False
+    again = m.get("unsent") and not m.get("sentProof") and r.get("attempt") and m.get("approval") == r["attempt"]
+    return sent is None or at >= sent or bool(again)
+
+
 def status(r, m, journal):
     """held: no other draft sends this text there. watch: the human said it wasn't sent; the chat is read once more before
     a card. ended. inactive: the hold was written, then the run died before the approval was spent."""
@@ -214,7 +256,7 @@ def status(r, m, journal):
     if r.get("duringSend") and not r.get("answer") and m.get("sentBy") in ("outbox", "reconciled"):
         return HELD
     if m.get("state") == "sent" and (current(r, m) or r.get("attempt") and m.get("approval") == r["attempt"]):
-        return ENDED
+        return WATCH if older_sent(r, m) else ENDED
     if r.get("answer") == NOT_SENT:
         return WATCH
     if r.get("attempt"):
@@ -271,10 +313,70 @@ def card_of(m):
     return {k: shown.get(k) for k in ("number", "letter", "version", "at")} if ob.desk.label(shown) else {}
 
 
+def word(d, m):
+    """His `not sent` about what is in m now, for the ledger: the text, the place and the card. The record can fail or get
+    lost, and m can be edited, joined or dropped, and the text stays held all the same (words)."""
+    shown = m.get("sendPreview") or {}
+    about = shown.get("about") if isinstance(shown.get("about"), dict) and card_of(m) else {}
+    hashes, keys = {m.get("sha"), about.get("hash")}, {*(about.get("keys") or []), *body_keys(m)}
+    try:
+        for r in everything(d)[0]:
+            if r["id"] == m["id"] and current(r, m):
+                hashes.update(r["hashes"])
+                keys.update(r["keys"])
+    except (ob.Fail, OSError):
+        pass
+    return {"at": ob.iso(), "sha": m.get("sha"), "hashes": sorted(hashes - {None}), "keys": sorted(keys),
+            "places": [place(m)], "card": card_of(m)}
+
+
+def keep_word(m, said):
+    """The last word for each text and place. A draft without a text has nothing to hold."""
+    if not said["sha"]:
+        return
+    m["saidNotSent"] = [e for e in good_words(m) if (e["sha"], e["places"]) != (said["sha"], said["places"])] + [said]
+
+
+def good_words(m):
+    said = m.get("saidNotSent", [])
+    if not isinstance(said, list) or not all(
+            isinstance(e, dict) and isinstance(e.get("sha"), str) and (e.get("hashes") or e.get("keys"))
+            and row_ok({**e, "key": "", "id": "", "reason": ""}) for e in said):
+        raise ob.Fail("cannot read saidNotSent of %s in %s, which says what the human called not sent; nothing goes out "
+                      "until it is repaired or, once the chats were checked, removed" % (m.get("id"), ob.LEDGER))
+    return said
+
+
+def words(m, rows):
+    """Rows for each `not sent` in the ledger that the record doesn't have: that text is held until he says it again."""
+    out, known = [], {r["key"] for r in rows}
+    for e in good_words(m):
+        row = {**{k: e[k] for k in ("sha", "hashes", "keys", "places", "card")}, "id": m["id"], "since": e.get("at"),
+               "reason": "said", "attempt": None, "derived": True, "key": "draft-%s-said-%s" % (m["id"], hashlib.sha256(
+                   ("%s %s %s" % (e["sha"], e.get("at"), json.dumps(e["places"], sort_keys=True))).encode()).hexdigest()[:12])}
+        at = ob.parse_iso(e.get("at"))
+        if at is not None and ob.now() - at > KEEP or row["key"] in known:
+            continue
+        if m.get("state") in ("sent", ob.UNCLEAR) and current(row, m):
+            continue  # recorded as sent since, or held as unclear
+        if any(r["id"] == m["id"] and r.get("sha") == e["sha"] and any(same_target(x, e["places"][0]) for x in r["places"])
+               and at is not None and (ob.parse_iso(r.get("answeredAt")) or 0) >= at + (r.get("answer") == SENT)
+               for r in rows if r.get("answer")):
+            continue
+        out.append(row)
+    return out
+
+
 def derived(d, rows, journal):
-    """Rows for drafts the record doesn't know: unclear or copied before the record existed, or made unclear by a repair."""
+    """Rows for drafts the record doesn't know: unclear or copied before the record existed, or made unclear by a repair,
+    and what he called not sent when the record couldn't be written or was lost since."""
     out = []
+    for mid, raw in getattr(d, "damaged", {}).items():  # the draft is set aside, his word about it isn't
+        if isinstance(raw, dict) and "saidNotSent" in raw:
+            out += words({"id": mid, "saidNotSent": raw["saidNotSent"]}, rows)
     for m in d.values():
+        if not m.get("orphan"):
+            out += words(m, rows)
         if m.get("orphan") or not m.get("sha"):
             continue
         own = [r for r in rows if r["id"] == m["id"] and current(r, m)]
@@ -298,7 +400,8 @@ def derived(d, rows, journal):
 
 def inherited(d, journal):
     """Remember older holds before an edit can overwrite even the text file. Reading a ledger never writes a hold."""
-    candidates = {k: m for k, m in d.items() if m.get("state") == ob.UNCLEAR or m.get("copiedAt")}
+    candidates = {k: m for k, m in d.items() if m.get("state") == ob.UNCLEAR or m.get("copiedAt")
+                  or m.get("saidNotSent")}
     return derived(candidates, load(), journal) if candidates else []
 
 
@@ -370,6 +473,7 @@ def name(r, d):
 
 WHY = {"unclear": "its send may have arrived", "send": "its send may have arrived",
        "pressed": "OUTBOX pressed Send by hand for it", "reported": "OUTBOX reported a press for it",
+       "said": "what was last typed about it isn't in the record of holds",
        "copied": "it was copied and may have been pasted", "found": "the chat shows it"}
 
 
@@ -383,6 +487,8 @@ def told(r, d, journal):
         why += "; the press is still open, so OUTBOX runs hand-sent or hand-cancel %s first" % r["id"]
     if differs(r, journal):
         end = "type sent %s in DECIDE once you see it in the chat, or change this text" % label
+    elif r["id"] in getattr(d, "damaged", {}):  # sent N needs the draft's row, not sent N doesn't
+        end = "type not sent %s in DECIDE once you checked the chat; the draft's own ledger row is damaged" % label
     else:
         end = "type sent %s or not sent %s in DECIDE" % (label, label)
     return "this text is held for this place by draft %s %s: %s. To end the hold, %s" % (label, r["id"], why, end)
@@ -423,7 +529,9 @@ def refuse(d, m, binding, verb, *, continuing=None, posted_only=False):
     for r in rows:
         source = d.get(r["id"]) or {}
         how = status(r, source, journal)
-        included = r["id"] in joined and any(same_place(x, place(binding)) for x in r["places"])
+        here = bool(parts) and any(same_place(x, place(binding)) for x in r["places"])
+        included = here and (r["id"] in joined or not posted_only and how == HELD
+                             and has_text(r, parts, exact=r["reason"] != "said"))
         if included and how == ENDED and (r.get("answer") == SENT or source.get("state") == "sent"
                                           and source.get("sentBy") in ob.BY_WORD and current(r, source)):
             already_sent(verb, r["id"])
@@ -572,6 +680,7 @@ def cmd_hand_begin(a):
             ob.clean_snapshots()
             shown, ap = ob.sendable(a, m, binding, fingerprint, cfg, ap["approval"], read_at, "hand-begin")
             refuse(d, m, binding, "hand-begin")
+            told_on_card(d, m, binding, "hand-begin")
             # The hold first, then the spend, then the ledger: a run that dies in between leaves the text held or nothing
             # spent, never a spent approval nobody knows about.
             put(d, m, "pressed", binding, binding["bodyHash"], attempt=ap["approval"], since=ap["at"],
@@ -661,15 +770,16 @@ def answer_check(d, m, verb="answer"):
             raise e
 
 
-def answered(d, m, by):
-    """A person typed `not sent N` for what is in m now: its rows take the answer. True when a row changed."""
+def answered(d, m, by, again=True):
+    """A person typed `not sent N` for what is in m now: its rows take the answer. True when a row changed. again False:
+    he only took back a question, so a row he already called not sent keeps that word."""
     rows, journal = everything(d)
     hit = False
     for r in rows:
         if r["id"] != m["id"] or not current(r, m) or not (
                 status(r, m if m["state"] == ob.UNCLEAR else {}, journal) in (HELD, WATCH) or r.get("answer") == SENT):
             continue
-        if r.get("open") or differs(r, journal):
+        if r.get("open") or differs(r, journal) or not again and status(r, m, journal) == WATCH:
             continue
         mark(r, NOT_SENT, by)
         r.pop("derived", None)
@@ -699,6 +809,25 @@ def joined_host(d, m, r):
     return None
 
 
+def unposted(d, m, r, rows):
+    """He takes back `sent` about a text that waits in a joined draft: the join can be shown again."""
+    host = joined_host(d, m, r) or (m if m and m["state"] in ob.OPEN and current(r, m) else None)
+    if not host or any(x["id"] == r["id"] and x.get("answer") == SENT
+                       and any(same_place(y, place(host)) for y in x["places"]) for x in rows):
+        return
+    hit = [p for p in (host.get("merge") or {}).get("parts", []) + host.get("mergedFrom", [])
+           if p["id"] == r["id"] and p.pop("posted", None)]
+    notes = host.get("sentOutside") or {}
+    if hit and notes.get(r["id"]) == "unknown":  # an id the chat showed stays
+        del notes[r["id"]]
+        if not notes:
+            del host["sentOutside"]
+
+
+def called_sent(r):
+    return r.get("answer") == SENT and r.get("answeredBy") in ob.BY_WORD
+
+
 def cmd_hold_answer(a):
     by = ob.desk.recorder(a, "hold-answer")
     with ob.Locked():
@@ -706,7 +835,11 @@ def cmd_hold_answer(a):
         rows, journal = everything(d)
         m = d.get(a.id)
         r = next((x for x in rows if x["key"] == a.hold and x["id"] == a.id), None)
-        if not r or status(r, m, journal) != HELD:
+
+        def takes(x):  # his last word counts, so `sent N` also answers a hold he ended, and `not sent N` one he called sent
+            return status(x, m, journal) in ((HELD, WATCH) if a.answer == SENT else (HELD,)) or (
+                a.answer == NOT_SENT and called_sent(x) and not ((m or {}).get("state") == "sent" and current(x, m)))
+        if not r or not takes(r):
             raise ob.Fail("hold-answer: that hold of %s is over; nothing changed" % a.id)
         same = bool(m) and current(r, m)
         if same and m["state"] == ob.UNCLEAR:
@@ -720,9 +853,13 @@ def cmd_hold_answer(a):
                 and not card_of(m)):
             # The number names the approved text. The draft was edited before the report and has no card of its own.
             raise ob.Changed("hold-answer: the draft changed after it was shown; show its current card in DECIDE")
+        undone, held = False, status(r, m, journal) == HELD
         for x in rows:  # one answer for everything this draft's text is held for
             if (x["id"] == a.id and x.get("sha") == r.get("sha") and same_target(x["places"][0], r["places"][0])
-                    and status(x, m, journal) == HELD and not (a.answer == NOT_SENT and differs(x, journal))):
+                    and takes(x) and not (a.answer == NOT_SENT and differs(x, journal))):
+                if m and called_sent(x):  # ended until now: the ledger holds the text if the record can't be written
+                    undone = True
+                    keep_word(m, {"at": ob.iso(), **{k: x[k] for k in ("sha", "hashes", "keys", "places", "card")}})
                 mark(x, a.answer, by)
                 x.pop("derived", None)
         # A press reported after an edit: the hold has the edited draft's sha. The draft may be what was pressed again.
@@ -731,6 +868,18 @@ def cmd_hold_answer(a):
             r["sha"] = m["sha"]  # so `not sent N` finds this hold for the draft it closed
         changed = (same or back) and m["state"] in ob.OPEN
         host = joined_host(d, m, r) if a.answer == SENT else None
+        if a.answer == SENT and m and (host or not changed):
+            # The draft itself won't say sent, so until the record does, the ledger holds the text for every draft.
+            before = m.get("saidNotSent")
+            keep_word(m, {"at": ob.iso(ob.now() + 1), **{k: r[k] for k in ("sha", "hashes", "keys", "places", "card")}})
+            try:
+                ob.save_ledger(d)
+                held = held or bool(r["sha"])
+            except (ob.Fail, OSError):
+                pass  # the record may still take it
+            m["saidNotSent"] = before
+            if before is None:
+                del m["saidNotSent"]
         if host:
             host.setdefault("sentOutside", {}).setdefault(a.id, "unknown")
             for part in (host.get("merge") or {}).get("parts", []) + host.get("mergedFrom", []):
@@ -745,6 +894,9 @@ def cmd_hold_answer(a):
             ob.log("sent-earlier-text", m, into=host["id"], settledBy=by)
         elif changed and a.answer == SENT:
             m["sentPrior"] = m["state"]
+            if not card_of(m) and ob.desk.label(r["card"]):  # so `not sent N` still finds the draft by that number
+                m["sendPreview"] = {**r["card"], "version": r["card"].get("version") or uuid.uuid4().hex,
+                                    "what": ob.desk.what(m)}
             ob.set_state(m, "sent")
             m.update(sentAt=ob.iso(), sentBy=by, sentProof="confirmed")
             m.pop("sentAsk", None)
@@ -753,9 +905,35 @@ def cmd_hold_answer(a):
             ob.living.new_revision(m)
         elif changed:
             fresh_start(m)
-        if changed or host:
-            ob.save_ledger(d)
-        save([x for x in rows if not x.get("derived")], d, journal)
+        if undone:
+            unposted(d, m, r, rows)
+        lost = None
+        if (changed or undone) and not host:
+            try:
+                ob.save_ledger(d)
+            except (ob.Fail, OSError) as e:
+                if a.answer == SENT:
+                    raise ob.Fail("hold-answer: nothing was recorded about %s: %s. Once that is fixed, type sent %s again"
+                                  % (a.id, e, label))
+                lost, undone, changed = e, False, False  # the record alone stops every card from before this word
+        try:
+            save([x for x in rows if not x.get("derived")], d, journal)
+        except (ob.Fail, OSError) as e:
+            if a.answer == SENT and changed and not host:
+                raise ob.Fail("hold-answer: %s is recorded as sent, but not in the record of holds: %s" % (a.id, e))
+            raise ob.Fail("hold-answer: the answer about %s couldn't be written, %s: %s. Once that is fixed, type %s %s "
+                          "again" % (a.id, "so its text stays held for every draft" if held or undone or changed and not host else
+                                     "nor could the ledger hold its text, so NOTHING holds it yet", e,
+                                     "sent" if a.answer == SENT else "not sent", label))
+        if a.answer == SENT and m and (host or not changed):  # last: the record alone already stops what holds this text
+            try:
+                ob.save_ledger(d)
+            except (ob.Fail, OSError) as e:
+                raise ob.Fail("hold-answer: %s is in the record of holds as sent, but the ledger couldn't be written: %s. "
+                              "Once that is fixed, type sent %s again if its text still shows as held" % (a.id, e, label))
+        if lost:
+            raise ob.Fail("hold-answer: %s is in the record of holds as not sent, but the ledger couldn't be written: %s. "
+                          "Once that is fixed, type sent %s and then not sent %s again, so both have it" % (a.id, lost, label, label))
         ob.log("hold-" + a.answer, m or {"id": a.id}, settledBy=by, number=r["card"].get("number"))
     if host:
         print("OK the held text of %s is sent. The other text stays in %s" % (a.id, host["id"]))
@@ -773,11 +951,95 @@ def fresh_start(m):
         m.pop(key, None)
 
 
-def withdrawn(d, m, by):
-    """mark-unsent on a draft with an open sent question, or on a send recorded on a word. The caller saves the ledger."""
+def withdrawn(d, m, by, recorded=False):
+    """mark-unsent on a draft with an open sent question, or (recorded) on a send recorded on a word. The caller saves the
+    ledger. A draft he pasted without the kit has no hold yet: his word writes one, so another draft's card can say it."""
     pressed = own(d, m)
-    if answered(d, m, by) and pressed:
+    hit = answered(d, m, by, again=recorded)
+    if hit and pressed:
         fresh_start(m)
+    if hit or not recorded:
+        return
+    said = word(d, m)
+    put(d, m, "said", m, m.get("sha"), since=(m.get("sendPreview") or {}).get("at") or m.get("createdAt"),
+        hashes=said["hashes"], keys=said["keys"],
+        answer=NOT_SENT, answeredBy=by, answeredAt=ob.iso())
+
+
+def written(d, m):
+    """Read the record back after a `not sent`: his word is there, or the caller holds the text some other way."""
+    if not any(r["id"] == m["id"] and current(r, m) and r.get("answer") == NOT_SENT for r in load()):
+        raise ob.Fail("the answer isn't in %s" % path())
+
+
+# ---- his last word on this text ---------------------------------------------------------------------------------
+
+def said_not_sent(d, binding, m):
+    """[(key, draft, when or None)] of every time the human called this text, or a text joined into this draft, not sent for
+    this place, this draft's own earlier send included, unless that draft was sent since. The key names the row and the
+    word, so a later word is another one. A time that can't be read counts as now. What the chat showed is no word of his."""
+    journal, out = journal_rows(), []
+    parts = m.get("mergedFrom", [])
+    for r in load():
+        if status(r, d.get(r["id"]), journal) != WATCH:
+            continue
+        if not covers(r, binding) and not (any(same_place(x, place(binding)) for x in r["places"]) and has_text(r, parts)):
+            continue
+        by, at = r.get("answeredBy"), r.get("answeredAt")
+        if r.get("answer") != NOT_SENT:
+            end = [x for x in journal if x.get("approval") == r.get("attempt") and x.get("outcome")][-1]
+            by, at = end.get("outcomeBy"), end.get("outcomeAt")
+        when = ob.parse_iso(at)
+        if by not in ob.BY_WORD or when is not None and ob.now() - when > KEEP:
+            continue
+        out.append(("%s %s" % (r["key"], at), r["id"], None if when is None else at))
+    return sorted(out, key=lambda x: (x[1], str(x[2])))
+
+
+def about(binding):
+    """What the card shown is about, so a word on it can be compared with another draft's text."""
+    return {"hash": binding["bodyHash"], "keys": list(_KEYS.get(binding["bodyHash"], ()))}
+
+
+def said_lines(said):
+    """The card's sentences, one per draft with the last time he said it."""
+    last = {}
+    for _key, id_, at in said:
+        last[id_] = max((x for x in (at, last.get(id_)) if x), key=ob.parse_iso, default=None)
+    return [[id_, at] for id_, at in sorted(last.items())]
+
+
+def sent_since(d, known, said):
+    """The drafts a card calls not sent (known: its keys) that he called sent since: that card is out of date. Only
+    his word counts here."""
+    gone = [x for x in known if x not in {y[0] for y in said}]
+    journal = journal_rows() if gone else []
+    return [r["id"] for r in (load() if gone else []) if any(x.startswith(r["key"] + " ") for x in gone)
+            and status(r, d.get(r["id"]), journal) == ENDED
+            and (called_sent(r) or (d.get(r["id"]) or {}).get("sentBy") in ob.BY_WORD)]
+
+
+def keys_on(shown):
+    """The keys a card holds for the drafts it calls not sent; damaged ones count as not there."""
+    known = shown.get("saidNotSent")
+    return [x for x in known if isinstance(x, str)] if isinstance(known, list) else []
+
+
+def told_on_card(d, m, binding, verb):
+    """A card shown before he called this text not sent doesn't say so, and nothing goes out on it: one stop, then the new
+    card says it and a fresh send N on that one counts. The same once for a card that says it when he called it sent since."""
+    shown = m.get("sendPreview") or {}
+    known = keys_on(shown)
+    said = said_not_sent(d, binding, m)
+    new = [x for x in said if x[0] not in known]
+    since = [] if new else sent_since(d, known, said)
+    if since:
+        raise ob.Changed("%s: card %s says that %s was not sent, and it was called sent since; nothing went out. Show a "
+                         "new card in DECIDE if this should still go out" % (verb, ob.desk.label(shown) or "shown", ", ".join(since)))
+    if new:
+        raise ob.Changed("%s: the human said that %s was not sent, and card %s doesn't say so; nothing went out. Show a new "
+                         "card in DECIDE: it says that this may arrive a second time" % (
+                             verb, ", ".join(sorted({x[1] for x in new})), ob.desk.label(shown) or "shown"))
 
 
 def listed(d, journal):
@@ -842,6 +1104,23 @@ def blocked(d, journal):
         except (KeyError, TypeError, AttributeError):  # `refuse` stops on it too; the other drafts still get their line
             found[mid] = {"id": mid, "asks": False, "damaged": ob.desk.DAMAGED_ROW}
     return found
+
+
+def answered_labels(d, journal):
+    """The holds he ended, for the route of a later word: their own number still names them, also when the draft has another
+    card by now. `recorded`: the draft itself is recorded as sent on his word, so mark-unsent takes the `not sent`."""
+    out = []
+    for r in load():
+        m, at = d.get(r["id"]) or {}, ob.parse_iso(r.get("answeredAt"))
+        sent = m.get("state") == "sent"
+        if not ob.desk.label(r["card"]) or at is None or ob.now() - at > KEEP:
+            continue
+        recorded = called_sent(r) and sent and current(r, m)
+        if (r.get("answer") == NOT_SENT and status(r, m, journal) == WATCH and not sent
+                or called_sent(r) and (not recorded or m.get("sentBy") in ob.BY_WORD)):
+            out.append({"hold": r["key"], "id": r["id"], "label": ob.desk.label(r["card"]), "number": r["card"].get("number"),
+                        "version": r["card"].get("version"), "answer": r["answer"], "at": at, "recorded": recorded})
+    return out
 
 
 # ---- the chat, before a card ------------------------------------------------------------------------------------

@@ -1296,7 +1296,7 @@ def settle(mid, this, answer, by, wait=None):
             ob.log("sent-earlier-text", m, attempt=this, settledBy=by)
         elif answer == "sent":
             ob.set_state(m, "sent")
-            m.update(sentAt=ob.iso(), sentBy=by)
+            m.update(sentAt=ob.iso(), sentBy=by, sentProof="confirmed")
             ob.log("sent", m, attempt=this, settledBy=by)
         else:
             ob.hand.answer_check(d, m)
@@ -1364,14 +1364,28 @@ def marker(mid, this):
     return plain("[outbox %s %s]" % (mid, this))
 
 
-def find_question(mid, this):
-    """The question is opened once: its marker finds it again after a crash between opening and remembering it. One
-    whose answer was changed is passed over, so it is asked again."""
-    for row in mesh().decisions():
-        if isinstance(row, dict) and row.get("from") == SENDER \
-                and str(row.get("question") or "").startswith(marker(mid, this)) and not mesh().answer_changed(row):
-            return row
-    return None
+def find_question(mid, this, undone=None):
+    """The question is opened once: its marker finds it again after a crash between opening and remembering it. undone is
+    when the human took back the answer (cmd_mark_unsent): only a question asked readably later counts then, so an old
+    answer is never applied again. One whose answer was changed is passed over, so it is asked again."""
+    hits = [row for row in mesh().decisions() if isinstance(row, dict) and row.get("from") == SENDER
+            and str(row.get("question") or "").startswith(marker(mid, this)) and not mesh().answer_changed(row)]
+    if undone is not None:
+        since = ob.parse_iso(undone)
+        hits = [r for r in hits if r.get("status") in ("open", "tabled") or since is not None
+                and (ob.parse_iso(r.get("at")) or 0) > since]
+    return next((r for r in hits if r.get("status") in ("open", "tabled")), hits[-1] if undone is not None and hits
+                else hits[0] if hits else None)
+
+
+def undone_at(m):
+    """When the human took back the answer about the attempt this draft is still unclear on, or None."""
+    got, before = (m or {}).get("answerUndone"), (m or {}).get("unsent")
+    if isinstance(got, dict) and got.get("attempt") == m.get("approval"):
+        return got.get("at") or ""
+    # v1.0.48 and older left the draft unclear with only this list; a question asked after it still counts
+    last = before[-1] if isinstance(before, list) and before else None
+    return (last.get("at") or "") if isinstance(last, dict) and m.get("state") == ob.UNCLEAR else None
 
 
 def cmd_answer(a):
@@ -1573,6 +1587,10 @@ def read_ledger():
 
 
 def apply_answers(st, waiting, unknown):
+    for this, m in waiting.items():  # an answer he took back is no answer: ask once more
+        undone, q = undone_at(m), st["questions"].get(this)
+        if undone is not None and q and q.get("undone") != undone:
+            q.update(asked=False, done=False, undone=undone)
     for this, q in list(st["questions"].items()):
         if q.get("done") or not q.get("asked") or q["id"] in unknown:
             continue
@@ -1584,7 +1602,7 @@ def apply_answers(st, waiting, unknown):
 
 
 def apply_answer(st, waiting, this, q):
-    row = find_question(q["id"], this)
+    row = find_question(q["id"], this, undone_at(waiting.get(this)))
     status = (row or {}).get("status")
     if this not in waiting:
         if status == "open":  # sync, a drop or mark-sent settled it while the question was open
@@ -2137,7 +2155,7 @@ def ask_unclear(st, waiting, t, looks=None):
         if not known and t - q["first"] < CHECK_GRACE:
             continue  # it may work at the next tick
         try:
-            if not find_question(m["id"], this):
+            if not find_question(m["id"], this, undone_at(m)):
                 # An ordinary question: a send call would refuse both answers.
                 mesh().t_decision_open({
                     "from": SENDER, "sendApproval": False, "options": ["sent"] if press == "differs" else ["sent", "not sent"],

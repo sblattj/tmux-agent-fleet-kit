@@ -697,3 +697,5 @@ test_outbox_saved_tells_outbox.py	40.0
 test_decide_answered_again.py	212.0
 test_stale_locks.py	10.0
 test_move_rollback_truth.sh	280.0
+test_outbox_last_word.py	405.0
+test_outbox_last_word_kept.py	800.0

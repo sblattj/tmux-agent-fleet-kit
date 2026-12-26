@@ -143,9 +143,12 @@ class SentNeedsProof(LivingBase):
         self.assertNotIn("sentBy", row)
         self.assertEqual(row["unsent"][-1]["sentBy"], "decide")
         self.assertIn("unsent", self.events("d18"))
-        # `send 18` works again: the same card, the same answer as before the slip.
-        self.assertEqual(self.shown("d18")[0], number)
-        self.assertEqual(self.say("send %s" % number, self.shown("d18"))[2], before)
+        # `send 18b` works again: the same number with the next letter, for this card says he called it not sent.
+        out = self.fleet("preview", "d18", "--card", desk="decide")
+        self.assertIn("If it did arrive, this sends the same text a second time.", out)
+        again = out.strip().splitlines()[-1].split()[2:5]
+        self.assertEqual(again[0], "%db" % number)
+        self.assertEqual(self.say("send " + again[0], again)[2].replace(again[0], str(number)), before)
         # Re-adding the draft is no longer blocked, though d19, another open ask, waits in the same chat.
         out = self.add("d18", "Can you look at the report today?\n", thread="19:t18@thread.v2")
         self.assertIn("OK d18", out)

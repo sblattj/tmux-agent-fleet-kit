@@ -198,6 +198,11 @@ def card(result, m, how, why, unclear=None):
         field("Goes to", kind)
     if how == "send" and result.get("chatRead") and not unclear:
         lines.append(ob.replies.card_line(result["chatRead"]))
+    if not unclear:
+        for id_, at in result.get("saidNotSent") or []:
+            t = ob.parse_iso(at) if at else None
+            lines.append("You said%s that %s was not sent. If it did arrive, this sends the same text a second time." % (
+                time.strftime(" on %Y-%m-%d %H:%M", time.localtime(t)) if t is not None else "", plain(id_, names=True)[0]))
     if result.get("mentions"):
         field("Mentions", ", ".join(result["mentions"]))
     field("Attachments", ", ".join(result["attachments"]) or "none")
@@ -703,7 +708,15 @@ def waits_on(entries, warnings):
 def cmd_status(a):
     entries, warnings, holds = status_and_holds()
     if a.json:
-        print(json.dumps({"drafts": entries, "warnings": warnings, **({"holds": holds} if holds else {})}, indent=1))
+        over = []
+        try:
+            rows, damaged = ob.approval_history()
+            if not damaged:
+                over = ob.hand.answered_labels(ob.load_ledger(), rows)
+        except (ob.Fail, OSError):
+            pass  # the warnings above say what can't be read
+        print(json.dumps({"drafts": entries, "warnings": warnings, **({"holds": holds} if holds else {}),
+                          **({"answered": over} if over else {})}, indent=1))
         return 0
     away = [e for e in entries if only_snoozed(e)]
     for entry in entries:
@@ -831,7 +844,25 @@ def hold_route(words, found, number, arrived):
     the draft's own card takes the answer; None when no hold was named by this number."""
     holds = [h for h in found.get("holds") or [] if number in h["labels"]]
     if not holds:
-        return None
+        # He answered this one, and that card may be gone. The other word is his last one; the same word changes nothing.
+        over = [h for h in found.get("answered") or [] if h["label"] == number]
+        h = max(over, key=lambda x: x["at"], default=None)
+        # An open draft keeps the number, but a `not sent` that takes back a `sent` only this hold knows passes.
+        now = [d["state"] for d in found["drafts"] if tag(d) == number]
+        if not h or now and (arrived or h["answer"] != "sent" or h["recorded"]
+                             or any(s in ("sending", "unclear", "approved") for s in now)):
+            return None
+        said = "%s %s" % ("sent" if arrived else "not sent", number)
+        if arrived == (h["answer"] == "sent"):
+            run = None
+        elif h["recorded"]:
+            run = ["fleet", "outbox", "mark-unsent", h["id"], "--reason", "%s, the human said in DECIDE" % said]
+        else:
+            run = ["fleet", "outbox", "hold-answer", h["id"], "sent" if arrived else "not-sent", "--hold", h["hold"]]
+        return {"route": "sent", "text": words, "words": said, "number": h["number"], "label": number, "id": h["id"],
+                "version": h["version"] or "", "run": run,
+                "note": "" if run else "Nothing to record: draft %s is recorded as %s already." % (
+                    number, "sent" if arrived else "not sent")}
     h = next((x for x in holds if x["own"] or x["asked"]), holds[0])
     d = next((x for x in found["drafts"] if x["id"] == h["id"]), None) if h["same"] else None
     said = "%s %s" % ("sent" if arrived else "not sent", number)

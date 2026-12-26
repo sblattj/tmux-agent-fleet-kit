@@ -1492,23 +1492,54 @@ def cmd_mark_unsent(a):
             prior = (("staged" if m.get("stagedSha") and m.get("stagedSha") == m.get("sha") else "verified")
                      if m.get("verifiedSha") and m.get("verifiedSha") == m.get("sha") else "drafted")
         was = {k: m.pop(k) for k in ("sentAt", "sentBy", "sentProof", "messageId", "sentPrior") if k in m}
-        set_state(m, prior)
+        said, rows = hand.word(d, m), None
         try:
-            approved = any(r.get("id") == a.id for r in read_send_approvals(a.id))
+            rows = read_send_approvals(a.id)
+            approved = any(r.get("id") == a.id for r in rows)
         except Fail:
             approved = True
-        if approved:
+        # His last word counts. A send from here that he had called sent is settled as not sent now, as his answer on the
+        # unclear card would: left unclear, the next tick put the older `sent` back.
+        pressed, settled, doubt = prior == UNCLEAR or rows is None or bool(living.unsettled(rows, a.id)), False, None
+        if pressed:
+            set_state(m, UNCLEAR)
+            before = json.loads(json.dumps(m))
+            try:
+                if rows is None:
+                    raise Fail("%s is damaged, so the kit can't tell what was sent" % APPROVALS)
+                hand.answer_check(d, m)
+                hand.answered(d, m, by)
+                hand.written(d, m)
+                living.not_sent(d, m, by)
+                settled, prior = True, m["state"]
+            except (Fail, OSError) as e:
+                doubt, prior = str(e), UNCLEAR
+                m.clear()
+                m.update(before)
+                m["answerUndone"] = {"attempt": m.get("approval"), "at": iso()}
+        else:
+            set_state(m, prior)
+        if approved and not settled:
             # An earlier send N doesn't carry over the undo: a new send revision voids it, so OUTBOX sends nothing
             # until the human sees a new card and types a new send N.
             living.new_revision(m)
         m.setdefault("unsent", []).append({"at": iso(), "by": by, "reason": reason[:200], "sentBy": was.get("sentBy"),
                                            "sentAt": was.get("sentAt")})
-        if prior != UNCLEAR:
-            hand.withdrawn(d, m, by)
+        if not pressed:
+            try:
+                hand.withdrawn(d, m, by, recorded=True)
+                hand.written(d, m)
+            except (Fail, OSError) as e:
+                doubt = str(e)
+        hand.keep_word(m, said)  # the ledger holds the text while the record doesn't have his word
         save_ledger(d)
         log("unsent", m, reason=reason, by=by, was=was.get("sentBy"))
     print("OK %s %s (the send recorded on %s's word is undone%s)" % (
         a.id, prior, was.get("sentBy"), "; the earlier approval is void, so it needs a new card and send N" if approved else ""))
+    if doubt:
+        print("WARN %s: the not sent couldn't be recorded in full, so its text stays held for every draft: %s. %s"
+              % (a.id, doubt, "DECIDE asks once more whether it arrived" if pressed else
+                 "Once that is fixed, type not sent again"))
     adapter = load_config()["adapter"]
     if adapter["format"] == "whosaid" and m.get("source") == "adapter":
         # whosaid closed its copy when the send was recorded, unless that close failed; ask it which.
@@ -2531,6 +2562,7 @@ def preview_card(mid, cfg, card, caller):
         caller()
         hand.refuse(ledger, m, binding, "preview")
         waits = hand.own(ledger, m, binding)
+        said = [] if waits else hand.said_not_sent(ledger, binding, m)
         approvals = read_send_approvals(mid)
         shown = m.get("sendPreview") or {}
         base = shown.get("replies")
@@ -2547,6 +2579,9 @@ def preview_card(mid, cfg, card, caller):
         new_version = (shown.get("fingerprint") != fingerprint or shown.get("way") != way
                        or not fresh((approved or shown).get("at"))
                        or shown.get("maskedCount") != masked
+                       # he called this text not sent since: the older card and its approval don't say so
+                       or not {x[0] for x in said} <= set(hand.keys_on(shown))
+                       or hand.sent_since(ledger, hand.keys_on(shown), said)  # or sent, and that card says not sent
                        # issue #890: a chat that moved since this card was shown needs another version
                        or (seen is not None and (not replies.usable(base) or replies.changes(base, seen) is not None))
                        or (approved is not None and needs_turn and not approved.get("turn")))
@@ -2566,6 +2601,9 @@ def preview_card(mid, cfg, card, caller):
                      "at": iso(), "maskedCount": masked, "way": way, "what": desk.what(m)}
             if seen is not None:
                 shown["replies"] = seen
+            if said:
+                shown["saidNotSent"] = [x[0] for x in said]
+            shown["about"] = hand.about(binding)
             m["sendPreview"] = shown
         was_blind = shown.pop("channelUnread", None)
         if blind:  # the list, the status and approve say the same until a new card reads it again
@@ -2585,6 +2623,8 @@ def preview_card(mid, cfg, card, caller):
         "text": text, "maskedCount": masked,
         "attachments": [item["name"] for item in binding["attachments"]],
     }
+    if said:
+        result["saidNotSent"] = hand.said_lines(said)
     if waits:
         result["held"] = {"reason": waits["reason"], "differs": hand.differs(waits, approvals)}
     if masked:
@@ -2930,6 +2970,7 @@ def cmd_approve(a):
     cfg = living.checked_gateway(cfg, a.id)
     with checked_payload(a.id, cfg, "approve") as (d, m, (binding, _, _, fingerprint)):
         hand.refuse(d, m, binding, "approve")
+        hand.told_on_card(d, m, binding, "approve")
         row, new = approval_row(a, m, binding, fingerprint, cfg, pane)
         if new:
             record_approval(row)
@@ -2974,6 +3015,7 @@ def approve_line(a, cards):
             one = argparse.Namespace(id=mid, version=version, words="send " + number, decision=a.decision, turn=a.turn)
             with blame(mid):
                 hand.refuse(d, m, binding, "approve")
+                hand.told_on_card(d, m, binding, "approve")
                 row, new = approval_row(one, m, binding, fingerprint, cfg, None)
             if new and len(cards) > 1:
                 row["typedLine"] = line
@@ -3714,6 +3756,7 @@ def cmd_send(a):
             clean_snapshots()
             shown, ap = sendable(a, m, binding, fingerprint, cfg, checked, read_at)
             hand.refuse(d, m, binding, "send")
+            hand.told_on_card(d, m, binding, "send")
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
             # issue #778: the sent text for the read-back, written before the approval is spent
             check = None if binding.get("channelTarget") else delivered.plan(  # #1047: it reads chats only

@@ -57,6 +57,12 @@
 - A background command (a test run, a build) is no longer ended unannounced in two more places (fixes #1124).
   - A Claude desk idle past its `idle_park`, from roles.toml or the cost mode, stays up while one runs, and is parked once it is over. A desk that only has Monitors is parked as before.
   - When the account-dialog watcher or the account rollover would pick Exit, a lane whose command still runs waits at the dialog, for at most 30 minutes (`FLEET_ROLLOVER_MOVE`). Past that it goes on, and the new session's first message names the command that was ended. An `answer --mode` typed by hand doesn't wait.
+- Outbox: the last word about a send counts. A `not sent N` typed after `sent N` now stays, on every app.
+  - One `not sent N` is enough.
+  - The draft itself can be shown and approved again. Its new card, and the card of any other draft with the same text for the same place, says when a draft was called not sent and that this may arrive as a second one. Only a `send N` on that card sends. A card or an approval from before the `not sent` stops once and asks for a new card. Other text and other places are not held up. One person in Messages is one place, whether a draft names the number or address or the chat id.
+  - A `sent N` after `not sent N` counts too, and the other way round, as often as needed and also when that card is gone. A card that calls a draft not sent is refused once when that draft was called sent since.
+  - When the answer can't be written down, or the records can't be read, the reply says so and the text stays held for every draft, the edited, joined or dropped one included. Only when nothing at all can be written is it not held, and then the reply says that.
+  - A draft whose words were typed before this update and that is still unclear asks once more.
 
 ## v1.0.48 (2026-12-25)
 
