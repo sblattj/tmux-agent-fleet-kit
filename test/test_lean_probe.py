@@ -310,6 +310,23 @@ class Text(Lean):
             p = self.plan()
             self.assertFalse(p["lean"], bad)
             self.assertTrue(p["why"].startswith("warn: "), p)
+        off = 'lean_probe = "off"\n'
+        for bad in ('[cli]\ndesks = "claude"\n' + off, "[model]\n" + off, "[burn]\n" + off, "[compact.codex]\n" + off,
+                    "[register_renew]\n" + off, "[nope]\n" + off, 'lean_probe "off"\n', "lean_probe off\n",
+                    "\ufeff" + off, "'lean_probe' = \"off\"\n", "[lean_probe]\n", 'lean_probe.mode = "off"\n',
+                    'lean-probe = "off"\n', 'Lean_Probe = "off"\n', 'lean_probes = "off"\n', 'lean_prob = "off"\n',
+                    off + off, 'lean_probe = "on"\n[cli]\n' + off, "cli." + off,
+                    'cli = {desks = "claude", lean_probe = "off"}\n'):  # an "off" in the wrong place or spelling
+            self.write("config/roles.toml", bad)
+            p = self.plan()
+            self.assertFalse(p["lean"], bad)
+            self.assertTrue(p["why"].startswith("warn: "), (bad, p))
+        for text, lean in (("# lean_probe = off\n", True), ('lean_probe = "on"  # not lean_probe = "off"\n', True),
+                           ('[cli]\nnope = "kit-lean-probe, lean_probe"\n', True), ('no_such_key = ["a", "lean-probe"]\n', True),
+                           ('note = "a clean problem"\n', True), (off + "no_such_key = 1\n", False)):  # control: a comment is no setting, a real one holds
+            self.write("config/roles.toml", text)
+            p = self.plan()
+            self.assertEqual((p["lean"], p.get("why", "").startswith("warn: ")), (lean, False), text)
         self.write("config/roles.toml", "no_such_key = 1\n")
         self.assertTrue(self.plan()["lean"])  # control: another key's mistake is not ours
 

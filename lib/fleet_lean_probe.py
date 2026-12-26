@@ -16,6 +16,7 @@ Only text and the list of unused tools change here. The read-only limits stay in
 import glob
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,6 +29,8 @@ RULES = "probe-rules.md"
 END = "<!-- end of probe rules -->"  # the last line of that file: without it the file was cut short
 # mesh tools a probe has no use for, over the ones roles/probe.claude.json already denies; its inbox stays
 MESH_EXTRA = ("decision_refresh", "decision_revise", "outbox_verify", "peer_list", "side_end", "side_list", "side_start")
+# lean_probe where a key goes (line start, after a table's dot, in an inline table), also misspelled; not in a value
+NAMED = re.compile(r"""^[\W_]*lean[\W_]*prob|^[^=]*\.\s*["']?lean[\W_]*prob|[{,]\s*["']?lean[\W_]*prob\w*["']?\s*=""", re.I)
 
 
 def config_dir():
@@ -36,10 +39,23 @@ def config_dir():
 
 
 def setting():
-    """(value, error): error when roles.toml can't say, so a mistyped "off" is never taken for on."""
+    """(value, error): error when roles.toml can't say, so a mistyped "off" is never taken for on.
+
+    The key counts only when the file names it once and that line loaded. Anything else that looks like it (in a table,
+    misspelled, no equals sign, twice) is an error: the text is what tells, since each such line fails in its own way."""
     s, path, err = fleet_roles.load(warn=False)
     if err and (err.startswith("can't read") or "key lean_probe:" in err):
         return None, "%s: %s" % (path, err)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            named = [n for n, line in enumerate(f, 1) if NAMED.search(line.split("#")[0])]
+    except FileNotFoundError:
+        named = []
+    except (OSError, ValueError) as e:
+        return None, "can't read %s (%s)" % (path, getattr(e, "strerror", None) or "not text")
+    if named and (len(named) > 1 or "lean_probe" not in s):
+        return None, '%s:%s: lean_probe goes in once, above the first [table], as lean_probe = "on" or "off"' % (
+            path, ",".join(map(str, named)))
     return s.get("lean_probe", fleet_roles.KIT_TOP["lean_probe"]), None
 
 

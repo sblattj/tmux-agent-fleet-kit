@@ -2870,7 +2870,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `fleet_lean_probe.py plan --cli CLI` prints one JSON object, exit 0: `{lean: false, why}` or `{lean: true, text,
   settings: {claudeMdExcludes, deny, env}}` (claude) / `{lean: true, text, plugin: [url, {files}]}` (opencode 1.x). Lean
   needs a readable `$FLEET_CONFIG_DIR/probe-rules.md` with rules in it and the last line `<!-- end of probe rules -->`;
-  a `why` starting `warn: ` is printed by the launcher; a bad `lean_probe` value is one, never `on`. `files` holds
+  a `why` starting `warn: ` is printed by the launcher; a `lean_probe` that is not one valid top-level line (a bad value, in a table, misspelled, twice) is one, never `on`. `files` holds
   `AGENTS.fleet.md`, the home rules files and the home config's own absolute or `~/` `instructions`.
   `text` = `roles/probe.md` + `roles/probe-rules.txt` + that file,
   written to `launch/<lane>.role.md` in either rules scope. Claude: `settings` is added to

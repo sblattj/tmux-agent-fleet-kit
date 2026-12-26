@@ -150,6 +150,66 @@ class EmptyAnswers(unittest.TestCase):
             self.assertIn("retries", self.ok(tool, path="src/http.ts"))  # control
         self.assertIn("http.test.ts", self.ok("read", path="test"))
 
+    def test_a_link_in_the_checkout_is_named(self):
+        repo = P.clone_dir(self.pid)
+        os.symlink("src", os.path.join(repo, "swap"))
+        text = self.ok("git_grep", pattern="retries", path="swap/gone.ts")
+        self.assertIn("the path swap/gone.ts (a link to src/gone.ts in the checkout, and that is what git was asked)", text)
+        self.assertIn("(no matches) (a link to src in", self.ok("git_grep", pattern="zebra-9", path="swap"))
+        self.assertIn("a link to src/gone.ts", self.ok("git_log", path="swap/gone.ts"))
+        self.assertNotIn("a link", self.ok("git_grep", pattern="retries", path="src/../nosuch"))  # control: no link
+
+    def test_show_says_a_file_is_missing_not_the_ref(self):
+        text, err = self.call("git_show", path="nosuch.txt")
+        self.assertTrue(err)
+        self.assertIn("the path nosuch.txt matches no file at HEAD, so nothing was shown", text)
+        text, err = self.call("git_show", path="src/http.ts", ref="nosuch")  # control: here it is the ref
+        self.assertTrue(err)
+        self.assertNotIn(GONE, text)
+
+    def test_a_file_that_came_and_went_on_a_side_branch(self):
+        repo = P.clone_dir(self.pid)
+
+        def git(*a):
+            subprocess.run(["git", "-C", repo, "-c", "user.name=Ann Example", "-c", "user.email=ann@example.com"] +
+                           list(a), check=True, stdout=subprocess.DEVNULL)
+        git("checkout", "-q", "-b", "side")
+        for add in (True, False):
+            if add:
+                with open(os.path.join(repo, "passing.txt"), "w") as f:
+                    f.write("x\n")
+                git("add", "passing.txt")
+            else:
+                git("rm", "-q", "passing.txt")
+            git("commit", "-q", "-m", "passing in" if add else "passing out")
+        git("checkout", "-q", "main")
+        git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+        text = self.ok("git_log", path="passing.txt")
+        self.assertIn("passing in", text)
+        self.assertIn("passing out", text)
+        self.assertIn(GONE, self.ok("git_log", path="never.txt"))  # control
+
+    def test_a_path_at_one_end_of_a_log_range(self):
+        self.assertEqual(self.ok("git_log", path="test", ref="HEAD..HEAD~1"), "(no commits)")
+
+    def test_a_submodule_and_a_clone_with_no_commits(self):
+        repo = P.clone_dir(self.pid)
+        head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], check=True, stdout=subprocess.PIPE,
+                              universal_newlines=True).stdout.strip()
+        for a in (["update-index", "--add", "--cacheinfo", "160000,%s,sub" % head],
+                  ["config", "submodule.sub.ignore", "all"], ["config", "submodule.sub.path", "sub"],
+                  ["-c", "user.name=Ann Example", "-c", "user.email=ann@example.com", "commit", "-q", "-m", "sub"]):
+            subprocess.run(["git", "-C", repo] + a, check=True)
+        with open(os.path.join(repo, ".gitmodules"), "w") as f:
+            f.write('[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n')
+        text = self.ok("git_grep", pattern="x", path="sub")
+        self.assertNotIn(GONE, text)
+        self.assertIn("links or submodules", text)
+        os.mkdir(os.path.join(repo, "bare"))
+        self.assertEqual(self.ok("read", path="bare"), "(empty folder)")
+        subprocess.run(["git", "-C", repo, "symbolic-ref", "HEAD", "refs/heads/unborn"], check=True)
+        self.assertIn(GONE, self.ok("git_grep", pattern="x", path="a"))
+
     def test_the_tool_text_says_which_paths_take_wildcards(self):
         text = {t[0]: t[1] for t in P.MCP_TOOLS}
         for tool in ("git_grep", "git_show", "git_blame", "read"):

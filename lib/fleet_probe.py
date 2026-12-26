@@ -634,16 +634,24 @@ def run_git(repo, args, ok_codes=(0,), target=None, extra_env=None):
 
 def _tree_has(repo, ref, rel, literal):
     """Does REL match a file at REF? Asked of git the way the verb asked it (LITERAL: word for word)."""
+    if ref == "HEAD" and not run_git(repo, ["rev-parse", "-q", "--verify", "HEAD"], ok_codes=(0, 1)):
+        return False  # a clone with no commits yet
     empty = run_git(repo, ["hash-object", "-t", "tree", os.devnull]).strip()
-    return bool(run_git(repo, ["diff", "--name-only", "--no-ext-diff", "--no-textconv", empty, ref, "--", rel],
+    return bool(run_git(repo, ["diff", "--name-only", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", empty,
+                               ref, "--", rel],
                         extra_env={"GIT_LITERAL_PATHSPECS": "1"} if literal else None))
 
 
-def no_file(path, refs, literal, done="looked at"):
+def _linked(path, rel):
+    """What to add behind PATH when check_path followed a link in the checkout: git was asked about REL, not PATH."""
+    return "" if os.path.normpath(path) == rel else " (a link to %s in the checkout, and that is what git was asked)" % cap(rel, 200)
+
+
+def no_file(path, rel, refs, literal, done="looked at"):
     """What a verb says instead of an empty answer when PATH matched nothing, so "nothing was searched" never reads
     as "searched, and not there" (#1131). Only for a path check_path let through: a refused one keeps its refusal."""
-    return "the path %s matches no file at %s, so nothing was %s; %s" % (
-        cap(path, 200), " or ".join(refs), done,
+    return "the path %s%s matches no file at %s, so nothing was %s; %s" % (
+        cap(path, 200), _linked(path, rel), " or ".join(refs), done,
         "paths are taken word for word (no wildcards, no lists): give one folder or file name" if literal
         else "give a folder or a file name")
 
@@ -667,6 +675,7 @@ def v_git_log(pid, a):
     repo = clone_dir(pid)
     args = ["log", "--no-color", "--no-ext-diff", "-n", str(_int(a.get("n"), 20, 1, 200)),
             "--format=%H %ad %an%n    %s", "--date=short"]
+    head = len(args)
     if a.get("ref"):
         args.append(check_ref(a["ref"], allow_range=True))
     rel = check_path(repo, a["path"]) if a.get("path") else None
@@ -675,9 +684,13 @@ def v_git_log(pid, a):
     out = run_git(repo, args)
     if out:
         return out
+    if rel:  # git leaves out a file that came and went on a merged side branch, unless asked for the full history
+        out = run_git(repo, args[:head] + ["--full-history"] + args[head:])
+        if out:
+            return out
     ends = re.split(r"\.\.\.?", a.get("ref") or "HEAD")
     if rel and not any(_tree_has(repo, e, rel, False) for e in ends):
-        return no_file(a["path"], ends, False)
+        return no_file(a["path"], rel, ends, False)
     return "(no commits)"
 
 
@@ -685,8 +698,14 @@ def v_git_show(pid, a):
     repo = clone_dir(pid)
     ref = check_ref(a.get("ref") or "HEAD")
     if a.get("path"):
-        return run_git(repo, ["show", "--no-color", "--no-ext-diff", "--no-textconv",
-                              ref + ":" + check_path(repo, a["path"]), "--"]) or "(empty file)"  # --: a name only
+        rel = check_path(repo, a["path"])
+        try:
+            return run_git(repo, ["show", "--no-color", "--no-ext-diff", "--no-textconv", ref + ":" + rel,
+                                  "--"]) or "(empty file)"  # --: a name only
+        except RuntimeError:  # with --, git calls a missing file a bad revision
+            if _tree_has(repo, ref, rel, True):
+                raise
+            raise ValueError(no_file(a["path"], rel, [ref], True, "shown"))
     return run_git(repo, ["show", "--no-color", "--no-ext-diff", "--no-textconv", "--stat", "-p", ref])
 
 
@@ -704,7 +723,7 @@ def v_git_diff(pid, a):
         return out
     ends = [base, a.get("head") or "HEAD"]
     if rel and not any(_tree_has(repo, e, rel, False) for e in ends):
-        return no_file(a["path"], ends, False, "compared")
+        return no_file(a["path"], rel, ends, False, "compared")
     return "(no differences)"
 
 
@@ -740,11 +759,11 @@ def v_git_grep(pid, a):
         return out
     at = ref or ["HEAD"]
     if rel and not _tree_has(repo, at[0], rel, True):
-        return no_file(a["path"], at, True, "searched")
+        return no_file(a["path"], rel, at, True, "searched")
     if not run_git(repo, ["grep", "-l", "-I", "-e", ""] + where, ok_codes=(0, 1), extra_env=literal):
-        return "nothing was searched: %s at %s holds no text (only binary or empty files)" % (
-            "the path " + cap(a["path"], 200) if rel else "the clone", at[0])
-    return "(no matches)"
+        return "nothing was searched: %s at %s holds no text to search (only binary or empty files, links or submodules)" % (
+            "the path " + cap(a["path"], 200) + _linked(a["path"], rel) if rel else "the clone", at[0])
+    return "(no matches)" + (_linked(a["path"], rel) if rel else "")
 
 
 def v_git_fetch(pid, a):
@@ -778,7 +797,7 @@ def v_read(pid, a):
         return "\n".join(n + ("/" if os.path.isdir(os.path.join(full, n)) else "") for n in names
                          if n != ".git") or "(empty folder)"
     if not os.path.exists(full):
-        raise ValueError(no_file(a["path"], ["HEAD"], True, "read"))
+        raise ValueError(no_file(a["path"], rel, ["HEAD"], True, "read"))
     with open(full, "rb") as f:
         data = f.read(READ_CAP + 1)
     return cap(data.decode("utf-8", "replace"), READ_CAP) or "(empty file)"
