@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- A GitHub token step that moves the active `gh` account no longer tells you to run `gh auth switch`, which AUTH may not run. The error says what moved and that AUTH sends ROUTE an `AUTH-FIX` (refs #1106).
+- ROUTE can no longer answer Claude's "This session belongs to another account" dialog: `fleet account-dialog answer`, `proof` and `run` are for AUTH and the human only. The kit's watcher and launch proof work as before. A leading `--` no longer gets past the role check, here or on `fleet account-rollover run` (fixes #1106).
+
 ## v1.0.48 (2026-12-25)
 
 ### Added

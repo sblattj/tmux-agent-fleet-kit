@@ -874,8 +874,9 @@ def store_token(host, owner, tok):
         ensure_user_in_hosts(host, owner)
     after = gh_active(host)
     if after != before:
-        raise StepError("the active gh account moved from %s to %s; put it back with gh auth switch --hostname %s "
-                        "--user %s" % (before, after, host, before))
+        # AUTH-FIX first: run_step keeps only 120 characters of the reason
+        raise StepError("AUTH sends ROUTE an AUTH-FIX: the active gh account moved from %s to %s; "
+                        "the kit never switches it back" % (before, after))
     if gh_token(host, owner) != tok:
         raise StepError("gh auth token --user %s does not return the new token after the write" % owner)
 

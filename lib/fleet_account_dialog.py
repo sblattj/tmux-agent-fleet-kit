@@ -6,7 +6,7 @@ account the session was started under AND the account signed in now are both in 
 
   fleet account-dialog status                           the setting, the watcher and the failed tries per lane
   fleet account-dialog answer (NAME|--all) [--mode M]   one lane, or --all live Claude lanes (desks first, for macsub's
-                                                        account swap), once (ROUTE, AUTH or the human); --mode works
+                                                        account swap), once (AUTH or the human); --mode works
                                                         with the setting off
   fleet account-dialog check [NAME|--all]               dry run: what the dialog offers, whether the accounts are allowed
                                                         and what each mode would do; presses nothing, writes nothing
