@@ -34,6 +34,20 @@ WRITES = {"write_to_file": "Write", "write_file": "Write", "replace_file_content
 # A command that must be denied for every role but probe, and never does anything: hook input only, no shell sees it.
 CHECK_DENY = "true && sh -c 'tmux kill-server'"
 
+# An escape sequence with its parameters (CSI, OSC, SS3; 7-bit or C1), and any control character but tab and line feed.
+SEQUENCE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1bO|\x8f)[A-Za-z]")
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def readings(text):
+    """The text as sent, then with control characters as line breaks, whole escape sequences first. A call is denied when
+    any reading is, so this only ever adds a denial."""
+    out = [text]
+    for t in (CONTROL.sub("\n", text), CONTROL.sub("\n", SEQUENCE.sub("\n", text))):
+        if t not in out:
+            out.append(t)
+    return out
+
 
 def roles():
     """Every role with a guard file."""
@@ -83,7 +97,8 @@ def answer(role, text):
             args = json.loads(args)
         if not isinstance(args, dict):
             raise ValueError("Arguments is not an object")
-    rule = guard.decide(role, WRITES.get(tool, tool), command, args)
+    tool = WRITES.get(tool, tool)
+    rule = next((r for c in ([None] if command is None else readings(command)) for r in [guard.decide(role, tool, c, args)] if r), None)
     if not rule:
         return ""
     where = "lib/fleet_role_guard.py" if rule.startswith("built-in:") else "roles/%s.guard.json" % role
@@ -133,7 +148,7 @@ def lane_hook_fault(path, role):
         with open(path) as f:
             d = json.load(f)
         entry = d["fleet-role-guard"]["PreToolUse"][0]
-        command = entry["hooks"][0]["command"]
+        command, limit = entry["hooks"][0]["command"], float(entry["hooks"][0]["timeout"])
         script, verb, own = shlex.split(command)[1:4]
         if os.path.basename(script) != "fleet_agy_guard.py" or verb != "hook":
             raise ValueError
@@ -143,10 +158,10 @@ def lane_hook_fault(path, role):
         return "its hook file can't be read, so only agy's own deny rules hold there"
     if own != role:
         return "its hook guards the role %s, not %s" % (own, role)
+    if entry.get("matcher") != "*" or "|| printf" not in command or limit <= OWN_LIMIT:
+        return "its hook does not cover every call, or lets one through when it breaks"
     if not os.path.isfile(script):
         return "its hook names a script that is gone, so every call there is refused"
-    if entry.get("matcher") != "*" or "|| printf" not in command:
-        return "its hook does not cover every call, or lets one through when it breaks"
     return None
 
 

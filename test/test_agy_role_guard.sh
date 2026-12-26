@@ -65,6 +65,15 @@ done
 has "the reason names the role and the rule" "$(cmdcall 'fleet park X' | sh -c "$(hookcmd "$hj")" 2>/dev/null)" "fleet role worker denies this (Bash(fleet park:*) in roles/worker.guard.json)"
 eq "text sent to a running task: a denied command" "$(send $'fleet park X\n' | runhook "$hj")" deny
 eq "text sent to a running task: anything else" "$(send $'hello there\n' | runhook "$hj")" none
+# control characters and escape sequences are line breaks to the guard, in text for a task and in a command; tab is a space
+for c in '\u0003' '\u0015' '\r' '\u001b' '\u007f' '\u0085' '\u001b[200~' '\u001b[1;31m' '\u001bOA' '\u009b2K' '\u001b]0;title\u0007'; do
+  eq "a denied command after $c, sent to a task" "$(call manage_task '{"Input":"'"$c"'fleet park X\n"}' | runhook "$hj")" deny
+  eq "a denied command after $c, run" "$(call run_command '{"CommandLine":"echo hi'"$c"'fleet park X"}' | runhook "$hj")" deny
+done
+eq "tabs between the words of a denied command" "$(call manage_task '{"Input":"fleet\tpark\tX\r"}' | runhook "$hj")" deny
+eq "everyday text with a tab and line breaks" "$(call manage_task '{"Input":"yes\tplease\r\nls -l\n"}' | runhook "$hj")" none
+eq "a key press on its own" "$(call manage_task '{"Input":"\u0003"}' | runhook "$hj")" none
+eq "an everyday command with colors" "$(call run_command '{"CommandLine":"printf \"\u001b[1mok\u001b[0m\""}' | runhook "$hj")" none
 eq "worker may write files" "$(call write_file '{"Path":"/tmp/x","Content":"y"}' | runhook "$hj")" none
 
 # ---- (3) a desk role: writes are refused too, under every name agy has for them
@@ -142,7 +151,8 @@ python3 "$G" hooks-json route > "$hj"; eq "doctor: a hook of another role is a f
 python3 "$G" hooks-json worker | sed "s#$SRC/lib#/gone/lib#" > "$hj"; eq "doctor: a hook whose script is gone is a finding" "$(doc)" '[["ok",false],["stale",true]]'
 : > "$hj"; eq "doctor: an empty hook file is a finding" "$(doc)" '[["ok",false],["stale",true]]'
 for odd in '.["fleet-role-guard"].PreToolUse[0].matcher = "nothing"' '.["fleet-role-guard"].PreToolUse[0].hooks[0].command = 5' \
-  '.["fleet-role-guard"].PreToolUse[0].hooks[0].command = "python3 /k/fleet_agy_guard.py hook"' '.["fleet-role-guard"].PreToolUse[0].hooks[0].command |= sub(" [|][|] printf.*"; "")'; do
+  '.["fleet-role-guard"].PreToolUse[0].hooks[0].command = "python3 /k/fleet_agy_guard.py hook"' '.["fleet-role-guard"].PreToolUse[0].hooks[0].command |= sub(" [|][|] printf.*"; "")' \
+  '.["fleet-role-guard"].PreToolUse[0].hooks[0].timeout = 1'; do
   python3 "$G" hooks-json worker | jq "$odd" > "$hj"; eq "doctor: an odd hook file is a finding ($odd)" "$(doc)" '[["ok",false],["stale",true]]'
 done
 jq '.GUARDW.role = "goneguard"' "$FLEET_STATE/roster.json" > "$T/r.json"; cp "$FLEET_STATE/roster.json" "$T/r.keep"; cp "$T/r.json" "$FLEET_STATE/roster.json"
