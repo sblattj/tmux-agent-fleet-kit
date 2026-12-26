@@ -534,6 +534,20 @@ def workflow_problems(text):
         out.append("last step: the parts' job result is not passed on")
     if "continue-on-error" in text:
         out.append("continue-on-error")
+    # a part that runs out of time still leaves its logs
+    limits = [re.search(r"^ +timeout-minutes: \$\{\{ matrix\.os == 'macos-latest' && (\d+) \|\| (\d+) \}\}$", x, re.M)
+              for x in (text, "\n".join(block(text, "      - name: Test suite")))]
+    if not all(limits) or any(int(limits[1][i]) > int(limits[0][i]) - 2 for i in (1, 2)):
+        out.append("test step: no time limit below the job's")
+    for name, when in (("      - name: Collect logs of failing files",
+                        "always() && (steps.suite.outcome != 'success' || steps.flaky.outputs.any == '1')"),
+                       ("      - uses: actions/upload-artifact@v7\n        if: always() && steps.collect",
+                        "always() && steps.collect.outcome != 'skipped'")):
+        at = text.find(name)
+        if at < 0 or "\n        if: %s\n" % when not in text[at:at + 300]:
+            out.append("logs: a step does not run after a time limit")
+    if text.count("\n        id: suite\n") != 1:
+        out.append("logs: no step has the id suite")
     return out
 
 
@@ -575,6 +589,12 @@ class Workflow(unittest.TestCase):
     def test_each_broken_copy_is_red(self):
         job_if = "    needs: [suite]\n    if: always()\n"
         for name, old, new, want in (
+                ("step limit removed", "        timeout-minutes: ${{ matrix.os == 'macos-latest' && 40 || 16 }}\n", "",
+                 "test step"),
+                ("step limit at the job's", "&& 40 || 16", "&& 45 || 16", "test step"),
+                ("suite id removed", "        id: suite\n", "", "id suite"),
+                ("collect not after a cancel", "if: always() && (steps.suite", "if: failure() && (steps.suite", "logs"),
+                ("upload not after a cancel", "if: always() && steps.collect", "if: failure() && steps.collect", "logs"),
                 ("pipefail removed", "          set -o pipefail\n", "", "pipefail"),
                 ("pipefail off", "set -o pipefail", "set +o pipefail", "pipefail"),
                 ("job if removed", job_if, "    needs: [suite]\n", "'if: always()'"),
