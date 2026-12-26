@@ -1615,7 +1615,7 @@ cmd_launch() {
   # issue #1125: a standing desk (by name or role) never holds a goal
   local deskno
   local rowrole=
-  [ -n "$askrole" ] || rowrole=$(roster_get "$name" role)
+  [ -n "$askrole" ] || [ "$mode" != resume ] || rowrole=$(roster_get "$name" role)
   deskno=$(python3 "$ROOT/lib/fleet_goal_owner.py" is-desk "$name" "${rowrole:-$role}") || die "could not tell whether $name is a desk"
 
   local sid= text= resume=0
@@ -1923,13 +1923,13 @@ cmd_launch() {
   if [ "$deskno" != no ]; then
     local oldline= held= h i
     if [ "$resume" = 1 ] && [ "$cli" = claude ]; then
-      local homes=("${CLAUDE_CONFIG_DIR:-}" "${FLEET_CLAUDE_HOME:-}" "$HOME/.claude")
-      for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CONFIG_DIR ] || homes+=("${ENVV[$i]}"); done
-      for h in "${homes[@]}"; do
-        [ -n "$h" ] || continue
+      local laneconf=
+      for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CONFIG_DIR ] || laneconf=${ENVV[$i]}; done
+      for h in "$laneconf" "${CLAUDE_CONFIG_DIR:-}" "${FLEET_CLAUDE_HOME:-}" "$HOME/.claude"; do
+        [ -n "$h" ] && compgen -G "$h/projects/*/$sid.jsonl" >/dev/null || continue
         held=$(FLEET_CLAUDE_HOME="$h" PYTHONPATH="$ROOT/lib" python3 -c \
-          'import sys, fleet_mesh as m; print(m.transcript_goal(sys.argv[1])[0])' "$sid")
-        [ "$held" != active ] || break
+          'import sys, fleet_mesh as m; print(m.transcript_goal(sys.argv[1])[0])' "$sid" 2>/dev/null) || held=
+        break
       done
     fi
     [ -z "$oldgoal" ] || oldline="started without its old goal ($oldgoal)"
@@ -1938,7 +1938,7 @@ cmd_launch() {
       if [ "$transport" = acp ]; then oldline="$oldline; its conversation still holds a /goal that could not be cleared over ACP"
       else deskclear=1; resume_text="/goal clear"; oldline="$oldline, clearing the /goal its conversation held"; fi
     elif [ -n "$oldline" ] && [ "$resume" = 1 ]; then
-      case $cli in claude|codex) ;; *) oldline="$oldline; its $cli session may still hold one of its own, so check it" ;; esac
+      case $cli:$transport in claude:*|codex:tmux) ;; *) oldline="$oldline; its $cli session may still hold one of its own, so check it" ;; esac
     fi
     if [ -n "$oldline" ]; then
       oldline="$name is a standing desk and a desk never holds a goal: $oldline"

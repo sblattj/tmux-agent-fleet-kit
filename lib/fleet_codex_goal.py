@@ -390,6 +390,12 @@ def turn_running(pane):
     return state == "other" and _running_rows(lines, y)
 
 
+def _composer_empty(pane):
+    """An empty input box, also while a turn runs."""
+    state, lines, x, y = _screen(pane)
+    return state == "empty" or (state == "other" and x == 2 and lines[y] == PLACEHOLDER and _running_rows(lines, y))
+
+
 def _draft(pane):
     """Visible composer text and whether its first rows are clipped."""
     state, lines, x, y = _screen(pane)
@@ -450,6 +456,8 @@ def _wait_taken(pane, command, permitted, wait):
         holding[0] = any("Waiting for startup" in line for line in lines)
         if state == "empty":
             return "empty"
+        if _composer_empty(pane):
+            return "taken"
         visible, clipped = _draft(pane)
         if not visible:
             return "taken"  # Codex took it: the box is empty or a turn is running
@@ -472,7 +480,7 @@ def _wait_taken(pane, command, permitted, wait):
         time.sleep(0.15)
 
 
-def _submit(pane, command, wait, permitted, before_typing=None):
+def _submit(pane, command, wait, permitted, before_typing=None, mid_turn=False):
     if any(ord(c) < 32 or ord(c) == 127 for c in command):
         raise RuntimeError("Codex slash commands require a single line without control characters")
 
@@ -480,7 +488,8 @@ def _submit(pane, command, wait, permitted, before_typing=None):
         if not permitted():
             raise RuntimeError("the pane no longer belongs to this lane or the lane is parking")
         state = _check_blocked(pane, _screen(pane)[0], permitted, skip)
-        return state == "empty" and not mesh.human_active(pane)
+        idle = state == "empty" or (mid_turn and _composer_empty(pane))
+        return idle and not mesh.human_active(pane)
 
     def landed(text):
         if not permitted() or mesh.human_active(pane):
@@ -522,7 +531,7 @@ def _submit(pane, command, wait, permitted, before_typing=None):
                     visible.startswith(prefix) and mesh._squash(attempted).startswith(visible))
                 if not clipped and mine:
                     ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "C-u"))
-                    if ok and _poll(lambda: _screen(pane)[0] == "empty", 1):
+                    if ok and _poll(lambda: _composer_empty(pane) if mid_turn else _screen(pane)[0] == "empty", 1):
                         if entered:
                             _note("%s: Codex left our %s unsent; cleared it" % (pane, prefix))
                             raise RuntimeError(f"{error}; {CLEARED_OWN}") from error
@@ -642,13 +651,13 @@ def pane_session(name, pane):
     return next(iter(owners)) if len(owners) == 1 else None
 
 
-def _type_clear(name, pane, sid, wait, confirm, permitted):
+def _type_clear(name, pane, sid, wait, confirm, permitted, mid_turn=False):
     try:
-        _submit(pane, "/goal clear", wait, permitted)
+        _submit(pane, "/goal clear", wait, permitted, mid_turn=mid_turn)
     except RuntimeError as err:  # issue #701: first submit of a named resume, as in set_goal
         if CLEARED_OWN not in str(err):
             raise
-        _submit(pane, "/goal clear", wait, permitted)
+        _submit(pane, "/goal clear", wait, permitted, mid_turn=mid_turn)
     if not _poll(lambda: goal_row(name, sid) is None, confirm):
         raise RuntimeError("the Codex session did not clear its prior goal")
 
@@ -659,7 +668,7 @@ def clear_goal(name, pane, sid, wait, permitted):
         return False
     if _poll(lambda: pane_session(name, pane), min(wait, 5)) != sid or not permitted():
         raise RuntimeError("the Codex pane does not own the roster session")
-    _type_clear(name, pane, sid, wait, wait, permitted)
+    _type_clear(name, pane, sid, wait, wait, permitted, mid_turn=True)
     return True
 
 

@@ -184,6 +184,7 @@ verdict 'descendant reading another rollout does not obscure the Codex writer' c
 dsid=$(cat "$FLEET_STATE/CX424DESK.sid")
 tmux -L "$FLEET_TMUX_SOCKET" kill-pane -t "$(jq -r .CX424DESK.pane "$FLEET_STATE/roster.json")"
 out=$("$FLEET" launch --cli codex --role route --dir "$T/work" CX424DESK resume "$dsid" 2>&1) || true
+verdict 'the clear was typed while the resumed turn ran' grep -qx '/goal clear' "$FLEET_STATE/CX424DESK.submitted"
 verdict 'a resumed desk says its codex goal was cleared' grep -q 'cleared the goal its codex session held' <<< "$out"
 verdict 'and its codex session holds no goal' python3 - "$dsid" <<'PY_DB'
 import os, pathlib, sqlite3, sys

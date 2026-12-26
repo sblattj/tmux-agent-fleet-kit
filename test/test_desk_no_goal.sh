@@ -209,6 +209,24 @@ eq "a goal under the lane's CLAUDE_CONFIG_DIR is cleared" 1 "$(grep -c 'clearing
 CLAUDE_CONFIG_DIR=$T/cfg2 "${L[@]}" --dry-run --role decide DECIDE resume "$(sid 8)" >"$T/out" 2>"$T/err"
 eq "a goal under the caller's CLAUDE_CONFIG_DIR is cleared" 1 "$(grep -c 'clearing the /goal' "$T/err")"
 
+# only the lane's own home counts: an ended goal there beats an old active copy elsewhere, and a bad file stops nothing
+old_row DECIDE decide "$(sid 8)" desk; rset DECIDE '{"goalFile":null}'; held "$(sid 8)"
+printf '{"type":"attachment","attachment":{"type":"goal_status","met":true,"condition":"x"}}\n' > "$T/cfg2/projects/p/$(sid 8).jsonl"
+"${L[@]}" --dry-run --role decide --env "CLAUDE_CONFIG_DIR=$T/cfg2" DECIDE resume "$(sid 8)" >"$T/out" 2>"$T/err"
+eq "an ended goal in the lane's own home is not cleared" 0 "$(grep -c 'clearing the /goal' "$T/err")"
+mkdir -p "$FLEET_CLAUDE_HOME/projects/p"; ln -sfn "$T/nowhere" "$FLEET_CLAUDE_HOME/projects/p/$(sid 10).jsonl"
+"${L[@]}" --dry-run --role decide DECIDE resume "$(sid 10)" >"$T/out" 2>"$T/err"; rc=$?
+eq "a conversation file that cannot be read stops nothing" 0 "$rc"
+
+# the row's role counts only for a resume with no --role
+old_row W5 route "$(sid 11)" goal
+"${L[@]}" --dry-run W5 goal "$T/cond.txt" >"$T/out" 2>&1; rc=$?
+eq "a goal launch with no --role is a worker's, whatever the old row says" "0 0" "$rc $(grep -c 'never holds a goal' "$T/out")"
+jq 'del(.W5)' "$R" > "$R.t" && mv "$R.t" "$R"
+rset DECIDE '{"role":"worker"}'
+"${L[@]}" --dry-run DECIDE desk "  /goal x" >"$T/out" 2>&1; rc=$?
+eq "a desk start over a worker row still refuses /goal" "1 1" "$rc $(grep -c 'never holds a goal' "$T/out")"
+
 # no --role: the row's desk role still makes it a desk
 old_row W5 route "$(sid 9)" goal
 "${L[@]}" W5 resume "$(sid 9)" >"$T/out" 2>"$T/err"
