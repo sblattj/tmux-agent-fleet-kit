@@ -261,10 +261,12 @@ pr-loops/<lane>.*      a PR loop lane's goal file (.goal.json) and launch condit
 pr-loops.json.lock     flock for every registry write
 pr-grants.sqlite3      (#443) PR grants and their action receipts: tables `grants` and `actions`
 pr-grant-authority.sqlite3  (#443) used call ids and stops, kept apart from the receipts; never delete it
-pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (PR, session, source): {"at", "host", "repo",
-                       "number", "url", "lane", "cli", "session_id", "transcript", "source": "hook"|"shim"|"manual"|"backfill"}.
+pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (PR, session, source), hook and shim as one:
+                       {"at", "host", "repo", "number", "url", "lane", "cli", "session_id", "transcript",
+                       "source": "hook"|"shim"|"manual"|"backfill"}.
                        Private and local: never pushed, never in a repo. `fleet who-opened` reads it
-pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino"}}, "at": last complete scan}
+pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino", "wait"?}}, "at": last complete scan};
+                       `wait` (#1094) holds the background creates that have not ended: {TOOL_USE_ID: {"at", "sid", "how", "out"?, "said"?}}
 pr-ledger.lock         flock for ledger writes and backfill runs
 ```
 Writers update roster.json atomically (write temp file in the same dir, then `mv`), and only under the roster lock
@@ -3493,13 +3495,15 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   - `hook`: the PostToolUse Bash hook in every `roles/<role>.claude.json` except probe. The shell guard passes only hook
     JSON holding `pr create` or `mr create`; the Python side records a row (source hook, cli claude, session id and
     transcript path from the hook JSON, lane `$FLEET_NAME`) for each PR URL in the tool output when the command runs
-    `gh pr create` or `glab mr create`. No `$FLEET_MESH` (not a lane): a no-op. Always exit 0, prints nothing.
+    `gh pr create` or `glab mr create`, unless the shim already did; the URL after gh's `already exists:` is not one. For a
+    command Claude moved to the background it runs before gh ended and records nothing. No `$FLEET_MESH` (not a lane): a
+    no-op. Always exit 0, prints nothing.
   - `shim [--last] FILE` (issue #232): the recorder behind `lib/pr-shim/gh` (and `glab`, a symlink to it). FILE holds
-    the stdout of a `gh pr create` (`glab mr create`) that exited 0; one row per PR URL in it (`--last`, for a
-    terminal run's typescript, issue #238: only the last PR URL) (source shim, lane `$FLEET_NAME`, CLI
-    and session id from the lane's roster entry read now, transcript empty). A lane whose roster cli is claude is
-    skipped: the hook is the writer for that kind. The ledger lock is waited on for up to 10 s, then the row is appended
-    anyway. Always exit 0, prints nothing.
+    the stdout of a `gh pr create` (`glab mr create`) that exited 0; one row per PR URL in it (`--last`, for a terminal
+    run's typescript, issue #238: only the last PR URL) (source shim, lane `$FLEET_NAME`, CLI and session id from the
+    lane's roster entry read now, transcript empty). In a lane whose roster cli is claude the session id is
+    `$CLAUDE_CODE_SESSION_ID` when set, and the transcript is looked up (issue #1094). The ledger lock is waited on for
+    up to 10 s, then the row is appended anyway. Always exit 0, prints nothing.
   - The shim (`lib/pr-shim/gh`): every lane's launch script has `export PATH=<kit>/lib/pr-shim:$PATH` right after the
     `FLEET_NAME` line (left out only when both `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0` at launch, issue #285; each
     one set to 0 at launch is also exported into the lane; an `--env PATH=...` comes later and wins). It drops
@@ -3508,7 +3512,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     while `prSweep.lanes` is set a `gh` command that is not a read first goes to `fleet_pr_lanes.py gate-gh` (exit 3 when
     refused, whatever `FLEET_PR_SHIM` says; see "fleet pr-lanes"). For
     `pr create` in a lane: stdout through `tee` to a 0600 temp file, stderr untouched, exit with gh's code, then
-    `shim FILE` on exit 0. From a terminal (stdin, stdout and stderr all a tty; issue #238) gh runs as
+    `shim FILE` on exit 0, with HUP, INT and TERM ignored from there. From a terminal (stdin, stdout and stderr all a
+    tty; issue #238) gh runs as
     `script -q FILE gh ...` (BSD) or `script -q -e -c "<argv quoted by printf %q>" FILE` (util-linux), which exit
     with gh's code, so gh keeps its terminal; then `shim --last FILE`. A terminal stdout with stdin or stderr
     redirected, or no script, execs gh untouched and records nothing. No gh after it on
@@ -3551,7 +3556,18 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     `FLEET_CLAUDE_PROJECTS`, else `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`), from each file's saved byte
     offset, complete lines only. One row per (PR, session) at the earliest link; lane and CLI from the roster
     (`roster.json`, then `archive/roster-*.json`) by session id. Claude Code writes pr-link when a session links a PR, so
-    a review session can link one it did not open: these rows say "linked".
+    a review session can link one it did not open: these rows say "linked". Also (issue #1094) each `gh pr create` or
+    `glab mr create` in those files and in `DIR/*/*/subagents/**/*.jsonl` whose result has
+    `toolUseResult.backgroundOutputPath`: the PR URL is a line of that output file that is only a URL. It is strict, as the
+    shim has the exact one for a lane: a command is read only when plain `cd`, `git` and assignments run before its one
+    create, and only `&&` steps, or one last `| tail -3` or more, come after it. With no `git` step the first such line
+    counts, also when a later step failed or the command was killed. After a `git` step, whose hooks can print any URL, and for glab, which can push by itself, the
+    command must have ended with exit 0 (`how` in the cursor): `last`, the create is the last step, so the last URL is its;
+    `only`, more steps follow, so there must be one URL in all; `end`, `| tail` hides the create's exit code, so its URL
+    must be the last line (not read with `timeout` or `2>/dev/null`). Never a PR that gh says `already exists`, nor a URL
+    in the command itself (`said`). Not read: a command that builds a URL from pieces, a line break in a `cd` or
+    assignment word, a loop, a comment, a subshell, `;` after the create, or `url=$(gh pr create)`.
+    One that has not ended waits in the cursor, for 7 days at most.
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (an OpenCode v2 lane: `POST /api/session/<id>/compact` instead; others guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s, read every FLEET_COMPACT_POLL, 1 s) for the CLI's

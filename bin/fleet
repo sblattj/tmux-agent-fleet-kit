@@ -237,9 +237,9 @@
 #   fleet pr-grant grant|stop|status|log|run ...        revocable GitHub PR grants and action receipts
 #   fleet pr-lanes on|adopt|off|status|brief|check|dedicate|return|note|settle|posted|sync   one shared PR lane or a lane per PR, one owner each (#496)
 #   fleet pr-ledger backfill|record|ls|path ...         the PR ledger: backfill reads Claude Code's pr-link transcript records
-#                                                       (fleet tick runs it once a day); record URL adds a row for a lane
-#                                                       with no hook (codex, opencode, kiro, agy); claude lanes record on
-#                                                       `gh pr create` through the role PostToolUse Bash hook
+#                                                       and the creates it ran in the background (fleet tick runs it once
+#                                                       a day); record URL adds a row by hand. Every lane records its own
+#                                                       `gh pr create` through lib/pr-shim/gh when gh ends
 #   fleet remote setup|status|qr|off ...                attach from a phone over ssh+mosh on ZeroTier/Tailscale (bin/fleet-remote)
 #   fleet bootstrap [--dry-run] [--verify] [--yes] [--human NAME] [--github-user U] [--codex] [--orbstack] [--no-tools]
 #                   [--browser NAME] [--whosaid-full] [--no-desks] [--cli C] [--pubkey KEY|FILE] new computer or new person (issues #40, #872)
@@ -2559,8 +2559,8 @@ unset FLEET_COST_TAG
 [ -z \"\${OTEL_RESOURCE_ATTRIBUTES:-}\" ] || OTEL_RESOURCE_ATTRIBUTES=\$(printf '%s' \"\$OTEL_RESOURCE_ATTRIBUTES\" | sed -E '$COST_TAG_SED')
 [ -n \"\${OTEL_RESOURCE_ATTRIBUTES:-}\" ] || unset OTEL_RESOURCE_ATTRIBUTES$userexp"
   fi
-  # issue #232: lib/pr-shim first on PATH, so a codex, opencode, kiro or agy lane's `gh pr create` lands in the PR
-  # ledger (claude lanes record through their hook; the shim skips them). It runs the next gh on PATH, a user's own gh
+  # issue #232: lib/pr-shim first on PATH, so a lane's `gh pr create` lands in the PR ledger
+  # when gh ends (in a claude lane too, #1094: its hook misses a command moved to the background). It runs the next gh on PATH, a user's own gh
   # wrapper included, and passes output and exit code through. FLEET_PR_SHIM=0 at launch leaves PATH alone; an
   # explicit --env PATH=... is exported after this line, so it wins.
   # issue #285: the same dir holds the tmux guard (lib/pr-shim/tmux), which refuses a lane's kill-server or

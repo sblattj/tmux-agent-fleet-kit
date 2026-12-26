@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- A pull request opened by a `gh pr create` that Claude moved to the background, or started there, is in the PR ledger (fixes #1094). The row is written when `gh` ends, also when the turn or the session ended first, and `fleet who-opened` finds it. A create that was not moved still gets one row, and one that failed gets none, also behind `|| true`.
+  - The daily backfill finds such a create when the lane's `gh` shim did not see it (`gh` called by its full path), from the command's output file.
+  - A lane that already runs has it as soon as the kit checkout it was started from is updated: the `gh` shim and the hook are read from there at each command.
+
 ## v1.0.48 (2026-12-25)
 
 ### Added
