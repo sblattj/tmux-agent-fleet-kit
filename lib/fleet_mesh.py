@@ -10784,18 +10784,28 @@ def _elsewhere_facts_from(parsed, did, caller):
     return elsewhere_facts(where, parsed.given, source and source["id"], caller)
 
 
+def _same_report(item, answer, parsed, facts):
+    """The line a desk item already has for this same report, or None."""
+    held = desk_elsewhere_line(item)
+    if held and held["verbatim"] == answer and (not _elsewhere_said(parsed) or all(
+            held.get(key) == facts.get(key) for key in ("where", "how", "derivedFrom"))):
+        return held
+    return None
+
+
 def _desk_elsewhere_answer(did, answer, options, caller):
     """The line for a call that is only on the desk. The same answer again gets the line it already has."""
     parser = argparse.ArgumentParser(prog="fleet mesh decision elsewhere-line")
     _elsewhere_options(parser)
     parsed = parser.parse_args(options)
+    if get_decision(did) is not None:  # desk.sh also gets here when the store's answer can't be checked
+        raise Refused("%s is in the store, but its answer can't be checked. Run fleet decisions doctor." % did)
     facts = _elsewhere_facts_from(parsed, did, caller)
     item = decision_desk_item(did)
     if item is None:
         raise ValueError("no such decision: %s" % did)
-    held = desk_elsewhere_line(item)
-    if held and held["verbatim"] == answer and (not _elsewhere_said(parsed) or all(
-            held.get(key) == facts.get(key) for key in ("where", "how", "derivedFrom"))):
+    held = _same_report(item, answer, parsed, facts)
+    if held:
         return held
     if _own_elsewhere_line(item):  # its place in the item is about to be taken
         append_once(decisions_log_path(), item["elsewhereLine"], "elsewhereId")
@@ -10868,7 +10878,7 @@ def decision_cli(args):
                         raise Refused("%s has an amended answer" % cid)
                     flush_elsewhere_lines(current)
                     item = {} if current else decision_desk_item(cid) or {}
-                    if valid_elsewhere_line(item.get("elsewhereLine")):
+                    if _own_elsewhere_line(item):
                         append_once(decisions_log_path(), item["elsewhereLine"], "elsewhereId")
                     _append_line(decisions_log_path(), json.dumps(rec))
                 asked = current and current.get("answer") == rec["verbatim"] and asks_was_it_you(current.get("answerCaller"))
@@ -10947,6 +10957,10 @@ def decision_cli(args):
                 if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
                     fields["subjectCheck"] = note
                 delivery = (sender, note)
+            if parsed.status == ELSEWHERE and not row.get("earlierAnswers"):
+                held = _same_report(desk_item or {}, answer, parsed, facts)
+                if held:  # reported before the call had a store row: the same line, not a second one
+                    facts, fields = held, dict(fields or {}, answeredAt=held["at"])
             with decision_delivery_lock(row["id"]):
                 marked = mark_decision(row["id"], answer, extra=fields, only_open=True, status=parsed.status, checked=row,
                                        answer_delivery=delivery, desk_relay=delivery is not None,
@@ -10980,10 +10994,14 @@ def decision_cli(args):
             return 0
         if verb == "log-elsewhere" and len(args) == 2:
             answer_fence()
-            line = desk_elsewhere_line(decision_desk_item(args[1]) or {})
-            if line is None:
-                raise ValueError("%s has no saved answers-log line" % args[1])
-            append_once(decisions_log_path(), line, "elsewhereId")
+            with decision_delivery_lock(args[1]):
+                row = get_decision(args[1])
+                if row is not None and row.get("status") != "open":  # answered since elsewhere-line looked
+                    raise closed_error(row)
+                line = desk_elsewhere_line(decision_desk_item(args[1]) or {})
+                if line is None:
+                    raise ValueError("%s has no saved answers-log line" % args[1])
+                append_once(decisions_log_path(), line, "elsewhereId")
             return 0
         if verb == "tell-elsewhere" and len(args) == 3:  # desk.sh elsewhere, for a desk item with no store row
             line = desk_elsewhere_line(decision_desk_item(args[1]) or {}) or {}

@@ -395,6 +395,64 @@ class Rows(Base):
         self.assertEqual(self.lines("Q1"), [])
         self.assertEqual(self.line()["verbatim"], "b: another answer")
 
+    def test_a_report_never_lands_on_a_typed_answer_that_cannot_be_checked(self):
+        self.answer("a: alone")
+        def log():
+            with open(mesh.decisions_log_path()) as f:
+                return f.read()
+        whole = log()
+        with open(mesh.decisions_log_path(), "a") as f:
+            f.write('{"id": "Q2", "amend": true, "verbatim": "a: alone | amended: no\n')
+        torn = log()
+        item = self.item()
+        self.elsewhere("Q2", "b: bundle", ok=False)
+        self.upkeep()
+        self.assertEqual(log(), torn)
+        self.assertEqual(self.item(), item)
+        with open(mesh.decisions_log_path(), "w") as f:
+            f.write(whole)
+        row = mesh.effective_answer_row(mesh.get_decision("Q2"))
+        self.assertEqual((row["status"], row["answer"]), ("answered", "a: alone"))
+
+    def store_row_appears_midway(self, **fields):
+        """The call gets a store row after its desk item is closed and before the line is in the log."""
+        row = self.rows()["Q2"]
+        self.desk_only()
+        undo = self.broken_log()
+        self.elsewhere("Q2", "b: bundle")
+        undo()
+        with open(os.path.join(self.state, "decisions.jsonl"), "a") as f:
+            f.write(json.dumps(dict(row, **fields)) + "\n")
+        return self.sh([sys.executable, os.path.join(ROOT, "lib", "fleet_mesh.py"), "decision", "log-elsewhere", "Q2"])
+
+    def test_an_open_store_row_that_appears_midway_does_not_lose_the_line(self):
+        p = self.store_row_appears_midway()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        first = self.line()
+        self.assertEqual(first["verbatim"], "b: bundle")
+        self.elsewhere("Q2", "b: bundle")
+        self.upkeep()
+        self.assertEqual(self.line(), first)
+        self.assertEqual(self.rows()["Q2"]["status"], KIND)
+        self.assertEqual(self.rows()["Q2"]["answeredAt"], first["at"])
+
+    def test_an_answered_store_row_that_appears_midway_gets_no_report(self):
+        p = self.store_row_appears_midway(status="answered", answer="a: alone")
+        self.assertIn("already answered", p.stdout + p.stderr)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.lines(), [])
+
+    def test_a_typed_desk_answer_does_not_write_a_saved_row_of_another_call(self):
+        self.desk_only()
+        undo = self.broken_log()
+        self.elsewhere("Q2", "a: alone")
+        undo()
+        self.edit_goal(lambda items: next(i for i in items if i["id"] == "Q2").update(status="open", answer=None))
+        self.edit_goal(lambda items: next(i for i in items if i["id"] == "Q2")["elsewhereLine"].update(id="Q1"))
+        self.answer("a: alone")
+        self.assertEqual(self.lines("Q1"), [])
+        self.assertEqual(self.line()["verbatim"], "a: alone")
+
     def test_the_board_and_the_info_pane_mark_it(self):
         self.elsewhere("Q2", "a: alone", "--where", "a <call>")
         self.assertEqual([r["reported"] for r in ui.route_state()["log"]], ["a <call>"])
