@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- The role check now covers all commands that change a peer's reach: only ROUTE or the human can give a relay peer more (fixes #1138). Any other role is told to ask ROUTE.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added
