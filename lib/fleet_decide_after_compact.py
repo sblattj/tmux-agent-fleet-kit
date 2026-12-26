@@ -98,27 +98,25 @@ def snapshot():
 
 
 def read():
-    """(open rows, [(id, lanes)], number of calls only the desk closed, number of damaged parts)."""
+    """(open rows, [(id, lanes)], number of calls only the desk closed, number of damaged parts,
+    whether the desk's goal file is damaged)."""
     import fleet_calls_table as table
+    import fleet_decisions_doctor as doctor
     import fleet_mesh as mesh
     data, lost = snapshot()
     # The kit's strict check says what is damaged. The lists' own lenient reader still shows an open call with a bad part.
     good, damaged = mesh._read_decision_rows(io.BytesIO(data), path=mesh._decisions_path())
     bad = len(damaged) + bool(lost)
     latest = {row["id"]: row for row in good}
-    bad += sum(1 for row in latest.values() if not isinstance(row.get("status"), str) or not row["status"].strip())
+    rows = table.display_rows(set(), lines=data.split(b"\n"))
+    listed = {row["id"] for row in rows}
+    # A call with no status the kit knows, or one the lenient reader drops, may be open: it counts as damage.
+    known = ("open", mesh.TABLED, mesh.TABLE_DROPPED) + doctor.CLOSED
+    bad += sum(1 for cid, row in latest.items() if cid not in listed or row.get("status") not in known)
     waiting = [(cid, lanes) for cid, lanes in ((cid, undelivered(row)) for cid, row in latest.items()) if lanes]
-    shown = []
-    for raw in data.split(b"\n"):
-        try:
-            row = mesh.decode_json(raw.decode("utf-8", "surrogateescape"))
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(row, dict):
-            shown.append(row)
-    rows = table.display_rows(set(), shown)
-    hidden = set(table.closed_on_desk(rows, set()))
-    return [row for row in table.open_rows(rows) if row["id"] not in hidden], waiting, len(hidden), bad
+    desk = set()  # what is wrong with the desk's goal file
+    hidden = set(table.closed_on_desk(rows, desk))
+    return [row for row in table.open_rows(rows) if row["id"] not in hidden], waiting, len(hidden), bad, bool(desk)
 
 
 def call_line(row, now):
@@ -137,14 +135,14 @@ def answer_line(cid, lanes):
 def undelivered_text():
     """`fleet decisions undelivered`: every such answer, with all its lanes."""
     try:
-        _, waiting, _, damaged = read()
+        _, waiting, _, damaged, _ = read()
     except Missing:
         return "The calls record is missing, so undelivered answers are unknown."
     lines = ["  %s  to %s" % (clip(cid, 200), ", ".join(clip(name, 200) for name in lanes)) for cid, lanes in waiting]
     if damaged:
         lines.append(damage_note(damaged, "fleet decisions doctor"))
     return "\n".join(["Answers not delivered yet: %d%s" % (
-        len(waiting), " (send one again: fleet decisions retry ID)" if waiting else "")] + lines)
+        len(waiting), " (send one again: fleet decisions retry ID; if it finds no relay, message the asker)" if waiting else "")] + lines)
 
 
 def damage_note(count, command):
@@ -173,7 +171,7 @@ def unknown(why, command=LIST):
 def text():
     import fleet_stale as stale
     try:
-        calls, waiting, hidden, damaged = read()
+        calls, waiting, hidden, damaged, desk = read()
     except Missing:
         return unknown("the calls record is missing")
     if damaged and not calls and not waiting:
@@ -185,6 +183,8 @@ def text():
             hidden, "is" if hidden == 1 else "are"))
     if damaged:
         notes.append(damage_note(damaged, LIST + " and " + ANSWERS))
+    if desk:
+        notes.append("the desk's goal file is damaged or can't be read, so a call it closed may still be listed: " + LIST)
     if not calls and not waiting and not notes:
         return "[fleet] After this chat was shortened (%s): no open calls and no undelivered answers in the saved " \
                "records." % stale.iso(now)

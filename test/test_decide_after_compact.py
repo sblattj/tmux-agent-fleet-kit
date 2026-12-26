@@ -293,7 +293,8 @@ class AfterCompact(Base):
                        lambda row: row.update(answerDelivery={**old, "pending": "lane-b"}),
                        lambda row: row.update(answerDelivery={**old, "pending": [5, "lane-b"]}),
                        lambda row: row.update(rev=float("inf")),
-                       lambda row: row.update(status=None), lambda row: row.update(status="")):
+                       lambda row: row.update(status=None), lambda row: row.update(status=""),
+                       lambda row: row.update(status="opne")):
             row = self.answered("Q903", {"lane-a": False})
             change(row)
             self.save(row)
@@ -304,6 +305,31 @@ class AfterCompact(Base):
                 self.assertIn("  Q901  ", out)
                 self.assertIn("1 part of the record is damaged", out)
                 self.assertNotIn("Q903", out)
+
+    def test_a_call_only_one_reader_can_use_is_never_dropped_in_silence(self):
+        self.save(self.call("Q901", at=5))  # the strict reader drops it, the lenient one lists it
+        out = self.run_hook()
+        self.assertIn("  Q901  ", out)
+        self.assertIn("1 part of the record is damaged", out)
+        self.store.write_text(json.dumps(self.call("Q901"))[:-1] + ', "x": ' + "[" * 500 + "]" * 500 + "}\n")
+        self.assertIn("  Q901  ", self.run_hook())
+        self.save(self.call("Q901\ud800"))
+        self.unknown("damaged")
+        self.save(self.call("Q901\ud800"), self.call("Q902"))
+        self.assertIn("1 part of the record is damaged", self.run_hook())
+
+    def test_every_status_the_kit_writes_is_no_damage(self):
+        self.save(*(self.call("Q90%d" % i, status=status) for i, status in enumerate(
+            ("answered", "answered-elsewhere", "overtaken", "tabled", "table-dropped"))))
+        self.assertIn("no open calls", self.run_hook())
+
+    def test_a_damaged_goal_file_is_told(self):
+        self.save(self.call("Q901"))
+        self.assertNotIn("goal file", self.run_hook())  # control
+        Path(self.goal).write_text('{"openCalls": [{"id": "Q901", "sta')
+        out = self.run_hook()
+        self.assertIn("  Q901  ", out)
+        self.assertIn("the desk's goal file is damaged or can't be read", out)
 
     def test_a_long_ttl_is_no_damage(self):
         self.save(self.call("Q901", ttl="400d"))
@@ -342,7 +368,8 @@ class AfterCompact(Base):
         self.save(self.call("Q901"), self.answered("Q903", {"lane-a": False}), self.answered("Q904", {"lane-a": True}))
         before = self.tree()
         out = self.run_ok([FLEET, "decisions", "undelivered"]).stdout
-        self.assertEqual(out, "Answers not delivered yet: 1 (send one again: fleet decisions retry ID)\n  Q903  to lane-a\n")
+        self.assertEqual(out, "Answers not delivered yet: 1 (send one again: fleet decisions retry ID; "
+                              "if it finds no relay, message the asker)\n  Q903  to lane-a\n")
         self.assertEqual(self.tree(), before)
         self.save(self.call("Q901"))
         self.assertEqual(self.run_ok([FLEET, "decisions", "undelivered"]).stdout, "Answers not delivered yet: 0\n")

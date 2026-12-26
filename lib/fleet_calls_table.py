@@ -145,10 +145,10 @@ def decision_lines():
         return recover(source, path, repair=False, report=None).split(b"\n")
 
 
-def display_rows(warnings, rows=None):
-    """Resolve identity before reading fields used for display."""
+def display_rows(warnings, rows=None, lines=None):
+    """Resolve identity before reading fields used for display. `lines` are the store's raw lines, when already read."""
     latest = {}
-    source = decision_lines() if rows is None else rows
+    source = rows if rows is not None else decision_lines() if lines is None else lines
     for position, raw in enumerate(source, 1):
         label = "line %d" % position
         try:

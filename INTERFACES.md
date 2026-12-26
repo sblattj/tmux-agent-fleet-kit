@@ -1223,7 +1223,8 @@ step has neither `inbox` nor `handoff`; an answer amended in the store keeps no 
 line. It reads the store once under its shared lock, changes no file, and never counts a showing or issues a receipt. A
 missing, unreadable or locked store, or a damaged one with nothing readable to list, is one line saying the open calls are
 unknown, about 3 seconds after the start at the latest; beside a list, damaged parts and a possibly lost write are counted
-on a last line. Silent for any other `source`, role or name, and in a side run. Codex, OpenCode, Kiro and Antigravity
+on a last line. A row only one of the kit's readers can use, or with a status the kit doesn't write, counts as damaged; a
+damaged goal file gets its own line, since a call it closed may then be listed. Silent for any other `source`, role or name, and in a side run. Codex, OpenCode, Kiro and Antigravity
 DECIDEs get no such print: the kit wires it for Claude Code only.
 **The doorbell carries the lines (issue #971).** A wake used to cost two full-context requests, one only to call
 `peer_inbox`. Now the wake text holds every unread row past the read cursor as `peer_inbox` prints them (`inbox_text`,
