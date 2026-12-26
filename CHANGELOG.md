@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The README gives one answer about Windows (refs #917). Its Limits list and the site page said there is no Windows support, while its starter step pointed to the Windows starter. All three now say the same: WSL 2 is the way in, it is not yet proven on a real Windows 11 PC, and there is no native Windows path. A test keeps them in agreement.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added

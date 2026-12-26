@@ -75,7 +75,7 @@
 cd tmux-agent-fleet-kit
 install/claude.sh      # or install/codex.sh, install/opencode.sh, install/kiro.sh, install/agy.sh
 fleet attach</code></pre>
-<p>Needs bash 3.2+, tmux 3.0+, jq, Python 3.9+ and the CLI you launch. Proven on macOS; the test suites also pass on Linux; no Windows. Every installer takes <code>--dry-run</code>.</p>
+<p>Needs bash 3.2+, tmux 3.0+, jq, Python 3.9+ and the CLI you launch. Proven on macOS; the test suites also pass on Linux. Every installer takes <code>--dry-run</code>. Windows: WSL 2 is the way in, with the one-line starter <code>irm https://sblattj.github.io/win | iex</code> in PowerShell. It is not yet proven on a real Windows 11 PC, so Windows is not a supported platform. There is no native Windows path: the fleet needs tmux.</p>
 
 <h2>Read more</h2>
 <ul>
