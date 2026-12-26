@@ -2645,7 +2645,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `Bash(fleet stop:*)`, `Bash(fleet reopen:*)`, `Bash(git commit:*)`, `Bash(git push:*)`; worker denies `Bash(fleet launch:*)`, `Bash(fleet park:*)`, `Bash(fleet stop:*)`,
   `Bash(fleet reopen:*)`. Every role denies AskUserQuestion. Kiro has the same fleet/git denies as `shell` match globs
   (`fleet park*`); PROVEN enforced under trust-all but `sh -c "fleet park X"` is not caught by them, so the role file and each lane's own
-  `KIRO_HOME` (`hooks/fleet-role-guard.json`, written at every launch and reopen beside copies of the human's hook files) carry a `PreToolUse`
+  `KIRO_HOME` (`hooks/fleet-role-guard.json`, written at every launch and reopen, in a tmux lane beside copies of the human's hook files) carry a `PreToolUse`
   hook (matcher `shell`; `lib/fleet_role_guard.py kiro-entry <role> <kit>` prints the entry, `kiro-home <role> <home>` writes the lane's file,
   `kiro-hook <role>` answers `deny` on stdout, or exits 2 when it can't decide; `kiro-version <kiro>` exits 1 and says why when that Kiro is
   too old to read a home's hooks, for the launch warning; doctor kind `kiro-role` lists role files and live lanes without the guard, #436); no AskUserQuestion equivalent (UNVERIFIED).

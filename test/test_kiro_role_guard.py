@@ -211,7 +211,7 @@ class Installer(Base):
         self.assertEqual({p.name: p.read_text() for p in self.agents.glob("fleet-*.json")}, before)
 
     def test_a_roles_own_hooks_are_kept_in_both_formats(self):
-        old = {"preToolUse": [{"matcher": "read", "command": "true"}]}
+        old = {"preToolUse": [{"matcher": "read", "command": "true", "timeout_ms": 120000}]}
         new = [{"name": "mine", "trigger": "Stop", "action": {"type": "command", "command": "true"}}]
         for n, own in enumerate((old, new)):
             roles, agents = self.tmp / ("roles%d" % n), self.tmp / ("own%d/agents" % n)
@@ -223,6 +223,7 @@ class Installer(Base):
             hooks = self.agent("worker", agents)["hooks"]
             self.assertEqual([h["trigger"] for h in hooks], ["preToolUse" if n == 0 else "Stop", "PreToolUse"])
             self.assertEqual(hooks[0]["action"], {"type": "command", "command": "true"})
+            self.assertEqual(hooks[0].get("timeout"), 120 if n == 0 else None)
             self.assertTrue(run_hook(hooks[1], payload("sh -c 'fleet park x'"))[0])
 
     def test_a_role_without_a_kit_guard_file_gets_no_hook(self):
@@ -288,6 +289,46 @@ class LaneHome(Base):
         self.overlay(lane, source, "worker")
         self.assertEqual(os.listdir(hooks), ["fleet-role-guard.json"])
 
+    def test_a_read_only_hook_file_and_a_folder_of_scripts(self):
+        lane, source = self.tmp / "lane-ro", self.tmp / "human-ro"
+        (source / "hooks/scripts").mkdir(parents=True)
+        (source / "hooks/scripts/log.sh").write_text("echo hi\n")
+        mine = source / "hooks/mine.json"
+        for text in ("1", "2"):  # a launch, then a reopen after the human changed the file
+            mine.unlink(missing_ok=True)
+            mine.write_text(text)
+            mine.chmod(0o444)
+            hooks = self.overlay(lane, source, "worker")
+            self.assertEqual((hooks / "mine.json").read_text(), text)
+            self.assertEqual((hooks / "scripts/log.sh").read_text(), "echo hi\n")
+            self.assertTrue((hooks / "fleet-role-guard.json").is_file())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_hooks_that_cannot_be_read_warn_and_the_lane_still_starts(self):
+        lane, source = self.tmp / "lane-un", self.tmp / "human-un"
+        (source / "hooks").mkdir(parents=True)
+        (source / "hooks/mine.json").write_text("{}")
+        for locked in (source / "hooks/mine.json", source / "hooks"):
+            mode = locked.stat().st_mode
+            locked.chmod(0)
+            try:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    hooks = self.overlay(lane, source, "worker")
+            finally:
+                locked.chmod(mode)
+            self.assertIn("without", err.getvalue())
+            self.assertEqual(os.listdir(hooks), ["fleet-role-guard.json"])
+
+    def test_a_home_whose_hooks_are_a_link_never_writes_through_it(self):
+        lane, source = self.tmp / "lane-ln", self.tmp / "human-ln"
+        (source / "hooks").mkdir(parents=True)
+        lane.mkdir()
+        (lane / "hooks").symlink_to(source / "hooks")
+        guard.kiro_home("worker", str(lane))
+        self.assertEqual(os.listdir(source / "hooks"), [])
+        self.assertEqual(os.listdir(lane / "hooks"), ["fleet-role-guard.json"])
+
 
 class Doctor(Base):
     def items(self, kiro_home, **env):
@@ -324,6 +365,8 @@ class Doctor(Base):
             self.assertTrue(i["finding"])
             self.assertEqual((i["kind"], i["verdict"], i["fix"]), ("kiro-role", "invalid", "fleet install kiro --no-desks"))
         self.assertIn("no role block", got["fleet-auth.json"]["detail"])
+        edit("auth", lambda d: d.update(hooks=[{"name": "fleet role guard", "action": {"command": 5}}]))
+        self.assertIn("fleet-auth.json", [Path(i["path"]).name for i in self.items(home)])
         self.assertIn("/nowhere/kit", got["fleet-route.json"]["detail"])
 
     def test_open_lanes_without_the_guard_in_their_home_are_named(self):
@@ -352,6 +395,19 @@ class Doctor(Base):
         f.write_text("#!/bin/sh\necho 'kiro-cli %s'\n" % version)
         f.chmod(0o755)
         return str(f)
+
+    def test_a_kiro_off_path_and_a_version_that_is_not_utf8(self):
+        home = self.tmp / "off-path"
+        (home / ".local/bin").mkdir(parents=True)
+        shutil.copy(self.kiro("2.0.0"), home / ".local/bin/kiro-cli")
+        env = {k: v for k, v in os.environ.items() if k != "FLEET_KIRO_BIN"}
+        with mock.patch.dict(os.environ, dict(env, HOME=str(home), PATH="/usr/bin:/bin"), clear=True):
+            got = self.items(self.agents.parent, FLEET_CLIS="kiro")
+        self.assertEqual([(i["name"], i["verdict"]) for i in got], [("Kiro version", "stale")])
+        f = self.tmp / "kiro-odd"
+        f.write_text("#!/bin/sh\nprintf 'kiro-cli 3.14.0 \\377\\n'\n")
+        f.chmod(0o755)
+        self.assertIsNone(guard.kiro_weaker(str(f)))
 
     def test_a_kiro_too_old_for_home_hooks_is_not_a_plain_ok(self):
         for version, words in (("2.12.9", "older than 2.13.0"), ("nonsense", "can't read the version"), ("2.13.0", None),

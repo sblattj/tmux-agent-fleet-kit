@@ -1241,7 +1241,9 @@ def check_kiro_roles():
 def check_kiro_lanes(guard):
     """Issue #436: what keeps open Kiro lanes from the whole role guard: a Kiro too old to read the hooks of a lane's own
     home, and each live lane whose home has no current guard (it started before the kit wrote one)."""
-    kiro = shutil.which(os.environ.get("FLEET_KIRO_BIN") or "kiro-cli")
+    name = os.environ.get("FLEET_KIRO_BIN") or "kiro-cli"
+    dirs = [] if os.sep in name else [os.path.expanduser(d) for d in ("~/.kiro/bin", "~/.local/bin")]
+    kiro = shutil.which(name) or shutil.which(name, path=os.pathsep.join(dirs))  # the order of lib/fleet_cli_bin.sh
     why = guard.kiro_weaker(kiro) if kiro and cli_in_use("kiro")[0] else None
     out = [item("kiro-role", "Kiro version", kiro, "stale", "kiro-cli update", why)] if why else []
     try:

@@ -910,6 +910,7 @@ kiro_tmux_home() { # issue #571, cmd_launch locals: a tmux kiro lane's overlay K
     out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" overlay --lane-home "$lh" --source "$khome" --role "$role" 2>&1) ||
       die "kiro lane home for $name: ${out#FAIL }"
     lh=${out##*$'\n'}
+    [ "$out" = "$lh" ] || printf '%s\n' "${out%$'\n'*}" >&2  # its warnings come before the home
     kiro_compact_apply "$lh"
   fi
   KIRO_HOME=$lh

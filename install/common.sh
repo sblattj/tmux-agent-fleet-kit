@@ -798,7 +798,8 @@ fc_install_kiro_roles() {
       '$a[0] | .name = $n | .prompt = $p
        | if (.hooks | type) == "object" then .hooks |= [to_entries[] | .key as $t | .value | to_entries[]
            | {name: "\($t)-\(.key)", trigger: $t, action: {type: "command", command: .value.command}}
-             + (if .value.matcher then {matcher: .value.matcher} else {} end)] else . end
+             + (if .value.matcher then {matcher: .value.matcher} else {} end)
+             + (if (.value.timeout_ms | type) == "number" then {timeout: (.value.timeout_ms / 1000 | ceil)} else {} end)] else . end
        | if $hook then .hooks = (.hooks // []) + [$hook] else . end
        | if $n == "fleet-probe" then .mcpServers = {fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$q,"serve"]}}
          elif $fleet_call then .mcpServers.fleet = {command:"python3",args:[$m,"serve","--kiro"]} else . end'

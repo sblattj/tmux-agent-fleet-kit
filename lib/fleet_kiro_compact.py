@@ -222,19 +222,33 @@ def overlay(lh, source, role=""):
 
 
 def _hooks(source, lh, role):
-    """The lane's own hooks/: copies of the source's hook files plus the role guard (issue #436). Never a link to the
-    source's: the guard would land in the human's home. Made again on every launch."""
+    """The lane's own hooks/: copies of the source's hook files, links to its subfolders (scripts a hook calls), plus the
+    role guard (issue #436). Never a link to the source's hooks/: the guard would land in the human's home. Made again on
+    every launch. A hook that can't be copied is named in a warning, and the lane still starts."""
     src, dst = os.path.join(source, "hooks"), os.path.join(lh, "hooks")
     if os.path.islink(dst):
         os.unlink(dst)
     os.makedirs(dst, exist_ok=True)
-    names = {n for n in os.listdir(src) if os.path.isfile(os.path.join(src, n))} if os.path.isdir(src) else set()
-    for n in names:
-        shutil.copy2(os.path.join(src, n), os.path.join(dst, n))
-    for n in os.listdir(dst):
+    for n in os.listdir(dst):  # out first: a copy keeps the source's mode, so a read-only one can't be written again
         p = os.path.join(dst, n)
-        if n not in names and n != fleet_role_guard.KIRO_HOME_FILE and (os.path.islink(p) or os.path.isfile(p)):
+        if n != fleet_role_guard.KIRO_HOME_FILE and (os.path.islink(p) or os.path.isfile(p)):
             os.unlink(p)
+    try:
+        names = os.listdir(src) if os.path.isdir(src) else []
+    except OSError as e:
+        warn(f"can't read your Kiro hooks, so this lane runs without them: {e}")
+        names = []
+    for n in names:
+        sp, dp = os.path.join(src, n), os.path.join(dst, n)
+        if n == fleet_role_guard.KIRO_HOME_FILE:  # the kit's own name
+            continue
+        if not os.path.isfile(sp):
+            _link(sp, dp)
+            continue
+        try:
+            shutil.copy2(sp, dp)
+        except OSError as e:
+            warn(f"can't copy your Kiro hook {n}, so this lane runs without it: {e}")
     fleet_role_guard.kiro_home(role, lh)
 
 

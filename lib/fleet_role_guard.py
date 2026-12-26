@@ -504,9 +504,11 @@ def kiro_home(role, home, kit=ROOT):
     folder = os.path.join(home, "hooks")
     path = os.path.join(folder, KIRO_HOME_FILE)
     if not os.path.isfile(guard_file(role)):
-        if os.path.lexists(path):
+        if os.path.lexists(path) and not os.path.islink(folder):
             os.unlink(path)
         return
+    if os.path.islink(folder):  # a lane home from before the guard: the link leads into the human's own hooks
+        os.unlink(folder)
     os.makedirs(folder, exist_ok=True)
     part = "%s.%d.part" % (path, os.getpid())
     with open(part, "w") as f:
@@ -520,7 +522,8 @@ def kiro_weaker(kiro):
     import subprocess  # here only: the hook runs before every shell command and must start fast
     part = "its fleet lanes have the weaker role guard: a goal's steps and helper agents may not be covered"
     try:
-        r = subprocess.run([kiro, "--version"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        r = subprocess.run([kiro, "--version"], capture_output=True, text=True, errors="replace", timeout=20,
+                           stdin=subprocess.DEVNULL)
         found = re.search(r"(\d+)\.(\d+)\.(\d+)", r.stdout)
     except (OSError, subprocess.SubprocessError):
         found = None
@@ -542,7 +545,7 @@ def kiro_home_problem(role, home):
         script = shlex.split(hooks[0]["action"]["command"])[1]
     except FileNotFoundError:
         return "started without the role guard in its own home"
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         return "the role guard in its own home is broken"
     if hooks != [kiro_entry(role, os.path.dirname(os.path.dirname(script)))] or not os.path.isfile(script):
         return "the role guard in its own home is not the one this kit writes"
@@ -565,7 +568,7 @@ def kiro_problem(path):
         return "no role block of its own: a session opened with it outside a lane runs a denied command inside sh -c"
     try:
         script = shlex.split(ours[0]["action"]["command"])[1]
-    except (KeyError, IndexError, TypeError, ValueError):
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         script = ""
     if ours != [kiro_entry(role, os.path.dirname(os.path.dirname(script)))]:
         return "its role block is not the one this kit installs"
