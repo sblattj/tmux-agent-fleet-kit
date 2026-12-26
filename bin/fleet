@@ -715,13 +715,15 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 lean_probe_plan() { # issue #1130, cmd_launch locals: sets lean to the plan (JSON) for a lean probe start, or leaves it
   # empty for the full start. It reads the env the lane gets, so an --env home or config folder counts.
   local k v e=() why
+  # its base is the shell's env, so what the lane won't have goes (-u): else the wrong home files would be left out
   [ "$cli:${ocgen:-}" != opencode:v2 ] || return 0  # v2 has another plugin interface; not measured
   for k in HOME XDG_CONFIG_HOME CLAUDE_CONFIG_DIR; do
-    v=$(launch_config_env "$k"); [ -z "$v" ] || e+=("$k=$v")
+    v=$(launch_config_env "$k"); if [ -n "$v" ]; then e+=("$k=$v"); elif [ "$k" != HOME ]; then e=(-u "$k" ${e[@]+"${e[@]}"}); fi
   done
   lean=$(env ${e[@]+"${e[@]}"} FLEET_CONFIG_DIR="$FLEET_CONFIG_DIR" python3 "$ROOT/lib/fleet_lean_probe.py" plan --cli "$cli") || lean=
   if [ "$(jq -r '.lean' <<< "${lean:-null}" 2>/dev/null)" != true ]; then
     why=$(jq -r '.why // ""' <<< "${lean:-null}" 2>/dev/null) || why=
+    [ -n "$why" ] || why='warn: lib/fleet_lean_probe.py gave no answer'
     lean=
     case $why in 'warn: '*) printf 'warn: %s starts with the full home files, not lean: %s\n' "$name" "${why#warn: }" >&2 ;; esac
   fi
@@ -746,8 +748,8 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   if [ "$role" = probe ]; then
     if [ -n "${lean:-}" ]; then # issue #1130: only the agent's prompt text and one plugin; its tools and permissions stay
       if [ "$dry" = 0 ]; then mkdir -p "$ldir"; jq -r .text <<< "$lean" > "$ldir/$name.role.md" || die "could not write $ldir/$name.role.md"; fi
-      goalcmd=$(jq -c --argjson l "$lean" --arg a "$selected_profile" --arg f "$ldir/$name.role.md" \
-        '. * {agent: {($a): {prompt: "{file:\($f)}"}}, plugin: [$l.plugin]}' <<< "$goalcmd") || die "could not build the lean probe config"
+      goalcmd=$(jq -c --argjson p "$(jq -c .plugin <<< "$lean")" --arg a "$selected_profile" --arg f "$ldir/$name.role.md" \
+        '. * {agent: {($a): {prompt: "{file:\($f)}"}}, plugin: [$p]}' <<< "$goalcmd") || die "could not build the lean probe config"
     fi
     occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$goalcmd") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
     exports="export OPENCODE_DISABLE_AUTOUPDATE=1"
@@ -2176,8 +2178,8 @@ cmd_launch() {
         + (if $lrs == 1 then {autoContinueAtUsageLimit: false} else {} end)' "$rdir/$role.claude.json") \
         || die "could not build the lane settings from $rdir/$role.claude.json"
       if [ -n "$lean" ]; then # issue #1130: leave out the home files and the tools a probe never uses
-        rsetjson=$(printf '%s' "$rsetjson" | jq --argjson l "$lean" '. + {claudeMdExcludes: $l.settings.claudeMdExcludes}
-          | .permissions.deny += $l.settings.deny | .env += $l.settings.env') || die "could not build the lean probe settings"
+        rsetjson=$(printf '%s' "$rsetjson" | jq --argjson s "$(jq -c .settings <<< "$lean")" '. + {claudeMdExcludes: $s.claudeMdExcludes}
+          | .permissions.deny += $s.deny | .env += $s.env') || die "could not build the lean probe settings"
       fi
       # issue #920: the box's [mcp_deny] list for this role (roles.toml) leaves those MCP servers out of the lane
       local mcpdeny

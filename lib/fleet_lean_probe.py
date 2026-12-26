@@ -13,12 +13,16 @@ Anything missing gives the full start, so a probe never runs without rules. `why
 should hear about it (the file is there but can't be used); a missing file or the setting is a choice and is not one.
 Only text and the list of unused tools change here. The read-only limits stay in roles/probe.* and bin/fleet.
 """
+import glob
 import json
 import os
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import fleet_browser_need  # noqa: E402
+import fleet_roles  # noqa: E402
+
 ROOT = os.path.dirname(HERE)
 RULES = "probe-rules.md"
 END = "<!-- end of probe rules -->"  # the last line of that file: without it the file was cut short
@@ -32,14 +36,21 @@ def config_dir():
 
 
 def setting():
-    r = subprocess.run([sys.executable, os.path.join(HERE, "fleet_roles.py"), "get", "lean_probe"],
-                       capture_output=True, text=True, timeout=20)
-    return r.stdout.strip()
+    """(value, error): error when roles.toml can't say, so a mistyped "off" is never taken for on."""
+    s, path, err = fleet_roles.load(warn=False)
+    if err and (err.startswith("can't read") or "lean_probe" in err):
+        return None, "%s: %s" % (path, err)
+    return s.get("lean_probe", fleet_roles.KIT_TOP["lean_probe"]), None
 
 
 def read(path):
-    with open(path, encoding="utf-8") as f:
-        return f.read().strip()
+    if not os.path.isfile(path):  # a pipe would hang the launch
+        raise OSError(0, "not a file") if os.path.exists(path) else FileNotFoundError(2, "no such file")
+    with open(path, encoding="utf-8-sig") as f:
+        text = f.read().strip()
+    if "\0" in text:
+        raise OSError(0, "not text")
+    return text
 
 
 def homes():
@@ -49,30 +60,44 @@ def homes():
 
 
 def claude_files():
-    """Home files Claude Code loads by itself. ~/AGENTS.md counts as a parent folder's file once no CLAUDE.md is left."""
+    """Home files Claude Code loads by itself. A probe's folder is under home by default, so home's own files, .claude
+    ones included, also count as a parent folder's; the AGENTS.md ones load once no CLAUDE.md is left."""
     out = []
     for h in homes():
-        c = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(h, ".claude")
-        out += [os.path.join(c, "CLAUDE.md"), os.path.join(c, "rules", "**")]
+        for c in (os.environ.get("CLAUDE_CONFIG_DIR"), os.path.join(h, ".claude")):
+            out += [os.path.join(c, n) for n in ("CLAUDE.md", "AGENTS.md", os.path.join("rules", "**"))] if c else []
         out += [os.path.join(h, n) for n in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")]
     return list(dict.fromkeys(out))
 
 
 def opencode_files():
-    out = []
+    """Home files OpenCode loads by itself, and those the home config lists under `instructions` (the installer lists the
+    shared fleet rules there). A URL or a path relative to the project stays."""
+    out = [os.path.join(config_dir(), "AGENTS.fleet.md")]
     for h in homes():
         x = os.environ.get("XDG_CONFIG_HOME") or os.path.join(h, ".config")
         out += [os.path.join(x, "opencode", "AGENTS.md"), os.path.join(h, ".claude", "CLAUDE.md"),
                 os.path.join(h, "AGENTS.md"), os.path.join(h, "CLAUDE.md")]
+        for n in ("config.json", "opencode.json", "opencode.jsonc"):
+            try:
+                listed = fleet_browser_need.load_jsonc(read(os.path.join(x, "opencode", n))).get("instructions")
+            except (OSError, ValueError, AttributeError):  # no such file, or one OpenCode can't use either
+                continue
+            for f in listed if isinstance(listed, list) else []:
+                f = os.path.join(h, f[2:]) if isinstance(f, str) and f.startswith("~/") else f
+                if isinstance(f, str) and os.path.isabs(f):
+                    out += [f] + glob.glob(f, recursive=True)
     return list(dict.fromkeys(out))
 
 
 def plan(cli):
     if cli not in ("claude", "opencode"):
         return {"lean": False, "why": "no lean start for %s" % cli}
-    s = setting()
+    s, err = setting()
+    if err:
+        return {"lean": False, "why": "warn: " + err}
     if s != "on":
-        return {"lean": False, "why": "roles.toml lean_probe is %s" % (s or "unreadable")}
+        return {"lean": False, "why": "roles.toml lean_probe is %s" % s}
     mine = os.path.join(config_dir(), RULES)
     if not os.path.lexists(mine):
         return {"lean": False, "why": "no %s" % mine}
@@ -80,16 +105,17 @@ def plan(cli):
         own = read(mine)
     except (OSError, UnicodeDecodeError) as e:
         return {"lean": False, "why": "warn: can't read %s (%s)" % (mine, getattr(e, "strerror", None) or "not text")}
-    if not own.endswith(END):
+    if own.split("\n")[-1].strip() != END:
         return {"lean": False, "why": "warn: %s is %s" % (mine, "cut short: its last line is not " + END if own else "empty")}
     own = own[:-len(END)].strip()
-    if not own:
+    if all(not x.strip() or x.startswith("#") for x in own.split("\n")):
         return {"lean": False, "why": "warn: %s holds no rules" % mine}
     text = "\n\n".join([read(os.path.join(ROOT, "roles", "probe.md")),
                         read(os.path.join(ROOT, "roles", "probe-rules.txt")),
                         "## The human's own rules\n\n" + own]) + "\n"
     out = {"lean": True, "text": text}
     if cli == "claude":
+        # easel: a chart tool Claude Code itself brings, whatever the MCP settings say
         out["settings"] = {"claudeMdExcludes": claude_files(),
                            "deny": ["mcp__fleet__" + t for t in MESH_EXTRA] + ["mcp__easel__chart"],
                            "env": {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}}

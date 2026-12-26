@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -33,7 +34,7 @@ END = "<!-- end of probe rules -->"
 READ_ONLY = ["Read", "Grep", "Glob", "WebFetch"]
 EXTRA = ["decision_refresh", "decision_revise", "outbox_verify", "peer_list", "side_end", "side_list", "side_start"]
 # every home file Claude Code can load by itself, relative to the home folder
-HOME_FILES = [".claude/CLAUDE.md", ".claude/rules/**", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"]
+HOME_FILES = [".claude/CLAUDE.md", ".claude/AGENTS.md", ".claude/rules/**", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"]
 # each safety and writing rule the short text must hold, word for word
 RULES = [
     'Never rm -rf a path built from a bare variable; write rm -rf "${S:?}/${k:?}" or a literal path.',
@@ -59,7 +60,7 @@ class Lean(unittest.TestCase):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="tafk-leanprobe-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         env = {k: v for k, v in os.environ.items()
-               if k not in ("TMUX", "TMUX_PANE") and not k.startswith(("FLEET_", "CLAUDE", "OPENCODE", "XDG_"))}
+               if k not in ("TMUX", "TMUX_PANE") and not k.startswith(("FLEET_", "CLAUDE", "OPENCODE", "XDG_", "KIRO"))}
         env.update(HOME=self.p("home"), XDG_CONFIG_HOME=self.p("xdg"), FLEET_CONFIG_DIR=self.p("config"),
                    FLEET_STATE=self.p("state"), FLEET_CLAUDE_HOME=self.p("claude"), FLEET_DIR=self.p("work"),
                    FLEET_CLAUDE_MANAGED_DIRS=self.p("managed"), FLEET_NO_DESKS="1", FLEET_UI_PAGES="off",
@@ -82,6 +83,7 @@ class Lean(unittest.TestCase):
             with open(os.path.join(ROOT, "roles", r + ".opencode.json")) as f:
                 agent["fleet-" + r] = json.load(f)
         self.write("xdg/opencode/opencode.json", json.dumps({"agent": agent}))
+        self.write("home/.kiro/agents/fleet-probe.json", json.dumps({"name": "fleet-probe"}))
         rows = fleet_probe_contract.state_paths(self.p("state"))["rows"]
         os.makedirs(os.path.dirname(rows), exist_ok=True)
         with open(rows, "w") as f:
@@ -148,6 +150,7 @@ class Claude(Lean):
         # exactly the home files: none missing, and nothing of the probe's own folder
         self.assertEqual(sorted(lean.pop("claudeMdExcludes")), sorted(self.p("home", f) for f in HOME_FILES))
         self.assertEqual(lean["env"].pop("CLAUDE_CODE_DISABLE_ADVISOR_TOOL"), "1")
+        self.assertEqual(lean["env"].pop("FLEET_DESK_TRIM"), "CLAUDE_CODE_DISABLE_ADVISOR_TOOL")  # names it for ACP lanes
         deny = lean["permissions"]["deny"]
         self.assertEqual([d for d in full["permissions"]["deny"] if d not in deny], [])
         self.assertEqual(sorted(set(deny) - set(full["permissions"]["deny"])),
@@ -168,10 +171,15 @@ class Claude(Lean):
 
     def test_lean_prompt_in_either_rules_scope(self):
         for scope in ("lanes", "global"):
-            self.write("config/rules.env", "RULES_SCOPE=%s\n" % scope)
+            self.write("config/rules.env", "FLEET_RULES_SCOPE=%s\n" % scope)
             r = self.launch("lp-c", "claude")
             self.assertEqual(self.prompt_file(r), self.p("state", "launch", "lp-c.role.md"), scope)
             self.is_lean(r)
+            os.rename(self.p("config", "probe-rules.md"), self.p("mine.md"))
+            r = self.launch("lp-c", "claude")
+            self.is_full(r)  # control: the full start's prompt file does follow the scope
+            self.assertEqual(self.prompt_file(r) == self.p("state", "launch", "lp-c.role.md"), scope == "lanes", scope)
+            os.rename(self.p("mine.md"), self.p("config", "probe-rules.md"))
 
     def test_fallbacks_keep_the_full_start(self):
         own = self.p("config", "probe-rules.md")
@@ -179,7 +187,9 @@ class Claude(Lean):
         r = self.launch("lp-c", "claude")
         self.is_full(r)
         self.assertNotIn("not lean", r.stderr)  # never set up: a choice, no noise
-        for label, text in (("empty", " \n"), ("only the end line", END + "\n"), ("cut short", OWN + "\n")):
+        for label, text in (("empty", " \n"), ("only the end line", END + "\n"), ("cut short", OWN + "\n"),
+                            ("end marker inside a line", OWN + " " + END + "\n"), ("only a title", "# Mine\n" + END),
+                            ("a NUL byte", OWN + "\0\n" + END), ("a byte-order mark", "\ufeff" + END)):
             self.own(text)
             r = self.launch("lp-c", "claude")
             self.is_full(r)
@@ -193,6 +203,10 @@ class Claude(Lean):
         with open(own, "wb") as f:
             f.write(b"\xff\xfe\x00rules")
         self.is_full(self.launch("lp-c", "claude"))
+        os.unlink(own)
+        os.mkfifo(own)  # nobody writes to it: reading it would hang
+        self.assertIn("not a file", self.plan()["why"])
+        os.unlink(own)
         self.own(OWN + "\n" + END + "\n")
         if os.geteuid():
             os.chmod(own, 0)
@@ -216,7 +230,38 @@ class Claude(Lean):
 
     def test_moved_claude_folder(self):
         ex = self.plan(CLAUDE_CONFIG_DIR=self.p("cc"))["settings"]["claudeMdExcludes"]
-        self.assertIn(self.p("cc", "CLAUDE.md"), ex)
+        for f in (self.p("cc", "CLAUDE.md"), self.p("home", ".claude", "CLAUDE.md")):  # the second as a parent folder's
+            self.assertIn(f, ex)
+
+    def test_the_lane_env_names_the_folder_not_this_shell(self):
+        s = self.settings(self.launch("lp-c", "claude", "--env", "CLAUDE_CONFIG_DIR=" + self.p("lane-cc")))
+        self.assertIn(self.p("lane-cc", "CLAUDE.md"), s["claudeMdExcludes"])
+        if not shutil.which("tmux"):
+            self.skipTest("no tmux")
+        tm = ["tmux", "-L", self.env["FLEET_TMUX_SOCKET"]]
+        self.addCleanup(subprocess.run, tm + ["kill-server"], env=self.env, capture_output=True)
+        subprocess.run(tm + ["-f", os.devnull, "new-session", "-d", "-s", "leanprobe", "sleep 300"], env=self.env,
+                       check=True, timeout=60)
+        self.env["CLAUDE_CONFIG_DIR"] = self.p("shell-cc")  # the running server, and so the lane, doesn't have it
+        ex = self.settings(self.launch("lp-c", "claude"))["claudeMdExcludes"]
+        self.assertNotIn(self.p("shell-cc", "CLAUDE.md"), ex)
+        self.assertIn(self.p("home", ".claude", "CLAUDE.md"), ex)
+
+    def test_a_long_rules_file_is_no_command_line(self):
+        self.own("a rule of forty characters or thereabouts\n" * 40000 + END + "\n")  # 1.6 MB, over macOS's limit
+        self.is_lean(self.launch("lp-c", "claude"))
+        self.assertIn("## start lean", self.launch("lp-o", "opencode").stdout)
+
+    def test_a_failed_helper_is_the_full_start_and_says_so(self):
+        kit = self.p("kit")
+        for d in ("bin", "lib", "roles", "install"):
+            shutil.copytree(os.path.join(ROOT, d), os.path.join(kit, d))
+        with open(os.path.join(kit, "lib", "fleet_lean_probe.py"), "w") as f:
+            f.write("raise SystemExit(3)\n")
+        with mock.patch.dict(globals(), FLEET=os.path.join(kit, "bin", "fleet")):
+            r = self.launch("lp-c", "claude")
+        self.is_full(r)
+        self.assertIn("gave no answer", r.stderr)
 
 
 class Text(Lean):
@@ -257,6 +302,13 @@ class Text(Lean):
             self.assertEqual(fleet_roles.validate(fleet_roles.parse('lean_probe = "%s"\n' % v))["lean_probe"], v)
         with self.assertRaises(fleet_roles.RolesError):
             fleet_roles.validate(fleet_roles.parse('lean_probe = "maybe"\n'))
+        for bad in ("off", '"Off"', '"maybe"'):  # a mistyped off is not on
+            self.write("config/roles.toml", "lean_probe = %s\n" % bad)
+            p = self.plan()
+            self.assertFalse(p["lean"], bad)
+            self.assertTrue(p["why"].startswith("warn: "), p)
+        self.write("config/roles.toml", "no_such_key = 1\n")
+        self.assertTrue(self.plan()["lean"])  # control: another key's mistake is not ours
 
 
 class OpenCode(Lean):
@@ -272,10 +324,26 @@ class OpenCode(Lean):
         self.assertEqual(len(mine), 1)
         self.assertEqual(mine[0][0], "file://" + os.path.join(LIB, "fleet_lean_probe_opencode.js"))
         self.assertEqual(sorted(mine[0][1]["files"]), sorted([
-            self.p("xdg", "opencode", "AGENTS.md"), self.p("home", ".claude", "CLAUDE.md"),
+            self.p("config", "AGENTS.fleet.md"), self.p("xdg", "opencode", "AGENTS.md"), self.p("home", ".claude", "CLAUDE.md"),
             self.p("home", "AGENTS.md"), self.p("home", "CLAUDE.md")]))
         lean["plugin"].remove(mine[0])
         self.assertEqual(lean, full)
+
+    def test_the_home_configs_own_instructions_are_left_out_too(self):
+        self.write("home/notes/a.md", "A\n")
+        self.write("xdg/opencode/opencode.jsonc", """{ // the user's own
+          "instructions": ["~/notes/one.md", "%s", "https://example.com/r.md", "docs/project.md", 7,], }"""
+                   % self.p("home", "notes", "*.md"))
+        files = self.plan("opencode")["plugin"][1]["files"]
+        for f in ("one.md", "a.md"):
+            self.assertIn(self.p("home", "notes", f), files)
+        self.assertEqual([f for f in files if "example.com" in f or "project" in f or not isinstance(f, str)], [])
+
+    def test_a_missing_rules_file_starts_as_before(self):
+        os.unlink(self.p("config", "probe-rules.md"))
+        r = self.launch("lp-o", "opencode")
+        self.assertIn("## start full", r.stdout)
+        self.assertNotIn("agent", self.occ(r))
 
     def test_kiro_starts_as_before(self):
         self.assertFalse(self.plan("kiro")["lean"])
@@ -356,6 +424,16 @@ class RealClaude(Lean):
         self.assertEqual([f for f, m in marks.items() if m in body], [])
         self.assertIn("MARKPROJECT", body)
         self.assertIn(marks[".claude/CLAUDE.md"], self.first_request({}))  # control: it loads without the list
+
+    def test_no_home_agents_file_either(self):  # these load only when no CLAUDE.md is left
+        marks = {".claude/AGENTS.md": "MARKDOTHOME", "AGENTS.md": "MARKHOME"}
+        for f, m in marks.items():
+            self.write("home/" + f, m + "\n")
+        os.makedirs(self.p("home", "work"))
+        body = self.first_request({"claudeMdExcludes": self.plan()["settings"]["claudeMdExcludes"]})
+        self.assertEqual([f for f, m in marks.items() if m in body], [])
+        print("without the list these load:", [f for f, m in marks.items() if m in self.first_request({})],
+              file=sys.stderr)
 
 
 if __name__ == "__main__":
