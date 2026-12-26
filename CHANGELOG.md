@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed
+
+- A pause at a bad moment no longer costs a message its retries or wakes a lane twice (fixes #1119). A retry that meets a pause is not counted, nor is the paused time. A lane that a later message woke is not woken again for what the pause held. A wake that waits for an input box presses nothing once the fleet is paused.
+- A message to a desk that is still starting is no longer lost (fixes #1119). When the start screen swallowed the typed pointer, the kit types it once more; before, it waited for good. It is not typed again in a pane too small to show two pointers, with a blank or a non-ASCII letter in the state folder's path, or once a person pressed a key there: that message still waits, and ROUTE is told.
+  - Known limit: a lane started less than a minute ago has not drawn its input box yet, and a person presses an arrow key in it, then switches window or detaches within about 30 seconds. The second pointer can then land in the middle of the first one or of the person's words. Nothing is deleted or sent, but the lane's later messages wait until someone clears its input box, and ROUTE is told.
+- A lock left by a crash or a power cut no longer blocks anything when another program has its process number now (fixes #1119). This covers `fleet desks restart`, `fleet desks move`, desktop lanes and the release gate. Two commands that find the same old lock at once can't both take it.
+- `fleet desks move` and its `--recover` say a desk is back only when it is (fixes #1068).
+  - The rollback wants the old session's start confirmed. A pane that is up but was not confirmed gets its own message, and the move record stays.
+  - `--recover` changes nothing while tmux does not answer, or while the desk's start was never confirmed and nothing shows that it works now.
+  - When the new CLI's pane can't be stopped, the old session is not started and the desk's settings are not put back over it. The message says what to run.
+  - One failed read of the tmux server's id no longer makes a desk that is back read as down.
+- A restore after a restart now ends with `OK restore done: the fleet is up` (fixes #1119).
+
 ## v1.0.48 (2026-12-25)
 
 ### Added
@@ -61,15 +74,6 @@
 - `fleet decisions queue`, `ll`, `lc` and `lr` no longer crash when the store has a call with an alias that has no row of its own (fixes #1090). In that case the info pane also drew its "waiting on you" calls with no labels; it shows them again.
 - A `fleet restore` that was killed while the desks came up, then run again, left the desks in a window named after one of them, a spare `home` window, and a lane that started late at the end of the list (refs #1075). `fleet restore` now also runs `fleet desks up` when a desk that runs is not in its recorded window, `desks up` names the shared desk window and drops the idle `home` placeholder, and the workers' windows go back to their recorded order.
 - A goal lane could come back from a pause or a restore without its goal: if it waited on `fleet resume` again just before reading that the fleet had resumed, the kit dropped the re-arm and nothing typed `/goal` back. A wait for a resume that has already come now keeps the re-arm (refs #1075).
-- A pause at a bad moment no longer costs a message its retries or wakes a lane twice (refs #ISSUE). A retry that meets a pause is not counted, nor is the paused time. A lane that a later message woke is not woken again for what the pause held. A wake that waits for an input box presses nothing once the fleet is paused.
-- A message to a desk that is still starting is no longer lost (refs #ISSUE). When the start screen swallowed the typed pointer, the kit types it once more; before, it waited for good. It is not typed again in a pane too small to show two pointers, with a blank or a non-ASCII letter in the state folder's path, or once a person pressed a key there: that message still waits, and ROUTE is told.
-- A lock left by a crash or a power cut no longer blocks anything when another program has its process number now (refs #ISSUE). This covers `fleet desks restart`, `fleet desks move`, desktop lanes and the release gate. Two commands that find the same old lock at once can't both take it.
-- `fleet desks move` and its `--recover` say a desk is back only when it is (fixes #1068).
-  - The rollback wants the old session's start confirmed. A pane that is up but was not confirmed gets its own message, and the move record stays.
-  - `--recover` changes nothing while tmux does not answer, or while the desk's start was never confirmed and nothing shows that it works now.
-  - When the new CLI's pane can't be stopped, the old session is not started and the desk's settings are not put back over it. The message says what to run.
-  - One failed read of the tmux server's id no longer makes a desk that is back read as down.
-- A restore after a restart now ends with `OK restore done: the fleet is up` (refs #ISSUE).
 
 ## v1.0.47 (2026-12-24)
 
