@@ -21,6 +21,7 @@
 - A PR handed back to its shared PR lane (`fleet pr-lanes return`) now stays there (fixes #1105). The next sweep or `find-new` gave it straight back to the live lane whose goal names it, or that opened it. It stays until it is moved with `dedicate`, the lane it left and every lane that claimed it then are off the roster, or PR lanes are turned off; a PR with a failing required check or a needs-work review can still get a lane of its own. `status` and `brief` say when a return is in force.
 - A GitHub token step that moves the active `gh` account no longer tells you to run `gh auth switch`, which AUTH may not run. The error says what moved and that AUTH sends ROUTE an `AUTH-FIX` (refs #1106).
 - ROUTE can no longer answer Claude's "This session belongs to another account" dialog: `fleet account-dialog answer`, `proof` and `run` are for AUTH and the human only. The kit's watcher and launch proof work as before. A leading `--` no longer gets past the role check, here or on `fleet account-rollover run` (fixes #1106).
+- After a computer restart, a later program with the same process number as the one named in a leftover roster lock could let two writers hold the lock at once (refs #1053, refs #1114). A waiter now asks again whether the old owner is gone before it finishes a takeover. A takeover that cannot finish (full disk, unwritable lock dir) also no longer runs past its timeout. Rarer takeover timing cases remain.
 
 ## v1.0.48 (2026-12-25)
 

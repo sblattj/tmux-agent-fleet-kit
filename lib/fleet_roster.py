@@ -120,9 +120,17 @@ def _holds(d, pid):
 def _install_pid(d):
     """Make this process the owner of lock dir d: link a complete pid file to d/pid in one exclusive step.
     False when d/pid already exists (someone else owns d) or d is gone. The boot note goes in first, so no reader
-    sees the pid without it; one an earlier boot left for this pid goes out."""
+    sees the pid without it; one an earlier boot left for this pid goes out. While the notes name only earlier boots,
+    a claim holding this pid is the leftover pid file, not a live owner's: it goes out first, or a waiter would put it
+    back as ours once the new note is in, and we would wait for ourselves."""
     pre = "boot.%d." % os.getpid()
     with contextlib.suppress(OSError):
+        if not _holds(d, os.getpid()):
+            for n in os.listdir(d):
+                if n.startswith("claim."):
+                    with contextlib.suppress(OSError), open(os.path.join(d, n)) as f:
+                        if f.read().strip() == str(os.getpid()):
+                            os.unlink(f.name)
         for n in os.listdir(d):
             if n.startswith(pre):
                 os.unlink(os.path.join(d, n))
@@ -195,23 +203,26 @@ def _mkdir_acquire(state, timeout):
                 claim = os.path.join(d, "claim.%d.%d" % (os.getpid(), random.randint(0, 1 << 30)))
                 try:
                     os.rename(os.path.join(d, "pid"), claim)  # only one claimer can take this pid file
+                except FileNotFoundError:
+                    continue  # another writer moved it, so things changed: look again, even past the deadline
                 except OSError:
-                    continue
-                try:
-                    with open(claim) as f:
-                        claimed = f.read().strip()
-                except OSError:
-                    claimed = ""
-                if claimed == pid and _install_pid(d):
+                    pass  # no return to the top from here on: every failed try meets the deadline and the sleep
+                else:
+                    try:
+                        with open(claim) as f:
+                            claimed = f.read().strip()
+                    except OSError:
+                        claimed = ""
+                    # asked again after the rename: a later program with this pid may have taken the lock since we judged it
+                    if claimed == pid and not _holds(d, claimed) and _install_pid(d):
+                        _unlink(claim)
+                        sys.stderr.write("WARN took over a stale roster lock (owner pid %s is gone)\n" % pid)
+                        return d
+                    try:  # not a dead owner's (a writer took over first): put it back, never over anyone's
+                        os.link(claim, os.path.join(d, "pid"))
+                    except OSError:
+                        pass
                     _unlink(claim)
-                    sys.stderr.write("WARN took over a stale roster lock (owner pid %s is gone)\n" % pid)
-                    return d
-                try:  # not the dead owner's (a writer took over first): put it back, never over anyone's
-                    os.link(claim, os.path.join(d, "pid"))
-                except OSError:
-                    pass
-                _unlink(claim)
-                continue
         elif _live_claim(d):
             nopid_since = None  # held: its owner's pid file is in a taker's claim, not gone; we put it back
         elif os.path.isdir(d):
@@ -221,7 +232,6 @@ def _mkdir_acquire(state, timeout):
                 if not _live_claim(d) and _install_pid(d):
                     sys.stderr.write("WARN took over a roster lock with no owner pid\n")
                     return d
-                continue
         if time.monotonic() >= deadline:
             raise RosterLockTimeout("could not lock %s within %gs%s" % (
                 roster_path(state), timeout, (" (held by pid %s)" % pid) if pid else ""))
