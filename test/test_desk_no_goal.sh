@@ -30,7 +30,8 @@ cleanup() {
 }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
-tm -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -c "$T/work"
+# -n: an unnamed window is renamed to its command a moment later, which snap() would read as a change
+tm -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n base -c "$T/work"
 
 cat > "$T/stub" <<'PY'
 #!/usr/bin/env python3
