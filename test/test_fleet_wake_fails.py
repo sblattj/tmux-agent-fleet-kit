@@ -14,7 +14,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import test_fleet_sleep as tfs  # noqa: E402
+import fleet_sleep_base as tfs  # noqa: E402
 from no_host_tick import no_host_tick  # noqa: E402
 
 import fleet_burn_pane as bp  # noqa: E402

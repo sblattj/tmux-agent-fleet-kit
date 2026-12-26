@@ -460,10 +460,13 @@ class Compacts(Case):
         self.assertEqual(len(self.prompts()), 1)
 
     def test_opencode_late_error_ends_the_wait(self):
-        self.opencode(summarize="late")
-        start = time.time()
-        self.assertIn("failed: its server answered HTTP 500", self.cmd("tick")[1])
-        self.assertLess(time.time() - start, 18, "it waited for the whole bound")
+        self.opencode(summarize="late")  # the error comes after 3 s
+        # the result reads the same once the bound is over, so the bound is far longer than a slow machine takes for the
+        # rest (#1122: 18.01 s with a bound of 20), and a run shorter than it did not wait for it
+        bound, start = 90, time.monotonic()
+        with mock.patch.dict(os.environ, FLEET_IDLE_COMPACT_WAIT=str(bound)):
+            self.assertIn("failed: its server answered HTTP 500", self.cmd("tick")[1])
+        self.assertLess(time.monotonic() - start, bound, "it waited for the whole bound")
 
     def test_new_work_allows_the_next_one(self):
         f = self.run_one("claude")
