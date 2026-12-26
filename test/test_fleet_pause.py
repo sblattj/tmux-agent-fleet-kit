@@ -1206,6 +1206,9 @@ class Commands(Base):
                     looked()
                     now[0] += 60  # past the time an unnamed holder gets
                     looked()
+                    with open(lock, "w"):
+                        pass  # a run that ends clears its name just before it lets go
+                    looked()
                 t.join(60)
             self.assertEqual([1], got)
             with open(lock) as f:

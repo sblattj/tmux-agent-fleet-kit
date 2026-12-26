@@ -114,7 +114,7 @@ def only_one(restoring=False):
     os.makedirs(restart_dir(), exist_ok=True)
     with open(os.path.join(restart_dir(), ".lock"), "a+") as f:
         end = time.monotonic() + (fp._float("FLEET_RESTORE_WAIT", 1800.0) if restoring else 0)
-        said, unnamed = False, time.monotonic() + 2  # a holder writes its name just after it takes the lock
+        said, unnamed = False, None  # a holder writes its name just after it takes the lock, and clears it just before it lets go
         while True:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -122,7 +122,8 @@ def only_one(restoring=False):
             except OSError:
                 f.seek(0)
                 other = f.read().strip() or "fleet prepare-restart, fleet restore, fleet restart --all, fleet pause or fleet resume"
-                if not restoring or time.monotonic() >= (end if other.startswith("fleet restore") else unnamed):
+                unnamed = None if other.startswith("fleet restore") else unnamed or time.monotonic() + 2
+                if not restoring or time.monotonic() >= (unnamed or end):
                     raise SystemExit("FAIL another run is at work: %s" % other)
             if other.startswith("fleet restore") and not said:  # the start at sign-in and a person, both in the morning
                 said = True
