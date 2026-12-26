@@ -28,6 +28,12 @@ SEPARATOR = re.compile(r"&&|\|\||;;|\|&|[;|&\n]")
 DEPTH = 4
 
 
+def program(words):
+    """WORDS from the program on. The guard's program_words takes the duration off `timeout`, not off `gtimeout`."""
+    import fleet_role_guard as G
+    return G.program_words(["timeout" if os.path.basename(w) == "gtimeout" else w for w in words])
+
+
 class Unclosed(Exception):
     pass
 
@@ -35,6 +41,7 @@ class Unclosed(Exception):
 class Reader:
     def __init__(self, text, out, known, depth):
         self.s, self.i, self.out, self.known, self.depth = text, 0, out, known, depth
+        self.printed = None  # what the last `cat <<EOF` prints
 
     def value(self, m):
         name = m.group(1) or m.group(2)
@@ -70,6 +77,7 @@ class Reader:
                 Reader(body, self.out, self.known, self.depth).run()
             else:
                 self.i += 2
+                self.printed = None
                 self.run(")")
             self.out.append(CLOSE)
             ran = [" ".join(c.ws) for c in self.out[at + 1:-1] if c not in (OPEN, CLOSE)]
@@ -77,6 +85,8 @@ class Reader:
                 token = "$\0%d\0" % at
                 self.out[at + 1] = self.out[at + 1]._replace(token=token)
                 return token
+            if ran == ["cat"] and self.printed is not None:
+                return self.printed.rstrip("\n")
             return "$"
         m = VARIABLE.match(s, self.i)
         if m:
@@ -216,11 +226,12 @@ class Reader:
             lines.append(line)
         self.i = min(self.i, len(self.s))
         import fleet_role_guard as G
-        ws, body = G.program_words(words), "\n".join(lines)
+        ws, body = program(words), "\n".join(lines)
         if ws and ws[0] in G.SHELLS and shell_script(ws) == (False, []):
             self.nested(body)
-        elif not quoted:
-            Reader(body, self.out, self.known, self.depth).double(None)
+        else:
+            text = body if quoted else Reader(body, self.out, self.known, self.depth).double(None)
+            self.printed = text if ws == ["cat"] else None
 
     def nested(self, text):
         if self.depth < DEPTH:
@@ -242,7 +253,7 @@ class Reader:
             return
         if words[:1] in (["for"], ["read"], ["select"]):
             self.known.update((w, None) for w in words[1:] if w.isidentifier())
-        ws = G.program_words(words)
+        ws = program(words)
         if not ws:
             return
         if any(os.path.basename(w) == "xargs" for w in words[:len(words) - len(ws)]):

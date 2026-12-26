@@ -387,7 +387,7 @@ test_pr_loop.py	24.7
 test_pr_loop.sh	18.5
 test_pr_loop_checks.py	1.2
 test_pr_loop_tasks.py	3.4
-test_pr_merge_check.py	100.0
+test_pr_merge_check.py	120.0
 test_pr_policy.py	28.5
 test_pr_poller.py	945.0
 test_pr_repos_rank.py	5.2

@@ -4,6 +4,7 @@
 Every case goes through the shell-command hook a Claude and a Codex lane run. Nothing here merges or pushes: the hook
 only reads a command. The repo is a scratch one, gh is a stand-in and the grants are made in scratch state."""
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -59,6 +60,10 @@ MERGES = [
     "bash <<'EOF'\ngh pr merge 12\nEOF",
     "bash -euo pipefail <<'EOF'\ngh pr merge 12\nEOF",
     "bash - <<'EOF'\ngh pr merge 12\nEOF",
+    "gtimeout 60 gh pr merge 12 --squash",
+    "gtimeout -k 5 60 bash -c 'gh pr merge 12'",
+    "bash -c \"$(cat <<'EOF'\ngh pr merge 12\nEOF\n)\"",
+    "gh api graphql -f query=\"$(cat <<'EOF'\nmutation { mergePullRequest(input:{pullRequestId:\"PR_kwAB12\"}) { clientMutationId } }\nEOF\n)\"",
     "bash -euo pipefail -c 'gh pr merge 12 --squash'",
     'gh pr merge "$(git branch --show-current)" --squash',
     "gh pr checkout 12 && gh pr merge --squash",
@@ -123,6 +128,7 @@ FREE = [
     "git push /tmp/mirror HEAD:main",
     "git push https://github.com/example-lab/other.git HEAD:main",
     "git status",
+    "git commit --allow-empty -m \"$(cat <<'EOF'\nmerge main, then git push origin HEAD:main\nEOF\n)\" && git push",
     "git merge main",
     "gh pr view 12",
     "gh pr merge --help",
@@ -320,6 +326,53 @@ class MergeCheck(Box, unittest.TestCase):
         self.grant_pr()
         self.silent(["git push origin feature/a:main", "gh pr merge 12"])
         self.refused(["git push origin feature/b:main", "gh pr merge 13", "git push --all origin"], TWO)
+
+    def change(self, name, cwd=None):
+        """A commit with content on the branch that CWD has checked out."""
+        place = cwd or self.work
+        (place / name).write_text(name)
+        self.git("add", name, cwd=place)
+        return self.commit(name, cwd=place)
+
+    def test_a_grant_does_not_carry_another_pr_along(self):
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.edit_row(PR, headSha=self.change("a.txt"))
+        self.start(TWO)
+        self.git("checkout", "-q", "feature/b", cwd=self.other)
+        first = self.change("b.txt", self.other)
+        self.edit_row(TWO, branch="feature/b", headSha=self.change("b2.txt", self.other))
+        self.git("checkout", "-q", "main", cwd=self.other)
+        self.git("merge", "-q", "--no-ff", "-m", "a", "feature/a", cwd=self.other)
+        self.set('"on"')
+        self.grant_pr()
+        self.silent(["git push", "git push origin main", "git pull && git push", "git merge feature/a && git push",
+                     "git merge --squash feature/a && git commit -m \"$MSG\" && git push"], cwd=self.other)
+        self.refused(["git merge feature/b && git push", "git merge -m x origin/feature/b && git push",
+                      "git merge --squash feature/b && git commit -m b && git push origin main",
+                      "git pull origin feature/b && git push", "git cherry-pick main..feature/b && git push",
+                      "git cherry-pick %s && git push" % first,
+                      "git fetch origin feature/b && git merge FETCH_HEAD && git push"], TWO, cwd=self.other)
+        self.refused(["git merge feature/b && git push origin HEAD:main"], TWO)
+        self.refused(["git fetch origin pull/13/head:pr13 && git merge pr13 && git push",
+                      "git fetch origin pull/13/head && git merge FETCH_HEAD && git push",
+                      "git merge \"$B\" && git push"], "can't tell", cwd=self.other)
+        self.git("merge", "--squash", "feature/b", cwd=self.other)
+        self.commit("b", cwd=self.other)
+        self.refused(["git push", "git push origin main"], TWO, cwd=self.other)
+        self.git("reset", "-q", "--hard", "origin/main", cwd=self.other)
+        self.git("merge", "--squash", "feature/a", cwd=self.other)
+        self.commit("a", cwd=self.other)
+        self.silent(["git push"], cwd=self.other)
+
+    def test_slow_git_calls_stay_inside_the_hook_limit(self):
+        self.set('"on"')
+        real = shutil.which("git")
+        (self.bin / "git").write_text("#!/bin/sh\nsleep 3\nexec %s \"$@\"\n" % real)
+        (self.bin / "git").chmod(0o755)
+        began = time.monotonic()
+        self.refused(["cd {other} && git checkout -b x1 && git push && cd {work} && git push && git push origin HEAD:main"],
+                     "took too long")
+        self.assertLess(time.monotonic() - began, 10)
 
     def test_a_stopped_grant_no_longer_counts(self):
         self.set('"on"')

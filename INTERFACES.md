@@ -2819,10 +2819,11 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   an open GitHub row) gets a deny that starts `built-in: pr_merge_check is on` unless `grant_facts(KEY)` is `active`, for:
   `gh pr merge` (not `--disable-auto` or `--help`); `gh api` with a write to `pulls/N/merge`, a merge, auto-merge or merge
   queue mutation (its `PR_...` id is looked up); a write to `git/refs/heads/BASE` or `merges`; a `git push` that writes BASE.
-  The check gives up after about 8 s, inside Claude's 10 s for the hook, and refuses.
+  The check gives up after about 8 s (git, `gh` and grant reads together), inside Claude's 10 s for the hook, and refuses.
   BASE comes from one `gh pr list -R REPO` (at most 6 s), run only when the branch is not one of the lane's own and not all of its PRs
-  in that repo have a grant. With several PRs onto one base, the PR landed is the one whose branch is pushed or whose
-  `headSha` is in the pushed commit; when none is, every one of them needs a grant. A PR or branch the text does not say, an
+  in that repo have a grant. With several PRs onto one base, the PRs landed are those whose branch, `headSha` or changes (by
+  `git patch-id`, for a squash or a picked commit) are in the pushed commit or in what the same command line merges; when none
+  is, every one of them needs a grant. A PR or branch the text does not say, an
   unreadable registry or grant, a failed lookup or an error in the check is a deny that says so. Python that runs `gh`
   itself (`fleet pr-grant run`) does not pass the hook; it checks the grant on its own.
 - Artifact tool (#976, lib/fleet_artifact_tool.py): roles.toml top level `artifact_tool` = `off` (kit default) | `on`; a bad
