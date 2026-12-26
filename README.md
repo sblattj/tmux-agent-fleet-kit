@@ -2546,6 +2546,22 @@ A test that starts its own tmux server guards it (#913). tmux servers leave the 
 
 `test/test_release_gate_linux_leg.sh` checks the arguments, exit codes and last line against a fake `orb` (`test/stubs/orb-gate-fake.py`), so it runs without OrbStack: the machine's isolation check, the run lock, the stop on a TERM mid-suite and the leftover cleanup included. `TAFK_GATE_REAL=1` adds one real run of two small files in the machine and one real run stopped by a TERM; `TAFK_GATE_REAL_MACHINE` names another machine for them.
 
+### A work copy never uses the real fleet (#1140)
+
+Kit code that isn't the installed copy (a git worktree, a second checkout) stops before its first read or write of the real records and before its first call to the live fleet's tmux server. It exits 3 and says how to set a test folder:
+
+```sh
+export FLEET_STATE=$(mktemp -d) FLEET_TMUX_SOCKET=fleet-test-$$
+```
+
+- The installed copy is the one `fleet` in your login home's `~/.local/bin` links to, one an installer marked in the records folder (`.fleet-install.json`), or a plugin copy a CLI runs. An update, its preview and its rollback count as installed.
+- The real records are the default state folder of your login home, whatever `HOME` says, and any folder an installed kit marked. Links and relative paths are resolved first.
+- `FLEET_REAL_RECORDS=read` lets a work copy read the real records, never write them. Each command says so. The live tmux server stays off limits.
+- When the kit can't tell which copy is installed, it goes on and says so once. A linked git worktree is refused then too.
+- To run a work copy as your fleet's kit, install from it first. A worktree's installer is refused while another copy is installed.
+
+This stops accidents; it is no sandbox. It doesn't see a plain shell command, another program, or a `tmux -L fleet` you type yourself. A fleet on tmux's default socket or on a socket with another name isn't recognised as live, and a work copy older than this change has no check in it.
+
 ### Running suites side by side: test slots (#675)
 
 Two test runs on one box (two lanes, or a lane and a release gate) stay apart: `run_all.py` gives every file a private `TMPDIR` and `TMUX_TMPDIR` (#673), so a fixed `-L` socket name in one run never meets the same name in the other, and every file uses its own scratch `FLEET_STATE`, ports and lane names. `test/test_parallel_runs.py` starts two runs at once whose files share one fixed socket name, and checks each file reaches only its own server.

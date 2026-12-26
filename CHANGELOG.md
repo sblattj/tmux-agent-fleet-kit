@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Only the installed kit uses the fleet's real records and its live tmux server (refs #1140).
+  - Kit code from a git worktree or a second checkout stops before its first read or write there, exits 3, and says how to set a test folder and server.
+  - `FLEET_REAL_RECORDS=read` lets such code read the real records, never write them.
+  - Installs, updates, their preview and their rollback work as before. When the kit can't tell which copy is installed, it goes on and says so once.
+  - It stops accidents; it is no sandbox. README, "A work copy never uses the real fleet", says what it doesn't see.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added
