@@ -450,8 +450,8 @@ def hook(role):
 
 
 # Issue #436. Kiro (3.14.0) stops a tool on a deny decision or on exit 2. It lets the tool run on any other exit code
-# and when the hook runs past its own timeout, so this entry turns everything it can't decide into exit 2, and gives up
-# by itself well before Kiro would.
+# and when the hook runs past its own timeout (60 s here), so this entry turns everything it can't decide into exit 2,
+# and gives up by itself after 40 s, well before Kiro would.
 KIRO_TIMEOUT = 60
 KIRO_GIVE_UP = 40
 KIRO_HOME_FILE = "fleet-role-guard.json"
@@ -480,7 +480,9 @@ def kiro_hook(role):
         with open(guard_file(role)) as f:  # load_rules reads a missing file as "no rules"
             json.load(f)
         command = kiro_command(json.load(sys.stdin))
-        return answer(role, decide(role, "Bash", command) if command is not None else None)
+        from fleet_guard_control import readings
+        texts = readings(command) if command is not None else []
+        return answer(role, next((r for r in (decide(role, "Bash", t) for t in texts) if r), None))
     except Exception as e:
         sys.stderr.write("fleet role %s: the role guard could not check this command, so it is refused (%s)\n"
                          % (role, e))

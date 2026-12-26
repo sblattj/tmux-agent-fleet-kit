@@ -8,6 +8,7 @@
   - Lanes that already run get it at their next start. `fleet doctor` names the ones without it, and each installed Kiro role file without it (`fleet install kiro --no-desks` updates those).
   - It needs Kiro 2.13.0 or newer. On an older one the guard is weaker, and the launch and `fleet doctor` say so.
   - When the check itself fails or takes too long, the command is refused.
+  - It normalizes control characters before matching.
   - A Kiro role with hooks of its own can now run over ACP.
 
 ## v1.0.49 (2026-12-26)

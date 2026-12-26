@@ -126,6 +126,14 @@ class Roles(Base):
                 with self.subTest(role=role, command=command):
                     self.assertEqual(run_hook(self.hook(role), payload(command))[0], '"deny"' in r.stdout)
 
+    def test_normalizes_control_characters_before_matching(self):
+        hook = self.hook("auth")
+        for c in ("\x03", "\x15", "\r", "\x1b", "\x7f", "\x85", "\x1b[200~", "\x1b[1;31m", "\x1bOA", "\x9b2K", "\x1b]0;title\x07"):
+            for command in (c + "fleet park x", "cd /tmp && " + c + "fleet park x", "sh -c '" + c + "fleet park x'"):
+                self.assertTrue(run_hook(hook, payload(command))[0], ascii(command))
+        for command in ("printf '\x1b[1mok\x1b[0m'", "ls\t-l\r\nfleet ls\r\n"):
+            self.assertFalse(run_hook(hook, payload(command))[0], ascii(command))
+
     def test_background_process_tool(self):
         hook = self.hook("auth")
         start = {"tool_name": "control_bash_process", "tool_input": {"action": "start", "command": "sh -c 'fleet park x'"}}
@@ -158,7 +166,7 @@ class CannotDecide(Base):
         kit = self.tmp / "kit"
         (kit / "lib").mkdir(parents=True)
         (kit / "roles").mkdir()
-        for f in ("fleet_role_guard.py", "fleet_guard_heredoc.py"):
+        for f in ("fleet_role_guard.py", "fleet_guard_heredoc.py", "fleet_guard_control.py"):
             shutil.copy(ROOT / "lib" / f, kit / "lib" / f)
         shutil.copy(ROOT / "roles/auth.guard.json", kit / "roles/auth.guard.json")
         hook = guard.kiro_entry("auth", str(kit))
