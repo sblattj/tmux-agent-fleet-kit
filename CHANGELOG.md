@@ -7,7 +7,7 @@
 - Lean probes: a probe can start on its role text, a short rules file from the kit and your own short rules, instead of all your home instruction files and the shared fleet rules (#1130). Copy `docs/probe-rules.example.md` to `~/.config/fleet/probe-rules.md` and put your rules in it to turn it on. Claude and OpenCode 1.x; Kiro and OpenCode 2.x start as before.
   - The read-only limits do not change. Without that file a probe starts as it did; with it empty, unreadable or cut short too, and the launch says so. The lane's `OK` line ends with `start=lean` or `start=full`.
   - `lean_probe = "off"` in roles.toml turns it off.
-  - Measured on one box: a probe's first request, its question included, is about 12,200 tokens on Claude instead of 33,000, and about 3,700 on OpenCode instead of 13,000. Yours depend on how long your home files are.
+  - Measured on one box: a probe's first request, its question included, is about 12,300 tokens on Claude instead of 33,000, and about 3,800 on OpenCode instead of 13,000. Yours depend on how long your home files are.
 - A probe's brief asks it to say, next to every "not found", what it searched, where and with which pattern (#1130).
 
 ### Fixed
