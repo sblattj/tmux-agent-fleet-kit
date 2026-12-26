@@ -34,7 +34,7 @@ PUSH_VALUED = ("-o", "--push-option", "--receive-pack", "--exec", "--repo")
 PR_MUTATION = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest")
 REF_MUTATION = re.compile(r"mergeBranch|updateRefs?\b")
 PATCHES = ("log", "-p", "--no-merges", "--no-color", "--no-ext-diff", "--format=commit %H")
-MERGE_VALUED = ("-m", "--message", "-F", "--file", "-s", "--strategy", "-X", "--strategy-option", "--into-name", "--onto")
+MERGE_VALUED = ("-m", "--message", "-F", "--file", "--strategy", "-X", "--strategy-option", "--into-name", "--onto", "--exec")
 TOO_SLOW = "git took too long to answer; try again, or push in a command of its own"
 WRITE_IT_OUT = "it can't tell which %s this is; write it out, as in `%s`"
 
@@ -440,27 +440,39 @@ def patch_ids(text):
     return {line.split()[0] for line in git("patch-id", "--stable", text=text).splitlines()} if text else set()
 
 
-def changes(tip, target):
-    """The patch ids of what TIP has and the remote's TARGET doesn't: each commit, and all of it as one squash."""
-    base = git("for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/*/" + target)
-    if not base or not tip or not git("rev-parse", "-q", "--verify", tip + "^{commit}"):
-        return set()
-    return patch_ids(git(*PATCHES, tip, "--not", base)) | patch_ids(git("diff", "--no-color", "--no-ext-diff", base + "..." + tip))
+def base_ref(repo, target):
+    """The remote branch TARGET of REPO, as last fetched, or ""."""
+    for ref in git("for-each-ref", "--format=%(refname)", "refs/remotes/*/" + target).splitlines():
+        if repo == UNKNOWN or (pushed_repo(ref[len("refs/remotes/"):-len(target) - 1], "") or "").casefold() == repo.casefold():
+            return ref
+    return ""
+
+
+def commits(tip, base):
+    """The patch ids of TIP's commits that BASE doesn't have. A squash or a pick keeps the change, not the commit's id."""
+    return patch_ids(git(*PATCHES, tip, "--not", base))
+
+
+def changes(row, base):
+    """The patch ids of a PR: its commits, and all of it as one squash, as last seen and as they are here now."""
+    b, found = row.get("branch"), set()
+    refs = git("for-each-ref", "--format=%(objectname)", "refs/heads/" + b, "refs/remotes/*/" + b).splitlines() if b else []
+    for tip in {row.get("headSha"), *refs} - {None}:
+        found |= commits(tip, base) | patch_ids(git("diff", "--no-color", "--no-ext-diff", base + "..." + tip))
+    return found
 
 
 def merged_here(words):
     """What `git merge|cherry-pick|rebase|pull|reset --hard WORDS` brings into the branch."""
     names, i = [], 1
     while i < len(words):
-        if words[i] in MERGE_VALUED:
+        if words[i] in MERGE_VALUED or (words[i] in ("-s", "-x") and words[0] != "cherry-pick"):
             i += 1
         elif not words[i].startswith("-"):
             names.append(words[i])
         i += 1
     if words[0] == "pull":
         names = [n.split(":")[0].lstrip("+") for n in names[1:]]
-    if words[0] == "reset" and "--hard" not in words:
-        return []
     return [n.split("..")[-1].lstrip(".") or "HEAD" for n in names]
 
 
@@ -487,13 +499,19 @@ def ungranted_base(repo, src, target, lane, merged=()):
         return None
     sources = [src, *merged]
     landed = {k for k, r in onto.items() if any(named(r, s) or lands(r, s) for s in sources)}
-    if not landed.intersection(left):  # a squash or a picked commit has another id, but the same change
-        pushed = set().union(*(changes(s, target) for s in sources if "$" not in s))
-        mine = {k: changes(r.get("headSha") or r.get("branch"), target) for k, r in onto.items()} if pushed else {}
-        granted = set().union(*(ids for k, ids in mine.items() if k not in left))
-        landed.update(k for k, ids in mine.items() if pushed & (ids - granted if k in left else ids))
     if landed.intersection(left):
         return next(k for k in left if k in landed)
+    base = base_ref(repo, target) if len(left) < len(onto) else ""
+    pushed = set().union(*(commits(s, base) for s in sources if s and "$" not in s)) if base else set()
+    if pushed:  # every commit has to be from a PR with a grant
+        rest = pushed.difference(*(changes(r, base) for k, r in onto.items() if k not in left))
+        whose = next((k for k in left if rest & changes(onto[k], base)), None) if rest else None
+        if whose:
+            return whose
+        if rest and landed:
+            raise CantTell("this pushes %d commit(s) that it can't match to a PR with a grant; land that PR alone, as in "
+                           "`gh pr merge NUMBER -R OWNER/REPO`" % len(rest))
+        landed = landed or not rest
     if landed and any("$" in s or not (git("rev-parse", "-q", "--verify", s + "^{commit}") or any(named(r, s) for r in onto.values()))
                       for s in merged):
         raise CantTell(WRITE_IT_OUT % ("branch", "git merge BRANCH"))
@@ -537,7 +555,7 @@ def pr_branch(args, lane):
 
 
 def refusal(acts, cwd, lane):
-    dirs, printed, merged, fetched = Dirs(cwd), {}, [], []
+    dirs, printed, merged, fetched, reset = Dirs(cwd), {}, [], [], None
 
     def fill(words):
         return [TOKEN.sub(lambda m: printed.get(m.group(), UNKNOWN), w) for w in words]
@@ -564,7 +582,9 @@ def refusal(acts, cwd, lane):
                     dirs.heads[added[0]] = added[1]
                 if words[:1] == ["fetch"]:
                     fetched = [w.split(":")[0].lstrip("+") for w in words[1:] if not w.startswith("-")][1:]
-                if words[:1] in (["merge"], ["cherry-pick"], ["rebase"], ["pull"], ["reset"]):
+                if words[:1] == ["reset"] and "--hard" in words:  # drops what the branch had
+                    merged, reset = [], dirs.head(place)
+                if words[:1] in (["merge"], ["cherry-pick"], ["rebase"], ["pull"]) or (words[:1] == ["reset"] and "--hard" in words):
                     for name in merged_here(words):
                         merged += (fetched or [UNKNOWN]) if name == "FETCH_HEAD" else [name]
                 here = dirs.head(place) if words[:1] == ["push"] else None
@@ -572,7 +592,7 @@ def refusal(acts, cwd, lane):
                 if pushed:
                     repo = pushed_repo(pushed[0], here)
                     for src, target in pushed[1]:
-                        key = ungranted_base(repo, src, target, lane, merged)
+                        key = ungranted_base(repo, "" if merged and src == reset else src, target, lane, merged)
                         if key:
                             return key, "push to the branch %s merges into" % key
         elif ws[0] == "gh":
@@ -619,6 +639,7 @@ def look(command, cwd=None):
         if not cwd:
             with contextlib.suppress(OSError):
                 cwd = os.getcwd()
+        gh.git = git  # its git calls share the time limit too
         hit = refusal(acts, cwd, lane)
         if not hit:
             return None, note

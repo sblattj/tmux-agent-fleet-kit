@@ -53,8 +53,7 @@ class Reader:
         return "$" + name if got is None else got
 
     def assign(self, name, value):
-        # set twice, which one counts depends on the run
-        self.known[name] = None if name in self.known or "$" in TOKEN.sub("", value) else value
+        self.known[name] = None if name in self.known else value  # set twice, which one counts depends on the run
 
     def until(self, end):
         k = self.i

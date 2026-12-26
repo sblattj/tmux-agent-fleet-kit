@@ -61,6 +61,7 @@ MERGES = [
     "bash -euo pipefail <<'EOF'\ngh pr merge 12\nEOF",
     "bash - <<'EOF'\ngh pr merge 12\nEOF",
     "gtimeout 60 gh pr merge 12 --squash",
+    "Q='mutation($p:ID!){mergePullRequest(input:{pullRequestId:$p}){clientMutationId}}'\ngh api graphql -f query=\"$Q\" -f p=PR_kwAB12",
     "gtimeout -k 5 60 bash -c 'gh pr merge 12'",
     "bash -c \"$(cat <<'EOF'\ngh pr merge 12\nEOF\n)\"",
     "gh api graphql -f query=\"$(cat <<'EOF'\nmutation { mergePullRequest(input:{pullRequestId:\"PR_kwAB12\"}) { clientMutationId } }\nEOF\n)\"",
@@ -364,6 +365,45 @@ class MergeCheck(Box, unittest.TestCase):
         self.commit("a", cwd=self.other)
         self.silent(["git push"], cwd=self.other)
 
+    def test_commits_that_fit_no_granted_pr_are_refused(self):
+        def line(text, cwd=None):
+            (Path(cwd or self.work) / "LOG").write_text(text)
+            self.git("add", "LOG", cwd=cwd)
+            return self.commit(text.strip(), cwd=cwd)
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.edit_row(PR, headSha=line("a\n"))
+        self.start(TWO)
+        self.git("checkout", "-q", "feature/b", cwd=self.other)
+        self.edit_row(TWO, branch="feature/b", headSha=line("b\n", self.other))
+        self.git("checkout", "-q", "main", cwd=self.other)
+        self.git("merge", "-q", "--no-ff", "-m", "a", "feature/a", cwd=self.other)
+        self.set('"on"')
+        self.grant_pr()
+        self.silent(["git push"], cwd=self.other)
+        line("a\nb\n", self.other)  # the other PR, its conflict fixed by hand
+        self.refused(["git push", "git add LOG && git commit -m b && git push"], "gh pr merge NUMBER", cwd=self.other)
+        self.silent(["git reset --hard origin/main && git merge feature/a && git push"], cwd=self.other)
+        self.refused(["git reset --hard origin/main && git merge feature/b && git push"], TWO, cwd=self.other)
+        self.git("branch", "-f", "feature/b", "main")  # the same as a rebase of the other PR
+        self.refused(["git push"], TWO, cwd=self.other)
+
+    def test_a_fork_that_is_behind_does_not_refuse_a_granted_pr(self):
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("remote", "set-url", "origin", "https://github.com/someone/fixture.git")
+        self.git("remote", "add", "upstream", "https://github.com/example-lab/fixture.git")
+        self.edit_row(PR, headSha=self.change("a.txt"))
+        self.change("newer.txt", self.other)
+        self.git("update-ref", "refs/remotes/upstream/main", "main")
+        self.git("checkout", "-q", "-B", "feature/b", cwd=self.other)
+        self.start(TWO)
+        self.edit_row(TWO, branch="feature/b", headSha=self.change("b.txt", self.other))
+        self.git("checkout", "-q", "main", cwd=self.other)
+        self.set('"on"')
+        self.grant_pr()
+        self.silent(["git merge feature/a && git push upstream main", "git rebase -x 'make test' upstream/main feature/a && "
+                     "git push upstream feature/a:main"], cwd=self.other)
+        self.refused(["git merge feature/b && git push upstream main"], TWO, cwd=self.other)
+
     def test_slow_git_calls_stay_inside_the_hook_limit(self):
         self.set('"on"')
         real = shutil.which("git")
@@ -372,6 +412,9 @@ class MergeCheck(Box, unittest.TestCase):
         began = time.monotonic()
         self.refused(["cd {other} && git checkout -b x1 && git push && cd {work} && git push && git push origin HEAD:main"],
                      "took too long")
+        self.assertLess(time.monotonic() - began, 10)
+        began = time.monotonic()
+        self.refused(["cd web && gh pr merge"])
         self.assertLess(time.monotonic() - began, 10)
 
     def test_a_stopped_grant_no_longer_counts(self):
