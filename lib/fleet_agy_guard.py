@@ -34,16 +34,17 @@ WRITES = {"write_to_file": "Write", "write_file": "Write", "replace_file_content
 # A command that must be denied for every role but probe, and never does anything: hook input only, no shell sees it.
 CHECK_DENY = "true && sh -c 'tmux kill-server'"
 
-# An escape sequence with its parameters (CSI, OSC, SS3; 7-bit or C1), and any control character but tab and line feed.
-SEQUENCE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1bO|\x8f)[A-Za-z]")
+# An escape sequence with its parameters (CSI, OSC, SS3, then the short ones; 7-bit or C1), and any control character but tab and line feed.
+SEQUENCE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)"
+                      r"|(?:\x1bO|\x8f)[A-Za-z]|\x1b[ -/]*[0-~]")
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def readings(text):
-    """The text as sent, then with control characters as line breaks, whole escape sequences first. A call is denied when
-    any reading is, so this only ever adds a denial."""
+    """The text as sent, then with control characters as line breaks: each one alone, with an escape sequence as one break,
+    and with the sequences left out. A call is denied when any reading is, so this only ever adds a denial."""
     out = [text]
-    for t in (CONTROL.sub("\n", text), CONTROL.sub("\n", SEQUENCE.sub("\n", text))):
+    for t in (CONTROL.sub("\n", t) for t in (text, SEQUENCE.sub("\n", text), SEQUENCE.sub("", text))):
         if t not in out:
             out.append(t)
     return out
@@ -154,11 +155,11 @@ def lane_hook_fault(path, role):
             raise ValueError
     except FileNotFoundError:
         return "started without the hook, so only agy's own deny rules hold there"
-    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError):
         return "its hook file can't be read, so only agy's own deny rules hold there"
     if own != role:
         return "its hook guards the role %s, not %s" % (own, role)
-    if entry.get("matcher") != "*" or "|| printf" not in command or limit <= OWN_LIMIT:
+    if entry.get("matcher") != "*" or "|| printf" not in command or not limit > OWN_LIMIT:
         return "its hook does not cover every call, or lets one through when it breaks"
     if not os.path.isfile(script):
         return "its hook names a script that is gone, so every call there is refused"

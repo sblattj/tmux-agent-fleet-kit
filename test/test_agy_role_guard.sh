@@ -70,6 +70,9 @@ for c in '\u0003' '\u0015' '\r' '\u001b' '\u007f' '\u0085' '\u001b[200~' '\u001b
   eq "a denied command after $c, sent to a task" "$(call manage_task '{"Input":"'"$c"'fleet park X\n"}' | runhook "$hj")" deny
   eq "a denied command after $c, run" "$(call run_command '{"CommandLine":"echo hi'"$c"'fleet park X"}' | runhook "$hj")" deny
 done
+for c in '\u001b(Bfleet park X' '\u001bcfleet park X' '\u001b7fleet park X' 'fleet\u001b[0m park X' 'fleet \u001b[Cpark X' 'f\u001b[0mleet park X'; do
+  eq "a denied command with a sequence before or inside it: $c" "$(call manage_task '{"Input":"'"$c"'\n"}' | runhook "$hj")" deny
+done
 eq "tabs between the words of a denied command" "$(call manage_task '{"Input":"fleet\tpark\tX\r"}' | runhook "$hj")" deny
 eq "everyday text with a tab and line breaks" "$(call manage_task '{"Input":"yes\tplease\r\nls -l\n"}' | runhook "$hj")" none
 eq "a key press on its own" "$(call manage_task '{"Input":"\u0003"}' | runhook "$hj")" none
