@@ -984,7 +984,7 @@ python3 lib/fleet_mesh.py wake-later <name>     deferred waker (started detached
 python3 lib/fleet_mesh.py pane-state <pane>     "empty <why>" exit 0, or "busy <why>" exit 1: may a wake be typed now
 python3 lib/fleet_mesh.py agy-ready <pane>      "ready <why>" exit 0, or "wait <why>" exit 1: cursor in agy's empty input box,
                                                including with a custom statusLine
-python3 lib/fleet_mesh.py stale                 "STALE mesh <lane> pid N: <why>" per serve process of this kit on older code (exit 0)
+python3 lib/fleet_mesh.py stale                 "STALE mesh <lane> pid N: <why>" per serve process of this kit and this FLEET_STATE on older code (exit 0)
 python3 lib/fleet_mesh.py version               the content hash (sha256, 12 hex) of lib/fleet_mesh.py
 python3 lib/fleet_mesh.py type <pane> <text>    guarded type + Enter (the same checks, lock and Enter rule as a typed
                                                 wake): "sent" exit 0, "failed" exit 1, "busy <why>" exit 3 (fleet park)

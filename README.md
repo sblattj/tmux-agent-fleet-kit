@@ -1779,14 +1779,15 @@ fleet desks up
 Set the three variables in every terminal, script and timer you use for that fleet; a command without them works on the first fleet. The fleet's own lanes and its start at sign-in (`fleet login-start on`, one entry per fleet) carry them.
 
 - Use `FLEET_TMUX_SOCKET`, not `FLEET_TMUX_SOCKET_NAME`. The second is only the name to try first: while no server runs under it, a server on tmux's default socket with a session of the same name (`fleet`) is taken, and that can be another fleet.
-- When two fleets have the same port, the second fleet UI doesn't start and says the port is taken.
+- When two fleets have the same port, the second fleet UI doesn't start and says the port is taken. The old single pages and the webhook receiver also start on one fixed port each; if you run one in both fleets, pass the second its own `--port`.
 
 Shared on purpose, since both belong to one user:
 
-- What the install writes in each CLI's own home (plugin, MCP entry, hooks, role profiles, rules), and the `fleet` command itself: one kit version and one set of rules. An install or update changes both fleets. None of it names a fleet; a session belongs to the fleet its environment names.
-- Your sign-ins, and the browser with its tabs. Tab leases go by lane name, so give lanes that use the browser different names, or give one fleet its own `CDP_BASE` and `CDP_ARTIFACT_DIR`.
+- What the install writes in each CLI's own home (plugin, MCP entry, hooks, role profiles), and the `fleet` command itself: one kit version. An install or update changes both fleets. A session belongs to the fleet its environment names.
+- The fleet rules, in part. The rendered file and its scope are in `FLEET_CONFIG_DIR`, but what a CLI loads from its own home comes from the fleet that ran the last install or rules refresh. In `lanes` scope, run `fleet rules refresh --rules-scope lanes` once with each fleet's settings, or the second fleet's Claude lanes start without the rules.
+- Your sign-ins, and the browser with its tabs. Tab leases go by lane name, so give lanes that use the browser different names. `fleet browse reap` knows only its own fleet's lanes. A browser per fleet keeps both apart: set `CDP_BASE` and `CDP_ARTIFACT_DIR` where you start that fleet. The start at sign-in doesn't carry those two.
 - The Fleet UI app: there is one per user. Open the second fleet with `fleet ui --browser`.
-- Notices on your screen.
+- Notices on your screen, and the desktop itself: let one fleet at a time run lanes that use the mouse and keyboard.
 
 ## Environment
 

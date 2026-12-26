@@ -10479,13 +10479,13 @@ def _ps_rows():
     return rows
 
 
-def _env_lane(pid):
-    """FLEET_NAME from the process environment (Linux /proc, macOS ps -E), else ''."""
+def _env_of(pid, key):
+    """KEY from the process environment (Linux /proc, macOS ps -E: up to the first space), else ''."""
     try:
         with open("/proc/%d/environ" % pid, "rb") as f:
             for kv in f.read().split(b"\0"):
-                if kv.startswith(b"FLEET_NAME="):
-                    return kv[11:].decode("utf-8", "replace")
+                if kv.startswith(key.encode() + b"="):
+                    return kv[len(key) + 1:].decode("utf-8", "replace")
             return ""
     except OSError:
         pass
@@ -10494,13 +10494,21 @@ def _env_lane(pid):
                              timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return ""
-    m = re.search(r"(?:^|\s)FLEET_NAME=(\S+)", out)
+    m = re.search(r"(?:^|\s)%s=(\S+)" % key, out)
     return m.group(1) if m else ""
+
+
+def _of_other_fleet(pid):
+    """True when the process names another FLEET_STATE (issue #1137). One that names none counts as this fleet's."""
+    theirs, mine = _env_of(pid, "FLEET_STATE"), state_dir()
+    if not theirs or os.path.realpath(theirs) == os.path.realpath(mine):
+        return False
+    return not (" " in mine and mine.split(" ")[0] == theirs)  # ps -E can't show where a value with a space ends
 
 
 def _lane_of(pid, ppid_of):
     """The lane a server belongs to: its FLEET_NAME, else the roster lane whose pane process is an ancestor, else ''."""
-    env = _env_lane(pid)
+    env = _env_of(pid, "FLEET_NAME")
     if env:
         return env
     pane_pids = {}
@@ -10540,6 +10548,8 @@ def stale_servers():
                 continue
             why = "loaded %s, disk %s" % (rec["hash"], disk)
         elif started < mtime:
+            if _of_other_fleet(pid):
+                continue  # its own fleet lists it
             why = "started before the kit changed (no version record)"
         else:
             continue

@@ -21,6 +21,7 @@ import hashlib
 import os
 import platform
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -46,17 +47,39 @@ def system():
 
 def plist_path(replace_gone=False):
     """This fleet's entry: the plain name, unless that one belongs to another fleet or this fleet has its own name already.
-    replace_gone (on, off): an entry whose state folder is gone belongs to nobody, so a moved fleet leaves none behind."""
+    replace_gone (on, off): a plain entry whose state folder is gone belongs to nobody, so it is taken over."""
     d = os.environ.get("FLEET_LAUNCH_AGENTS_DIR") or os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
     plain, mine = os.path.join(d, LABEL + ".plist"), os.path.realpath(rh.state_dir())
     own = os.path.join(d, "%s.%s.plist" % (LABEL, hashlib.sha256(mine.encode()).hexdigest()[:8]))
     if os.path.lexists(own):
         return own
-    env = (agents._read_plist(plain) or {}).get("EnvironmentVariables")
-    state = env.get("FLEET_STATE") if isinstance(env, dict) else None
-    if not isinstance(state, str) or os.path.realpath(state) == mine or (replace_gone and not os.path.isdir(state)):
+    state = state_of(plain)
+    if state is None or same_dir(state, mine) or (replace_gone and not os.path.isdir(state)):
         return plain
     return own
+
+
+def state_of(path):
+    """The FLEET_STATE an entry starts, or None."""
+    env = (agents._read_plist(path) or {}).get("EnvironmentVariables")
+    state = env.get("FLEET_STATE") if isinstance(env, dict) else None
+    return state if isinstance(state, str) else None
+
+
+def same_dir(a, b):
+    try:
+        return os.path.samefile(a, b)  # also when a Mac spells it in another case
+    except OSError:
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def say_other():
+    """Name the plain entry when it is not this fleet's: another fleet's, or this one's from before its folder moved."""
+    plain = os.path.join(os.path.dirname(plist_path()), LABEL + ".plist")
+    state = state_of(plain)
+    if state is not None and not same_dir(state, rh.state_dir()):
+        print("  another entry starts the fleet in %s: %s" % (state, plain))
+        print("  if that is this fleet's old folder, run once: FLEET_STATE=%s fleet login-start off" % shlex.quote(state))
 
 
 def label(path):
@@ -127,6 +150,7 @@ def cmd_on():
         raise
     print("OK login-start is on: the fleet starts at your next sign-in. Nothing was started now.")
     print("  entry: %s" % p)
+    say_other()
     if switched_off():
         print("WARN macOS has it switched off: System Settings, General, Login Items and Extensions, allow it there")
     return 0
@@ -138,12 +162,14 @@ def cmd_off():
         print("OK login-start is off: nothing starts at sign-in. A fleet that runs goes on.")
     except FileNotFoundError:
         print("OK login-start was off already")
+    say_other()
     return 0
 
 
 def cmd_status():
     if not os.path.lexists(plist_path()):
         print("login-start: off (the default). fleet login-start on turns it on.")
+        say_other()
         return 0
     bad = problems()
     if bad:

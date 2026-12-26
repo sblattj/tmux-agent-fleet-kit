@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from no_host_tick import no_host_tick  # noqa: E402
-from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, mark_owner, reap_dead_owners  # noqa: E402
 
 FLEET = os.path.join(ROOT, "bin", "fleet")
 ENTRY = "com.tmux-agent-fleet-kit.login-start"
@@ -175,7 +175,9 @@ class TwoFleets(unittest.TestCase):
 
     def setUp(self):
         reap_dead_owners("/tmp/tfa-*", "tfa")
+        reap_dead_owners("/tmp/fleet-lt-%d/@tfa*" % os.getuid())
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="tfa-", dir="/tmp"))
+        mark_owner(self.root)
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.tmux_dir = os.path.join(self.root, "t")
         os.makedirs(self.tmux_dir)
@@ -210,6 +212,7 @@ class TwoFleets(unittest.TestCase):
         b = Fleet(self, "b", like=a, share=share)
         for f in (a, b):
             lanes = "/tmp/fleet-lt-%d/@%s" % (os.getuid(), f.sock)  # its lanes' private tmux folders
+            os.makedirs(lanes, mode=0o700, exist_ok=True)
             guard_own_tmux(f.sock, self.tmux_dir, [self.root, lanes])
             self.addCleanup(shutil.rmtree, lanes, ignore_errors=True)
             self.addCleanup(kill_own_tmux, f.sock)
@@ -253,10 +256,10 @@ class TwoFleets(unittest.TestCase):
         until("a job of " + a.name, lambda: a.where() in self.ran())
         if b.schedule_runs() != before or (before and a.state == b.state):
             found.add("timers")
-        was = b.ok("login-start", "status")
+        was = b.ok("login-start", "status").splitlines()[0]  # below it: a line that names the other fleet's entry
         a.ok("login-start", "on")
         self.assertIn("login-start: on", a.ok("login-start", "status"))
-        if b.ok("login-start", "status") != was:
+        if b.ok("login-start", "status").splitlines()[0] != was:
             found.add("sign-in")
 
         why = None if a.hub else a.hub_up()
@@ -266,7 +269,9 @@ class TwoFleets(unittest.TestCase):
                 found.add("ui")
             return sorted(found)
         self.assertIsNone(why)
-        if not b.hub and b.hub_up():
+        why = None if b.hub else b.hub_up()
+        if why:
+            self.assertIn("can't listen on", why)  # the port is taken; any other reason is a broken test
             found.add("ui")
         elif a.ok("ui", "url") == b.ok("ui", "url"):
             found.add("ui")
@@ -380,6 +385,17 @@ class TwoFleets(unittest.TestCase):
         with open(name, "rb") as f:
             self.assertEqual(f.read(), mine)
         self.assertEqual(len(self.entries()), 1)
+
+    def test_a_fleet_whose_state_folder_moved_hears_of_its_old_entry(self):
+        old, new = Fleet(self, "a"), Fleet(self, "b")
+        old.ok("login-start", "on")
+        self.assertNotIn("another entry", old.ok("login-start", "status"))
+        for what in ("status", "on", "off"):
+            out = new.ok("login-start", what)
+            self.assertIn("another entry starts the fleet in " + old.state, out)
+            self.assertIn("FLEET_STATE=%s fleet login-start off" % old.state, out)
+        old.ok("login-start", "off")
+        self.assertNotIn("another entry", new.ok("login-start", "status"))
 
     def test_sign_in_entry_of_a_fleet_that_is_gone_is_taken_over(self):
         a, b = Fleet(self, "a"), Fleet(self, "b")

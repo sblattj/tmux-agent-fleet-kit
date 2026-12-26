@@ -8,9 +8,10 @@
 
 ### Fixed
 
-- Two fleets of one user no longer share two things (fixes #1137). A single fleet keeps its file names and its folder.
-  - `fleet login-start on` in the second fleet replaced the first one's entry, and `off` removed it. Now each fleet has its own entry. An entry whose state folder is gone is replaced, as before.
+- Two fleets of one user no longer share three things (fixes #1137). A single fleet on the tmux socket `fleet` keeps its file names and its folder.
+  - `fleet login-start on` in the second fleet replaced the first one's entry, and `off` removed it. Now each fleet has its own entry. If you move a fleet's state folder and keep the old one, turn the entry off once with the old `FLEET_STATE`; `status` names it.
   - Lanes of the same name, such as both DECIDEs, got the same private tmux folder under `/tmp`. A fleet whose tmux socket isn't called `fleet` now has its own.
+  - After an update, `fleet tick` in one fleet could list the other's message servers as running old code. It lists only its own now.
 
 ## v1.0.49 (2026-12-26)
 
