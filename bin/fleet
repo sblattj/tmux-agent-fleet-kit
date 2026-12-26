@@ -2641,10 +2641,12 @@ export FLEET_LANE_TMUX_TMPDIR=/tmp/fleet-lt-\$(id -u)/$(printf '%q' "$name")
   # The CLIs still see TMUX set (terminal detection, OSC passthrough), TMUX_PANE stays, and the real socket stays in
   # FLEET_TMUX_SOCKET_PATH (set above, for the guard and the kit). The kit's own calls name the server with
   # -L $FLEET_TMUX_SOCKET. FLEET_TMUX_GUARD=0 leaves TMUX alone; a --env TMUX=... is exported after this, so it wins.
+  # issue #1137: the dir is per fleet: any socket but `fleet` is in its path, or two fleets' DECIDE would share one.
   if [ "${FLEET_TMUX_GUARD:-1}" != 0 ] && [ -n "$SOCKET" ]; then
+    local ltsock=; [ "$SOCKET" = fleet ] || ltsock=$(printf '@%q/' "$SOCKET")  # no lane name has an @
     prpath="$prpath
 if [ -n \"\${TMUX:-}\" ]; then
-  export FLEET_LANE_TMUX_DIR=/tmp/fleet-lt-\$(id -u)/$(printf '%q' "$name")
+  export FLEET_LANE_TMUX_DIR=/tmp/fleet-lt-\$(id -u)/$ltsock$(printf '%q' "$name")
   (umask 077; mkdir -p \"\$FLEET_LANE_TMUX_DIR\") && export TMUX=\"\$FLEET_LANE_TMUX_DIR/no-fleet-server,\${TMUX#*,}\"
 fi"
   fi

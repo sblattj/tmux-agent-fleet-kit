@@ -11,9 +11,13 @@ Otherwise the desks that ran come back, then the schedule and the relay agent. L
 directory. Only macOS has it: on Windows the kit's setup registers its own start at sign-in, and on Linux your init system
 can run the same command.
 
+Two fleets of one user (#1137): the first entry keeps the plain name; another fleet's, told apart by FLEET_STATE, gets a
+name of its own, so on and off never touch each other's.
+
 FLEET_LAUNCH_AGENTS_DIR (another folder for the entry) and FLEET_LOGIN_START_SYSTEM are for tests. Python 3.8+ stdlib only.
 """
 import argparse
+import hashlib
 import os
 import platform
 import plistlib
@@ -27,6 +31,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_overnight_agents as agents  # noqa: E402
+import fleet_tmux_restart_hold as rh  # noqa: E402
 
 LABEL = "com.tmux-agent-fleet-kit.login-start"
 # where this fleet lives; a sign-in starts with none of them. Never the lane's own name or role
@@ -39,9 +44,23 @@ def system():
     return os.environ.get("FLEET_LOGIN_START_SYSTEM") or platform.system()
 
 
-def plist_path():
+def plist_path(replace_gone=False):
+    """This fleet's entry: the plain name, unless that one belongs to another fleet or this fleet has its own name already.
+    replace_gone (on, off): an entry whose state folder is gone belongs to nobody, so a moved fleet leaves none behind."""
     d = os.environ.get("FLEET_LAUNCH_AGENTS_DIR") or os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
-    return os.path.join(d, LABEL + ".plist")
+    plain, mine = os.path.join(d, LABEL + ".plist"), os.path.realpath(rh.state_dir())
+    own = os.path.join(d, "%s.%s.plist" % (LABEL, hashlib.sha256(mine.encode()).hexdigest()[:8]))
+    if os.path.lexists(own):
+        return own
+    env = (agents._read_plist(plain) or {}).get("EnvironmentVariables")
+    state = env.get("FLEET_STATE") if isinstance(env, dict) else None
+    if not isinstance(state, str) or os.path.realpath(state) == mine or (replace_gone and not os.path.isdir(state)):
+        return plain
+    return own
+
+
+def label(path):
+    return os.path.basename(path)[:-len(".plist")]
 
 
 def is_on():
@@ -63,10 +82,10 @@ def stable_path(text):
     return os.pathsep.join(out + [d for d in ("/usr/bin", "/bin", "/usr/sbin", "/sbin") if d not in out])
 
 
-def entry():
+def entry(name=LABEL):
     env = {k: os.environ[k] for k in KEEP if os.environ.get(k)}
     env["PATH"] = stable_path(os.environ.get("PATH"))
-    return {"Label": LABEL, "ProgramArguments": ["/bin/bash", fleet_bin(), "start", "--at-sign-in", "--once"], "RunAtLoad": True,
+    return {"Label": name, "ProgramArguments": ["/bin/bash", fleet_bin(), "start", "--at-sign-in", "--once"], "RunAtLoad": True,
             "LimitLoadToSessionType": "Aqua", "ProcessType": "Interactive",
             "AbandonProcessGroup": True,  # else launchd ends the tmux server with the job that started it
             "EnvironmentVariables": env}
@@ -91,16 +110,16 @@ def switched_off():
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return False
-    return agents.parse_launchctl_disabled(p.stdout).get(LABEL) is True
+    return agents.parse_launchctl_disabled(p.stdout).get(label(plist_path())) is True
 
 
 def cmd_on():
-    p = plist_path()
+    p = plist_path(replace_gone=True)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + LABEL, dir=os.path.dirname(p))
     try:
         with os.fdopen(fd, "wb") as f:
-            plistlib.dump(entry(), f)
+            plistlib.dump(entry(label(p)), f)
         os.chmod(tmp, 0o644)
         os.replace(tmp, p)
     except BaseException:
@@ -115,7 +134,7 @@ def cmd_on():
 
 def cmd_off():
     try:
-        os.unlink(plist_path())
+        os.unlink(plist_path(replace_gone=True))
         print("OK login-start is off: nothing starts at sign-in. A fleet that runs goes on.")
     except FileNotFoundError:
         print("OK login-start was off already")

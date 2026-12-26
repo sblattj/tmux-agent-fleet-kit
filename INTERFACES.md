@@ -18,7 +18,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_TMUX_SCOPE | auto | `off`: a kit command that starts the fleet's tmux server inside a systemd `.service` unit starts it in place, not in its own transient scope (issue #725; use it when the unit outlives the fleet, such as one run with `-p KillMode=process`). `FLEET_TMUX_SOCKET_MOVE_SCOPE=off` does the same |
 | FLEET_TMUX_SOCKET_NAME | fleet | the socket name the resolver tries and a new fleet starts on (#680) |
 | FLEET_TMUX_SOCKET_LEGACY | empty | `1`: the fleet is on the default socket, skip the lookup. Set by the resolver and in each lane of such a fleet (#680) |
-| FLEET_LANE_TMUX_DIR | set per lane | a lane of a fleet with its own socket: `/tmp/fleet-lt-<uid>/<lane>`, the dir its decoy `TMUX` (`<dir>/no-fleet-server,<pid>,<idx>`) names; nothing listens there (#680) |
+| FLEET_LANE_TMUX_DIR | set per lane | a lane of a fleet with its own socket: `/tmp/fleet-lt-<uid>/<lane>` on the socket `fleet`, else `/tmp/fleet-lt-<uid>/@<socket>/<lane>` (#1137), the dir its decoy `TMUX` (`<dir>/no-fleet-server,<pid>,<idx>`) names; nothing listens there (#680) |
 | FLEET_STATE | `${XDG_STATE_HOME:-$HOME/.local/state}/fleet` | roster, inboxes, launch scripts |
 | FLEET_ROSTER_LOCK | `flock` when `flock` is on PATH, else `mkdir` | the roster write lock's mechanism (issue #224); every writer of one fleet must use the same one |
 | FLEET_ROSTER_LOCK_TIMEOUT | `30` | seconds a roster writer waits for the lock, then FAILs `could not lock ...` and writes nothing |
@@ -3600,7 +3600,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     `lib/pr-shim/zdotdir/after.zsh` keeps the dir first unless both switches are 0.
   - The decoy `TMUX` (issue #680): on a fleet with its own socket (`FLEET_TMUX_SOCKET` resolved non-empty) and
     `FLEET_TMUX_GUARD` not 0, the lane script, after the `FLEET_TMUX_SOCKET_PATH` line, sets
-    `FLEET_LANE_TMUX_DIR=/tmp/fleet-lt-<uid>/<lane>` (mode 700) and `TMUX=$FLEET_LANE_TMUX_DIR/no-fleet-server,<pid>,<idx>`
+    `FLEET_LANE_TMUX_DIR=/tmp/fleet-lt-<uid>/<lane>` (`.../@<socket>/<lane>` when the socket isn't `fleet`; mode 700) and `TMUX=$FLEET_LANE_TMUX_DIR/no-fleet-server,<pid>,<idx>`
     (the pid and index kept from the real value). Nothing listens there, so a tmux that skips the guard reaches no
     server. The lane script also carries `FLEET_TMUX_SOCKET=<name>`, or `FLEET_TMUX_SOCKET_LEGACY=1` on an older
     default-socket fleet (no decoy; the private `TMUX_TMPDIR` above instead).

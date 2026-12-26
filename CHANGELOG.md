@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- README, "Two fleets on one machine": the four settings that keep a second fleet of the same user apart, with an example to copy, and what both share (fixes #1137).
+
+### Fixed
+
+- Two fleets of one user no longer share two things (fixes #1137). A single fleet keeps its file names and its folder.
+  - `fleet login-start on` in the second fleet replaced the first one's entry, and `off` removed it. Now each fleet has its own entry. An entry whose state folder is gone is replaced, as before.
+  - Lanes of the same name, such as both DECIDEs, got the same private tmux folder under `/tmp`. A fleet whose tmux socket isn't called `fleet` now has its own.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added
