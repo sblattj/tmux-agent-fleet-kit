@@ -530,10 +530,14 @@ def tracked(cmd):
     steps, git = shell_steps(cmd) or [], False
     for i, (joint, raw, words) in enumerate(steps):
         if is_create(raw, words):
-            rest, git = steps[i + 1:], git or any(os.path.basename(w) == "glab" for w in words)
+            rest, glab = steps[i + 1:], any(os.path.basename(w) == "glab" for w in words)
+            git = git or glab
             if rest and rest[0][0] == "|":
                 m = re.fullmatch(r"tail (?:-n ?|-)(\d{1,6})", " ".join(rest[0][2]))
                 if len(rest) > 1 or not m or int(m.group(1)) < 3:
+                    return ""
+                # glab's own push is in the pipe; its error is too only with 2>&1, else the hook's address comes after it
+                if glab and not re.search(r"2>&1\s*\|\s*tail\b[^|]*$", cmd):
                     return ""
                 # a create that fails without a word leaves a hook's address as the last line
                 return "first" if not git else "" if "2>/dev/null" in cmd or "timeout" in words else "end"
