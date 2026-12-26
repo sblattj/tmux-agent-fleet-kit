@@ -2,6 +2,7 @@
 """Issue #1077: fleet sleep and fleet wake. Real panes on a private tmux server with stub CLIs (stubs/compactor), the real
 bin/fleet as the entry point, a scratch LaunchAgents folder and a stand-in for launchctl: no agent is ever loaded here."""
 import contextlib
+import io
 import json
 import os
 import signal
