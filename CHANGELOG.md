@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A PR handed back to its shared PR lane (`fleet pr-lanes return`) now stays there (fixes #1105). The next sweep or `find-new` gave it straight back to the live lane whose goal names it, or that opened it. It stays until it is moved with `dedicate`, the lane it left and every lane that claimed it then are off the roster, or PR lanes are turned off; a PR with a failing required check or a needs-work review can still get a lane of its own. `status` and `brief` say when a return is in force.
+
 ## v1.0.48 (2026-12-25)
 
 ### Added

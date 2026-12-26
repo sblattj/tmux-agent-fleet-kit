@@ -361,6 +361,28 @@ class FindNew(FinderBase):
         self.assertNotIn("OWNED", self.find().stdout, "a second pass moves nothing")
         self.assertFalse(os.path.exists(self.path("stub.log")) and "launch" in S.read(self.path("stub.log")))
 
+    def test_a_returned_pr_stays_with_the_shared_lane(self):
+        """A return lasts through the timer: ROUTE hands the PR back while the goal lane that names it is still live, and
+        no later find-new moves it to that lane again."""
+        self.put("rework.goal.json", {"goal": "Rework %s so it passes review" % BB, "phases": [], "gates": {},
+                                      "mustNot": [], "nextAction": "P1", "done": [], "openCalls": []})
+        lane = {"cli": "codex", "role": "worker", "status": "live", "dir": self.state}
+        shared = dict(lane, goalFile=self.path("pr-loops/%s.goal.json" % AUTHORED))
+        self.put("roster.json", {AUTHORED: shared, "rework-seven": dict(lane, goalFile=self.path("rework.goal.json"))})
+        self.put("pr-loops.json", {"loops": {BB: {"key": BB, "as": "author", "lane": AUTHORED,
+                                                  "state": "waiting-on-us", "host": "bitbucket"}}})
+        self.assertIn("OWNED %s lane=rework-seven" % BB, self.find().stdout)
+        r = subprocess.run([S.FLEET, "pr-lanes", "return", BB], env=self.env(FLEET_ROLE="route", FLEET_NAME="ROUTE"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for n in range(3):
+            with self.subTest(run=n):
+                out = self.find().stdout
+                row = json.loads(S.read(self.path("pr-loops.json")))["loops"][BB]
+                self.assertEqual(row["lane"], AUTHORED, out)
+                self.assertNotIn("handoff", row)
+                self.assertNotIn("OWNED", out)
+
     def test_only_route_the_human_or_the_timer_runs_it(self):
         self.find(rc=1, FLEET_ROLE="worker", FLEET_NAME="w")
         self.assertEqual((self.calls(), self.lines()), ("", []))
