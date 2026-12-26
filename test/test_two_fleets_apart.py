@@ -265,6 +265,7 @@ class TwoFleets(unittest.TestCase):
 
         why = None if a.hub else a.hub_up()
         if why and LANE_REFUSED in why:  # the kit lets no lane serve a hub (#1034): compare the ports they would take
+            self.assertNotEqual(os.environ.get("GITHUB_ACTIONS"), "true", "on GitHub both hubs must run: " + why)
             print("\n  NOTE run from a lane, so no hub was started: only the two ports are compared")
             if a.ui_port() == b.ui_port():
                 found.add("ui")
