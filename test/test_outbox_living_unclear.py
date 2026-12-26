@@ -151,6 +151,24 @@ class Living(LivingBase):
         self.send("d1", rc=1)
         self.assertEqual(len(self.sent()), 2)
 
+    def test_a_changed_answer_does_nothing_and_is_asked_again_once(self):
+        self.unclear("d1")
+        self.tick()
+        for n in (1, 2):  # each changed answer gives one new question
+            cid = self.questions()[-1]["id"]
+            self.decide(cid, "a")
+            subprocess.run(self.argv(desk="decide")[:-2] + [
+                sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_mesh as m\n"
+                "m.amend_decision(sys.argv[2], 'no, wait', caller='decide')", str(Path(__file__).resolve().parents[1] / "lib"), cid],
+                check=True, timeout=60, env=dict(self.env, FLEET_NAME="DECIDE"))
+            for _ in range(3):
+                self.tick()
+            self.assertEqual((self.row("d1")["state"], len(self.questions())), ("delivery-unclear", n + 1))
+        self.decide(self.questions()[-1]["id"], "a")
+        self.tick()
+        self.tick()
+        self.assertEqual((self.row("d1")["state"], len(self.questions())), ("sent", 3))
+
     def test_the_answer_sent_closes_it_and_other_words_change_nothing(self):
         for mid, words, state in (("d1", "a", "sent"), ("d2", "no idea, ask them", "delivery-unclear")):
             self.unclear(mid, thread=mid, chat=mid)

@@ -228,8 +228,9 @@ def apply():
             if answer.get("answerAmendment"):
                 actions.append("ghost %s left for repair: the desk answer was amended" % gh["id"])
                 continue
-            mesh.set_decision_answer(row, gh.get("answer"), {"via": "doctor"}, status=gh["deskStatus"],
-                                     stamp=stamp, recorded=True)
+            given = copy.get("answeredAt") or "an unknown date"  # maybe long ago: this only copies it
+            mesh.set_decision_answer(row, gh.get("answer"), {"via": "doctor", "givenAt": given},
+                                     status=gh["deskStatus"], stamp=stamp, recorded=True)
             actions.append("ghost %s closed from the desk answer" % gh["id"])
         for sl in refind["stale"]:  # the desk still holds it open: reopen the row, never drop an open call
             row = by_id[sl["id"]]

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed
+
+- Changes to an answer are decided once per call, at the moment its TASK goes to ROUTE (fixes #1118).
+  - Calls that were joined share one answer: a change to it on any of them holds every TASK that has not gone yet, also when that call was reopened or left the join since.
+  - A change to an earlier answer no longer holds or follows the answer given after a reopen, and a yes given again after a reopen sends its own TASK.
+  - A damaged line in the decisions log holds a TASK only when it is newer than the answer. DECIDE is told once which call waits and why, and the TASK goes once the line can be read.
+  - A run that is stopped halfway, or can't save what it did, no longer sends a TASK a second time, and a later change to that answer still reaches ROUTE, also when the call was reopened, answered again or closed first.
+  - When a call was reopened after its TASK went and its new answer sends no TASK (a no, own words, answered elsewhere), ROUTE is told once per TASK, with the new words quoted and a note that this is not a new yes.
+  - A yes from before this version that never reached ROUTE starts nothing on its own after the update. DECIDE is told once per call, with its date, and can have it answered again. The same goes for a yes the desk took under an earlier name.
+  - DECIDE is told once about each line of the decisions log that can't be read, with the time it was written between.
+  - One call or inbox line with damaged details no longer stops the TASKs of every other call.
+  - The watched-repos call, the account-routing question and the outbox's "did this arrive?" question ask again when their answer was changed.
+
 ## v1.0.48 (2026-12-25)
 
 ### Added

@@ -347,6 +347,28 @@ class TestCalls(RoutingBase):
         self.watch()
         self.assertEqual(sorted(map(str, self.stored())), ["None", "None", "bravo"])
 
+    def test_a_changed_answer_is_asked_again_once(self):
+        self.claim()
+        self.write_call(NOBODY, live.turn(0, 1, "Who owns this"))
+        self.watch()
+        for n in (1, 2):  # each changed answer gives one new call
+            cid = self.questions()[-1]["id"]
+            with self.at(self.a):
+                os.environ.update(FLEET_NAME=mesh.desk_name(), FLEET_ROLE="decide")
+                mesh.t_decision_answer({"id": cid, "answer": "b"})
+                mesh.amend_decision(cid, "no, wait", caller="decide")
+            for _ in range(3):
+                self.watch()
+            self.assertEqual(len(self.questions()), n + 1)
+            self.assertEqual([t for t in self.texts(self.a, "ROUTE") if t.startswith("ACCOUNT-ROUTE owner")], [])
+        with self.at(self.a):
+            os.environ.update(FLEET_NAME=mesh.desk_name(), FLEET_ROLE="decide")
+            mesh.t_decision_answer({"id": self.questions()[-1]["id"], "answer": "b"})
+        self.watch()
+        self.watch()
+        told = [t for t in self.texts(self.a, "ROUTE") if t.startswith("ACCOUNT-ROUTE owner")]
+        self.assertEqual((len(told), len(self.questions())), (1, 3))
+
     def routing_cli(self, *args, fleet=None, **env):
         run = subprocess.run([live.COMMAND[0], "inbox", "routing", *args], text=True, capture_output=True, timeout=30,
                              env=dict(self.cli_env(fleet or self.a), **env))
