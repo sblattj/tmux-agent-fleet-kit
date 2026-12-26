@@ -337,7 +337,7 @@ def new_bytes(m, files):
             now[path] = None
     if now:
         m["fileShas"] = now
-    return any(path in now and now[path] != sha for path, sha in (old or {}).items())
+    return isinstance(old, dict) and any(path in now and now[path] != sha for path, sha in old.items())
 
 
 def void(m):
@@ -472,12 +472,13 @@ def add_part(d, a, cur, text, sha, metadata):
     if a.chat != label:
         host["chat"] = a.chat  # the newest change of the label counts for the whole draft
         host.pop("chatFrom", None)
+    lost = text is not None and not os.path.isfile(part_path(sha))
     if text is not None:
         save_part(text.encode())  # also when it is unchanged: that repairs a lost file
     if mine and (text is None or sha == mine["sha"] or (cur is host and not host.get("merge") and sha == host.get("sha"))):
         changed = a.chat != label or files != list(mine.get("attachments") or []) or bool(cleared) or mentioned
         mine.update(chat=a.chat, attachments=files)
-        rewritten = new_bytes(mine, files)
+        again = new_bytes(mine, files) or lost
         if host.get("merge"):
             if changed:
                 host["merge"]["token"] = uuid.uuid4().hex[:12]
@@ -486,8 +487,8 @@ def add_part(d, a, cur, text, sha, metadata):
             host["attachments"] = all_attachments(host)
             if facts(host) != before:
                 void(host)
-        changed = changed or facts(host) != before  # a mail's subject too
-        mark = ob.owed(d, a.id, changed or rewritten)
+        changed = changed or again or facts(host) != before  # a mail's subject too
+        mark = ob.owed(d, a.id, changed)
         ob.save_ledger(d)
         a.saved = mark
         if changed:

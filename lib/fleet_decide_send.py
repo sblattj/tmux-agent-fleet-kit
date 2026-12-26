@@ -389,7 +389,7 @@ def tell_saved(mid, heard):
     again = "  fleet send OUTBOX %s" % shlex.quote(text)
     if told.startswith("not told"):
         print("WARN OUTBOX was %s. The draft is saved. Tell it with:\n%s" % (told, again))
-    elif "FAILED" in told:
+    elif "FAILED" in told and mesh.RETRYING not in told and "woken when it is back" not in told:
         print("WARN OUTBOX was not woken: %s. The draft is saved and the line waits in its inbox. Wake it with:\n%s"
               % (told, again))
     elif told.startswith("queued"):

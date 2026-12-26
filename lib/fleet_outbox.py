@@ -834,22 +834,28 @@ def cmd_add(a):
             print("OUTBOX: not told again, nothing changed")
 
 
+TELLING_SECS = 600  # longer than any wait for a parked OUTBOX to come back
+
+
 def owed(d, mid, changed):
     """Issue #1104: mark a changed draft as not told to OUTBOX yet, in the same write as the draft, so a stop or a failed
-    tell is made up for by the next save. The mark starts with the pid that tells: while that one runs, another save of
-    the same draft leaves it to it. Returns this save's mark, or False."""
+    tell is made up for by the next save. The mark holds the pid that tells and when: while that one runs, another save
+    of the same draft leaves it to it. Returns this save's mark, or False."""
     left = d[mid].get("untold")
     if not changed and (not left or telling(left)):
         return False
-    d[mid]["untold"] = "%d-%s" % (os.getpid(), uuid.uuid4().hex[:12])
+    d[mid]["untold"] = "%d-%d-%s" % (os.getpid(), time.time(), uuid.uuid4().hex[:12])
     return d[mid]["untold"]
 
 
 def telling(mark):
     try:
-        os.kill(int(mark.split("-")[0]), 0)
+        pid, at = (int(x) for x in mark.split("-")[:2])
+        if not 0 <= time.time() - at < TELLING_SECS:
+            return False  # long done: that pid is another process now
+        os.kill(pid, 0)
         return True
-    except (OSError, ValueError):
+    except (AttributeError, OSError, OverflowError, ValueError):
         return False
 
 

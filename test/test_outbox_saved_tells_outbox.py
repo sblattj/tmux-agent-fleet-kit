@@ -172,6 +172,22 @@ class Saved(LivingBase):
         self.save("e2", "Another.\n", "--join", "e1", chat="Kim", app=None, thread=None)
         self.count(6)
 
+    def test_a_part_with_new_file_bytes_or_a_lost_text_says_changed(self):
+        page = self.root / "page.html"
+        page.write_text("one")
+        self.save("d1")
+        self.save("d2", "Part two.\n", "--join", "d1", "--attachment", str(page))
+        page.write_text("two")
+        self.assertIn("OK d2 is changed", self.save("d2", "Part two.\n"))
+        self.count(3)
+        for path in (self.odir / "parts").iterdir():
+            if path.read_text().startswith("Part two."):
+                path.unlink()
+        self.assertIn("OK d2 is changed", self.save("d2", "Part two.\n"))
+        self.count(4)
+        self.assertIn("OK d2 is unchanged", self.save("d2", "Part two.\n"))
+        self.count(4)
+
     def test_a_part_that_names_another_place_is_refused_and_gives_none(self):
         self.save("d1")
         self.save("d2", "Part two.\n", "--join", "d1")
@@ -196,6 +212,29 @@ class Saved(LivingBase):
         self.save("d2", "New part.\n")
         self.save("d2", "New part.\n")
         self.count(3)
+
+    def test_an_old_mark_whose_pid_runs_again_does_not_hold_the_line_back(self):
+        self.save("d1", rc=None, CRASH="after:ledger.json", PYTHONPATH=str(self.root / "site"))
+        mark = self.row("d1")["untold"].split("-")
+        self.edit("d1", untold="-".join([str(os.getpid()), mark[1], mark[2]]))
+        self.save("d1")  # control: a save that is telling right now is left to it
+        self.count(0)
+        self.edit("d1", untold="-".join([str(os.getpid()), str(int(mark[1]) - 3600), mark[2]]))
+        self.save("d1")
+        self.count(1)
+        for broken in (5, "x", "9" * 40 + "-1-a", [1]):
+            self.edit("d1", untold=broken, fileShas=broken)
+            self.save("d1")
+        self.count(5)
+        self.assertNotIn("untold", self.row("d1"))
+
+    def test_an_older_save_that_ends_late_leaves_the_mark_of_a_newer_one(self):
+        self.save("d1")
+        self.edit("d1", untold="newer")
+        code = "import sys; sys.path.insert(0, %r); import fleet_outbox as ob; ob.heard('d1', %r)"
+        for mark, left in (("older", "newer"), ("newer", None)):
+            subprocess.run([sys.executable, "-c", code % (str(HERE.parent / "lib"), mark)], env=self.env, check=True, timeout=60)
+            self.assertEqual(self.row("d1").get("untold"), left)
 
     def test_a_log_that_cannot_be_written(self):
         (self.odir / "log.jsonl").mkdir(parents=True)
@@ -252,6 +291,19 @@ class Saved(LivingBase):
         (self.state / "pause.json").unlink()
         self.save("d1", "Text 3.\n")  # control: awake again
         self.count(3, wakes=1)
+
+    def test_a_wake_the_kit_tries_again_asks_the_lane_for_nothing(self):
+        self.env.update(FLEET_REOPEN_WAIT="1", FLEET_WAKE_DEFER_MAX="1")
+        self.script("fleet-stub", 'sleep 3\n')
+        slow = self.save("d1")
+        self.lane("OUTBOX", role="outbox", cli="codex", session_id="x")
+        self.env["FLEET_CODEX_BIN"] = self.script("codex-stub", "exit 1\n")
+        refused = self.save("d1", "Changed.\n")
+        for out, why in ((slow, "woken when it is back"), (refused, "retrying for up to")):
+            self.assertIn(why, out)
+            self.assertIn("OUTBOX: the line is in its inbox, so it needs no message from you", out)
+            self.assertNotIn("fleet send", out)
+        self.assertEqual(len(self.told()), 2)
 
     def test_telling_fails_and_the_next_save_tells(self):
         box = self.state / "inbox"
