@@ -97,11 +97,15 @@ class Saved(LivingBase):
         self.save("d1", TEXT, "--attachment", str(page))
         self.count(2)
         self.save("d2", "Part two.\n", "--join", "d1")
-        self.save("d1", TEXT)  # the same file, now on a part
-        self.count(3)
         page.write_text("three")
+        self.save("d1", TEXT)  # the same file, now on a part
         self.save("d1", TEXT)
         self.count(4)
+        self.combine("d1", "Both parts.")
+        page.write_text("four")
+        self.save("d1", TEXT)  # and now in a combined text
+        self.save("d1", TEXT)
+        self.count(5)
 
     def test_a_recheck_gives_none(self):
         self.save("d1")
@@ -133,13 +137,92 @@ class Saved(LivingBase):
         self.save("d2", "Part two, late.\n")
         self.count(4)
 
+    def test_a_new_label_or_file_on_a_part_gives_one_each(self):
+        page = self.root / "page.html"
+        page.write_text("one")
+        self.save("d1")
+        self.save("d2", "Part two.\n", "--join", "d1")
+        self.save("d2", "Part two.\n", chat="Pat D")
+        self.count(3)
+        self.save("d2", "Part two.\n", "--attachment", str(page), chat="Pat D")
+        self.count(4)
+        self.save("d2", "Part two.\n", chat="Pat D")
+        self.count(4)
+
+    def test_a_new_subject_on_a_combined_mail_gives_one(self):
+        mail = dict(app="outlook", chat="pat@example.com")
+        self.save("d1", TEXT, "--topic", "S1", **mail)
+        self.save("d2", "Part two.\n", "--join", "d1", **mail)
+        self.combine("d1", "Both parts.")
+        self.count(2)
+        self.save("d1", TEXT, "--topic", "S1", **mail)
+        self.count(2)
+        self.save("d1", TEXT, "--topic", "S2", **mail)
+        self.count(3)
+
+    def test_two_saved_drafts_that_are_joined_unchanged_give_one(self):
+        self.save("d1")
+        self.save("d2", "Part two.\n", "--separate")
+        self.count(2)
+        self.save("d2", "Part two.\n", "--join", "d1")
+        self.count(3)
+        self.save("e1", chat="Kim", app=None, thread=None)
+        self.save("e2", "Another.\n", "--separate", chat="Kim", app=None, thread=None)
+        self.count(5)
+        self.save("e2", "Another.\n", "--join", "e1", chat="Kim", app=None, thread=None)
+        self.count(6)
+
     def test_a_part_that_names_another_place_is_refused_and_gives_none(self):
         self.save("d1")
         self.save("d2", "Part two.\n", "--join", "d1")
         self.save("d2", "Part two.\n", thread="t-other", rc=1)
         self.count(2)
 
+    # ---- the draft is saved, but the command stops before OUTBOX heard it
+
+    def test_killed_after_the_save_the_next_save_tells(self):
+        self.save("d1", rc=None, CRASH="after:ledger.json", PYTHONPATH=str(self.root / "site"))
+        self.assertEqual(self.row("d1")["state"], "drafted")
+        self.count(0)
+        self.save("d1")
+        self.save("d1")
+        self.count(1)
+
+    def test_a_part_killed_after_the_save_is_told_by_its_next_save(self):
+        self.save("d1")
+        self.save("d2", "Part two.\n", "--join", "d1")
+        self.save("d2", "New part.\n", rc=None, CRASH="after:ledger.json", PYTHONPATH=str(self.root / "site"))
+        self.count(2)
+        self.save("d2", "New part.\n")
+        self.save("d2", "New part.\n")
+        self.count(3)
+
+    def test_a_log_that_cannot_be_written(self):
+        (self.odir / "log.jsonl").mkdir(parents=True)
+        self.save("d1", rc=1)
+        self.assertEqual(self.row("d1")["state"], "drafted")
+        self.count(1)
+
+    def test_nobody_reads_the_output(self):
+        read, write = os.pipe()
+        os.close(read)
+        with os.fdopen(write, "w") as closed:
+            subprocess.run(self.argv("add", "d1", "--chat", "Pat", "--app", "teams", "--thread", "t-1", "--text-file", "-"),
+                           input=TEXT, encoding="utf-8", stdout=closed, stderr=subprocess.DEVNULL, timeout=90,
+                           env=dict(self.env, FLEET_NAME="lane-a"))
+        self.assertEqual(self.row("d1")["state"], "drafted")
+        self.save("d1")
+        self.count(1)
+
     # ---- OUTBOX is not there to hear it
+
+    def test_a_running_outbox_is_told_and_the_command_says_so(self):
+        self.lane("OUTBOX", role="outbox", cli="codex", session_id="x")
+        self.env["FLEET_CODEX_BIN"] = self.script("codex-stub", 'echo "$*" >> "$FIXTURE/codex-argv"\n')
+        out = self.save("d1")
+        self.assertIn("OUTBOX: told, so it needs no message from you", out)
+        self.assertNotIn("WARN", out)
+        self.assertEqual((len(self.told()), len(self.lines("codex-argv"))), (1, 1))
 
     def test_outbox_not_running(self):
         self.edit_roster(lambda d: d.pop("OUTBOX"))
@@ -169,6 +252,16 @@ class Saved(LivingBase):
         (self.state / "pause.json").unlink()
         self.save("d1", "Text 3.\n")  # control: awake again
         self.count(3, wakes=1)
+
+    def test_telling_fails_and_the_next_save_tells(self):
+        box = self.state / "inbox"
+        box.write_text("in the way")
+        self.assertIn("WARN OUTBOX was not told", self.save("d1"))
+        self.assertIn("WARN OUTBOX was not told", self.save("d1"))
+        box.unlink()
+        self.save("d1")
+        self.save("d1")
+        self.count(1)
 
     def test_telling_fails_and_the_printed_command_works(self):
         box = self.state / "inbox"

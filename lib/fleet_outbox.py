@@ -822,14 +822,44 @@ def whosaid_listed_ids():
 
 
 def cmd_add(a):
-    a.saved = None  # issue #1104: True when this add made or changed a draft, False when it changed nothing
-    rc = save_draft(a)
-    if a.saved:
-        sys.stdout.flush()  # the OK line first: waking OUTBOX can take a while
-        desk.tell_saved(a.id)
-    elif a.saved is False:
-        print("OUTBOX: not told again, nothing changed")
-    return rc
+    a.saved = None  # issue #1104: what OUTBOX has yet to hear about this draft (owed), False when there is nothing
+    try:
+        return save_draft(a)
+    finally:  # also when a log or a closed pipe stops the command after the save
+        if a.saved:
+            with contextlib.suppress(OSError):
+                sys.stdout.flush()  # the OK line first: waking OUTBOX can take a while
+            desk.tell_saved(a.id, lambda: heard(a.id, a.saved))
+        elif a.saved is False:
+            print("OUTBOX: not told again, nothing changed")
+
+
+def owed(d, mid, changed):
+    """Issue #1104: mark a changed draft as not told to OUTBOX yet, in the same write as the draft, so a stop or a failed
+    tell is made up for by the next save. The mark starts with the pid that tells: while that one runs, another save of
+    the same draft leaves it to it. Returns this save's mark, or False."""
+    left = d[mid].get("untold")
+    if not changed and (not left or telling(left)):
+        return False
+    d[mid]["untold"] = "%d-%s" % (os.getpid(), uuid.uuid4().hex[:12])
+    return d[mid]["untold"]
+
+
+def telling(mark):
+    try:
+        os.kill(int(mark.split("-")[0]), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def heard(mid, mark):
+    """OUTBOX has the line. A mark that can't be cleared, or a newer one, only means one more line at the next save."""
+    with contextlib.suppress(OSError, Fail), Locked(10):
+        d = load_ledger()
+        if d.get(mid, {}).get("untold") == mark:
+            del d[mid]["untold"]
+            save_ledger(d)
 
 
 def save_draft(a):
@@ -950,8 +980,9 @@ def save_draft(a):
             old["droppedReason"] = "joined into %s" % a.id
             log("drop", old, reason=old["droppedReason"])
         host = living.fold(d, m, join, new=ev == "add") if join else None
+        mark = owed(d, a.id, changed)
         save_ledger(d)
-        a.saved = changed
+        a.saved = mark
         log(ev, m)
         if host:
             for mid in (a.id, join):

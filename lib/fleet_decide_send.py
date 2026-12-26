@@ -370,20 +370,22 @@ def tell_outbox(row):
     print("OUTBOX: %s. The approval is good until %s; fleet outbox status shows it." % (told, clock(row["at"])))
 
 
-def tell_saved(mid):
+def tell_saved(mid, heard):
     """Issue #1104: one line and one wake for a draft `fleet outbox add` saved or changed. It names the draft and the lane
     that ran the add, never the text, person or chat, and OUTBOX gets none for its own. Call it without the ledger lock:
-    a parked OUTBOX is reopened first."""
+    a parked OUTBOX is reopened first. heard() runs once OUTBOX has the line, or needs none."""
     try:
         import fleet_mesh as mesh
         sender = mesh.sender_name()
     except (Exception, SystemExit):
         sender = "UNNAMED"
     if sender == "OUTBOX":
-        return
+        return heard()
     text = ("[outbox saved] Draft %s was saved by %s. Take it from fleet outbox ll; this is not an approval."
             % (mid, plain(sender)[0] or "UNNAMED"))
     told = tell(sender, "OUTBOX", text, "outbox-saved-" + uuid.uuid4().hex, again=False)
+    if not told.startswith("not told"):
+        heard()  # before anything is printed: a closed pipe must not undo it
     again = "  fleet send OUTBOX %s" % shlex.quote(text)
     if told.startswith("not told"):
         print("WARN OUTBOX was %s. The draft is saved. Tell it with:\n%s" % (told, again))

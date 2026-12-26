@@ -1567,7 +1567,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   in OUTBOX's inbox and wakes it once (#1104), after the ledger lock is released; nothing for the same draft saved again
   (`OUTBOX: not told again, nothing changed`), a refused add or OUTBOX's own. The line holds no text, person or chat and
   approves nothing. When it can't be delivered the draft stays saved, the exit code stays 0, and `WARN OUTBOX was not told`
-  comes with the `fleet send OUTBOX ...` command that does it. For a chat app (no `--app`, `teams`, `messages`, `slack`) a bare link inside parentheses,
+  comes with the `fleet send OUTBOX ...` command that does it. The row keeps an `untold` mark until OUTBOX has the line, so
+  after a stop or a failed tell the next save of the same draft tells it. For a chat app (no `--app`, `teams`, `messages`, `slack`) a bare link inside parentheses,
   outside code and markdown links, adds `WARN ID: URL is a bare link inside parentheses ...` with the `[label](https://...)`
   form, and `verify` refuses that text, nothing verified (#949, `lib/fleet_outbox_lint.py`). `--mention NAME` (#731, repeat in order; one line, no leading `@`, no repeats) is a person to
   @mention by the full name the chat's @ list shows: kept as the row's `mentions`, passed in the stage file, shown on the card

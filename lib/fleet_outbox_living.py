@@ -486,8 +486,10 @@ def add_part(d, a, cur, text, sha, metadata):
             host["attachments"] = all_attachments(host)
             if facts(host) != before:
                 void(host)
+        changed = changed or facts(host) != before  # a mail's subject too
+        mark = ob.owed(d, a.id, changed or rewritten)
         ob.save_ledger(d)
-        a.saved = changed or rewritten
+        a.saved = mark
         if changed:
             ob.log("update", dict(cur, chat=a.chat, chatFrom=None), into=host["id"])
         print("OK %s is %s part of %s (%s)" % (a.id, "changed as" if changed else "unchanged and already", host["id"],
@@ -497,8 +499,9 @@ def add_part(d, a, cur, text, sha, metadata):
             "attachments": files}
     new_bytes(part, files)
     wait_for_text(host, [part])
+    mark = ob.owed(d, a.id, True)
     ob.save_ledger(d)
-    a.saved = True
+    a.saved = mark
     ob.log("merge", dict(cur, sha=sha), into=host["id"])
     say_merged(a.id, host)
     return 0
@@ -582,7 +585,8 @@ def cmd_merge(a):
         write_private(ob.body_path(a.id), text.encode())
         files = all_attachments(m)
         m["mergedFrom"] = m.get("mergedFrom", []) + [
-            {k: p[k] for k in ("id", "from", "sha", "chat", "attachments", "combined", "posted") if k in p} for p in merge["parts"]]
+            {k: p[k] for k in ("id", "from", "sha", "chat", "attachments", "fileShas", "combined", "posted")
+             if k in p} for p in merge["parts"]]
         m.update(sha=hashlib.sha256(text.encode()).hexdigest(), attachments=files)
         del m["merge"]
         new_revision(m)

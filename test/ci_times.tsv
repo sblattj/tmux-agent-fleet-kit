@@ -689,4 +689,4 @@ test_display_defaults.py	75.0
 test_fleet_sleep.py	780.0
 test_fleet_wake_fails.py	60.0
 test_keep_warm.py	90.0
-test_outbox_saved_tells_outbox.py	20.0
+test_outbox_saved_tells_outbox.py	30.0
