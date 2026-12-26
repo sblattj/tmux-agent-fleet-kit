@@ -431,6 +431,8 @@ class _Login:
                 fcntl.ioctl(self.theirs, termios.TIOCSCTTY, 0)
                 for n in (0, 1, 2):
                     os.dup2(self.theirs, n)
+                if self.theirs < 3:  # started without a stdin and stdout: dup2 onto itself leaves it to close at the exec
+                    os.set_inheritable(self.theirs, True)
                 os.execvpe(argv[0], argv, env)
             finally:
                 os._exit(127)
