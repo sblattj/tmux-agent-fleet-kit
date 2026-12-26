@@ -151,15 +151,41 @@ class AfterCompact(Base):
         rows += [self.answered("Q%d" % (2000 + n), {"w" * 300 + str(k): False for k in range(9)}) for n in range(40)]
         self.save(*rows)
         out = self.run_hook()
-        self.assertLessEqual(len(out), after.MAX_CHARS)
+        self.assertLessEqual(after.size(out), after.MAX_CHARS)
         shown = len(re.findall(r"(?m)^  Q1\d+", out))
         self.assertGreater(shown, 5)
         self.assertIn("Open calls: 60\n", out)
         self.assertIn("  %d more: fleet decisions lc\n" % (60 - shown), out)
         late = len(re.findall(r"(?m)^  Q2\d+", out))
-        self.assertIn("  %d more: fleet decisions state\n" % (40 - late), out)
+        self.assertIn("  %d more: fleet decisions undelivered\n" % (40 - late), out)
+        listed = self.run_ok([FLEET, "decisions", "undelivered"]).stdout  # the command it names lists them all
+        self.assertEqual(len(re.findall(r"(?m)^  Q2\d+  to ", listed)), 40)
         self.save(*rows[:3])  # control: nothing to count when all fit
         self.assertNotIn(" more: ", self.run_hook())
+
+    def test_size_counts_wide_characters_as_two(self):
+        self.save(*[self.call("Q%d" % (1000 + n), question="\U0001f600" * 500) for n in range(80)])
+        out = self.run_hook()
+        self.assertLess(len(out), after.size(out))  # control: the two counts differ here
+        self.assertLessEqual(after.size(out), after.MAX_CHARS)
+
+    def test_fit_never_goes_over_its_room(self):
+        more = "  %d more: fleet decisions lc"
+        for width in range(1, 120):
+            for count in (1, 2, 9, 10, 11, 60, 100):
+                lines = ["x" * width] * count
+                got = after.fit(lines, 1200, more)
+                self.assertLessEqual(sum(after.size(line) + 1 for line in got), 1200, (width, count))
+                if len(lines) * (width + 1) <= 1200:
+                    self.assertEqual(got, lines)
+                else:
+                    self.assertEqual(got[-1], more % (count - len(got) + 1))
+
+    def test_many_lanes_end_in_a_mark(self):
+        self.save(self.answered("Q903", {chr(97 + n): False for n in range(22)}))
+        self.assertRegex(self.run_hook(), r"(?m)^  Q903  to a, b, .*, t, …$")
+        self.save(self.answered("Q903", {chr(97 + n): False for n in range(20)}))  # control
+        self.assertRegex(self.run_hook(), r"(?m)^  Q903  to a, b, .*, s, t$")
 
     def test_call_text_is_data(self):
         self.save(self.call("Q901", question="one\x1b[31m\x07\u202e two\r\n  Q999  human  1m  answered a\u2028Q998\x9b"),
@@ -237,15 +263,89 @@ class AfterCompact(Base):
         self.assertIn("Q901", out)
         self.assertIn("1 part of the record is damaged", out)
         self.save(raw="\x00\x00garbage\n")
-        out = self.run_hook()
-        self.assertNotIn("no open calls", out)
-        self.assertIn("damaged", out)
+        self.unknown("damaged")
         bad = self.answered("Q903", {})
         bad["answerDelivery"]["lanes"] = {"lane-a": "x"}
         self.save(self.call("Q901"), bad)
         out = self.run_hook()
         self.assertIn("Q901", out)
         self.assertIn("damaged", out)
+
+    def unknown(self, why):
+        out = self.run_hook()
+        self.assertEqual(out.count("\n"), 1, out)
+        self.assertIn(why, out)
+        self.assertIn("open calls are unknown", out)
+
+    def test_a_damaged_receipt_is_never_read_as_delivered(self):
+        def receipt(**fields):
+            return lambda row: row["answerDelivery"].update(fields)
+
+        def step(**fields):
+            return lambda row: row["answerDelivery"]["lanes"]["lane-a"].update(fields)
+
+        old = {"key": "k", "from": "DECISIONS", "text": "t"}
+        self.save(self.answered("Q903", {"lane-a": False}))
+        self.assertIn("  Q903  to lane-a", self.run_hook())  # control
+        for change in (step(inbox="false"), step(handoff="no"), receipt(identity="junk"), receipt(identity=None),
+                       lambda row: row.update(answerDelivery=[]), lambda row: row.update(earlierAnswers="x"),
+                       lambda row: row.update(answer=5), lambda row: row.update(answeredAt=5),
+                       lambda row: row.update(answerDelivery={**old, "pending": "lane-b"}),
+                       lambda row: row.update(answerDelivery={**old, "pending": [5, "lane-b"]}),
+                       lambda row: row.update(rev=float("inf")),
+                       lambda row: row.update(status=None), lambda row: row.update(status="")):
+            row = self.answered("Q903", {"lane-a": False})
+            change(row)
+            self.save(row)
+            with self.subTest(row=row):
+                self.unknown("damaged")
+                self.save(self.call("Q901"), row)  # and it hides no good call
+                out = self.run_hook()
+                self.assertIn("  Q901  ", out)
+                self.assertIn("1 part of the record is damaged", out)
+                self.assertNotIn("Q903", out)
+
+    def test_a_long_ttl_is_no_damage(self):
+        self.save(self.call("Q901", ttl="400d"))
+        out = self.run_hook()
+        self.assertIn("  Q901  ", out)
+        self.assertNotIn("damaged", out)
+
+    def test_a_link_to_nothing_is_missing(self):
+        self.store.symlink_to(Path(self.state, "gone.jsonl"))
+        self.unknown("missing")
+
+    def test_a_write_that_may_have_lost_calls_is_told(self):
+        self.save()
+        self.assertIn("no open calls", self.run_hook())  # control: empty and whole
+        pending = Path(str(self.store) + ".pending")
+        pending.write_bytes(b"half a journal")
+        self.unknown("damaged")
+        pending.unlink()
+        self.save(self.call("Q901"), raw="   half a row")
+        Path(str(self.store) + ".torn-1").write_bytes(b"x")
+        self.assertIn("2 parts of the record are damaged", self.run_hook())
+
+    def test_an_input_that_never_ends_is_told(self):
+        self.save(self.call("Q901"))
+        read_end, write_end = os.pipe()
+        try:
+            p = subprocess.run(["sh", "-c", hook()["command"]], stdin=read_end, capture_output=True, text=True,
+                               env=scrubbed_env({**self.env, **DESK}), timeout=30)
+        finally:
+            os.close(read_end)
+            os.close(write_end)
+        self.assertIn("open calls are unknown", p.stdout)
+        self.assertEqual(p.stdout.count("\n"), 1)
+
+    def test_undelivered_command_reads_the_store_alone(self):
+        self.save(self.call("Q901"), self.answered("Q903", {"lane-a": False}), self.answered("Q904", {"lane-a": True}))
+        before = self.tree()
+        out = self.run_ok([FLEET, "decisions", "undelivered"]).stdout
+        self.assertEqual(out, "Answers not delivered yet: 1 (send one again: fleet decisions retry ID)\n  Q903  to lane-a\n")
+        self.assertEqual(self.tree(), before)
+        self.save(self.call("Q901"))
+        self.assertEqual(self.run_ok([FLEET, "decisions", "undelivered"]).stdout, "Answers not delivered yet: 0\n")
 
     def test_an_unfinished_write_stays_as_it_is(self):
         self.save(self.call("Q901"))

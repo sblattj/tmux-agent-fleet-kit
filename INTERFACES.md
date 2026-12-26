@@ -719,6 +719,9 @@ fleet decisions recent [--json] [--limit N] [--width N]   read-only, any role (#
                                          summary (null when none), options [{letter, text, rec, downside}]}]: question, summary
                                          and options as they were at the answered rev (#996), [] when it had none. --limit and
                                          --width take a positive integer; anything else is refused (exit 1).
+fleet decisions undelivered              read-only, any role (#1126): "Answers not delivered yet: N", then "  <id>  to <lanes>"
+                                         per answered call with a lane whose inbox does not have the current answer, from
+                                         decisions.jsonl alone. Damaged parts of the record are counted on a last line.
 fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool; --host (#471) reads the
                                          pinned ref on H (github, bitbucket, gitlab, ado or a prSweep host name) and keeps H
@@ -1215,12 +1218,13 @@ message(s), latest from X. Run peer_inbox ...`, which Claude Code shows as a sys
 `compact`, runs `lib/fleet_decide_after_compact.py hook` (payload on stdin, timeout 10). Its stdout reaches the model:
 the time, a line saying it is data and no card was shown, `Open calls: N` with `  <id>  <asker>  <age>[ STALE]
 <question>` oldest first, and `Answers not delivered yet: N` with `  <id>  to <lanes>` (a lane whose `answerDelivery`
-step has neither `inbox` nor `handoff`; an amended answer keeps no such step, so it is not listed). At most 6000
-characters and 10 answers; `N more: fleet decisions lc` (or `state`) counts the rest. Nothing open is one line. It takes
-the store's shared lock, repairs, logs and writes nothing, and never counts a showing or issues a receipt. A missing,
-unreadable or locked store is one line saying the open calls are unknown, after at most 3 seconds; damaged parts are
-counted. Silent for any other `source`, role or name, and in a side run. Codex, OpenCode, Kiro and Antigravity DECIDEs
-get no such print: the kit wires it for Claude Code only.
+step has neither `inbox` nor `handoff`; an answer amended in the store keeps no such step, so it is not listed). At most
+6000 UTF-16 units and 10 answers; `N more: fleet decisions lc` (or `undelivered`) counts the rest. Nothing open is one
+line. It reads the store once under its shared lock, changes no file, and never counts a showing or issues a receipt. A
+missing, unreadable or locked store, or a damaged one with nothing readable to list, is one line saying the open calls are
+unknown, about 3 seconds after the start at the latest; beside a list, damaged parts and a possibly lost write are counted
+on a last line. Silent for any other `source`, role or name, and in a side run. Codex, OpenCode, Kiro and Antigravity
+DECIDEs get no such print: the kit wires it for Claude Code only.
 **The doorbell carries the lines (issue #971).** A wake used to cost two full-context requests, one only to call
 `peer_inbox`. Now the wake text holds every unread row past the read cursor as `peer_inbox` prints them (`inbox_text`,
 natively delivered rows as stubs), says they are already read and not to call `peer_inbox`, frames them as peer

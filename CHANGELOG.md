@@ -4,7 +4,8 @@
 
 ### Added
 
-- Right after DECIDE's chat was shortened, by hand or automatically, the kit prints its open calls (id, asker, age or STALE, the question clipped) and the answers no lane has received yet, from the saved records (fixes #1126). It is a read: no call counts as shown, and a letter still needs a card that was shown. The list is at most 6000 characters and says how many calls are left out. A missing, damaged or locked record gives one line within 3 seconds. Claude Code DECIDE only.
+- Right after DECIDE's chat was shortened, by hand or automatically, the kit prints its open calls (id, asker, age or STALE, the question clipped) and the answers that have not reached every asker, from the saved records (fixes #1126). It is a read: no call counts as shown, and a letter still needs a card that was shown. The list is at most 6000 characters and says how many calls are left out. When the record is missing or locked, one line says the open calls are unknown, within about 3 seconds; damaged parts are counted. Claude Code DECIDE only.
+- `fleet decisions undelivered` lists every answer that has not reached every asker (refs #1126).
 
 ## v1.0.49 (2026-12-26)
 
