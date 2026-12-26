@@ -65,6 +65,8 @@ import http.client
 import json
 import os
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -84,16 +86,26 @@ HTTP_TIMEOUT = 30
 MAX_PAGES = 10
 PAGELEN = 50
 USER_AGENT = "fleet-pr-sweep"
+NO_CREDENTIAL = "its credential could not be read"
 PR_KINDS = ("github", "bitbucket", "gitlab", "ado")
 TICKET_KINDS = ("github", "jira", "ado")
 
 
 class HostError(Exception):
-    """A host could not be read. The message never carries a credential."""
+    """A host could not be read. The message never carries a credential. WHY is the reason in fixed words, for a log or
+    message that must not show the host's own text (failure_reason)."""
 
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, why=None):
         super().__init__(message)
         self.status = status
+        self.why = why
+
+
+class HostDropped(HostError):
+    """The connection broke before the answer was complete. Reads are tried once more (_twice)."""
+
+    def __init__(self, message):
+        super().__init__(message, why="connection dropped")
 
 
 _request_deadline = threading.local()
@@ -104,6 +116,59 @@ def request_timeout(default):
     if remaining <= 0:
         raise HostError("host read deadline expired")
     return min(default, remaining)
+
+
+RETRY_PAUSE = 1.0
+
+
+def _twice(read):
+    """READ(), and once more after a short pause when the connection dropped (Q1489) and the deadline leaves time for
+    it. Only for reads: a refused login, a rate limit or an HTTP error is an answer, so it is never asked again."""
+    try:
+        return read()
+    except HostDropped:
+        if getattr(_request_deadline, "at", float("inf")) - time.monotonic() <= RETRY_PAUSE:
+            raise
+    time.sleep(RETRY_PAUSE)
+    return read()
+
+
+# Our own messages that a log may show. Everything else in an exception can hold a path, a name or the host's text.
+PLAIN_REASONS = ("host read deadline expired", "host poll deadline", "previous host read has not finished",
+                 "no pull request", "incomplete pull request", "GraphQL connection missing", "GraphQL viewer missing",
+                 "snapshot does not match the tracked PR", "snapshot lacks an explicit PR state or head",
+                 "ambiguous PR server", "configured PR server does not match",
+                 "invalid host configuration for registered PR", "refused a link to another origin",
+                 "invalid registry entry", "missing prSweep configuration", "invalid poller checkpoints",
+                 "invalid PR checkpoint")
+
+
+def failure_reason(error):
+    """Why a read failed, in fixed words (Q1489): a status, a known reason or the exception's type, never its text."""
+    chain = []
+    while error is not None and error not in chain:
+        chain.append(error)
+        error = error.__cause__
+    for e in chain:
+        if isinstance(e, HostLimited):
+            return "rate limit"
+        if getattr(e, "why", None):
+            return e.why
+        if isinstance(e, HostError) and e.status:
+            return "HTTP %d" % e.status
+        if isinstance(e, subprocess.TimeoutExpired):
+            return "gh gave no answer in time"
+    said = "\n".join(str(e) for e in chain)
+    return next((words for words in PLAIN_REASONS if words in said), type(chain[-1]).__name__)
+
+
+NOT_ASKED = "not asked, two reads before it hung"
+GONE = "no such pull request, or no access to it"
+
+
+def only_gone(reasons):
+    """Did the host answer each of these reads that there is no such PR? Beside a rate limit that is no host that is down."""
+    return set(reasons) <= {"HTTP 404", "HTTP 410", "no pull request", GONE}
 
 
 _partial_reads = threading.local()
@@ -144,7 +209,15 @@ def _prl():
 LIMIT_RE = re.compile(r"secondary rate limit|abuse detection|scraping github|api rate limit exceeded|\bRATE_LIMITED\b"
                       r"|too many requests|\(HTTP 429\)", re.I)
 SECONDARY_RE = re.compile(r"secondary rate limit|abuse detection|scraping github", re.I)
-GAP_SEC = 1.0  # spacing between two GitHub API calls in one sweep (FLEET_PR_SWEEP_GAP_SEC overrides)
+GAP_SEC = 1.0  # spacing between two GitHub API calls in one sweep (FLEET_PR_SWEEP_GAP_SEC overrides; the poller's
+# reader threads set a shorter one in _request_deadline.gap)
+TOKEN_TIMEOUT = 20  # seconds for `gh auth token`, which asks no server; a locked keychain can hang it
+DROPPED_RE = re.compile(r"\bEOF\b|connection reset|broken pipe|i/o timeout|TLS handshake timeout|deadline exceeded"
+                        r"|Client\.Timeout|closed network connection|client connection lost", re.I)
+UNREACHED_RE = re.compile(r"connection refused|no such host|network is unreachable|no route to host"
+                          r"|error connecting to", re.I)
+LOW_QUOTA = 0.1  # below this share of the hourly GitHub quota the poller reads no more PRs until it resets
+_low_quota = {}  # token hash -> {left, limit, reset}
 _last_call = [0.0]
 _gap_lock = threading.Lock()
 
@@ -184,10 +257,11 @@ def _int(v):
 
 
 def _gap():
+    usual = getattr(_request_deadline, "gap", GAP_SEC)
     try:
-        gap = float(os.environ.get("FLEET_PR_SWEEP_GAP_SEC", GAP_SEC))
+        gap = float(os.environ.get("FLEET_PR_SWEEP_GAP_SEC", usual))
     except ValueError:
-        gap = GAP_SEC
+        gap = usual
     with _gap_lock:
         wait = _last_call[0] + gap - time.monotonic()
         if wait > 0:
@@ -196,7 +270,38 @@ def _gap():
         _last_call[0] = time.monotonic()
 
 
-def _gh(args, timeout=120, token=None):
+def _quota_id(token=None):
+    return token_key(token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "")
+
+
+def _note_quota(token, hdrs):
+    """Remember that an account's hourly GraphQL quota runs low. It stays low until that window's reset, as answers of
+    parallel reads arrive in any order."""
+    left, limit, reset = (_int(hdrs.get("x-ratelimit-" + k)) for k in ("remaining", "limit", "reset"))
+    if (hdrs.get("x-ratelimit-resource") == "graphql" and None not in (left, limit, reset)
+            and left < limit * LOW_QUOTA and reset > time.time()):
+        _low_quota[_quota_id(token)] = {"left": left, "limit": limit, "reset": reset}
+
+
+def low_quota(token=None):
+    row = _low_quota.get(_quota_id(token))
+    return row if row and row["reset"] > time.time() else None
+
+
+def _gh(args, timeout=120, token=None, partial=False):
+    """A gh read; one whose connection dropped is tried once more. PARTIAL: a GraphQL answer that has data as well as
+    errors, which gh ends with exit 1, is an answer."""
+    return _twice(lambda: _gh_once(args, timeout, token, partial))
+
+
+def _has_data(body):
+    try:
+        return bool(json.loads(body).get("data"))
+    except (ValueError, AttributeError):
+        return False
+
+
+def _gh_once(args, timeout, token, partial=False):
     """One gh call. `gh api` calls run with -i (headers on stdout, also on an error), are spaced GAP_SEC apart and
     raise HostLimited on a rate limit (issue #281); the body is returned without the headers."""
     api = bool(args) and args[0] == "api"
@@ -206,6 +311,9 @@ def _gh(args, timeout=120, token=None):
     env = dict(os.environ, GH_TOKEN=token) if token else None
     r = subprocess.run(argv, capture_output=True, text=True, timeout=request_timeout(timeout), stdin=subprocess.DEVNULL, env=env)
     status, hdrs, body = _split_include(r.stdout or "") if api else (None, {}, r.stdout)
+    if partial and r.returncode == 1 and status == 200 and _has_data(body):
+        _note_quota(token, hdrs)
+        return body
     full = "%s\n%s" % (r.stderr or "", body or "")
     limited = (status == 429 or LIMIT_RE.search(full) is not None
                or (status == 403 and (hdrs.get("retry-after") or hdrs.get("x-ratelimit-remaining") == "0")))
@@ -218,8 +326,24 @@ def _gh(args, timeout=120, token=None):
     if api and r.returncode == 0 and '"RATE_LIMITED"' in (body or ""):
         raise HostLimited(_int(hdrs.get("retry-after")), None, "primary")  # GraphQL says its quota in a 200 body
     if r.returncode != 0:
-        raise HostError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or (body or "").strip())[-300:]))
+        said, err = "gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or (body or "").strip())[-300:]), r.stderr or ""
+        if status and status >= 400:
+            raise HostError(said, status=status)
+        if r.returncode == 4 or "gh auth login" in err:
+            raise HostError(said, why="not signed in")
+        if "Could not resolve to a" in err:
+            raise HostError(said, why=GONE)
+        if api and DROPPED_RE.search(err):
+            raise HostDropped(said)
+        raise HostError(said, why="could not reach the host" if UNREACHED_RE.search(err) else "gh exit %d" % r.returncode)
+    if api:
+        _note_quota(token, hdrs)
     return body
+
+
+def _broke_off(error):
+    return isinstance(error, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, socket.timeout,
+                              http.client.IncompleteRead, ssl.SSLEOFError, ssl.SSLZeroReturnError))
 
 
 def _auth_header(auth, creds):
@@ -245,14 +369,14 @@ class _Http:
         try:
             self.creds = creds_mod.resolve_auth(self.auth, env)
         except creds_mod.Refused as e:
-            raise HostError("auth: %s" % e)
+            raise HostError("auth: %s" % e, why=NO_CREDENTIAL)
 
     def get(self, path_or_url, params=None):
-        return self._call("GET", path_or_url, params)
+        return _twice(lambda: self._call("GET", path_or_url, params))
 
     def post(self, path, payload, params=None):
         """A POST that only reads (ADO WIQL and workitemsbatch): a JSON body, a JSON answer."""
-        return self._call("POST", path, params, payload)
+        return _twice(lambda: self._call("POST", path, params, payload))
 
     def _call(self, method, path_or_url, params=None, payload=None):
         url = path_or_url if path_or_url.startswith(("http://", "https://")) else self.api + path_or_url
@@ -274,7 +398,7 @@ class _Http:
                 # a bad or expired credential can come back as a 203 (or 200) HTML sign-in page (Azure DevOps)
                 if r.status == 203 or raw[:1] == b"<" or "html" in (r.headers.get("Content-Type") or ""):
                     raise HostError("%s: HTTP %d sign-in page, not JSON (bad or expired credential)"
-                                    % (where, r.status))
+                                    % (where, r.status), why="a sign-in page instead of an answer")
                 return json.loads(raw.decode("utf-8") or "null")
         except urllib.error.HTTPError as e:
             if e.code == 429:  # issue #281: the host asked us to slow down
@@ -283,7 +407,12 @@ class _Http:
         except fleet_http.RedirectRefused as e:
             raise HostRedirected("%s: %s" % (where, type(e).__name__))
         except (http.client.HTTPException, OSError, ValueError) as e:
-            raise HostError("%s: %s" % (where, type(e).__name__))
+            cause = e.reason if isinstance(getattr(e, "reason", None), Exception) else e
+            said = "%s: %s" % (where, type(e).__name__)
+            if _broke_off(cause):
+                raise HostDropped(said)
+            raise HostError(said, why="could not reach the host" if isinstance(cause, (ConnectionRefusedError, socket.gaierror))
+                            else type(cause).__name__)
 
     def pages(self, path, params=None, tracked=False):
         out, nxt, n = [], None, 0
@@ -328,15 +457,15 @@ def github_token(cfg, env=None):
         try:
             tok = creds_mod.resolve_auth(cfg["auth"], env).get("token")
         except creds_mod.Refused as e:
-            raise HostError("auth: %s" % e)
+            raise HostError("auth: %s" % e, why=NO_CREDENTIAL)
         if not tok:
-            raise HostError("auth: no token")
+            raise HostError("auth: no token", why=NO_CREDENTIAL)
         return tok
     acct = cfg.get("account")
     if acct:
-        tok = _gh(["auth", "token", "--user", str(acct)]).strip()
+        tok = _gh(["auth", "token", "--user", str(acct)], timeout=TOKEN_TIMEOUT).strip()
         if not tok:
-            raise HostError("gh auth token: nothing for the configured account")
+            raise HostError("gh auth token: nothing for the configured account", why=NO_CREDENTIAL)
         return tok
     return None
 
@@ -493,7 +622,7 @@ class GithubHost:
         except HostLimited:
             raise
         except HostError as e:
-            raise RuntimeError(str(e))
+            raise RuntimeError(str(e)) from e
 
     def snapshot(self, key, ids):
         fp = self.fps.get(key)
@@ -504,7 +633,7 @@ class GithubHost:
             s = _prl().snapshot_github(key, ids[0], token=self.token, cfg=getattr(self, "sweep_cfg", None),
                                        gh=self._gh_for_snapshot)
         except RuntimeError as e:
-            raise HostError(str(e))
+            raise HostError(str(e)) from e
         s["pr"]["host"] = self.kind
         if fp and self.cache is not None:
             self.cache[key] = {"fp": fp, "at": _iso(_now()), "snap": json.loads(json.dumps(s))}
@@ -1425,7 +1554,9 @@ def token_key(tok):
 def sweep(cfg, env=None, state=None, regex=None, now=None):
     """cfg = the prSweep block: {"hosts": [...], "tickets": [...]}. Returns
     {"snaps", "evals", "tickets", "errors": [(host, msg)], "limited": [{host, until}], "backoff": [{host, until}],
-    "seen": [repo, ...], "offList": n}. One host's failure never stops the others.
+    "seen": [repo, ...], "offList": n, "failures": [(host, key, why)], "down": [(host, why)]}. One host's failure never
+    stops the others. `failures` and `down` are the read errors again with a failure_reason: a host is down when it could
+    not be asked at all or none of its PRs could be read, and its PRs are not in `failures` then.
 
     Issue #354: only a PR whose repo is on cfg["repos"] (fleet_pr_repos.is_allowed) is snapshotted and evaluated; a
     missing or empty list reads none. Every repo the host search found goes in `seen` (the suggestion's input) and
@@ -1446,7 +1577,7 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
     cache_in = _load(cpath)
     cache_out = {}
     out = {"snaps": [], "evals": [], "tickets": [], "errors": [], "limited": [], "backoff": [], "seen": [],
-           "offList": 0}
+           "offList": 0, "failures": [], "down": []}
     import fleet_pr_repos as R  # issue #354: only PRs in prSweep.repos are read; missing or [] = none
     hit_now = set()
     ok_keys = set()
@@ -1483,6 +1614,13 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
             out["backoff"].append({"host": name, "until": b.get("until"), "kind": b.get("kind") or "secondary"})
             return True
         return False
+
+    def settle(name, read, unread, hit=False):
+        """The PRs that could not be read: single failures, or the host's when none of its PRs could be."""
+        if unread and not read and not (hit and only_gone(why for _name, _key, why in unread)):
+            out["down"] += [(name, "%s: %s" % (key, why)) for _name, key, why in unread]
+        else:
+            out["failures"] += unread
 
     def limited(name, ks, e):
         if not any(k in hit_now for k in ks):
@@ -1522,7 +1660,7 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
         ks = keys_of(h)
         if gated(name, ks):
             continue
-        mine = []
+        mine, unread, read, hung = [], [], 0, 0
         try:
             host = host_for(h, env, state)
             host.sweep_cfg = cfg  # the per-owner mapping and the logins that all mean us (issue #258)
@@ -1543,6 +1681,10 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
                 if not R.is_allowed(cfg, key):  # issue #354: filtered before any read of the PR itself
                     out["offList"] += 1
                     continue
+                if hung > 1:  # each further PR could take as long: not asked, which counts as not read
+                    out["errors"].append((name, "%s: %s" % (key, NOT_ASKED)))
+                    unread.append((name, key, NOT_ASKED))
+                    continue
                 entry = registry.get(key)
                 _, bound = prl.poller_context(key, entry)
                 binding = {}
@@ -1558,9 +1700,12 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
                         prl.require_same_server(entry, s["pr"])
                 except HostLimited:
                     raise
-                except (HostError, ValueError) as e:
+                except (HostError, ValueError, subprocess.TimeoutExpired) as e:
+                    hung = hung + 1 if isinstance(e, subprocess.TimeoutExpired) else 0
                     out["errors"].append((name, "%s: %s" % (key, e)))
+                    unread.append((name, key, failure_reason(e)))
                     continue
+                read, hung = read + 1, 0
                 if isinstance(host, GithubHost) and key in host.cache:
                     cache_out[key] = host.cache[key]
                 s = prl.with_acks(s)  # issue #265: a thread the loop acked stays quiet in the sweep too
@@ -1572,10 +1717,13 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
                 for i in mine:
                     folded[i] = host.tickets
             ok_keys.update(ks)
+            settle(name, read, unread)
         except HostLimited as e:
             limited(name, ks, e)
+            settle(name, read, unread, hit=True)
         except (HostError, subprocess.SubprocessError, OSError, ValueError) as e:
             out["errors"].append((name, str(e) or type(e).__name__))
+            out["down"].append((name, failure_reason(e)))
     for i, t in enumerate(tix):
         name = t.get("name") or t.get("kind") or "?"
         fn = TICKETS.get(t.get("kind"))
@@ -1688,6 +1836,29 @@ def server_binding(cfg):
             **({"hostName": cfg["name"]} if cfg.get("name") else {})}
 
 
+# What a tracked GitHub snapshot depends on, but for the text of inline comments: those sit one connection deeper, which
+# makes a full read cost 2 points of the account's 5,000 an hour, in a batch as well (measured: 25 PRs in one query, 52).
+# This is 1 point for 20 PRs. A new inline comment shows as a review; only an edit of one waits for RECHECK.
+_CHANGE_NODE = ("updatedAt state merged headRefOid isDraft mergeStateStatus reviewDecision "
+                "reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{slug}}}} "
+                "reviews(last:100){nodes{id state updatedAt}} comments(last:100){nodes{id updatedAt}} "
+                "reviewThreads(first:100){totalCount nodes{id isResolved}} "
+                "commits(last:1){nodes{commit{oid statusCheckRollup{state} checks:statusCheckRollup{"
+                "contexts(first:100){totalCount nodes{__typename "
+                "... on CheckRun{name status conclusion startedAt completedAt isRequired(pullRequestNumber:%d)} "
+                "... on StatusContext{context state createdAt isRequired(pullRequestNumber:%d)}}}}}}}")
+CHANGE_BATCH, SMALL_BATCH = 20, 5
+CHANGE_TIMEOUT = 20  # seconds for one batch, and twice that for all batches of a host
+RECHECK = datetime.timedelta(minutes=30)  # an unchanged PR is read in full again this often
+
+
+def _longer_than_seen(node):
+    """True when a PR has more threads or checks than a change check asks for, so a change could hide in the rest."""
+    commits = (node.get("commits") or {}).get("nodes") or [{}]
+    rollup = ((commits[0].get("commit") or {}).get("checks") or {}).get("contexts") or {}
+    return any((part.get("totalCount") or 0) > 100 for part in (node.get("reviewThreads") or {}, rollup))
+
+
 class TrackedSnapshots:
     """Read known PRs directly, including terminal PRs omitted by the discovery sweep."""
     def __init__(self, cfg, state, backoff, save_backoff, lock=None):
@@ -1700,6 +1871,12 @@ class TrackedSnapshots:
         self.default_token = None
         self.default_token_read = False
         self.identity_errors = {}
+        self.client_locks = {}
+        self.token_lock = threading.Lock()
+        self.changes = {}  # key -> {"as", "fp", "merge"}: what this pass's batch said about it
+        self.unchanged = {}  # key -> its saved snapshot, which still holds
+        self.waiting = set()  # the keys counted in `held`
+        self.held = {}  # token hash -> {"left", "limit", "reset", "prs"}: PRs left unread as the hourly quota is low
         self.invalid_hosts = set()
 
     def invalid_host(self, kind, index):
@@ -1792,60 +1969,180 @@ class TrackedSnapshots:
             return max((limits.get(key) or {} for limits in (self.backoff, sweep_limits) for key in keys),
                        key=lambda item: item.get("until") or "")
 
-    def snapshot(self, key, entry, cfg=None, me=None, *, tracked=True):
-        cfg = cfg or self.config_for(key, entry)
+    def client(self, cfg, me=None):
+        """(host, ids) of a config, made once however many threads read its PRs. `ids` is None on GitHub, whose snapshot
+        names the viewer."""
+        config_id = json.dumps(cfg, sort_keys=True)
+        with self.lock:
+            making = self.client_locks.setdefault(config_id, threading.Lock())
+        with making:
+            if config_id in self.identity_errors:
+                raise self.identity_errors[config_id]
+            try:
+                if config_id not in self.clients:
+                    self.clients[config_id] = [host_for(cfg, state=self.state), None]
+                client = self.clients[config_id]
+                host = client[0]
+                if isinstance(host, GithubHost):
+                    if not host.token and not github_env_token():
+                        host.token = self.gh_token()
+                elif me:
+                    return host, [me]
+                elif client[1] is None:
+                    client[1] = host.me()
+            except HostLimited:
+                raise
+            except Exception as e:
+                self.identity_errors[config_id] = e
+                raise
+            return host, client[1]
+
+    def gh_token(self):
+        with self.token_lock:
+            if not self.default_token_read:
+                self.default_token_read = True
+                try:
+                    self.default_token = _gh(["auth", "token"], timeout=TOKEN_TIMEOUT).strip() or None
+                except HostError:
+                    pass
+            return self.default_token
+
+    def out_of_quota(self, key, cfg):
+        """True when KEY has to wait, as its account's hourly quota is low. A PR that did not change needs none."""
+        client = self.clients.get(json.dumps(cfg, sort_keys=True))
+        if key in self.unchanged or not client or not isinstance(client[0], GithubHost):
+            return False
+        row = low_quota(client[0].token)
+        if row:
+            with self.lock:
+                self.waiting.add(key)
+                self.held.setdefault(_quota_id(client[0].token), dict(row, prs=0))["prs"] += 1
+        return bool(row)
+
+    def limit_keys(self, cfg, host=None):
+        """(the back-off keys of a config's account, its last limit)."""
         account = account_key(cfg)
         known_token = _load(_ident_path(self.state)).get(account)
-        keys = [account] + ([known_token] if known_token else [])
-        prior = self.prior_limit(keys)
+        token = isinstance(host, GithubHost) and (
+            host.token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
+        keys = list(dict.fromkeys(k for k in (account, known_token, token and token_key(token)) if k))
+        return keys, self.prior_limit(keys)
+
+    def hit_limit(self, keys, prior, error):
+        now = _now()
+        record = {"until": _iso(backoff_until(error, prior, now)), "at": _iso(now),
+                  "streak": int(prior.get("streak") or 0) + 1, "kind": error.kind}
+        with self.lock:
+            for k in keys:
+                self.backoff[k] = record
+            self.save_backoff()
+
+    def saved_path(self, key):
+        name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+        return os.path.join(self.state, "pr-poller", "reads", name + ".json")
+
+    def forget_saved(self, tracked):
+        """Remove the saved snapshots of PRs that are no longer tracked."""
+        keep = {os.path.basename(self.saved_path(key)) for key in tracked}
+        folder = os.path.join(self.state, "pr-poller", "reads")
+        with contextlib.suppress(OSError):
+            for name in set(os.listdir(folder)) - keep:
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(folder, name))
+
+    def find_unchanged(self, entries):
+        """Ask GitHub in batches which PRs of one config changed since their saved snapshot, so that only those are read
+        in full. A PR a batch could not answer for is read in full, which names its own error. A batch that fails is
+        asked again in small ones; after two failures in a row the rest is read one by one."""
+        cfg = entries[0][2]
+        if cfg.get("kind") != "github":
+            return
+        try:
+            host, _ids = self.client(cfg)
+        except Exception:  # noqa: BLE001  snapshot() raises it again for each PR
+            return
+        keys, prior = self.limit_keys(cfg, host)
+        todo = [[key for key, _entry, _cfg in entries[i:i + CHANGE_BATCH]] for i in range(0, len(entries), CHANGE_BATCH)]
+        end, misses = time.monotonic() + 2 * CHANGE_TIMEOUT, 0
+        while todo and misses < 2 and time.monotonic() < end and not _active_limit(prior) and not low_quota(host.token):
+            batch = todo.pop(0)
+            try:
+                self.ask_changes(host, cfg, batch)
+                misses = 0
+            except HostLimited as e:
+                self.hit_limit(keys, prior, e)
+                return
+            except Exception:  # noqa: BLE001  it only saves points: what fails here is read in full
+                misses += 1
+                if len(batch) > SMALL_BATCH:
+                    todo[:0] = [batch[i:i + SMALL_BATCH] for i in range(0, len(batch), SMALL_BATCH)]
+
+    def ask_changes(self, host, cfg, batch):
+        asks = []
+        for i, key in enumerate(batch):
+            repo, n = _prl().parse_key(key)
+            owner, name = repo.split("/", 1)
+            asks.append("p%d:repository(owner:%s,name:%s){pullRequest(number:%d){%s}}" % (
+                i, json.dumps(owner), json.dumps(name), n, _CHANGE_NODE % (n, n)))
+        d = json.loads(_gh(["api", "graphql", "-f", "query=query{viewer{login} %s}" % " ".join(asks),
+                            "--hostname", "github.com"], timeout=CHANGE_TIMEOUT, token=host.token, partial=True))
+        data = d.get("data") or {}
+        viewer = (data.get("viewer") or {}).get("login")
+        bad = {(e.get("path") or [None])[0] for e in d.get("errors") or []}
+        if not viewer or None in bad:
+            raise HostError("gh api graphql: incomplete change check")
+        code = [os.stat(path).st_mtime_ns for path in (__file__, _prl().__file__)]  # an update may read more from a PR
+        who = hashlib.sha256(json.dumps([cfg, viewer, github_logins(self.cfg), code],
+                                        sort_keys=True).encode("utf-8")).hexdigest()
+        for i, key in enumerate(batch):
+            node = (data.get("p%d" % i) or {}).get("pullRequest")
+            if not node or "p%d" % i in bad or _longer_than_seen(node):
+                continue
+            merge = node.pop("mergeStateStatus", None)
+            fp = hashlib.sha256(json.dumps(node, sort_keys=True).encode("utf-8")).hexdigest()
+            self.changes[key] = {"as": who, "fp": fp, "merge": merge}
+            old = _load(self.saved_path(key))
+            at, now = _parse(old.get("at")), _now()
+            # GitHub answers UNKNOWN while it works the merge state out again, for every PR after a push to the base.
+            if (at and at <= now < at + RECHECK and old.get("as") == who and old.get("fp") == fp
+                    and merge in (old.get("merge"), None, "UNKNOWN") and isinstance(old.get("snap"), dict)):
+                self.unchanged[key] = dict(old["snap"], fromSaved=True)
+
+    def save_snapshot(self, key, snap):
+        """Keep a PR's snapshot for the next passes. One read while GitHub was working out the merge state is kept as
+        that, so the state GitHub then names is a change."""
+        change = self.changes.get(key)
+        if change:
+            import fleet_mesh
+            if snap["pr"].get("mergeBlocked") is None:
+                change = dict(change, merge="UNKNOWN")
+            with contextlib.suppress(OSError):
+                fleet_mesh._atomic_write(self.saved_path(key), json.dumps(dict(change, at=_iso(_now()), snap=snap)), private=True)
+
+    def snapshot(self, key, entry, cfg=None, me=None, *, tracked=True):
+        cfg = cfg or self.config_for(key, entry)
+        keys, prior = self.limit_keys(cfg)
         if _active_limit(prior):
             return None
         try:
             _partial_reads.value = False
-            config_id = json.dumps(cfg, sort_keys=True)
-            if config_id in self.identity_errors:
-                raise self.identity_errors[config_id]
-            if config_id not in self.clients:
-                try:
-                    self.clients[config_id] = [host_for(cfg, state=self.state), None]
-                except Exception as e:
-                    self.identity_errors[config_id] = e
-                    raise
-            client = self.clients[config_id]
-            host, ids = client
+            host, ids = self.client(cfg, me)
             if isinstance(host, GithubHost):
-                if not host.token and not github_env_token():
-                    if not self.default_token_read:
-                        self.default_token_read = True
-                        try:
-                            self.default_token = _gh(["auth", "token"]).strip() or None
-                        except HostError:
-                            pass
-                    host.token = self.default_token
-                token = host.token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-                if token:
-                    keys = list(dict.fromkeys(keys + [token_key(token)]))
-                prior = self.prior_limit(keys)
+                keys, prior = self.limit_keys(cfg, host)
                 if _active_limit(prior):
                     return None
                 # Using the direct producer gets the viewer from the same request if no identity is configured.
                 viewer = me or cfg.get("me") or cfg.get("account")
                 def gh(args, token=None):
                     return host._gh_for_snapshot(args + ["--hostname", "github.com"], token=token)
-                snap = _prl().snapshot_github(key, viewer, token=host.token, cfg=self.cfg, gh=gh, tracked=tracked,
-                                           pin_me=bool(me))
+                snap = self.unchanged.pop(key, None) if tracked and not me else None
+                if snap is None:
+                    snap = _prl().snapshot_github(key, viewer, token=host.token, cfg=self.cfg, gh=gh, tracked=tracked,
+                                                  pin_me=bool(me))
+                    if tracked and not me:
+                        self.save_snapshot(key, snap)
                 snap["pr"]["host"] = "github"
             else:
-                if me:
-                    ids = [me]
-                elif ids is None:
-                    try:
-                        ids = client[1] = host.me()
-                    except HostLimited:
-                        raise
-                    except Exception as e:
-                        self.identity_errors[config_id] = e
-                        raise
                 snap = host.snapshot(key, ids, tracked=tracked)
             request_timeout(1)
             if _partial_reads.value:
@@ -1862,11 +2159,5 @@ class TrackedSnapshots:
                     self.save_backoff()
             return snap
         except HostLimited as e:
-            now = _now()
-            record = {"until": _iso(backoff_until(e, prior, now)), "at": _iso(now),
-                      "streak": int(prior.get("streak") or 0) + 1, "kind": e.kind}
-            with self.lock:
-                for k in keys:
-                    self.backoff[k] = record
-                self.save_backoff()
+            self.hit_limit(keys, prior, e)
             return None
