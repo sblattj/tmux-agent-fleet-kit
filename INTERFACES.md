@@ -2811,6 +2811,21 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   applied update (with nothing pending too) runs `fleet_update_migration.prefix2_on` before the layout step: `apply` with
   roles.toml `tmux_prefix2`, one `migration:` line, none without a live server, a WARN line and never a failure on an
   error. The dry run prints `migration: at the end: ` and the `apply --dry-run` line.
+- PR merge check (#1110, lib/fleet_pr_merge_check.py): roles.toml top level `pr_merge_check` = `off` (kit default) | `on`; a bad
+  value is named and reads as off. `fleet_role_guard.py hook worker` calls `look(command, cwd)` after its own checks;
+  lib/fleet_shell_read.py turns the text into commands with their real arguments. Off: no output, and nothing but `roles.toml` is read. Off by a bad value (or a
+  `roles.toml` that can't be read): a PR lane's command runs and the hook prints `{"systemMessage": "fleet: pr_merge_check is
+  off: roles.toml line N: ..."}`. On: a PR lane (a shared lane, or `own_goal(lane)` false; when that is None, one that owns
+  an open GitHub row) gets a deny that starts `built-in: pr_merge_check is on` unless `grant_facts(KEY)` is `active`, for:
+  `gh pr merge` (not `--disable-auto` or `--help`); `gh api` with a write to `pulls/N/merge`, a merge, auto-merge or merge
+  queue mutation (its `PR_...` id is looked up); a write to `git/refs/heads/BASE` or `merges`; a `git push` that writes BASE.
+  The check gives up after about 8 s (git, `gh` and grant reads together), inside Claude's 10 s for the hook, and refuses.
+  BASE comes from one `gh pr list -R REPO` (at most 6 s), run only when the branch is not one of the lane's own and not all of its PRs
+  in that repo have a grant. With several PRs onto one base and a grant for only some, the pushed commit has to
+  be a granted PR's head (its `headSha`, or its branch in `refs/remotes/*/`), hold no head of a PR without one, and follow no
+  git command on the same line that can change a branch; else the push is refused. A PR or branch the text does not say, an
+  unreadable registry or grant, a failed lookup or an error in the check is a deny that says so. Python that runs `gh`
+  itself (`fleet pr-grant run`) does not pass the hook; it checks the grant on its own.
 - Artifact tool (#976, lib/fleet_artifact_tool.py): roles.toml top level `artifact_tool` = `off` (kit default) | `on`; a bad
   value is named and reads as off. Every claude launch script (and the ACP host's env) sets
   `CLAUDE_CODE_DISABLE_ARTIFACT` before the `--env` exports: `0` when the lane keeps the tool (`keepTools` /
