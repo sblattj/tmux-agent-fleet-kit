@@ -5869,7 +5869,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 
 ## Lean tools: the sets, the strict deny list and who may choose
 
-Not used by any launch yet. Later parts build on these three.
+Part 4 below is how a launch uses the first two.
 
 **1. `lib/fleet_tools.py`: `resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False, own_env=None)`**
 
@@ -5932,16 +5932,18 @@ Not used by any launch yet. Later parts build on these three.
 
 - **Every worker and every probe start must use `--strict`,** reopens too, and refuse the start when it fails. Plain
   `mcp-deny` answers `[]` for a file it can't read. Desks keep the plain one.
-- **A `probe` line in `[mcp_deny]` does nothing until the launch uses `--strict`.** Plain `mcp-deny` and `fleet roles
-  check` still call it an unknown role. The launch part must make `fleet roles check` show the strict findings first.
+- `fleet roles check` shows the strict findings first, each ending in "no worker or probe starts until this is mended",
+  then every other mistake.
 - Exit 0 and a JSON list; exit 1, an empty stdout and one `FILE:LINE: key K: why` line per mistake on stderr (`FILE:
   can't read: ...` for the file itself); exit 2 for any other role. No file is `[]`; a link to a missing file is an error.
 - A mistake inside `[mcp_deny]` is an error. So is anything elsewhere that could hide the table or a line of it: a
   broken, repeated or unknown header (it may be the misspelled `[mcp_deny]`), a line that is not one whole `key =
   value`, a string or list over several lines, a control character or an odd line end, `mcp_deny` written anywhere but
   as that table, and what may be that table misspelled and without a header: a dotted key, a `{...}` value, or above the
-  first header a role's key or an unknown key with a list. Any other mistake (a bad value, a key set twice in another
-  table) is not. Some valid TOML is refused this way.
+  first header a role's key or an unknown key with a list. Under another good table, a `worker`, `probe` or `default`
+  list is refused too, since it may be the deny list without its header, unless it names a `[keep_tools]` tool
+  (`default` only while `[mcp_deny]` is empty). Any other mistake (a bad value, a key set twice in another table) is
+  not. Some valid TOML is refused this way.
 - The fleet's own servers can't be listed, in any spelling (`fleet-probe` too).
 
 **3. `fleet_caller.tools_caller()`**
@@ -5954,3 +5956,31 @@ Not used by any launch yet. Later parts build on these three.
   everyone too, with the row's name and how to clear it, except a ROUTE that its own good row proves: that passes with a
   `WARN` line on stderr. Two damaged rows, or one with ROUTE's name, role, pane or process, refuse ROUTE as well. The
   human needs a terminal, with none of the kit's timers, web servers or info pane above it.
+
+**4. The answer at a launch** (`lib/fleet_launch_tools.py`, called by `cmd_launch`)
+
+- `fleet launch --tools ANSWER`, or `"tools": [...]` in the goal file (`fleet-goal new --tools a,b`). Both and different
+  is refused; order doesn't count. `--needs browser|desktop`, `--keep-tools X`, `--mcp A` and `--mcp-only A` beside an
+  answer add their names to it. A desk and a probe take no `--tools`.
+- **No answer is not `all`: the lane starts exactly as before, with the worker block (`Workflow`, `ScheduleWakeup`,
+  `ReportFindings`) out, and its row says `unanswered`; `--tools all` lifts that block too.** Not sure means `all`.
+- A Claude lane gets exactly the set: `--disallowed-tools` (the two human tools first), `deniedMcpServers` and `env` in
+  its settings file, and one "Left out here and in your subagents" line at the end of `launch/NAME.role.md`, at every
+  start. The text is in one place, `line()` and `HOW_TO_ASK`. On the other CLIs (not in `APPLIED`) the answer is checked
+  and recorded, `out` is empty, a note says so, and the lane starts as before.
+- Which servers a Claude lane could load is read from every place Claude Code reads one (user, folder and its parents,
+  plugins, managed, connectors, `mcp.json`). A file there that can't be read refuses a first launch with an answer. A
+  connector the box hasn't connected yet has no name to deny: `ENABLE_CLAUDEAI_MCP_SERVERS=false` keeps those out unless
+  one is named. A server that only an agent file's front matter starts isn't seen.
+- **Row field `tools`:** `{answer, out, by, at, adds, asks}`. `answer` is a list, or `"unanswered"`. `adds` and `asks` are
+  empty until something writes them; names in `adds` count at the next start. A row without the field is a lane from
+  before: it starts as it did, and no field is written. A desk has none (`null` when the name was a worker's).
+- The flag and the goal file count at the first launch only. Every later start (resume, a fresh start from the handoff,
+  a move, a failed first launch tried again) reads the row: a goal file that differs is a note, `--tools` that differs is
+  refused.
+- `$FLEET_STATE/tools-log.jsonl`: one line per first launch, `{at, event: "launch", lane, cli, role, source, answer, out,
+  by}`; `source` is `flag`, `goal` or `none`.
+- **Before the CLI is chosen, every worker and probe start checks `[mcp_deny]`** (`gate ROLE LANE`), reopens and ACP too.
+  When it can't be trusted the start is refused, and ROUTE and DECIDE get one `ROLES-BROKEN` message per broken file.
+  `$FLEET_STATE/roles-broken.json` has the file, the findings, `since` and the lanes that wait; the next good read
+  removes it. A dry run refuses too and tells nobody. A desk starts as before.

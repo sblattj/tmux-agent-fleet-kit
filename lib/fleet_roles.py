@@ -1049,7 +1049,7 @@ def validate(doc):
         s["cache"] = {k: v for k, (v, _) in t.items()}
     if "mcp_deny" in doc:
         t = doc["mcp_deny"]
-        _role_keys(t, "mcp_deny", ROLES)
+        _role_keys(t, "mcp_deny", ROLES + ("probe",))
         for k, (v, n) in t.items():
             if not isinstance(v, list) or not all(isinstance(x, str) and _MCP_NAME.match(x) for x in v):
                 raise RolesError(n, "mcp_deny.%s" % k, "a list of MCP server names, e.g. [\"oss-search\"]")
@@ -1220,19 +1220,27 @@ def _read_strict(p):
         raise McpDenyError(p, ["can't read: %s" % e])
 
 
+def _about_keep_tools(value):
+    """Does this list name something [keep_tools] takes? Then it is a mistake there, not [mcp_deny]'s list."""
+    return any(x.strip(" \t\"'") in KEEP_TOOLS for x in value.strip("[] \t").split(","))
+
+
 def _mcp_deny_findings(text):
     """(the raw [mcp_deny] table, every RolesError that could hide or change one of its entries).
 
     Its own check, not a filter over validate_lenient, which drops what it can't use. A bad header anywhere counts: its
     keys go nowhere, and it may be the misspelled [mcp_deny]. So does any line that is neither a header nor one whole
     `key = value`, any mention of the name outside its table, and any line that may be the table under a wrong name with
-    no header: a dotted key, a `{...}` value, and above the first header a role's key or an unknown key with a list."""
+    no header: a dotted key, a `{...}` value, and above the first header a role's key or an unknown key with a list.
+    Under another good table it is a worker's, a probe's or the default list that isn't about [keep_tools] tools: no
+    table but these two takes a list per role."""
     odd = _ODD_CHARS.search(text)
     if odd:
         return {}, [RolesError(text.count("\n", 0, odd.start()) + 1, ascii(odd.group()),
                                "this character can't be in the file: it can hide a line")]
     found = []
     doc = parse(text, found)
+    has_deny = bool(doc.get("mcp_deny"))
     lines, table, bad = [_strip_comment(raw) for raw in text.splitlines()], None, []
     for n, s in enumerate(lines, 1):
         errors = [e for e in found if e.line == n]
@@ -1251,6 +1259,10 @@ def _mcp_deny_findings(text):
                     value.startswith("[") or bare in ROLES + ("probe", "default"))):
                 bad.append(RolesError(n, key, "this may be a misspelled [mcp_deny]: the list goes in that table, one "
                                               "key per role"))
+            elif table not in (None, "mcp_deny") and value.startswith("[") and (
+                    bare in STRICT_ROLES or (bare == "default" and not has_deny)) and not _about_keep_tools(value):
+                bad.append(RolesError(n, "%s.%s" % (table, bare), "this may be [mcp_deny]'s list without its header: "
+                                                                  "the list goes in that table, one key per role"))
     for t, keys in doc.items():
         for k, (_, n) in keys.items():
             if t != "mcp_deny" and _MENTIONS_DENY.search(k):
@@ -1767,15 +1779,26 @@ def retired_line(names, desks):
 def check():
     """(ok, lines): lines name the file, then each finding as `roles.toml:LINE: key K: why`."""
     p = path()
+    stops = []  # first what stops every worker and probe start (mcp_deny_strict), then the rest
+    try:
+        mcp_deny_strict("worker")
+    except McpDenyError as e:
+        stops = e.findings
+        if not isinstance(stops[0], RolesError):
+            return False, str(e).splitlines() + ["no worker or probe starts until this is mended"]
     if not os.path.exists(p):
         return True, ["no %s: the kit defaults apply" % p]
     try:
         with open(p) as f:
             _, findings, doc = read(f.read())
-    except (OSError, UnicodeDecodeError) as e:
+    except (OSError, ValueError) as e:
         return False, ["%s: can't read: %s" % (p, e)]
-    if findings:  # issue #676: every bad key, each ignored on its own while the rest of the file applies
-        return False, ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why) for e in findings] + retired_warnings(p, doc)
+    if stops or findings:  # issue #676: every bad key, each ignored on its own while the rest of the file applies
+        lines = ["%s:%s: key %s: %s; no worker or probe starts until this is mended" % (p, e.line, e.key, e.why)
+                 for e in stops]
+        seen = {e.line for e in stops}
+        lines += ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why) for e in findings if e.line not in seen]
+        return False, lines + retired_warnings(p, doc)
     return True, ["%s: valid" % p] + retired_warnings(p, doc) + _cache_warnings_safe()
 
 

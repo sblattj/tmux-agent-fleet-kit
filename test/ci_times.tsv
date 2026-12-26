@@ -703,3 +703,4 @@ test_outbox_last_word_kept.py	800.0
 test_claude_background_default.py	45.0
 test_auth_claude_button.py	512.0
 test_tools_sets.py	90.0
+test_launch_tools_answer.sh	300.0

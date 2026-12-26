@@ -640,6 +640,36 @@ class Strict(unittest.TestCase):
         self.write('desks = ["ROUTE", "DECIDE"]\nnobody = 7\n[model]\nworker = "a.b{c}"\n[mcp_deny]\nworker = ["a"]\n')
         self.good("worker", ["a"])
 
+    def test_a_list_that_lost_its_header_under_another_table(self):
+        import fleet_roles as fr
+        for table in fr.TABLES + fr.CLI_TABLES + fr.COMPACT_TABLES:
+            if table == "mcp_deny":
+                continue
+            for key in ("worker", "probe", "default", '"worker"'):
+                with self.subTest(table=table, key=key):
+                    self.write('[%s]\n%s = ["oss-search"]\n' % (table, key))
+                    self.bad("worker", r"roles\.toml:2: key .*without its header")
+        self.write('[keep_tools]\ndefault = ["skills"]\ndefault = ["oss-search"]\n')
+        self.bad(why=r"roles\.toml:3: ")
+        # and what is a mistake in that table, or none, stops nothing
+        for text in ('[keep_tools]\nworker = ["Workflow"]\n', '[keep_tools]\noutbox = ["Workflwo"]\n',
+                     '[keep_tools]\ndefault = ["skills", "Agnet"]\n', '[model]\nworker = "x"\nnobody = ["a"]\n'):
+            with self.subTest(text):
+                self.write(text)
+                self.good("worker", [])
+        self.write('[mcp_deny]\nworker = ["a"]\n[model]\ndefault = ["b"]\n')
+        self.good("worker", ["a"])
+
+    def test_roles_check_names_what_stops_a_worker_first(self):
+        self.write('[effort]\nworker = "SILLY"\n[keep_tools]\nworker = ["oss-search"]\n')
+        r = subprocess.run([sys.executable, os.path.join(LIB, "fleet_roles.py"), "check"], env=self.env,
+                           capture_output=True, text=True, timeout=30)
+        lines = r.stdout.splitlines()
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(lines[0], r"roles\.toml:4: key keep_tools\.worker: .*no worker or probe starts")
+        self.assertRegex(lines[1], r"roles\.toml:2: key effort\.worker")
+        self.assertEqual(len(lines), 2)
+
     def test_a_line_that_could_hide_the_table(self):
         for text in ("mcp_dney]", "\ufeff[mcp_dney]", "\u200b[mcp_dney]", "\uff3bmcp_dney\uff3d", 'x = "y" [mcp_dney]',
                      'x = ["y"] [mcp_dney]', "x] = 1", '"mcp\\u005fdeny".worker = ["a"]', "mcp_dney", 'x = """',
@@ -721,7 +751,7 @@ class Strict(unittest.TestCase):
         self.write('[mcp_deny]\nworker = 7\ndecide = ["d"]\nprobe = ["p"]\n')
         self.plain("worker", [])
         self.plain("decide", ["d"])
-        self.plain("probe", [])
+        self.plain("probe", ["p"])  # a probe's line counts since the launch reads it
         self.write("[mcp_deny\nworker = [\n")
         self.plain("worker", [])
         self.write(b"\xff")

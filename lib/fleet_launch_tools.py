@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""ROUTE's tool answer at a lane's start: where it comes from, what this box has, and what the launcher puts in.
+
+  fleet_launch_tools.py gate ROLE LANE [--quiet]
+      Before a worker or a probe starts, on every CLI: prints the [mcp_deny] list (JSON). Exit 1 when roles.toml has a
+      mistake that could hide an entry; the finding is on stderr and, without --quiet, ROUTE and DECIDE get one message
+      per broken file. The lanes that wait are in $FLEET_STATE/roles-broken.json until the file reads well again.
+  fleet_launch_tools.py pick OPTIONS
+      Before the CLI is chosen: {given, needs, claude_only}. claude_only names what only Claude can give.
+  fleet_launch_tools.py set OPTIONS --cli CLI --dir DIR [--deny JSON] [--env KEY=VALUE]... [--mcp-attached A,B]
+      The whole answer, checked by lib/fleet_tools.py: {given, record, source, notes}, and for a CLI in APPLIED also
+      {deny, servers_off, env, line, kept, blocked}. mcp_add names servers of mcp.json the launcher must attach.
+  fleet_launch_tools.py log NAME CLI ROLE SOURCE RECORD
+      One line for this launch in $FLEET_STATE/tools-log.jsonl.
+
+OPTIONS: --name N --role R --mode M --arg A [--tools ANSWER] [--needs A,B] [--keep-tools A,B] [--mcp A,B]
+[--mcp-only A,B]. The answer is --tools or the goal file's `tools`; both and different is refused. A lane that starts
+again keeps what its roster row says: a worker can edit its own goal file. No answer is not `all`: the lane starts as
+it did before there were answers (the launcher's own short block stays), and its row says `unanswered`. An explicit
+`all` lifts that block too.
+Python 3.9+, stdlib only.
+"""
+import argparse
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import fleet_claude_mesh  # noqa: E402
+import fleet_mcp_direct  # noqa: E402
+import fleet_roles  # noqa: E402
+import fleet_tools  # noqa: E402
+from fleet_tools import BROWSER, ToolsError  # noqa: E402
+
+ROOT = os.path.dirname(HERE)
+UNANSWERED = "unanswered"
+APPLIED = ("claude",)  # the CLIs whose launch puts the set in; on the others the answer is checked and recorded
+BLOCK = ("Workflow", "ScheduleWakeup", "ReportFindings")  # bin/fleet WORKER_BLOCK, for the row's keepTools
+CLAUDE_AI_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
+CLAUDE_AI = "claude.ai "  # how Claude Code names the servers of the account's connectors
+# The one place that tells a lane how to get a tool it lacks. `fleet tools ask` goes here once that verb exists
+# (test/test_launch_tools_answer.sh fails until the two agree).
+HOW_TO_ASK = "Need one: tell ROUTE which one and why (peer_send)."
+
+
+def state_dir():
+    return fleet_roles.state_dir()
+
+
+def _load(path, unread):
+    """The JSON object in a file, {} when there is none. One that can't be read goes on the unread list."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        if isinstance(doc, dict):
+            return doc
+        unread.append(path)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except (OSError, ValueError, RecursionError):
+        unread.append(path)
+    return {}
+
+
+def _names(table):
+    return [k for k in table if isinstance(k, str) and k] if isinstance(table, dict) else []
+
+
+def _ups(d):
+    """The directory and every one above it."""
+    d = os.path.realpath(d)
+    while True:
+        yield d
+        if d == os.path.dirname(d):
+            return
+        d = os.path.dirname(d)
+
+
+# ---- what this box has -------------------------------------------------------------------------------------------
+
+def _plugin_servers(root, name, unread):
+    """The MCP servers of the plugin in a directory, as Claude names them: plugin:PLUGIN:SERVER."""
+    doc = _load(os.path.join(root, ".claude-plugin", "plugin.json"), unread)
+    name = doc.get("name") if isinstance(doc.get("name"), str) else name
+    given = doc.get("mcpServers")
+    files, found = [".mcp.json"], []
+    for x in given if isinstance(given, list) else [given]:
+        if isinstance(x, str) and x.endswith(".json"):
+            files.append(x)
+        else:
+            found += _names(x)
+    for f in files:
+        doc = _load(os.path.join(root, f), unread)
+        found += _names(doc.get("mcpServers", doc))
+    return ["plugin:%s:%s" % (name, s) for s in found]
+
+
+def claude_servers(cwd, env, unread):
+    """(names, others): every MCP server a Claude lane in cwd could load, from every place Claude Code reads one, and
+    those another directory has under its own name. One missed here stays on in a `base` lane, so a doubt adds a name.
+    env is the lane's own --env set."""
+    own = env.get("CLAUDE_CONFIG_DIR") or ""
+    home = own or os.environ.get("FLEET_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR") \
+        or os.path.expanduser("~/.claude")
+    if own:
+        conf = os.path.join(own, ".claude.json")
+    else:
+        conf = os.environ.get("FLEET_CLAUDE_JSON") or os.path.join(
+            os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~"), ".claude.json")
+    doc = _load(conf, unread)
+    names, others = _names(doc.get("mcpServers")), []
+    ups = list(_ups(cwd))
+    projects = doc.get("projects") if isinstance(doc.get("projects"), dict) else {}
+    for d, p in projects.items():
+        found = _names(p.get("mcpServers")) if isinstance(p, dict) else []
+        if os.path.realpath(d) in ups:
+            names += found
+        else:
+            others += found  # a git worktree can count as its main checkout
+    ever = doc.get("claudeAiMcpEverConnected")
+    names += [x for x in ever if isinstance(x, str) and x] if isinstance(ever, list) else []
+    for d in ups:
+        names += _names(_load(os.path.join(d, ".mcp.json"), unread).get("mcpServers"))
+    managed = os.environ.get("FLEET_CLAUDE_MANAGED_DIRS")
+    for d in fleet_claude_mesh.MANAGED_DIRS if managed is None else [d for d in managed.split(":") if d]:
+        names += _names(_load(os.path.join(d, "managed-mcp.json"), unread).get("mcpServers"))
+    roots = [(ROOT, "fleet")]
+    plugins = _load(os.path.join(home, "plugins", "installed_plugins.json"), unread).get("plugins")
+    for key, installs in (plugins.items() if isinstance(plugins, dict) else ()):
+        for x in installs if isinstance(installs, list) else [installs]:
+            if isinstance(x, dict) and isinstance(x.get("installPath"), str):
+                roots.append((x["installPath"], key.split("@")[0]))
+    for f in glob.glob(os.path.join(glob.escape(home), "plugins", "synced", "**", ".claude-plugin", "plugin.json"),
+                       recursive=True):
+        d = os.path.dirname(os.path.dirname(f))
+        roots.append((d, os.path.basename(d)))
+    for d, name in roots:
+        names += _plugin_servers(d, name, unread)
+    return names, others
+
+
+def other_servers(cli, cwd, unread):
+    """The MCP servers in the config files of the other CLIs, for the check of an mcp:NAME."""
+    home, ups = os.path.expanduser("~"), list(_ups(cwd))
+    if cli == "codex":
+        names = []
+        for p in [os.path.join(os.environ.get("CODEX_HOME") or os.path.join(home, ".codex"), "config.toml")] + [
+                os.path.join(d, ".codex", "config.toml") for d in ups]:
+            try:
+                with open(p, encoding="utf-8") as f:
+                    text = f.read()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except (OSError, ValueError):
+                unread.append(p)
+                continue
+            names += [a or b for a, b in re.findall(
+                r"""^\s*\[\s*mcp_servers\s*\.\s*(?:["']([^"']+)["']|([A-Za-z0-9_-]+))""", text, re.M)]
+        return names
+    if cli == "opencode":
+        conf = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "opencode")
+        files, key = [os.path.join(d, n) for d in [conf] + ups for n in ("opencode.json", "opencode.jsonc")], "mcp"
+    elif cli == "kiro":
+        kiro = os.environ.get("KIRO_HOME") or os.path.join(home, ".kiro")
+        files, key = [os.path.join(kiro, "settings", "mcp.json")] + [
+            os.path.join(d, ".kiro", "settings", "mcp.json") for d in ups], "mcpServers"
+    else:
+        agy = os.environ.get("FLEET_AGY_HOME") or os.path.join(home, ".gemini")
+        files, key = [os.path.join(agy, "config", "mcp_config.json")] + [
+            os.path.join(d, ".agents", "mcp_config.json") for d in ups], "mcpServers"
+    return [n for p in files for n in _names(_load(p, unread).get(key))]
+
+
+def _is_browser(name):
+    """cdp-toolkit in any spelling: the kit's own plugin serves it as plugin:fleet:cdp-toolkit."""
+    return fleet_roles.norm_server(name.rpartition(":")[2]) == fleet_roles.norm_server(BROWSER)
+
+
+def _own_env(cwd, lane_env):
+    """The env the person set: the lane's --env, their shell (not what a desk's own settings put there, #920) and
+    their Claude settings files."""
+    trim = os.environ.get("FLEET_DESK_TRIM", "").split()
+    out = {k: os.environ[k] for k in fleet_tools.SKILLS_CAP if k in os.environ and k not in trim}
+    for f in fleet_claude_mesh.settings_files(cwd):
+        env = _load(f, []).get("env")
+        out.update(env if isinstance(env, dict) else {})
+    out.update(lane_env)
+    return out
+
+
+# ---- where the answer comes from ---------------------------------------------------------------------------------
+
+def _csv(text):
+    return [x.strip() for x in (text or "").split(",") if x.strip()]
+
+
+def _row(o):
+    """(the lane's roster row or None, does this start carry on the same lane?)."""
+    state, stage = state_dir(), os.environ.get("FLEET_MOVE_STAGE")
+    moving = bool(stage) and os.path.realpath(stage) == os.path.realpath(
+        os.path.join(state, "moves", o.name, "roster.json"))
+    row = None
+    for p in ([stage] if moving else []) + [os.path.join(state, "roster.json")]:
+        row = _load(p, []).get(o.name)
+        if isinstance(row, dict) and "tools" in row:
+            break
+    row = row if isinstance(row, dict) else None
+    handoff = os.path.join(state, "handoff", o.name)
+    again = moving or o.mode == "resume" or (o.mode, o.arg) in (("prompt", handoff + ".md"),
+                                                                ("goal", handoff + ".goal.txt"))
+    # a launch that failed after its row was written, tried again: the launcher keeps the lane's identity too
+    retry = bool(row) and row.get("launchPending") is True and row.get("launchWasContinuation") is not True
+    return row, bool(row) and (again or (retry and o.tools is None))
+
+
+def _goal_file(o):
+    """The living goal file's (path, tools), (None, None) without one."""
+    if o.mode != "goal" or o.role != "worker":
+        return None, None
+    import fleet_items
+    try:
+        with open(o.arg, encoding="utf-8") as f:
+            path = fleet_items.condition_goal(f.read())
+    except (OSError, ValueError):
+        return None, None
+    doc = _load(os.path.expanduser(path), []) if path else {}
+    return path, doc.get("tools")
+
+
+def _read_names(given):
+    """The names of an answer as given. If they are good ones is for the resolver, which knows this box."""
+    names = fleet_tools._split(given)
+    if not names or not all(names):
+        raise ToolsError("the answer must be names, as a comma list or a list of strings\nnot sure? --tools all")
+    return names
+
+
+def _same(role, given):
+    """One form of an answer, only to compare two: order, repeats and the two names of the browser don't count."""
+    names = ["browser" if n == "mcp:" + BROWSER else n for n in _read_names(given)]
+    known = fleet_tools._Names(role, "claude", [], [], {}).order(names)
+    return sorted(set(known) | set(names))
+
+
+def _spelled(answer):
+    return ",".join(answer) if isinstance(answer, list) else str(answer)
+
+
+def read_answer(o):
+    """{given, source, answer, record, saved, notes}. record: the row's own, for a lane that starts again."""
+    out = {"given": False, "source": "none", "answer": None, "record": None, "saved": False, "notes": []}
+    row, again = _row(o)
+    path, goal = _goal_file(o)
+    if again:
+        rec = row.get("tools")
+        old = not isinstance(rec, dict) or not rec.get("answer")
+        answer = "what it had (its row is from before tool answers)" if old else rec["answer"]
+        given = not old and answer != UNANSWERED
+        if o.tools is not None and (not given or _same(o.role, o.tools) != _same(o.role, answer)):
+            raise ToolsError("--tools is for a first launch; %s starts again with %s" % (o.name, _spelled(answer)))
+        if goal is not None and (not given or _same(o.role, goal) != _same(o.role, answer)):
+            out["notes"].append("the goal file's tools are not used: %s starts again with %s" % (o.name, _spelled(answer)))
+        out.update(given=given, source="old" if old else "row", answer=answer if given else None,
+                   record=None if old else rec, saved=True)
+        return out
+    if o.tools is not None and goal is not None and _same(o.role, o.tools) != _same(o.role, goal):
+        raise ToolsError("--tools %s and the goal file's tools (%s in %s) are different; give one, or make them the "
+                         "same" % (o.tools, _spelled(goal), path))
+    answer = o.tools if o.tools is not None else goal
+    if answer is None:
+        return out
+    names = _read_names(answer)
+    # the older flags name things too
+    names += [n for n in _csv(o.needs) if n != "monitor"]  # Monitor is in base
+    names += ["mcp:" + n for n in _csv(o.mcp) + ([] if o.mcp_only in (None, "none") else _csv(o.mcp_only))]
+    doc = _load(os.path.expanduser(path), []) if path else {}
+    keep = _csv(o.keep_tools) + (doc["keepTools"] if isinstance(doc.get("keepTools"), list) else [])
+    names += ["tool:%s" % t for k in keep for t in (BLOCK if k == "all" else (k,))]
+    out.update(given=True, source="flag" if o.tools is not None else "goal", answer=list(dict.fromkeys(names)))
+    return out
+
+
+def _caller():
+    import fleet_caller
+    try:
+        kind, name = fleet_caller.tools_caller()
+        return "%s:%s" % (kind, name)
+    except fleet_caller.NotAllowed:
+        return "other:%s" % (os.environ.get("FLEET_LANE") or os.environ.get("FLEET_NAME") or "?")
+
+
+def pick(o):
+    a = read_answer(o)
+    names = fleet_tools._split(a["answer"]) if a["given"] else []
+    needs = [n for n in ("browser", "desktop") if n in names]
+    only = [] if a["saved"] else [n for n in names if n == "desktop" or n in fleet_tools.CLAUDE_ONLY]
+    return {"given": a["given"], "needs": ",".join(n for n in needs if n not in _csv(o.needs)),
+            "claude_only": ", ".join(only)}
+
+
+# ---- the set -----------------------------------------------------------------------------------------------------
+
+def _servers(cli, cwd, lane_env, denied, unread):
+    """(box, denied, browsers, others) for the resolver, which knows the browser by one name only."""
+    names, others = claude_servers(cwd, lane_env, unread) if cli == "claude" else (other_servers(cli, cwd, unread), [])
+    try:
+        names += list(fleet_mcp_direct.load()["servers"])
+    except (OSError, fleet_mcp_direct.ConfigError):
+        unread.append(fleet_mcp_direct.config_path())
+    if cli != "claude":
+        names.append(BROWSER)  # --needs browser looks for it itself
+    names = list(dict.fromkeys(names))
+    browsers = [n for n in names if _is_browser(n)]
+    box = [n for n in names if n not in browsers]
+    if browsers:
+        box.append(BROWSER)
+        if BROWSER not in denied and all(n in denied for n in browsers):
+            denied = denied + [BROWSER]
+    return box, denied, browsers, [n for n in others if n not in names]
+
+
+def make(o):
+    a = read_answer(o)
+    out = {"given": a["given"], "source": a["source"], "notes": a["notes"], "record": a["record"], "mcp_add": ""}
+    fresh = {"answer": UNANSWERED, "out": [], "by": None, "at": None, "adds": [], "asks": []}
+    if not a["given"]:
+        if a["source"] == "none":
+            out["record"] = dict(fresh, by=_caller(), at=_now())
+        return out
+    if o.role == "probe":
+        raise ToolsError("a probe's tools are fixed: it takes no --tools yet")
+    lane_env = dict(e.split("=", 1) for e in o.env if "=" in e)
+    denied, unread = json.loads(o.deny), []
+    box, deny, browsers, others = _servers(o.cli, o.dir, lane_env, denied, unread)
+    if unread:
+        why = "can't read %s, so an MCP server in it can't be left out" % ", ".join(dict.fromkeys(unread))
+        if not a["saved"]:
+            raise ToolsError(why + "\nmend it, or start with --tools all" if a["answer"] != ["all"] else why)
+        out["notes"].append(why)
+    rec = a["record"] or dict(fresh, by=_caller(), at=_now())
+    r = fleet_tools.resolve(o.role, o.cli, a["answer"], adds=rec.get("adds") or [], servers=box, denied=deny,
+                            saved=a["saved"], own_env=_own_env(o.dir, lane_env))
+    out["notes"] += r["notes"]
+    applied = o.cli in APPLIED
+    if not applied and r["lean"] and r["names"][0] != "all":
+        out["notes"].append("the answer is recorded; %s lanes still start with everything" % o.cli)
+    left = list(r["out"]) if applied else []
+    out["record"] = dict(rec, answer=rec["answer"] if a["saved"] else r["answer"], out=left)
+    attached = _csv(o.mcp_attached)
+    direct = _direct_only(o.cli, o.dir, lane_env) if any(n.startswith("mcp:") for n in r["names"]) else []
+    out["mcp_add"] = ",".join(n for n in direct if "mcp:" + n in r["names"] and n not in attached)
+    if not applied:
+        return out
+    got, off = r["set"], list(r["servers_off"])
+    if BROWSER in off:
+        off += browsers
+    wanted = [n[4:] for n in r["names"] if n.startswith("mcp:")]
+    all_in = r["names"][0] == "all"
+    env = dict(got["env"])
+    if not all_in:
+        off += [n for n in others if n not in wanted and not (_is_browser(n) and "browser" in r["names"])]
+        if not any(n.startswith(CLAUDE_AI) for n in wanted):
+            env[CLAUDE_AI_ENV] = "false"  # a connector this box has not seen yet has no name to deny
+    own = {fleet_roles.norm_server(x) for x in fleet_tools.OWN_SERVERS}
+    off = [n for n in dict.fromkeys(off + denied) if fleet_roles.norm_server(n) not in own]
+    kept = [t for t in BLOCK if t not in got["deny"]]
+    if "tool:Artifact" in r["names"]:
+        kept.append("Artifact")
+    elif o.artifact_on and "tool:Artifact" in left:
+        left.remove("tool:Artifact")  # roles.toml artifact_tool = "on"
+        out["record"]["out"] = left
+    out.update(deny=got["deny"], servers_off=off, env=env, kept=",".join(kept),
+               blocked=",".join(t for t in BLOCK if t in got["deny"]), line=line(left))
+    return out
+
+
+def _direct_only(cli, cwd, lane_env):
+    """The servers only mcp.json has: a lane that names one gets it from the launcher."""
+    seen = claude_servers(cwd, lane_env, [])[0] if cli == "claude" else other_servers(cli, cwd, [])
+    return [n for n in fleet_mcp_direct.load()["servers"] if n not in seen]
+
+
+def line(out):
+    """What the lane reads about it at every start; "" when nothing is left out."""
+    if not out:
+        return ""
+    return "Left out here and in your subagents: %s. A left-out tool looks like it doesn't exist. %s" % (
+        ", ".join(out), HOW_TO_ASK)
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def log(name, cli, role, source, record):
+    rec = json.loads(record)
+    row = {"at": _now(), "event": "launch", "lane": name, "cli": cli, "role": role, "source": source,
+           "answer": rec["answer"], "out": rec["out"], "by": rec["by"]}
+    with open(os.path.join(state_dir(), "tools-log.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+# ---- the gate ----------------------------------------------------------------------------------------------------
+
+def gate(role, lane, quiet):
+    """The [mcp_deny] list; McpDenyError when it can't be trusted, after telling ROUTE and DECIDE."""
+    note = os.path.join(state_dir(), "roles-broken.json")
+    try:
+        names = fleet_roles.mcp_deny_strict(role)
+    except fleet_roles.McpDenyError as e:
+        if not quiet:
+            try:
+                _tell(note, lane, e)
+            except Exception as x:  # noqa: BLE001  the refusal stands, told or not
+                sys.stderr.write("WARN could not tell ROUTE and DECIDE about it: %s\n" % x)
+        raise
+    if not quiet and os.path.exists(note):
+        with _lock(note):
+            try:
+                os.unlink(note)
+            except FileNotFoundError:
+                pass
+    return names
+
+
+class _lock:
+    def __init__(self, path):
+        self.path = path + ".lock"
+
+    def __enter__(self):
+        self.f = open(self.path, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *_):
+        self.f.close()
+
+
+def _tell(note, lane, error):
+    import fleet_mesh
+    os.makedirs(state_dir(), exist_ok=True)
+    try:
+        with open(error.file, "rb") as f:
+            body = f.read()
+    except OSError:
+        body = b""
+    what = hashlib.sha256(("%s\0%s\0" % (error.file, error)).encode() + body).hexdigest()[:16]
+    with _lock(note):
+        st = _load(note, [])
+        if st.get("what") != what:
+            st = {"what": what, "file": error.file, "findings": str(error).splitlines(), "since": time.time(),
+                  "lanes": {} if not st else st.get("lanes", {})}
+        st["lanes"].setdefault(lane, _now())
+        tmp = "%s.%d" % (note, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=1)
+        os.replace(tmp, note)
+    text = "ROLES-BROKEN %s: no worker or probe starts until it is mended, since a mistake in it could lift an " \
+        "[mcp_deny] block. %s. Waiting: %s. Next: mend that line (fleet roles check), then start or reopen them." % (
+            st["file"], "; ".join(st["findings"]), ", ".join(sorted(st["lanes"])))
+    for desk, env in (("ROUTE", "FLEET_ROUTE"), ("DECIDE", "FLEET_DECIDE")):
+        fleet_mesh.deliver("fleet", os.environ.get(env) or desk, text, reopen=False,
+                           message_key="roles-broken-%s-%d" % (what, int(st["since"])))
+
+
+# ---- the command line --------------------------------------------------------------------------------------------
+
+def main(argv):
+    if argv[:1] == ["gate"] and len(argv) in (3, 4) and argv[3:] in ([], ["--quiet"]):
+        try:
+            print(json.dumps(gate(argv[1], argv[2], argv[3:] == ["--quiet"])))
+            return 0
+        except fleet_roles.McpDenyError as e:
+            sys.stderr.write("%s\n" % e)
+            return 1
+    if argv[:1] == ["log"] and len(argv) == 6:
+        log(*argv[1:])
+        return 0
+    if argv[:1] not in (["pick"], ["set"]):
+        sys.stderr.write(__doc__)
+        return 2
+    p = argparse.ArgumentParser(prog="fleet_launch_tools.py", allow_abbrev=False)
+    for k in ("name", "role", "mode"):
+        p.add_argument("--" + k, required=True)
+    p.add_argument("--arg", default="")
+    for k in ("tools", "needs", "keep-tools", "mcp", "mcp-only", "mcp-attached"):
+        p.add_argument("--" + k)
+    p.add_argument("--cli")
+    p.add_argument("--dir")
+    p.add_argument("--deny", default="[]")
+    p.add_argument("--env", action="append", default=[])
+    p.add_argument("--artifact-on", action="store_true")
+    o = p.parse_args(argv[1:])
+    try:
+        print(json.dumps((pick if argv[0] == "pick" else make)(o)))
+        return 0
+    except ToolsError as e:
+        sys.stderr.write("%s\n" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

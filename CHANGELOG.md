@@ -4,9 +4,11 @@
 
 ### Added
 
-- Groundwork for lanes that start with only the tools they need (refs #1135). Nothing uses it yet, so every lane, probe and desk gets what it got before.
+- A Claude lane can start with only the tools it needs (refs #1135): `fleet launch --tools base,agents`, or `tools` in the goal file. The lane gets exactly that set, its row says what it has, and one line in its instructions says what was left out. Without an answer a lane starts as before and its row says `unanswered`. Other CLIs check and record the answer, and start as before.
+- A mistake in roles.toml that could hide a `[mcp_deny]` entry now stops worker and probe starts, instead of starting them without the block (refs #1135). ROUTE and DECIDE get one message with the line to mend. Desks start as before, and other mistakes in the file change nothing.
+- Groundwork for the same (refs #1135):
   - `lib/fleet_tools.py` turns an answer such as `base,agents` into the exact tool set of a worker or a probe on each CLI. The role's denies, the tools that ask a human and `[mcp_deny]` go on last, so no answer can lift them.
-  - `fleet roles mcp-deny --strict worker|probe` fails with the line that is wrong where plain `mcp-deny` prints an empty list: a file that can't be read, or a mistake that could hide a `[mcp_deny]` entry. It also reads a `probe` key, which does nothing yet.
+  - `fleet roles mcp-deny --strict worker|probe` fails with the line that is wrong where plain `mcp-deny` prints an empty list: a file that can't be read, or a mistake that could hide a `[mcp_deny]` entry. It also reads a `probe` key for probes.
 
 ## v1.0.49 (2026-12-26)
 
