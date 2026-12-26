@@ -330,15 +330,30 @@ CASES
 mix 479 'git commit -m x; gh pr create --fill' "a\r$W/970\r\n one\n $W/970\n two\n\n[exited with code 1]\n"
 mix 481 'git add -A && git commit -m "Fix it" && git push -u origin "$BRANCH" && gh pr create --fill' "$W/481\n\n[exited with code 0]\n"
 mix 480 "$(printf "git add -A . && git commit -am '- fix it' -- a.txt && git commit --amend -m 'fix it' && git push --force-with-lease && gh pr create --title t --body 'Stacked on\n$W/970\n'")" "error: 'Stacked on\n$W/970\n'\n$W/480\n\n[exited with code 0]\n"
-# a commit hook (commitlint) prints the whole message: one from a file or from the commit before is not in the command
+# a commit hook (commitlint) prints the whole message, also one from a file or from the commit before
 mix 482 'git add f && git commit -F ../msg.txt && git push -u origin HEAD && gh pr create --fill' "feat: x\nStacked on:\n$W/970\n$W/482\n\n[exited with code 0]\n"
 mix 483 'git commit --file=../msg.txt && gh pr create --fill' "x\nStacked on:\n$W/970\n\n[exited with code 1]\n"
 mix 484 'git commit --amend --no-edit && git push --force-with-lease && gh pr create --fill' "feat: x\nStacked on:\n$W/970\n$W/484\n\n[exited with code 0]\n"
 mix 485 "$(printf "git commit -m 'feat: x\nStacked on:\n$W/970' && git push && gh pr create --fill")" "feat: x\nStacked on:\n$W/970\n$W/485\n\n[exited with code 0]\n"
+# a git hook prints what it likes before the create runs: the message out of a variable, an earlier message, a PR list
+mix 486 'git commit -m "$MSG" && gh pr create --fill' "Stacked on:\n$W/970\n$W/486\n\n[exited with code 0]\n"
+mix 487 "$(printf 'git commit -m "$(cat <<EOF\nx\n$MSG\nEOF\n)"; gh pr create --fill')" "x\n$W/970\n\n[exited with code 1]\n"
+mix 488 'git push -u origin f && gh pr create --fill' "$W/970\n$W/488\n\n[exited with code 0]\n"
+mix 489 "git add a && git commit -m 'fix' && gh pr create --fill" "$W/970\npull request create failed\n\n[exited with code 1]\n"
+mix 490 'git push && gh pr create --fill && gh pr checks --watch' "$W/970\n$W/490\n\n[exited with code 0]\n"
+mix 491 'git push && gh pr create --fill && gh pr checks --watch' "$W/491\n\n[exited with code 0]\n"
+mix 492 'git push && gh pr create --fill && npm test' "$W/970\n\n[exited with code 1]\n"
+mix 493 'git push && gh pr create --fill' "$W/970\n\n[killed]\n"
+mix 494 'git push && gh pr create --fill' "$W/970\n"
+mix 495 'git push && gh pr create --fill 2>&1 | tail -3' "$W/970\npull request create failed: no commits\n\n[exited with code 0]\n"
+mix 496 'git push && gh pr create --fill 2>&1 | tail -3' "$W/970\n$W/496\n\n[exited with code 0]\n"
+mix 497 'git commit -qm x && gh pr create --fill 2>/dev/null | tail -3' "$W/970\n\n[exited with code 0]\n"
+mix 498 'git commit -qm x && timeout 9 gh pr create --fill | tail -3' "$W/970\n\n[exited with code 0]\n"
+mix 499 'git push && gh pr create --fill' "$W/970\n !499 x\n $W/499\n\n[exited with code 0]\n"
 mix 450 'git push 2>&1 && gh pr create --fill 2>&1 | tail -3' "$AE$W/970\n\n[exited with code 0]\n"
 mix 451 'cd "$W" && git add -A && git commit -q -m "Fix it (#12); see <<EOF" && git push -u origin b && gh pr create -R acme/widgets --title "Don'"'"'t stop" --body-file /tmp/b.md 2>&1 | tail -5' "$W/451\n\n[exited with code 0]\n"
 bf; eq "nor any of these; the new PR's own line and a usual tail are read" \
-  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451,480,481,485"
+  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451,480,481,482,484,485,486,488,491,496"
 python3 - "$SRC/lib" <<'PY' || fails=$((fails + 1))
 import sys, time
 sys.path.insert(0, sys.argv[1])

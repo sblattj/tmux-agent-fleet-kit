@@ -72,12 +72,6 @@ WORD_RE = re.compile(r"""(?:[\w./:=@%+,~-]+|'[^']*'|"(?:[^"\\`$]|\\.|\$[A-Za-z_]
 OPEN_HEREDOC_RE = re.compile(r"<<[ ]?\w")  # without quotes on its marker the shell runs what is in it
 # a variable that changes only who runs the create and where, never what git, gh or the shell print
 ASSIGN_RE = re.compile(r"(?:(?:GH|GITHUB|GITLAB|GLAB)_(?:TOKEN|REPO|HOST)|GH_CONFIG_DIR|GH_PROMPT_DISABLED)=.*", re.S)
-# git steps by the options they may have: `add -p`, `commit -v` and an editor print lines of files, and a commit hook
-# (commitlint) prints the whole message, so a commit has its text in the command: no -F, no --no-edit. TEXT takes the next word
-GIT_OPTIONS = {"add": re.compile(r"-[Aufv]+|--(?:all|update|force|verbose)?"),
-               "commit": re.compile(r"-[aqsn]+|--(?:all|quiet|signoff|no-verify|allow-empty|amend|no-gpg-sign|message=.*)?", re.S),
-               "push": re.compile(r"-[ufq]+|--(?:set-upstream|force|quiet|no-verify|tags|follow-tags|force-with-lease(?:=.*)?)")}
-GIT_TEXT_RE = re.compile(r"-[aqsn]*m|--message")
 NOT_OPENED_RE = re.compile(r"--(?:dry-run|web|help)\b.*|-[A-Za-z]*[wh].*", re.S)  # create opens nothing, or only a browser
 EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
 WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
@@ -517,56 +511,45 @@ def builds_address(cmd):
 
 
 def is_quiet(raw, words):
-    """True for a step before the create that never prints a line of a file or of an editor: cd, the everyday forms of
-    git add, commit and push, and the assignments of ASSIGN_RE. An error prints the words again, with what a variable
-    in them holds, so each is on one line (a commit message is not printed that way)."""
-    if words[0] == "cd":
-        return all(map(one_line, raw))
-    if words[0] != "git":
-        sets = words[words[0] == "export":]  # `export` alone prints every variable
-        return bool(sets) and all(ASSIGN_RE.fullmatch(w) for w in sets) and all(map(one_line, raw))
-    known = GIT_OPTIONS.get(words[1] if len(words) > 1 else "")
-    if not known:
-        return False
-    said, k = words[1] != "commit", 2  # a commit with no message opens an editor
-    while k < len(words):
-        if words[1] == "commit" and GIT_TEXT_RE.fullmatch(words[k]) and "".join(words[k + 1:k + 2]):
-            said, k = True, k + 2
-            continue
-        # a variable can hold an option too; none of push's prints a line of a file
-        if words[k].startswith("-") and not known.fullmatch(words[k]) or "$" in raw[k] and words[1] != "push":
-            return False
-        if not one_line(raw[k]) and not words[k].startswith("--message="):
-            return False
-        said = said or bool(re.match(r"--message=.", words[k], re.S))
-        k += 1
-    return said
+    """True for a step before the create that never prints an address on a line of its own: cd, and the assignments of
+    ASSIGN_RE. An error prints the words again, with what a variable in them holds, so each is on one line."""
+    sets = words[words[0] == "export":]  # `export` alone prints every variable
+    return all(map(one_line, raw)) and (words[0] == "cd" or bool(sets) and all(ASSIGN_RE.fullmatch(w) for w in sets))
 
 
 def tracked(cmd):
-    """True when the first line of this command's output that is only a PR address can only be the PR it opened. Before its
-    one create run only the steps of is_quiet, which print no such line but the command's own text (note_call keeps the
-    addresses in that). After it, && alone goes on, so a create that failed ends the command; or the output goes through
-    `tail -3` or more, last, which keeps both lines of gh's `already exists`. Anything else is not read. The gh shim
-    knows exactly what a lane opened, so a missing row here is better than a wrong one."""
+    """How to find the PR that this command's one create opened in its output (see opened_by), or "" when that is not sure.
+    Before the create run only cd, assignments and git. After it, && alone goes on, so a create that failed ends the
+    command; or the output goes through `tail -3` or more, last, which keeps both lines of gh's `already exists`.
+    "first": nothing before the create prints an address. A git step can (a hook prints what it likes: the commit message, the
+    PR this one is stacked on), so after one the command's end must tell: "last" when the create is the last step, "only"
+    when more steps follow, "end" when tail hides how the create ended. The gh shim knows exactly what a lane opened, so a
+    missing row here is better than a wrong one."""
     if len(cmd) > 1 << 17 or builds_address(cmd):
-        return False
-    steps = shell_steps(cmd) or []
+        return ""
+    steps, git = shell_steps(cmd) or [], False
     for i, (joint, raw, words) in enumerate(steps):
         if is_create(raw, words):
             rest = steps[i + 1:]
             if rest and rest[0][0] == "|":
                 m = re.fullmatch(r"tail (?:-n ?|-)(\d{1,6})", " ".join(rest[0][2]))
-                return len(rest) == 1 and bool(m) and int(m.group(1)) >= 3
-            return all(j in ("&&", "|") for j, _, _ in rest)
-        if joint == "|" or not is_quiet(raw, words):
-            return False
-    return False
+                if len(rest) > 1 or not m or int(m.group(1)) < 3:
+                    return ""
+                # a create that fails without a word leaves a hook's address as the last line
+                return "first" if not git else "" if "2>/dev/null" in cmd or "timeout" in words else "end"
+            if not all(j in ("&&", "|") for j, _, _ in rest):
+                return ""
+            return "first" if not git else "only" if rest else "last"
+        if joint == "|" or not (words[0] == "git" or is_quiet(raw, words)):
+            return ""
+        git = git or words[0] == "git"
+    return ""
 
 
 def note_call(d, wait):
-    """Keep in wait each background create that has not been looked at yet: {tool_use id: {"at", "sid", "out", "said"}}. said
-    has the addresses in the command itself: an error or a trace can print them again. A create that ran in the foreground is dropped again when its result comes."""
+    """Keep in wait each background create that has not been looked at yet: {tool_use id: {"at", "sid", "out", "how", "said"}}.
+    how is tracked()'s answer; said has the addresses in the command itself: an error or a trace can print them again. A
+    create that ran in the foreground is dropped again when its result comes."""
     msg = d.get("message")
     parts = msg.get("content") if isinstance(msg, dict) else None
     for c in parts if isinstance(parts, list) else []:
@@ -574,9 +557,10 @@ def note_call(d, wait):
             continue
         if c.get("type") == "tool_use" and c.get("name") == "Bash" and c.get("id") and isinstance(d.get("sessionId") or "", str):
             cmd = str((c.get("input") or {}).get("command") or "")
-            if tracked(cmd):
+            how = tracked(cmd)
+            if how:
                 said = [key(*t[:3]) for t in all_urls(cmd)]
-                wait[c["id"]] = dict({"at": d.get("timestamp") or "", "sid": d.get("sessionId") or ""}, **({"said": said} if said else {}))
+                wait[c["id"]] = dict({"at": d.get("timestamp") or "", "sid": d.get("sessionId") or "", "how": how}, **({"said": said} if said else {}))
         elif c.get("type") == "tool_result" and c.get("tool_use_id") in wait:
             r = d.get("toolUseResult")
             out = r.get("backgroundOutputPath") if isinstance(r, dict) else None
@@ -597,15 +581,32 @@ def output_ends(path):
     return text.decode("utf-8", "replace")
 
 
-def opened_by(text, said=()):
-    """The PR a tracked create opened, from its output so far: the first line that is only an address, which is how gh and
-    glab print the PR they just opened, and not one the command itself names (said). What became of the rest of the
-    command does not matter: a later step failed, it was killed, or Claude was, and nobody wrote how it ended."""
+def opened_by(text, said=(), how="first"):
+    """The PR a tracked create opened, from its output: an address alone on its line, which is how gh and glab print the PR
+    they just opened, and not one the command itself names (said). how is tracked()'s answer:
+    first: the first such line. What became of the rest does not matter: a later step failed, it was killed, or Claude was,
+    and nobody wrote how it ended.
+    The others need a recorded exit 0. last: the create worked, so the last address is its. only: it worked, but which
+    address is its is sure only when there is one. end: tail's exit code says nothing about the create, but its address is
+    then the last line, and an error's never is (created_urls leaves out the PR of `already exists`)."""
     said = {tuple(k) for k in said}
     urls = {t[3]: t for t in created_urls(text) if key(*t[:3]) not in said}
     # gh and glab indent nothing here, so an indented address is a line of a file or a diff
-    lines = (x.rstrip() for x in text.split("\n"))
-    return next(([urls[x]] for x in lines if x in urls), [])
+    lines = [x.rstrip() for x in text.split("\n")]
+    if how == "first":
+        return next(([urls[x]] for x in lines if x in urls), [])
+    m = EXIT_RE.search(text)
+    if not m or m.group(1) != "0":
+        return []
+    body = text[:m.start()]
+    if how == "end":
+        x = (body.rstrip().rsplit("\n", 1) or [""])[-1]
+        return [urls[x]] if x in urls else []
+    if how == "last":
+        found = [t for line in body.split("\n") for t in all_urls(line)][-1:]
+    else:  # output_ends leaves out the middle of a longer output
+        found = list(urls.values()) if len(text) <= 1 << 20 else []
+    return found if len(found) == 1 and found[0][3] in urls and found[0][3] in lines else []
 
 
 def ended_calls(wait):
@@ -622,7 +623,7 @@ def ended_calls(wait):
                     text = output_ends(w["out"])
                 except OSError:
                     old = True
-            done += [(t, w["at"], w["sid"]) for t in opened_by(text, w.get("said") or ())]
+            done += [(t, w["at"], w["sid"]) for t in opened_by(text, w.get("said") or (), w.get("how"))]
         except (KeyError, TypeError, ValueError, AttributeError):  # odd times, paths or numbers: nothing to follow
             del wait[i]
             continue
