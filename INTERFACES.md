@@ -480,7 +480,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   `install/kiro.sh`, then `fleet stop <name>` and relaunch). PROVEN on kiro-cli 3.5.0.
 - agy: `AGY_CLI_DISABLE_AUTO_UPDATE=true` (agy requires exact lowercase `true` to skip spawning `--bg-update`), plus
   `agy --dangerously-skip-permissions --settings $FLEET_STATE/launch/<name>.agy-settings.json --log-file
-  $FLEET_STATE/log/<name>.agy.log [--agent fleet-<role>] [--model <m>] -i "$(cat <txt>)"` (resume: `... --conversation <uuid>`,
+  $FLEET_STATE/log/<name>.agy.log [--agent fleet-<role>] --add-dir $FLEET_STATE/launch/<name>.agy-agent [--model <m>] -i "$(cat <txt>)"` (resume: `... --conversation <uuid>`,
   with `-i` for the goal file prompt if a goal file exists; a non-uuid resume id is refused). The settings file is generated per launch: `toolPermission` always-proceed,
   `artifactReviewPolicy` always-proceed, `allowNonWorkspaceAccess` true, `showFeedbackSurvey` false,
   `trustedWorkspaces` [dir], merged with `roles/<role>.agy.json` (role keys win). The log is truncated before each start.
