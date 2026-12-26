@@ -539,6 +539,9 @@ def describe(mid, m, approvals, blocked, cfg):
         entry["stopped"] = ob.replies.told(stopped.get("stop"))
     if cfg and unread(cfg, app, shown):
         entry["unread"] = True
+    if "what" in shown and shown["what"] != what(m) or shown.get("way") == "send" and "stamp" in shown and (
+            shown["stamp"] != ob.numbers.stamp(m)):
+        entry["stale"] = True
     return {**entry, "state": "waiting"}
 
 
@@ -572,15 +575,22 @@ def status_and_holds():
             entry = {"id": mid, "number": None, "state": "unreadable"}
         if entry:
             entries.append(entry)
-    holds = []
+    holds, stops = [], {}
     try:
         if None not in blocked:
-            holds = ob.hand.listed({k: {**m, "id": k} for k, m in drafts.items() if m}, approvals)
-    except ob.Fail as e:
-        warnings.append(str(e))
-    except Exception:  # a damaged draft: the list still comes out
-        warnings.append("the holds on texts that may be posted can't be read")
+            known = {k: {**m, "id": k} for k, m in drafts.items() if m}
+            holds = ob.hand.listed(known, approvals)
+            stops = ob.hand.blocked(known, approvals)
+            odd = sorted(k for k, v in stops.items() if v.get("damaged"))
+            if odd:
+                warnings.append("%s can't go out: its row in ledger.json, or a row in holds.json, is damaged" % ", ".join(odd))
+    except Exception as e:  # nothing goes out until it is right again; the list still comes out
+        known = isinstance(e, ob.Fail)
+        warnings.append(str(e) if known else "the holds on texts that may be posted can't be read")
+        stops = {k: {"id": k, "asks": False, "damaged": NO_HOLDS if known else DAMAGED_ROW}
+                 for k, m in drafts.items() if m and m.get("state") in ob.OPEN}
     put_holds(entries, holds)
+    put_blocked(entries, stops)
     waits_on(entries, warnings)
     return entries, warnings, holds
 
@@ -593,6 +603,32 @@ def put_holds(entries, holds):
             entry["held"] = kept[entry["id"]]["reason"]
             entry["heldDiffers"] = kept[entry["id"]]["differs"]
             entry["heldLabel"] = next(iter(kept[entry["id"]]["labels"]), None)  # a snooze takes the card, not this (#1054)
+
+
+NO_HOLDS = "hold: holds.json can't be read; see fleet outbox status"
+DAMAGED_ROW = "hold: a row in ledger.json or holds.json can't be read; see fleet outbox status"
+
+
+def put_blocked(entries, blocked):
+    """Mark each draft that another hold or a sent part keeps from going out. Its own key: what a typed `send N` does
+    reads `held`."""
+    for entry in entries:
+        if entry["id"] in blocked and not entry.get("held") and entry.get("state") not in ("sending", "unclear", "sent"):
+            entry["blocked"] = blocked[entry["id"]]
+
+
+def blocked_line(entry):
+    """What the lists say about such a draft: what to do comes first, since a list may cut the end."""
+    b = entry["blocked"]
+    if b.get("damaged"):
+        return b["damaged"]
+    if b["sent"]:
+        return "hold: drop it and add the unsent texts as new drafts: joined draft %s was already sent" % b["id"]
+    answer = held_answer({"held": True, "heldLabel": b["label"], "heldDiffers": b["differs"]})
+    return "hold: %s: %s" % (
+        "%s in DECIDE first" % answer if answer else "waits on DECIDE's card number",
+        "joined draft %s may already be posted" % b["id"] if b["part"] else "its text may already be posted" + (
+            "" if b["id"] == entry["id"] else " by draft %s" % b["id"]))
 
 
 def held_answer(entry):
@@ -622,19 +658,31 @@ def held_send(number, state_dir):
     return None
 
 
+def uncarded(entry):
+    """The hold that stops this draft has no number to type yet: DECIDE's preview of either draft gives it one."""
+    b = entry.get("blocked") or {}
+    return bool(b.get("asks") and not b["label"])
+
+
 def waits_on(entries, warnings):
     """Issue #824: say what each waiting draft waits on. One without a card number waits for DECIDE's preview, which
     only the registered live DECIDE desk can make; when the desk session runs in a pane the roster does not register,
     say so and name the repair. The desk check runs once, only when such a draft exists, and fails quiet."""
     name = os.environ.get("FLEET_DECIDE") or "DECIDE"
     unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int
-                  and not e.get("heldLabel")]
+                  and not e.get("heldLabel") and (not e.get("blocked") or uncarded(e))]
     for e in entries:
-        if held_answer(e):
+        if e.get("blocked"):
+            e["waitsOn"] = blocked_line(e)[len("hold: "):]
+        elif e.get("held") and not held_answer(e) and e.get("state") in ("snoozed", "not verified"):  # no preview now
+            e["waitsOn"] = "its text may already be posted; %s can number its card once it is %s" % (
+                name, "back from the snooze" if e["state"] == "snoozed" else "verified")
+        elif held_answer(e):
             e["waitsOn"] = "the human's %s in %s: its text may already be posted" % (held_answer(e), name)
         elif e.get("state") == "waiting" and type(e.get("number")) is int:
-            e["waitsOn"] = ("a new card by %s: the chat couldn't be read for card %s" if e.get("unread") else
-                            "the human's send %s in %s") % ((name, tag(e)) if e.get("unread") else (tag(e), name))
+            e["waitsOn"] = ("a new card by %s: card %s is out of date" % (name, tag(e)) if e.get("stale") else
+                            "a new card by %s: the chat couldn't be read for card %s" % (name, tag(e)) if e.get("unread") else
+                            "the human's send %s in %s" % (tag(e), name))
     if not unnumbered:
         return
     why = "preview by %s, which numbers its card" % name
@@ -649,7 +697,7 @@ def waits_on(entries, warnings):
     elif state == "down":
         why += "; no live %s session runs (%s). %s" % (name, detail, adoption.way_in(name))
     for e in unnumbered:
-        e["waitsOn"] = why
+        e["waitsOn"] = ("its text may already be posted; " if e.get("held") or e.get("blocked") else "") + why
 
 
 def cmd_status(a):
@@ -709,8 +757,14 @@ def need(entry):
     state = entry.get("state")
     if entry.get("held") and state != "sent":
         return "unclear"
+    if entry.get("blocked"):  # its number sends nothing now; the question counts once, and a sent part is its owner's
+        if entry["blocked"].get("damaged"):
+            return "unreadable"
+        if uncarded(entry) and state == "waiting":
+            return "needs a card"
+        return "unclear" if entry["blocked"]["asks"] else None
     if state == "waiting":
-        return "to send" if type(entry.get("number")) is int and not entry.get("unread") else "needs a card"
+        return "to send" if type(entry.get("number")) is int and not (entry.get("unread") or entry.get("stale")) else "needs a card"
     if state in ("expired", OLD):
         return "expired"
     return {"copy": "to copy", "unclear": "unclear", "unreadable": "unreadable"}.get(state)

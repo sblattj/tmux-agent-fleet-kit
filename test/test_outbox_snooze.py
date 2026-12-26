@@ -6,6 +6,7 @@ Scratch state, a fake chat and the real bin/fleet, as in the other living tests.
 """
 import datetime as dt
 import json
+import re
 import subprocess
 import sys
 import time
@@ -135,8 +136,8 @@ class Snooze(LivingBase):
         self.assertEqual(self.entry("d1")["snoozedUntil"], self.until("d1"))
         self.assertEqual(self.fleet_line(), "Drafts: 1 to send, 1 snoozed.")
         status = self.fleet("status").splitlines()
-        self.assertEqual([x for x in status if "d1" in x and "snoozed" not in x], [])
-        self.assertTrue(any("1 snoozed" in x and "d1" in x for x in status), status)
+        self.assertEqual([x for x in status if self.names("d1", x) and "snoozed" not in x], [])
+        self.assertTrue(any("1 snoozed" in x and self.names("d1", x) for x in status), status)
         ll = self.fleet("ll")
         self.assertNotIn("Pat", ll)
         self.assertIn("1 snoozed", ll)
@@ -195,9 +196,14 @@ class Snooze(LivingBase):
         self.old("d2", now - 48 * HOUR)
         self.fleet("snooze", "d1", "9d")
         self.tick(now)
-        told = "\n".join(self.inbox("DECIDE"))
-        self.assertIn("d2", told)
-        self.assertNotIn("d1", told)
+        told, forced = re.subn(r"(?<=^\[outbox reminder )\w+", "59d1347bdd", "\n".join(self.inbox("DECIDE")), flags=re.M)
+        self.assertGreater(forced, 0)  # its random id contains d1 on every run, not by chance
+        self.assertTrue(self.names("d2", told), told)
+        self.assertFalse(self.names("d1", told), told)
+
+    def names(self, mid, told):
+        """Whole words: each line also has a random id, and that can contain d1."""
+        return re.search(r"\b%s\b" % re.escape(mid), told)
 
     # ---- coming back
 

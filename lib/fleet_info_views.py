@@ -505,9 +505,11 @@ def outbox_rows(now=None):
                      "from": msg.get("from") or msg.get("source") or "", "at": at, "age": age, "text": text,
                      "trail": trail.get(mid, [])[-4:], "status": (found.get(mid) or {}).get("state"),
                      "number": (found.get(mid) or {}).get("number"), "label": (found.get(mid) or {}).get("label"),
-                     "unread": (found.get(mid) or {}).get("unread"),
-                     "held": ob.desk.held_line(found[mid]) if (found.get(mid) or {}).get("held") and msg.get("state") in ob.OPEN
-                     else None,
+                     "unread": any((found.get(mid) or {}).get(k) for k in ("unread", "stale")) or None,
+                     "held": None if msg.get("state") not in ob.OPEN else
+                     ob.desk.held_line(found[mid]) if (found.get(mid) or {}).get("held") else
+                     ob.desk.blocked_line(found[mid]) if (found.get(mid) or {}).get("blocked") and (
+                         found[mid]["blocked"]["asks"] or not found[mid].get("snoozedUntil")) else None,
                      "copies": ob.posted_copies(msg), "where": ob.where(msg),
                      "snoozedUntil": (found.get(mid) or {}).get("snoozedUntil")})
     rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
