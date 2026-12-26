@@ -56,6 +56,10 @@ fc_require_python
 fc_guard_inherited  # issue #615: no write to the live config through a lane-inherited override
 fc_need jq
 CLAUDE_BIN=${FLEET_CLAUDE_BIN:-claude}
+if ! command -v "$CLAUDE_BIN" >/dev/null 2>&1; then  # issue #542: a lane finds it off PATH too (~/.local/bin), so do we
+  . "$FC_REPO/lib/fleet_cli_bin.sh"
+  if found=$(fleet_cli_bin claude); then CLAUDE_BIN=$found; fi
+fi
 
 if [ "$TRUST_ONLY" = 1 ]; then
   [ -n "$FC_TRUST" ] || fc_die "--trust-only needs --trust DIR"

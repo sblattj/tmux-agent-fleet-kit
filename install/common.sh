@@ -82,7 +82,7 @@ fc_same_plus_newline() {
 # the files the kit owns whole; a file it only merges into (config.toml, CLAUDE.md, AGENTS.md) is not one
 fc_owned() {
   case $1 in
-    */fleet-*.config.toml|*/rules/fleet-outbox.rules|*/agents/fleet-*.json|*/agents/fleet-*.md|*/steering/AGENTS.fleet.md|*/rules/fleet-rules.md|"$FC_LANES_DIR"/*.md|"$FC_FLEET_MD") return 0 ;;
+    */fleet-*.config.toml|*/rules/fleet-outbox.rules|*/agents/fleet-*.json|*/agents/fleet-*.md|*/steering/AGENTS.fleet.md|*/steering/fleet-rules.md|*/rules/fleet-rules.md|"$FC_LANES_DIR"/*.md|"$FC_FLEET_MD") return 0 ;;
   esac
   return 1
 }

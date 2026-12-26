@@ -184,6 +184,10 @@ eq "removed: update exits 0" "$rc" 0
 eq "removed: its files stay" "$(jq -r '.agent | has("fleet-decide")' "$OC")" true
 eq "removed: the plugin is not fetched" "$(git -C "$P" describe --tags)" v0.0.1
 has "removed: says so" '^note: the opencode command was not found on this machine; its kit files are kept: ' "$tmp/update.log"
+eq "removed: the marker waits for the plugin" "$(marker opencode)" "v$A"
+eq "back again: doctor names it" "$(doc opencode)" "stale fleet install opencode --no-desks"
+update
+eq "back again: an update brings the plugin" "$rc $(git -C "$P" describe --tags) $(marker opencode)" "0 $PIN v$B"
 
 # 7. Claude only: no other CLI is run, asked for or written for, and no plugin is fetched
 new_home claudeonly
@@ -205,6 +209,12 @@ update
 eq "git repo: update exits 4" "$rc" 4
 has "git repo: names the flag too" '^STILL OLD: agy.*fleet install agy --no-desks --allow-git-dir$' "$tmp/update.log"
 FLEET_AGY_BIN=$tmp/no-agy fleet install agy --no-desks --allow-git-dir > "$tmp/install.log" 2>&1; eq "git repo: the named command works" "$?" 0
+if [ "$(id -u)" != 0 ]; then  # behind for another reason than the repo: the command needs the flag all the same
+  printf 'x\n' >> "$H/.gemini/config/agents/fleet-decide.md"; chmod 500 "$H/.gemini/config/agents"; chmod 400 "$H/.gemini/config/agents/fleet-decide.md"
+  update; chmod 700 "$H/.gemini/config/agents"; chmod 600 "$H/.gemini/config/agents/fleet-decide.md"
+  has "git repo, unwritable: names the flag" '^STILL OLD: agy.*fleet install agy --no-desks --allow-git-dir$' "$tmp/update.log"
+  FLEET_AGY_BIN=$tmp/no-agy fleet install agy --no-desks --allow-git-dir > "$tmp/install.log" 2>&1
+fi
 update
 eq "git repo: with nothing to write, an update exits 0" "$rc" 0
 hasnt "git repo: and names nothing" 'STILL OLD' "$tmp/update.log"
@@ -233,6 +243,25 @@ fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
 { echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
 fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
 eq "lanes, broken: the prompts OpenCode points at stay" "$([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" there
+sed 1d "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+echo mine > "$H/.config/fleet/lanes/.mine.md"
+fleet rules refresh > "$tmp/scope.log" 2>&1
+eq "lanes, fixed: the next refresh takes them out" "$? $([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" "0 gone"
+eq "lanes, fixed: a hidden file of yours is kept" "$(find "$H/.local/state/fleet/install-backups" -name .mine.md | grep -c .)" 1
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+{ echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+fleet rules refresh --cli codex --rules-scope global > "$tmp/scope.log" 2>&1
+eq "lanes, only codex moved: the prompts stay" "$([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" there
+sed 1d "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+{ echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+fleet uninstall > "$tmp/scope.log" 2>&1
+eq "lanes, uninstall that can't edit opencode.json: the prompts stay" "$([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" there
+has "lanes, uninstall: says so" '^WARN: kept: lanes-scope prompts' "$tmp/scope.log"
+all globalbroken; OC=$H/.config/opencode/opencode.json
+{ echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+fleet uninstall > "$tmp/scope.log" 2>&1
+has "uninstall, broken opencode.json: names the entry left in it" '^WARN: .*AGENTS.fleet.md out of its instructions' "$tmp/scope.log"
 
 # 10c. a move to lanes scope takes Kiro's and Antigravity's rule files out: an edited one is kept as a copy and named
 all lanesrules
@@ -288,6 +317,23 @@ has "plugin: names it again" '^STILL OLD: claude.*fleet install claude --no-desk
 mv "$H/.claude/settings.json" "$H/my-settings.json"; ln -s "$H/my-settings.json" "$H/.claude/settings.json"
 PATH=$tmp/failbin:$PATH update
 has "plugin: settings.json is a symlink: names the flag too" '^STILL OLD: claude.*fleet install claude --no-desks --allow-git-dir$' "$tmp/update.log"
+
+# 12b. claude off PATH but where a lane finds it
+rm "$H/.claude/settings.json"; mv "$H/my-settings.json" "$H/.claude/settings.json"
+mkdir -p "$H/.local/bin"; mv "$tmp/failbin/claude" "$H/.local/bin/claude"; mv "$tmp/bin/claude" "$tmp/claude.off"
+off=$(IFS=:; for d in $PATH; do [ -x "$d/claude" ] || printf '%s:' "$d"; done)
+if ! (PATH=$off; command -v git && command -v jq && command -v python3) > /dev/null; then echo "SKIP plugin, off PATH: claude shares a dir with git, jq or python3"; else
+  PATH=${off%:} update
+  eq "plugin, off PATH: update exits 4" "$rc" 4
+  has "plugin, off PATH: names Claude" '^STILL OLD: claude' "$tmp/update.log"
+fi
+mv "$tmp/claude.off" "$tmp/bin/claude"
+
+# 12c. an old Kiro steering file with an edit in it is copied before the installer takes it out
+all oldsteer; f=$H/.kiro/steering/fleet-rules.md
+printf '<!-- fleet-rules:begin -->\n<!-- fleet-rules:end -->\n%s\n' "$E" > "$f"
+inst kiro
+eq "old Kiro steering file: gone, its copy is named" "$([ ! -e "$f" ] && grep -c "^  $f.fleet-bak" "$tmp/install.log")" 1
 
 # 13. a run id left in the environment (a tmux server can hand one to every lane) never reuses the older run's copies
 all runid; S=$H/.gemini/config/skills/running-the-decisions-desk/SKILL.md; C=$H/.codex/fleet-decide.config.toml
