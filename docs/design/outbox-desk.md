@@ -32,8 +32,11 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
   In the human's view each row carries `number` too (#989): the label to type after `send` (`3`, `3b`), or `null` with
   no live card. `--read-only` is for a program that polls, such as the fleet UI hub: no lock, and no cleanup of old
   snapshots. Who sees which text stays the same.
-- **Lanes hand drafts to OUTBOX, not DECIDE**: `fleet outbox add ID --chat C --topic T --text-file F` plus a
-  `peer_send` to OUTBOX. Questions about a draft's wording or recipient stay DECIDE calls.
+- **Lanes hand drafts to OUTBOX, not DECIDE**: `fleet outbox add ID --chat C --topic T --text-file F`.
+  The add tells OUTBOX itself (#1104): one inbox line and one wake per new or changed draft (text, chat, thread, app,
+  files, mentions, or a text that joins another draft), none for the same draft saved again or a refused add. The line
+  names the draft and the lane, never the text, person or chat, and it is no approval. Questions about a draft's
+  wording or recipient stay DECIDE calls.
 - **One open draft per chat.** A second `add` for a chat that already holds an open draft prints
   `ASK chat C already holds open draft OLD ...` and exits 3 without touching anything; the caller asks and reruns with
   `--join OLD` (OLD is dropped into the new one) or `--separate` (both kept, flagged `dup-chat`). A draft the chat app

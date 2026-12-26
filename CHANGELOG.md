@@ -15,6 +15,10 @@
   - A host's PRs are read up to 4 at a time, so a host with 120 of them is done in one run. PRs left over when the time is up come first in the next run and are no failure.
   - It uses far fewer of a GitHub account's 5,000 hourly points: about 600 an hour for 120 quiet PRs, before 4,800. It asks which PRs changed, 20 per query, and reads only those in full, the rest every 30 minutes.
   - With under 10% of those points left it stops reading until they reset, says how many PRs wait and until when, and tells ROUTE once.
+- `fleet outbox add` tells OUTBOX by itself, so a lane no longer sends a message about its draft (fixes #1104).
+  - A new or changed draft gives OUTBOX one inbox line and one wake. The same draft saved again, or a refused add, gives none.
+  - The line names the draft and the lane, never the text, the person or the chat. It approves nothing: only your own `send NUMBER` sends.
+  - When OUTBOX can't be told, the draft stays saved, and the command says so and prints the command that tells it.
 
 ### Fixed
 

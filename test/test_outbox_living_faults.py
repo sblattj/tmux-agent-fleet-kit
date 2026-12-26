@@ -92,7 +92,9 @@ class Living(LivingBase):
                 self.assertNotIn("Traceback", out)
                 self.assertEqual(self.tick(t + 5 * HOUR + n), "")
                 self.assertEqual(len(self.inbox("DECIDE", "reminder")), 1)  # rebuilt from the log, so not asked again
-        self.assertEqual(sorted(p.name for p in (self.state / "inbox").iterdir() if p.suffix == ".jsonl"), ["DECIDE.jsonl"])
+        self.assertEqual((len(self.inbox("OUTBOX")), len(self.inbox("OUTBOX", "saved"))), (1, 1))  # the add (#1104), no tick
+        self.assertEqual(sorted(p.name for p in (self.state / "inbox").iterdir() if p.suffix == ".jsonl"),
+                         ["DECIDE.jsonl", "OUTBOX.jsonl"])
         self.tick(t + 30 * HOUR)
         self.assertEqual(len(self.inbox("DECIDE", "reminder")), 2)  # control: the daily one still comes
 

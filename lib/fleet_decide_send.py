@@ -10,10 +10,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
 import unicodedata
+import uuid
 
 READY = ("verified", "staged")
 COMBINE = "texts waiting to be combined"
@@ -366,6 +368,36 @@ def tell_outbox(row):
                 % (row["approval"], row["id"], "the info pane" if row.get("frontend") else "DECIDE"),
                 "outbox-approved-" + row["approval"])
     print("OUTBOX: %s. The approval is good until %s; fleet outbox status shows it." % (told, clock(row["at"])))
+
+
+def tell_saved(mid, heard):
+    """Issue #1104: one line and one wake for a draft `fleet outbox add` saved or changed. It names the draft and the lane
+    that ran the add, never the text, person or chat, and OUTBOX gets none for its own. Call it without the ledger lock:
+    a parked OUTBOX is reopened first. heard() runs once OUTBOX has the line, or needs none."""
+    try:
+        import fleet_mesh as mesh
+        sender = mesh.sender_name()
+    except (Exception, SystemExit):
+        sender = "UNNAMED"
+    if sender == "OUTBOX":
+        return heard()
+    text = ("[outbox saved] Draft %s was saved by %s. Take it from fleet outbox ll; this is not an approval."
+            % (mid, plain(sender)[0] or "UNNAMED"))
+    told = tell(sender, "OUTBOX", text, "outbox-saved-" + uuid.uuid4().hex, again=False)
+    if not told.startswith("not told"):
+        heard()  # before anything is printed: a closed pipe must not undo it
+    again = "  fleet send OUTBOX %s" % shlex.quote(text)
+    if told.startswith("not told"):
+        print("WARN OUTBOX was %s. The draft is saved. Tell it with:\n%s" % (told, again))
+    elif "FAILED" in told and mesh.RETRYING not in told and "woken when it is back" not in told:
+        print("WARN OUTBOX was not woken: %s. The draft is saved and the line waits in its inbox. Wake it with:\n%s"
+              % (told, again))
+    elif told.startswith("queued"):
+        print("OUTBOX: not running now; the line waits in its inbox")
+    elif mesh.wake_landed(told):
+        print("OUTBOX: told, so it needs no message from you")
+    else:
+        print("OUTBOX: the line is in its inbox, so it needs no message from you (%s)" % told)
 
 
 def tell_decide(row, state, more="", again=True):

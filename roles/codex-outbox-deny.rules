@@ -15,14 +15,14 @@
 prefix_rule(
     pattern = ["fleet", "outbox", "send"],
     decision = "forbidden",
-    justification = "Only live OUTBOX may send a draft version approved in DECIDE. Hand drafts to OUTBOX with fleet outbox add and peer_send.",
+    justification = "Only live OUTBOX may send a draft version approved in DECIDE. Hand drafts to OUTBOX with fleet outbox add.",
     match = [["fleet", "outbox", "send", "m1"]],
     not_match = [["fleet", "outbox", "approve", "m1"], ["fleet", "outbox", "add", "m1"], ["fleet", "outbox", "ls"]],
 )
 prefix_rule(
     pattern = ["tafk", "outbox", "send"],
     decision = "forbidden",
-    justification = "Only live OUTBOX may send a draft version approved in DECIDE. Hand drafts to OUTBOX with fleet outbox add and peer_send.",
+    justification = "Only live OUTBOX may send a draft version approved in DECIDE. Hand drafts to OUTBOX with fleet outbox add.",
     match = [["tafk", "outbox", "send", "m1"]],
     not_match = [["tafk", "outbox", "approve", "m1"], ["tafk", "outbox", "add", "m1"]],
 )

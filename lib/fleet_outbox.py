@@ -2,8 +2,9 @@
 """fleet outbox: the OUTBOX desk's list of every outbound message to people (issue #151).
 
 One list, one state per message: drafted, verified, staged, sent, dropped, stale, delivery-unclear. Lanes hand drafts to OUTBOX
-(`fleet outbox add`), not to DECIDE. Nothing here sends unless the box turned sending on AND the human typed "send"
-for that exact version in DECIDE: off by default, and a peer message or a stage request never counts.
+(`fleet outbox add`, which tells OUTBOX itself, #1104), not to DECIDE. Nothing here sends unless the box turned sending
+on AND the human typed "send" for that exact version in DECIDE: off by default, and a peer message or a stage request
+never counts.
 
   fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
                                     [--app APP] [--thread ID | --member WHO ...] [--attachment FILE ... | --clear-attachments]
@@ -821,6 +822,53 @@ def whosaid_listed_ids():
 
 
 def cmd_add(a):
+    a.saved = None  # issue #1104: what OUTBOX has yet to hear about this draft (owed), False when there is nothing
+    try:
+        return save_draft(a)
+    finally:  # also when a log or a closed pipe stops the command after the save
+        if a.saved:
+            with contextlib.suppress(OSError):
+                sys.stdout.flush()  # the OK line first: waking OUTBOX can take a while
+            desk.tell_saved(a.id, lambda: heard(a.id, a.saved))
+        elif a.saved is False:
+            print("OUTBOX: not told again, nothing changed")
+
+
+TELLING_SECS = 600  # longer than any wait for a parked OUTBOX to come back
+
+
+def owed(d, mid, changed):
+    """Issue #1104: mark a changed draft as not told to OUTBOX yet, in the same write as the draft, so a stop or a failed
+    tell is made up for by the next save. The mark holds the pid that tells and when: while that one runs, another save
+    of the same draft leaves it to it. Returns this save's mark, or False."""
+    left = d[mid].get("untold")
+    if not changed and (not left or telling(left)):
+        return False
+    d[mid]["untold"] = "%d-%d-%s" % (os.getpid(), time.time(), uuid.uuid4().hex[:12])
+    return d[mid]["untold"]
+
+
+def telling(mark):
+    try:
+        pid, at = (int(x) for x in mark.split("-")[:2])
+        if not 0 <= time.time() - at < TELLING_SECS:
+            return False  # long done: that pid is another process now
+        os.kill(pid, 0)
+        return True
+    except (AttributeError, OSError, OverflowError, ValueError):
+        return False
+
+
+def heard(mid, mark):
+    """OUTBOX has the line. A mark that can't be cleared, or a newer one, only means one more line at the next save."""
+    with contextlib.suppress(OSError, Fail), Locked(10):
+        d = load_ledger()
+        if d.get(mid, {}).get("untold") == mark:
+            del d[mid]["untold"]
+            save_ledger(d)
+
+
+def save_draft(a):
     check_id(a.id)
     text = raw_sha = None
     if a.text_file:
@@ -913,6 +961,7 @@ def cmd_add(a):
                      "Both have the same thread id" if thread and living.thread_of(o) == thread else
                      "It isn't certain that both go to the same place"))
             return 3
+        lost = text is not None and not os.path.isfile(body_path(a.id))
         if text is not None:
             living.write_private(body_path(a.id), text.encode())
         if cur:
@@ -921,21 +970,25 @@ def cmd_add(a):
             before = living.facts(cur)
             cur.pop("chatFrom", None)
             cur.update(chat=a.chat, topic=a.topic or cur.get("topic"), sha=sha or cur.get("sha"), **metadata)
-            if living.facts(cur) != before:
+            changed = living.facts(cur) != before
+            if changed:
                 living.void(cur)
             m, ev = cur, "update"
         else:
             m = {"id": a.id, "chat": a.chat, "topic": a.topic, "sha": sha, "from": a.from_ or who(),
                  "createdAt": iso(), "updatedAt": iso(), "state": "drafted", **metadata}
             d[a.id] = m
-            ev = "add"
+            ev, changed = "add", True
+        changed = living.new_bytes(m, m.get("attachments")) or bool(changed or lost or join or a.join)
         if a.join:
             old = d[a.join]
             set_state(old, "dropped")
             old["droppedReason"] = "joined into %s" % a.id
             log("drop", old, reason=old["droppedReason"])
         host = living.fold(d, m, join, new=ev == "add") if join else None
+        mark = owed(d, a.id, changed)
         save_ledger(d)
+        a.saved = mark
         log(ev, m)
         if host:
             for mid in (a.id, join):
