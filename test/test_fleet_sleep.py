@@ -827,6 +827,15 @@ class Wakers(Sleep):
         fs.tell_stopped({"id": "y", "lanes": {"part-lane": {"stopped": [dict(mon, still=[4242])]}}})
         text, = [m["text"] for m in self.inbox("part-lane")]
         self.assertEqual((False, True), ("Start again" in text, 'Monitor "sub watch" (process 4242)' in text))
+        self.ready("deaf-lane")
+        out, (mesh, real) = io.StringIO(), (sys.modules["fleet_mesh"], sys.modules["fleet_mesh"].deliver)
+        mesh.deliver = lambda *a, **k: (_ for _ in ()).throw(OSError("box locked"))
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                fs.tell_stopped({"id": "z", "lanes": {"deaf-lane": {"stopped": [dict(mon, still=[4242])]}}})
+        finally:
+            mesh.deliver = real
+        self.assertIn('(box locked): Monitor "sub watch" (process 4242)', out.getvalue())
 
     def test_a_sleep_whose_pause_is_gone_still_tells_what_was_stopped(self):
         self.ready("told-lane")

@@ -883,7 +883,7 @@ def tell_stopped(rec, coming=()):
             mesh.deliver("fleet", n, text, record_only=n not in up, wake_duplicate=True, message_id="sleep-stopped-%s-%s-%s" % (
                 rec["id"], n, hashlib.sha256(text.encode()).hexdigest()[:8]))
         except Exception as e:  # noqa: BLE001  one session's trouble never holds up the wake
-            say("WARN %s could not be told what was stopped (%s): %s" % (n, e, "; ".join(map(task_name, tasks))))
+            say("WARN %s could not be told what was stopped (%s): %s" % (n, e, "; ".join([task_name(t) for t in tasks if not t.get("still")] + part)))
             continue
         x["told"] = True
         save(rec)

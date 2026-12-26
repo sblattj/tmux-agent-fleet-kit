@@ -3479,8 +3479,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   parked ...`) without `--force`. In the middle of a turn the status is `busy` or a dialog, so there park reads the
   transcript (`fleet_bg_tasks.py names --shells`) and refuses the same way while a background Bash command of the lane has
   no recorded end, one that Claude moved there itself or a subagent started included (issue #1096), or when that check
-  fails or the transcript of one of its sessions is not there (a lane with no status and no transcript at all, and an ACP
-  lane with none, never started: those park). A lane whose recorded process is gone and whose session reports no status runs nothing. A command with no DESCRIPTION is named by its program and task id, never
+  fails or the transcript of one of its sessions is not there (two kinds park: a lane
+  with no status, no transcript and no other session it went on in, and an ACP lane with no transcript). A lane whose recorded process is gone and whose session reports no status runs nothing. A command with no DESCRIPTION is named by its program and task id, never
   by its text. At `keep-shell` also: `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. Desks are not
   held by it: a standing Monitor is status `shell` too.
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
