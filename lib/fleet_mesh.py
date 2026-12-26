@@ -2446,8 +2446,8 @@ def _inflight(pane, lane=None, read_ends=True):
 def _process_age(pid):
     """Seconds the process has run, or None."""
     try:
-        t = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           universal_newlines=True, timeout=5).stdout.strip()
+        t = fleet_rows.run(["ps", "-o", "etime=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=5).stdout.strip()
         days, _, clock = t.rpartition("-")
         n = 0
         for part in clock.split(":"):
