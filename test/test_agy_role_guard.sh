@@ -74,6 +74,12 @@ done
 eq "route allowed: fleet park (ROUTE owns it)" "$(cmdcall 'fleet park X' | python3 "$G" hook route 2>/dev/null | verdict)" none
 eq "route allowed: read_file" "$(call read_file '{"Path":"/tmp/x"}' | python3 "$G" hook route 2>/dev/null | verdict)" none
 
+# agy wraps every MCP call in one tool of its own (seen live on 1.6.4)
+mcp() { call call_mcp_tool "$(jq -nc --arg t "$1" --argjson a "$2" '{ServerName: "tracker", ToolName: $t, Arguments: $a}')"; }
+eq "an MCP call the guard denies for every role" "$(mcp addOrEditJiraIssueComment '{"commentId":"1","commentBody":"x"}' | runhook "$hj")" deny
+eq "any other MCP call" "$(mcp addOrEditJiraIssueComment '{"commentBody":"x"}' | runhook "$hj")" none
+eq "text that is not ASCII" "$(cmdcall 'echo é' | PYTHONIOENCODING=ascii runhook "$hj")" none
+
 # ---- (4) agy lets a call through when its hook fails, so every failure must come out as a deny
 eq "unreadable input" "$(echo garbage | runhook "$hj")" deny
 eq "a command call with no command" "$(call run_command '{}' | runhook "$hj")" deny
@@ -84,6 +90,24 @@ eq "no python3" "$(cmdcall 'echo ok' | PATH=$T/nobin /bin/sh -c "$(hookcmd "$hj"
 # input that never ends: the guard answers before agy's own limit, which would let the call through
 mkfifo "$T/slow"; exec 7<>"$T/slow"
 eq "input that never ends" "$(FLEET_AGY_GUARD_SECONDS=1 python3 "$G" hook worker < "$T/slow" 2>/dev/null | verdict)" deny
+eq "a limit set to 0 is still a limit" "$(FLEET_AGY_GUARD_SECONDS=0 perl -e '$p = fork; exec @ARGV unless $p; $SIG{ALRM} = sub { kill 9, $p }; alarm 25; waitpid $p, 0' python3 "$G" hook worker < "$T/slow" 2>/dev/null | verdict)" deny
+exec 7>&-
+eq "text for a running task in a shape the guard can't read" "$(call manage_task '{"Action":"send_input","Input":["fleet park X"]}' | runhook "$hj")" deny
+# a damaged guard file of the role, in a copy of the kit: no rules must not read as no objection, and check must see it
+mkdir -p "$T/kit/roles"; cp -R "$SRC/lib" "$T/kit/lib"; cp "$SRC"/roles/*.guard.json "$T/kit/roles/"
+K=$T/kit/lib/fleet_agy_guard.py; kg=$T/kit/roles/worker.guard.json
+eq "the copied kit: its guard file whole" "$(python3 "$K" check worker) $(cmdcall 'echo ok' | python3 "$K" hook worker 2>/dev/null | verdict)" "ok none"
+for bad in '{"deny": [' '{}' '{"deny": []}' '[]'; do
+  printf '%s' "$bad" > "$kg"
+  eq "damaged guard file $bad: denied" "$(cmdcall 'fleet park X' | python3 "$K" hook worker 2>/dev/null | verdict)" deny
+  python3 "$K" check worker >/dev/null 2>&1; eq "damaged guard file $bad: check fails" "$?" 1
+done
+printf '{"deny": ["Bash(fleet park:*)"]}' > "$kg"; mv "$T/kit/lib/fleet_role_guard.py" "$T/kit/lib/g.py"
+printf 'from g import *\nimport g\ndef decide(*a):\n    return None\n' > "$T/kit/lib/fleet_role_guard.py"
+python3 "$K" check worker >/dev/null 2>&1; eq "check: a guard that denies nothing fails" "$?" 1
+# the time limit runs out while the guard file is being read, where a plain TimeoutError would be taken for a missing file
+cp "$SRC/lib/fleet_role_guard.py" "$T/kit/lib/"; rm -f "$kg"; mkfifo "$kg"; exec 7<>"$kg"
+eq "the guard file never finishes loading" "$(cmdcall 'fleet park X' | FLEET_AGY_GUARD_SECONDS=1 python3 "$K" hook worker 2>/dev/null | verdict)" deny
 exec 7>&-
 
 # ---- (5) dry run shows the hook and writes nothing; a resumed lane gets it again
@@ -96,11 +120,31 @@ out=$("$F" launch --dry-run --cli agy --role worker --dir "$T" GUARDZ resume 111
 has "a resumed lane gets the hook" "$out" "## agy hooks $FLEET_STATE/launch/GUARDZ.agy-agent/.agents/hooks.json"
 has "a resumed lane passes the folder" "$out" "--add-dir $FLEET_STATE/launch/GUARDZ.agy-agent"
 
+"$F" launch --dry-run --cli agy --role probe --dir "$T" GUARDP prompt "$T/prompt.txt" > "$T/p.out" 2>&1
+hasnt "a probe has no shell and gets no hook" "$(cat "$T/p.out")" "## agy hooks"
+out=$("$F" launch --dry-run --cli agy --role worker --transport acp --dir "$T" GUARDA prompt "$T/prompt.txt" 2>&1)
+hasnt "over ACP: no hook, the lane host answers" "$out" "## agy hooks"
+# a lane folder left by an earlier start: the hook and the lane agent of that start are gone when this one has none
+old=$FLEET_STATE/launch/GUARDO.agy-agent; mkdir -p "$old/.agents/agents"
+echo old > "$old/.agents/hooks.json"; echo old > "$old/.agents/agents/fleet-route-direct.md"
+"$F" launch --no-proof --cli agy --role worker --dir "$T" GUARDO prompt "$T/prompt.txt" > "$T/o.out" 2>&1 || fail "relaunch over an old folder ran ($(head -3 "$T/o.out"))"
+eq "an old folder: this start's hook" "$(jq -c . "$old/.agents/hooks.json" 2>/dev/null)" "$(python3 "$G" hooks-json worker | jq -c .)"
+test ! -e "$old/.agents/agents/fleet-route-direct.md" && pass "an old folder: the earlier lane agent is gone" || fail "an old folder: the earlier lane agent is gone"
+grep -n 'rm -f "$ldir/$name.agy-agent/.agents/hooks.json"' "$F" | cut -d: -f1 > "$T/rm.line"; grep -n '"$transport" = acp ]; then acp_start; return' "$F" | cut -d: -f1 > "$T/acp.line"
+[ -s "$T/rm.line" ] && [ "$(cat "$T/rm.line")" -lt "$(cat "$T/acp.line")" ] && pass "an old hook is removed before an ACP start too" || fail "an old hook is removed before an ACP start too"
+
 # ---- (6) doctor: the guard answers right, and a live lane started without it is named
 doc() { FLEET_CLIS=agy FLEET_CONFIG_DIR=$XDG_CONFIG_HOME/fleet "$F" doctor install --json 2>/dev/null | jq -c '[.items[] | select(.kind == "agy-guard") | [.verdict, .finding]] | unique'; }
 eq "doctor: guard ok" "$(doc)" '[["ok",false]]'
+fixes() { FLEET_CLIS=agy FLEET_CONFIG_DIR=$XDG_CONFIG_HOME/fleet "$F" doctor install --json 2>/dev/null | jq -r '[.items[] | select(.kind == "agy-guard" and .finding) | .fix] | join(";")'; }
 rm -f "$hj"
 eq "doctor: a live lane without its hook is a finding" "$(doc)" '[["ok",false],["stale",true]]'
+has "doctor: a worker lane is fixed by park and reopen" "$(fixes)" "park, then reopen"
+python3 "$G" hooks-json route > "$hj"; eq "doctor: a hook of another role is a finding" "$(doc)" '[["ok",false],["stale",true]]'
+python3 "$G" hooks-json worker | sed "s#$SRC/lib#/gone/lib#" > "$hj"; eq "doctor: a hook whose script is gone is a finding" "$(doc)" '[["ok",false],["stale",true]]'
+: > "$hj"; eq "doctor: an empty hook file is a finding" "$(doc)" '[["ok",false],["stale",true]]'
+jq '.GUARDW.mode = "desk"' "$FLEET_STATE/roster.json" > "$T/r.json" && cp "$T/r.json" "$FLEET_STATE/roster.json"
+has "doctor: a desk is fixed by a desk restart" "$(fixes)" "fleet desks restart GUARDW"
 eq "check: every guarded role" "$(for f in "$SRC"/roles/*.guard.json; do python3 "$G" check "$(basename "$f" .guard.json)"; done | sort -u)" ok
 python3 "$G" check nosuchrole >/dev/null 2>&1; eq "check: a role with no guard file fails" "$?" 1
 

@@ -27,7 +27,7 @@ set -eu
 while [ $# -gt 0 ]; do
   if fc_common_flag "$@"; then shift "$FC_SHIFT"; continue; fi
   case $1 in
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done

@@ -2788,6 +2788,9 @@ EOF
   fi
   local goal_launch_at
   goal_launch_at=$(python3 -c 'import time; print(time.time())') || goal_launch_at=null
+  if [ "$cli" = agy ]; then # an earlier start of this name may have left its hook or lane agent (another role, tmux then ACP)
+    rm -f "$ldir/$name.agy-agent/.agents/hooks.json" "$ldir/$name.agy-agent/.agents/agents"/fleet-*-direct.md
+  fi
   if [ -n "$agyhooks" ]; then # issue #436: agy lets a call through when its hook fails, so a guard that can't answer stops the launch
     local gwhy; gwhy=$(python3 "$ROOT/lib/fleet_agy_guard.py" check "$role" 2>&1) || die "agy role guard: ${gwhy#FAIL }; $name not started"
     mkdir -p "$agyadir/.agents" && printf '%s\n' "$agyhooks" > "$agyadir/.agents/hooks.json" || die "could not write $agyadir/.agents/hooks.json"

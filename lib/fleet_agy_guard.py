@@ -9,7 +9,8 @@ agy sends its own shape on stdin, {"toolCall": {"name": "run_command", "args": {
                                           can't read is denied.
   fleet_agy_guard.py hooks-json <role>    the hooks.json fleet launch writes in the lane's own agy folder
   fleet_agy_guard.py check <role>         runs the hook command of that hooks.json on a call it must deny and on one it
-                                          must allow; exit 1 with a reason when either answer is wrong
+                                          must allow, and that the role's own guard file denies its first rule; exit 1 with a reason
+                                          when an answer is wrong
 
 agy lets a call through when a hook crashes, is missing, times out or prints something it can't read. So the hook command
 ends in `|| printf <deny>`, which covers a missing python3 or guard file and a crash, and the hook denies by itself after
@@ -17,6 +18,7 @@ OWN_LIMIT seconds. Still open: a python3 that does not even start within agy's l
 """
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -43,6 +45,19 @@ def deny(reason):
     return json.dumps({"decision": "deny", "reason": reason})
 
 
+class Late(BaseException):
+    """The time limit. Not an OSError like TimeoutError: a file reader would take that for a missing file and go on."""
+
+
+def own_rules(guard, role):
+    """The role's deny rules. Raises when the file is missing, damaged or empty, which must never read as "no rules"."""
+    with open(guard.guard_file(role), encoding="utf-8") as f:
+        rules = json.load(f)["deny"]
+    if not isinstance(rules, list) or not rules or not all(isinstance(r, str) for r in rules):
+        raise ValueError("no deny rules for role %s" % role)
+    return rules
+
+
 def answer(role, text):
     """agy's hook input -> the text to print ('' = no objection)."""
     call = json.loads(text)["toolCall"]
@@ -50,16 +65,24 @@ def answer(role, text):
     if not isinstance(tool, str) or not isinstance(args, dict):
         raise ValueError("unknown call shape")
     import fleet_role_guard as guard
-    if not os.path.isfile(guard.guard_file(role)):
-        raise ValueError("no guard file for role %s" % role)
+    rules = own_rules(guard, role)
+    guard.load_rules = lambda _role: rules  # its own reader takes a damaged file for "no rules"
     command = None
     if tool == "run_command":
         command = args["CommandLine"]
         if not isinstance(command, str):
             raise ValueError("CommandLine is not text")
         tool = "Bash"
-    elif tool == "manage_task" and isinstance(args.get("Input"), str):
+    elif tool == "manage_task" and args.get("Input") is not None:
+        if not isinstance(args["Input"], str):
+            raise ValueError("Input is not text")
         command, tool = args["Input"], "Bash"  # text for a running task, which may be a shell
+    elif tool == "call_mcp_tool":  # {ServerName, ToolName, Arguments}: under the name Claude gives the same call
+        tool, args = "mcp__%s__%s" % (args["ServerName"], args["ToolName"]), args.get("Arguments") or {}
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not isinstance(args, dict):
+            raise ValueError("Arguments is not an object")
     rule = guard.decide(role, WRITES.get(tool, tool), command, args)
     if not rule:
         return ""
@@ -77,9 +100,23 @@ def hooks_json(role):
         {"matcher": "*", "hooks": [{"type": "command", "command": hook_command(role), "timeout": TIMEOUT}]}]}}
 
 
+def first_rule_call(role):
+    """A call the first rule of the role's own guard file must deny."""
+    import fleet_role_guard as guard
+    rule = guard.RULE.match(own_rules(guard, role)[0].strip())
+    if rule.group(1) == "Bash":
+        return {"name": "run_command", "args": {"CommandLine": re.sub(r":?\*$", "", rule.group(2) or "true")}}
+    return {"name": next(k for k, v in WRITES.items() if v == rule.group(1)), "args": {}}
+
+
 def check(role):
-    for command, want in ((CHECK_DENY, "deny"), ("true", "")):
-        call = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": command}}})
+    try:
+        own = first_rule_call(role)
+    except Exception as e:
+        return "roles/%s.guard.json can't be used (%s)" % (role, type(e).__name__)
+    run = lambda c: {"name": "run_command", "args": {"CommandLine": c}}
+    for tool_call, want in ((run(CHECK_DENY), "deny"), (own, "deny"), (run("true"), "")):
+        call = json.dumps({"toolCall": tool_call})
         try:
             p = subprocess.run(["sh", "-c", hook_command(role)], input=call, capture_output=True, text=True, timeout=TIMEOUT)
             got = json.loads(p.stdout)["decision"] if p.stdout.strip() else ""
@@ -87,6 +124,25 @@ def check(role):
             return "the hook gave no usable answer (%s)" % type(e).__name__
         if got != want:
             return "the hook answered %r to a call it must %s" % (got or "nothing", "deny" if want else "allow")
+    return None
+
+
+def lane_hook_fault(path, role):
+    """Why a live lane's hooks.json does not guard that role, or None. A script in another checkout of the kit is fine."""
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        w = shlex.split(d["fleet-role-guard"]["PreToolUse"][0]["hooks"][0]["command"])
+        if os.path.basename(w[1]) != "fleet_agy_guard.py" or w[2] != "hook":
+            raise ValueError
+    except FileNotFoundError:
+        return "started without the hook, so only agy's own deny rules hold there"
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return "its hook file can't be read, so only agy's own deny rules hold there"
+    if w[3] != role:
+        return "its hook guards the role %s, not %s" % (w[3], role)
+    if not os.path.isfile(w[1]):
+        return "its hook names a script that is gone, so every call there is refused"
     return None
 
 
@@ -103,13 +159,13 @@ def main(argv):
         print("FAIL %s" % why if why else "ok")
         return 1 if why else 0
     def late(*_):
-        raise TimeoutError
+        raise Late
     try:
         signal.signal(signal.SIGALRM, late)
-        signal.alarm(int(os.environ.get("FLEET_AGY_GUARD_SECONDS") or OWN_LIMIT))
-        out = answer(role, sys.stdin.read())
+        signal.alarm(max(1, min(OWN_LIMIT, int(os.environ.get("FLEET_AGY_GUARD_SECONDS") or OWN_LIMIT))))
+        out = answer(role, sys.stdin.buffer.read().decode("utf-8", "replace"))
         signal.alarm(0)
-    except Exception:  # any failure here would let the call through in agy, so it is a deny
+    except (Exception, Late):  # any failure here would let the call through in agy, so it is a deny
         out = deny(BROKEN)
     if out:
         print(out)

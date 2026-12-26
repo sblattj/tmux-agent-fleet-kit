@@ -1644,7 +1644,7 @@ def check_agy_mesh():
 
 def check_agy_guard():
     """Issue #436: agy lanes run the role guard as a hook, and agy lets a call through when a hook fails, so run the
-    hook of every role here, and name each live tmux lane that was started without it (before the kit had it)."""
+    hook of every role here, and name each live tmux lane whose own hook is missing (started before the kit had it) or wrong."""
     import fleet_agy_guard as g
     p = os.path.join(HERE, "fleet_agy_guard.py")
     name = "role guard in agy lanes"
@@ -1660,11 +1660,14 @@ def check_agy_guard():
         if not isinstance(e, dict) or e.get("cli") != "agy" or e.get("status") != "live" \
                 or e.get("transport") == "acp" or e.get("role") == "probe":
             continue
-        lane = str(e.get("name"))
+        lane = e.get("name")
+        if not isinstance(lane, str) or not lane:
+            continue
         h = os.path.join(state_dir(), "launch", lane + ".agy-agent", ".agents", "hooks.json")
-        if not os.path.isfile(h):
-            out.append(item("agy-guard", "role guard in %s" % lane, h, "stale", "restart %s (ROUTE: park, then reopen)" % lane,
-                            "started without the hook, so only agy's own deny rules hold there"))
+        why = g.lane_hook_fault(h, e.get("role") or "worker")
+        if why:
+            fix = "fleet desks restart %s" % lane if e.get("mode") == "desk" else "restart %s (ROUTE: park, then reopen)" % lane
+            out.append(item("agy-guard", "role guard in %s" % lane, h, "stale", fix, why))
     return out
 
 
