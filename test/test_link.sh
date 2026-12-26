@@ -8,6 +8,7 @@ set -u
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-link.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
+export TMUX_TMPDIR=$tmp/tmux; mkdir -p "$TMUX_TMPDIR"; unset TMUX  # run on its own too, the lookup stays off the caller's servers
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }

@@ -2557,6 +2557,8 @@ export FLEET_STATE=$(mktemp -d) FLEET_TMUX_SOCKET=fleet-test-$$
 - The installed copy is the one `fleet` in your login home's `~/.local/bin` links to, one an installer marked in the records folder (`.fleet-install.json`), or a plugin copy a CLI runs. An update, its preview and its rollback count as installed.
 - The real records are the default state folder of your login home, whatever `HOME` says, and any folder an installed kit marked. Links and relative paths are resolved first.
 - `FLEET_REAL_RECORDS=read` lets a work copy read the real records, never write them. Each command says so. The live tmux server stays off limits.
+- `test-slots/` in the records folder is open to every copy, so test runs still take turns.
+- A command that uses no tmux runs on a test folder without a test server.
 - When the kit can't tell which copy is installed, it goes on and says so once. A linked git worktree is refused then too.
 - To run a work copy as your fleet's kit, install from it first. A worktree's installer is refused while another copy is installed.
 

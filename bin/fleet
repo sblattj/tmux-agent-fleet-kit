@@ -4196,6 +4196,10 @@ esac
 [ "$STATE_OK" = 1 ] || SOCKET=
 case $STATE_OK:$sub in
   0:*) ;;  # install, version or help from a copy that may not read the roster
+  # These only hand over to a helper without naming a server, and the helper asks before its own first tmux call. A copy
+  # that may not use the live server can still run them on a test folder. A new command is not here until that is checked.
+  1:skills|1:release-gate|1:test-slot|1:watch|1:learn|1:probe|1:auth|1:outbox|1:inbox|1:decisions|1:mcp|1:roles|1:export|1:reground|1:listen|1:cost-mode|1:artifact-tool|1:cost|1:burn|1:overnight|1:side|1:browse|1:calendar|1:lane-decisions|1:who-opened|1:pr-grant|1:saved-work|1:pr-ledger|1:pr-policy|1:feed|1:relay|1:start-cost|1:rules|1:uninstall)
+    socket_later=1; fleet_tmux_socket_resolve || [ $? = 3 ] || exit 1 ;;
   1:doctor|1:tmux-socket|1:pause|1:resume|1:sleep|1:wake|1:login-start|1:help|1:-h|1:--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
   *) fleet_tmux_socket_resolve || exit 1 ;;
 esac

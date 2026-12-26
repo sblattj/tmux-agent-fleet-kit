@@ -16,6 +16,7 @@ Which code is installed (the root is this file's own ../, never the cwd or a var
 4. a linked git worktree: a work copy, refused;
 5. another install is known: a work copy, refused;
 6. otherwise this check can't tell: it says so once and the kit goes on.
+Every copy may use test-slots/ in the folder: the locks that keep test runs apart (test/run_all.py) are no records.
 No environment variable gives write access. FLEET_LOGIN_HOME (tests) adds a second login home to protect; it never
 takes the real one away.
 
@@ -48,13 +49,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 MARKER = ".fleet-install.json"
 NOTE = ".fleet-install-unsure"
 READ_VAR = "FLEET_REAL_RECORDS"
+SHARED = "test-slots"  # bin/fleet-test-slot: locks that keep test runs of every copy apart, not records
 REFUSED = 3
 # fleet_caller._pane_id: which pane does this process run in? It asks the server it is a child of, live or not, and
 # changes nothing. The one tmux call a work copy may make there.
 WHO_AM_I = ["-S", "list-panes", "-a", "-F", "#{pane_pid} #{pane_id}"]
 TEST_SETUP = "export FLEET_STATE=$(mktemp -d) FLEET_TMUX_SOCKET=fleet-test-$$"
 INSTALLED, UNSURE, WORK_COPY = "installed", "unsure", "work-copy"
-KIT_PROGRAM = re.compile(r"(^|/)(fleet|tafk|fleet-[a-z-]+)$|(^|/)lib/(fleet_|watch_sources/|listen_sources/)[^/]*\.(py|sh)$")
+KIT_PROGRAM = re.compile(r"(^|/)(fleet|tafk|fleet-(?!test-slot$)[a-z-]+)$|(^|/)lib/(fleet_|watch_sources/|listen_sources/)[^/]*\.(py|sh)$")
 WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 # audit event -> positions of (path, dir fd) in its arguments; every one of these changes something
 WRITES = {
@@ -223,8 +225,9 @@ def _say(text):
             pass
 
 
-def _unsure(root, folder):
-    """Say once per copy of the kit that the check can't tell. The note is only a memory; without it, it says it again."""
+def _unsure(root, folder, write):
+    """Say once per copy of the kit that the check can't tell. The note is only a memory; without it, it says it again.
+    A read leaves none: a command that only looks changes nothing."""
     note = os.path.join(folder, NOTE)
     try:
         with open(note, encoding="utf-8") as f:
@@ -234,7 +237,7 @@ def _unsure(root, folder):
         pass
     _say("fleet: can't tell whether this copy of the kit (%s) is the installed one; going on with %s. Run its installer "
          "once to settle it." % (root, folder))
-    if os.path.isdir(folder):
+    if write and os.path.isdir(folder):
         try:
             with os.fdopen(os.open(note, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600), "a") as f:
                 f.write(root + "\n")
@@ -242,17 +245,23 @@ def _unsure(root, folder):
             pass
 
 
+def _shared(path, folder):
+    """Is path in the one place of the folder that every copy of the kit uses?"""
+    shared = os.path.join(os.path.realpath(folder), SHARED)
+    return any(_same(up, shared) for up in _parents(os.path.realpath(path)))
+
+
 def check(path, write=True, root=None):
     """True when code under root may use path. Else it says why and returns False."""
     root = root or ROOT
     found = real_folder(path)
-    if found is None:
+    if found is None or _shared(path, found[0]):
         return True
     is_ = verdict(root, found)
     if is_ == INSTALLED:
         return True
     if is_ == UNSURE:
-        _unsure(root, found[0])
+        _unsure(root, found[0], write)
         return True
     if os.environ.get(READ_VAR) == "read" and not write:
         _say("fleet: %s=read: this copy of the kit (%s) reads the fleet's real records (%s) and writes nothing there."

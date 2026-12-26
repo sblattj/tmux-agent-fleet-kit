@@ -65,7 +65,8 @@ import select
 import subprocess
 import sys
 import time
-import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 # issue #666: agy lanes get their direct servers (and the mesh, when the agy home lacks it) through a per-lane agent
 # at $FLEET_STATE/launch/<lane>.agy-agent/.agents/agents/fleet-<role>-direct.md. Other modules read this flag (with

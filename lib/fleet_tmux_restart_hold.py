@@ -29,7 +29,8 @@ import os
 import subprocess
 import sys
 import time
-import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 GRACE_SECS = 30
 HELD = "fleet tmux-socket restart in progress"  # in every reason; fleet_mesh and fleet_decisions look for it

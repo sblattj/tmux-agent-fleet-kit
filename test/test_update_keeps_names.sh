@@ -16,13 +16,14 @@ export FLEET_UI_PAGES=off  # never fetch the Fleet UI page from GitHub (#1021)
 . "$(dirname "$0")/no_host_roles.sh"  # issue #255
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-keepnames.XXXXXX")
+own_sock=; [ -n "${TMUX_TMPDIR:-}" ] || { own_sock=$(mktemp -d /tmp/fkn.XXXXXX); export TMUX_TMPDIR=$own_sock; }
 tmp=$(cd "$tmp" && pwd -P)
 . "$(dirname "$0")/reap_run_procs.sh"
 SOCK=keepnames-$$
 cleanup() {
   local rc=$?
   kill_own_tmux "$SOCK" || rc=1  # #305: a refused kill fails the test, never leaks silently
-  reap_run_procs "$tmp"; rm -rf "${tmp:?}"
+  reap_run_procs "$tmp"; rm -rf "${tmp:?}"; [ -z "$own_sock" ] || rm -rf "${own_sock:?}"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -55,6 +56,7 @@ chmod +x "$runner"
 
 # start the private server from an empty environment: its global env (and so every pane's) is only what we name here.
 # TMUX_TMPDIR rides along (#673: run_all gives each file a private one), so this tmux -L and every later one share a dir
+# Run on its own it makes one (above): `fleet update` would look for the fleet's server in the user's own socket folder.
 h=$tmp/home; mkdir -p "$h/.config/fleet" "$h/state" "$h/.local/bin"
 env -i HOME="$h" PATH="$PATH" TERM=xterm-256color LANG="${LANG:-en_US.UTF-8}" TMPDIR="$tmp" \
   ${TMUX_TMPDIR:+TMUX_TMPDIR="$TMUX_TMPDIR"} \

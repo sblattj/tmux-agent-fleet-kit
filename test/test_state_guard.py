@@ -5,6 +5,7 @@ Everything is made up: a login home with a state folder full of canary words, an
 .local/bin/fleet points to, and work copies next to it. FLEET_LOGIN_HOME names the made-up home, so the folder counts as
 real. FLEET_TEST_ROOT=<an older kit tree> runs the same checks on that tree (the red half of red/green)."""
 import ast
+import concurrent.futures
 import glob
 import importlib.util
 import json
@@ -20,6 +21,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from no_host_tick import no_host_tick  # noqa: E402
 from own_tmux import guard_own_tmux, reap_dead_owners, unguard_own_tmux  # noqa: E402
 ROOT = os.path.realpath(os.environ.get("FLEET_TEST_ROOT") or os.path.dirname(HERE))
 CANARY = "canary-only-the-installed-kit-reads"
@@ -89,6 +91,7 @@ class Base(unittest.TestCase):
     def env(self, **more):
         keep = {k: v for k, v in os.environ.items()
                 if k in ("PATH", "LANG", "LC_ALL", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "FLEET_ROLES_FILE")}
+        no_host_tick(keep, self.tmp)  # the tick here is refused; if it ever were not, it reads nothing of the host
         keep.update(HOME=self.home, FLEET_LOGIN_HOME=self.home, FLEET_SCHEDULE_SPAWN="0", FLEET_UI_PAGES="off",
                     FLEET_TMUX_SOCKET="fleet-state-guard-none", TMUX_TMPDIR=self.tmp, PYTHONDONTWRITEBYTECODE="1")
         keep.update(more)
@@ -129,7 +132,6 @@ class Refused(Base):
             "fleet-lifecycle tick": ["@/bin/fleet-lifecycle", "tick", "--dry-run"],
             "fleet-remote verify": ["@/bin/fleet-remote", "verify"],
             "fleet-start at sign-in": ["@/bin/fleet-start", "--at-sign-in"],
-            "fleet-test-slot": ["@/bin/fleet-test-slot", "status"],
             "fleet-release-gate": ["@/bin/fleet-release-gate", "status", "a" * 40],
             "tmux socket move": ["bash", "@/lib/fleet_tmux_socket_move.sh", "--restart", "--dry-run"],
             "rules refresh": ["bash", "@/install/rules.sh", "refresh"],
@@ -243,6 +245,34 @@ class Refused(Base):
                 self.allowed(p, argv)
 
 
+class TestSlots(Base):
+    """The locks that keep test runs of every copy apart are in the real folder, and they are no records."""
+
+    def test_the_test_runner_works_from_a_work_copy(self):
+        tests = os.path.join(self.work, "test")
+        os.makedirs(tests, exist_ok=True)
+        shutil.copy(os.path.join(ROOT, "test", "run_all.py"), tests)
+        for name in ("test_made_up_a.sh", "test_made_up_b.sh"):
+            with open(os.path.join(tests, name), "w") as f:
+                f.write("echo PASS\n")
+        before = {k: v for k, v in snapshot(self.state).items() if not k.startswith("test-slots")}
+        p = self.run_in(self.work, ["python3", "@/test/run_all.py", "-j", "2", "test_made_up_a.sh", "test_made_up_b.sh"], FLEET_STATE=self.state)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn(NOT_INSTALLED, p.stdout + p.stderr)
+        self.assertTrue(os.path.isdir(os.path.join(self.state, "test-slots")), "control: it did take a slot there")
+        self.assertEqual({k: v for k, v in snapshot(self.state).items() if not k.startswith("test-slots")}, before)
+
+    def test_nothing_else_opens_through_it(self):
+        slots = os.path.join(self.state, "test-slots")
+        os.makedirs(slots)
+        os.symlink(os.path.join(self.state, "roster.json"), os.path.join(slots, "link"))
+        self.allowed(self.run_in(self.work, py("import fleet_rows; open(%r, 'w').close()" % os.path.join(slots, "slot-1.json"))), "a slot")
+        for path in ("test-slots/../roster.json", "test-slots/link", "test-slots-2", "outbox/test-slots"):
+            self.refused(self.run_in(self.work, py("import fleet_rows; open(%r, 'a').close()" % os.path.join(self.state, path))), path)
+        self.refused(self.run_in(self.work, py("import fleet_rows, os; os.rename(%r, %r)" % (
+            os.path.join(slots, "slot-1.json"), os.path.join(self.state, "roster.json")))), "a slot moved over a record")
+
+
 class LiveTmux(Base):
     """A test state folder does not keep a work copy off the live fleet's tmux server; the check does. The live one here
     is a throwaway server in its own socket folder."""
@@ -299,6 +329,22 @@ class LiveTmux(Base):
                 self.assertIn("live tmux server", p.stderr)
                 self.assertFalse(os.path.exists(log), what + ": no tmux call at all")
         self.assertEqual(self.panes(), before)
+
+    def test_a_command_without_tmux_still_runs(self):
+        """bin/fleet settles the server before every command. One that needs none runs from a work copy on a test folder."""
+        log, fake = os.path.join(self.sock, "calls"), os.path.join(self.sock, "bin")
+        os.mkdir(fake)
+        with open(os.path.join(fake, "tmux"), "w") as f:
+            f.write("#!/bin/sh\necho \"$@\" >> %s\nexit 1\n" % log)
+        os.chmod(os.path.join(fake, "tmux"), 0o755)
+        for argv in (["skills", "show", "running-the-decisions-desk"], ["release-gate", "status", "0" * 40], ["test-slot", "status"],
+                     ["watch", "check"], ["outbox", "ll", "--all"], ["decisions", "ll"], ["roles", "path"], ["who-opened", "a/b#1"],
+                     ["cost-mode", "status"], ["rules", "path"], ["pr-ledger", "ls"], ["mcp", "ls"]):
+            for name in (None, "fleet"):
+                with self.subTest(argv, name=name):
+                    p = self.run_in(self.work, ["@/bin/fleet"] + argv, **dict(self.t, FLEET_TMUX_SOCKET=name, PATH=fake + ":" + os.environ["PATH"]))
+                    self.assertNotIn(NOT_INSTALLED, p.stdout + p.stderr)
+                    self.assertFalse(os.path.exists(log), "no tmux call at all")
 
     def test_the_one_question_a_work_copy_may_ask(self):
         ask = "import fleet_rows, subprocess; print(subprocess.run(['tmux', '-S', %r] + %r, capture_output=True, text=True).stdout)"
@@ -551,6 +597,49 @@ class Lint(unittest.TestCase):
         missing = [rel for name, (rel, body) in sorted(text.items()) if name != "fleet_state_guard"
                    and ("__main__" in body or PY_PICK.search(body) or not rel.endswith(".py")) and not loads(name, {name})]
         self.assertEqual(missing, [], "add `import fleet_state_guard` below the other imports")
+
+    def test_a_command_that_is_asked_later_hands_over_to_a_guarded_helper(self):
+        """bin/fleet lets these run without the live server (socket_later). Then their helper must be the one that asks."""
+        with open(os.path.join(ROOT, "bin", "fleet"), encoding="utf-8") as f:
+            text = f.read()
+        listed, rest = re.search(r"\n  ((?:1:[\w-]+\|?)+)\)\n    socket_later=1(.*)", text, re.S).groups()
+        names = listed.replace("1:", "").split("|")
+        self.assertGreater(len(names), 20)
+        for name in names:
+            with self.subTest(name):
+                arm = re.search(r"\n  (?:[\w-]+\|)*%s(?:\|[\w-]+)*\)(.*?);;" % re.escape(name), rest, re.S).group(1)
+                self.assertNotRegex(arm, r"\btm\b|\btmux\b|SOCKET", "it uses the server itself")
+                helpers = re.findall(r'"\$(?:ROOT|BINDIR)/([\w./-]+(?:\$sub)?)"', arm)
+                self.assertTrue(helpers, arm)
+                for helper in {("bin/" + h if "/" not in h else h).replace("$sub", name) for h in helpers}:
+                    path = os.path.join(ROOT, helper)
+                    with open(path, encoding="utf-8") as f:
+                        shell = "python" not in f.readline() and not helper.endswith(".py")
+                        body = "".join(x for x in f if not x.lstrip().startswith("#"))
+                    if shell:
+                        self.assertNotRegex(body, r"(?i)tmux", helper + " has tmux in its code")
+                        continue
+                    p = subprocess.run([sys.executable, "-I", "-c", "import os, sys, importlib.machinery as m, importlib.util as u\n"
+                                        "sys.path.insert(0, os.path.dirname(sys.argv[1]))\n"  # as when it is run
+                                        "l = m.SourceFileLoader('x', sys.argv[1]); mod = u.module_from_spec(u.spec_from_loader('x', l))\n"
+                                        "sys.modules['x'] = mod; l.exec_module(mod); print('fleet_state_guard' in sys.modules)", path],
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual(p.stdout.strip().splitlines()[-1:], ["True"], helper + p.stderr)
+
+    def test_every_guarded_file_loads_on_its_own(self):
+        """A file loaded by its path, or run with python -I, has no lib/ on sys.path and still finds the guard."""
+        files = [rel for rel in tracked("lib") if rel.endswith(".py")
+                 and re.search(r"^import fleet_state_guard", open(os.path.join(ROOT, rel), encoding="utf-8").read(), re.M)]
+        self.assertGreater(len(files), 60)
+        code = ("import sys, importlib.util as u\n"
+                "s = u.spec_from_file_location('loaded_alone', sys.argv[1]); m = u.module_from_spec(s)\n"
+                "sys.modules['loaded_alone'] = m; s.loader.exec_module(m)")
+        with tempfile.TemporaryDirectory() as d, concurrent.futures.ThreadPoolExecutor(4) as pool:
+            env = {"PATH": os.environ["PATH"], "HOME": d, "FLEET_STATE": d}
+            runs = pool.map(lambda rel: subprocess.run([sys.executable, "-I", "-B", "-c", code, os.path.join(ROOT, rel)], cwd=d,
+                                                       env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60), files)
+            bad = [rel for rel, r in zip(files, runs) if "fleet_state_guard" in r.stderr]
+        self.assertEqual(bad, [], "put the sys.path line above the import, as in lib/fleet_names.py")
 
     def test_every_shell_file_that_picks_the_folder_asks(self):
         missing = []

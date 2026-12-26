@@ -23,7 +23,9 @@ import os
 import re
 import time
 import uuid
-import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
+import sys
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 ob = None
 HELD, WATCH, ENDED, INACTIVE = "held", "watch", "ended", "inactive"

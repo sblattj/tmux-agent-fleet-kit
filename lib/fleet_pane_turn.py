@@ -12,7 +12,9 @@ Command: fleet_pane_turn.py [CLI] < SCREEN   exits 0 when a turn is running, 1 w
 """
 import re
 import sys
-import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
+import os
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 WORDS = "esc to interrupt"
 FOOTER_ROWS = 3  # the mode row is the last one, or above a row or two of hints

@@ -132,6 +132,9 @@ ALLOW = [
      "reason": "#920: runs only when a USER is given; the one caller that gives one, desk_trim_vm.py, runs this script "
                "through orb inside the isolated throwaway machine, for that machine's own user. The host test "
                "(test_desk_trim_vm.py) gives none, so it never gets here"},
+    {"file": "test_state_guard.py", "rule": "tmux-default", "needle": '("$TMUX", py("import fleet_rows, subprocess',
+     "reason": "the kit's own check must refuse this bare call: TMUX names the test's throwaway server, TMUX_TMPDIR is its "
+            "own folder, and the tmux first on PATH is a stub that only logs"},
     {"file": "desk_trim_vm_tools.py", "rule": "tmux-default", "needle": 'os.execv(real_tmux(), ["tmux"] + args)',
      "reason": "#920: the stand-in passes on a call a lane made in its own pane, in the throwaway machine or in the "
                "test's temp home; that pane's TMUX is the test's private -L server, never the fleet's"},

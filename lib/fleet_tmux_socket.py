@@ -15,7 +15,8 @@ import os
 import re
 import subprocess
 import sys
-import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 SPLIT = "fleet-socket-split-refused"
 _SAVED = re.compile(r"(?:^|\s)FLEET_TMUX_SOCKET=([A-Za-z0-9_.-]+)(?=\s|$)", re.M)

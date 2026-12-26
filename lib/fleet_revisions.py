@@ -28,7 +28,8 @@ import json
 import os
 import re
 import sys
-import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 REVISABLE = ("question", "options", "claims", "summary")  # fields a revision may change; claims arrive with #61
 TOPIC_MIN = 0.34  # overlap coefficient of content words with the rev 1 question; below it is a new topic

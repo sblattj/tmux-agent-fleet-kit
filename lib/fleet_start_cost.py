@@ -26,7 +26,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 DESKS = ("route", "decide", "auth", "inbox", "outbox")
 PROMPT = "Reply with the single word OK."

@@ -34,7 +34,11 @@ FLEET_TMUX_SOCKET_LIB=$(cd "$FLEET_TMUX_SOCKET_LIB" && pwd -P)
 fleet_tmux_socket_pick() {
   # only the installed kit talks to the live fleet's server; asked before the first tmux call
   if [ "${FLEET_TMUX_SOCKET:-}" != default ] && [ "${FLEET_TMUX_SOCKET_LEGACY:-}" != 1 ] && type fleet_state_server >/dev/null 2>&1; then
-    fleet_state_server "${FLEET_TMUX_SOCKET_LIB%/lib}" "${FLEET_TMUX_SOCKET:-${FLEET_TMUX_SOCKET_NAME:-fleet}}" || return 3
+    if [ "${socket_later:-0}" = 1 ]; then  # nothing is refused yet, so nothing is said
+      fleet_state_server "${FLEET_TMUX_SOCKET_LIB%/lib}" "${FLEET_TMUX_SOCKET:-${FLEET_TMUX_SOCKET_NAME:-fleet}}" 2>/dev/null || return 3
+    else
+      fleet_state_server "${FLEET_TMUX_SOCKET_LIB%/lib}" "${FLEET_TMUX_SOCKET:-${FLEET_TMUX_SOCKET_NAME:-fleet}}" || return 3
+    fi
   fi
   case ${FLEET_TMUX_SOCKET:-} in
     default) return 0 ;;  # the default socket on purpose: an old fleet, so its lanes keep #673's private TMUX_TMPDIR
@@ -94,9 +98,12 @@ fleet_tmux_socket_holds() { # STATE PANES: does a pane run STATE's launch script
   return 1
 }
 
+# socket_later=1 (bin/fleet): the command itself uses no tmux and hands over to a helper that asks before it does, so a
+# copy that is not installed gets 3 and an empty SOCKET here instead of the end of the command.
 fleet_tmux_socket_resolve() { # sets SOCKET, exports FLEET_TMUX_SOCKET (empty = the default socket); 1 on refusal
   local rc=0
   SOCKET=$(fleet_tmux_socket_pick) || rc=$?
+  if [ "$rc" = 3 ] && [ "${socket_later:-0}" = 1 ]; then SOCKET=; return 3; fi
   [ "$rc" != 3 ] || exit 3  # not the installed kit: it stops here, whatever the command would do without a server
   [ "$rc" = 0 ] || return 1
   export FLEET_TMUX_SOCKET=$SOCKET

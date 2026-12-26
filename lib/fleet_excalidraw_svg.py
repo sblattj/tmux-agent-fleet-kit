@@ -19,7 +19,9 @@ import json
 import math
 import sys
 from xml.sax.saxutils import escape
-import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
+import os
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 PAD = 20
 DRAWN = ("rectangle", "ellipse", "diamond", "arrow", "line", "freedraw", "text", "frame", "magicframe", "image")
