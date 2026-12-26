@@ -134,6 +134,7 @@ class Whole(Sleep):
         f = self.ready("again-lane")
         self.ready("slow-lane", stub="never")
         os.environ["FLEET_IDLE_COMPACT_WAIT"] = "15"
+        os.environ["FLEET_SLEEP_DESK_WAIT"] = "30"  # the last look must end within it, or there is no second try (#1122)
         p = subprocess.Popen([FLEET, "sleep", "--wait", "25s"], env=dict(os.environ), stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.stdout.close)
         try:
@@ -257,6 +258,7 @@ class Last(Sleep):
 
     def test_a_turn_that_began_during_the_second_round_is_not_safe(self):
         fa, fb = self.ready("a-lane"), self.ready("b-lane")
+        os.environ["FLEET_SLEEP_DESK_WAIT"] = "12"  # the first look must end within it (#1122); b-lane then uses it up
         p = self.stopping_at("compact_all", "settle")
         self.go(p)
         self.here(p)
@@ -291,6 +293,7 @@ class Last(Sleep):
 
     def test_a_session_that_started_after_the_list_is_compacted_too(self):
         self.ready("early-lane")
+        os.environ["FLEET_SLEEP_DESK_WAIT"] = "30"  # it began before late-lane starts, and the look must end within it (#1122)
         p = self.stopping_at("settle")
         f = self.ready("late-lane")
         self.go(p)
