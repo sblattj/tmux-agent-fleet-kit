@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- DECIDE asks once, "was this you?", in one more doubtful case (fixes #1093). roles.toml `decide_was_this_you = "off"` turns that off; it is `on` by default.
+
 ## v1.0.48 (2026-12-25)
 
 ### Added

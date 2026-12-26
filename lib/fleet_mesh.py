@@ -81,7 +81,8 @@ OLD_HUMAN = "plain-shell"  # the same label in rows and commands from before #10
 UNNAMED = "unnamed"  # neither a lane nor the human could be shown: a schedule job, a tick hook, an unreadable ancestry
 RESERVED_SENDERS = (HUMAN, OLD_HUMAN, UNNAMED)  # lib/fleet_names.py refuses them as lane names
 DECIDE_CALLERS = ("decide", "decide-unverified")  # lib/fleet_caller.py CALLERS
-DOUBTFUL_CALLERS = ("fleet-pane", "no-terminal")  # accepted, and DECIDE asks the human once whether it was them
+DOUBTFUL_CALLERS = ("fleet-pane", "no-terminal")  # DECIDE always asks the human once whether it was them
+SWITCHED_CALLERS = ("decide-unverified",)  # the same, unless roles.toml decide_was_this_you is off (issue #1093)
 
 
 def canonical_name(name):
@@ -154,6 +155,23 @@ def answer_sender(caller):
     """Who signs an answer, from the caller label recorded with it (answer_fence): the desk for DECIDE's own, HUMAN for
     any other. An answer from before the label (#1034) went out as the desk's."""
     return HUMAN if caller and caller not in DECIDE_CALLERS else desk_name()
+
+
+def asks_was_it_you(caller):
+    """True when DECIDE asks the human once whether an answer with this caller label was theirs (issues #1045, #1093)."""
+    if caller in DOUBTFUL_CALLERS:
+        return True
+    if caller not in SWITCHED_CALLERS:
+        return False
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import fleet_roles
+        return fleet_roles.resolve("decide_was_this_you")[0] != "off"
+    except Exception as e:  # a setting that can't be read is the default, and never fails the answer
+        log("decide_was_this_you: %s" % type(e).__name__)
+        return True
 
 
 def answer_signed(line, row=None):
@@ -6778,8 +6796,9 @@ def _sync_split_notice(did, item):
     return True
 
 
-def flush_decision_notices(*, recover_answers=True, rows=None):
-    """Finish split and open notices recorded in the store before the transport runs."""
+def flush_decision_notices(*, recover_answers=True, rows=None, was_it_you=True):
+    """Finish split and open notices recorded in the store before the transport runs. was_it_you=False leaves DECIDE's
+    "was this you?" lines queued: the asker gets the answer first (issue #1093)."""
     results = {}
     if rows is None:
         rows = decisions()
@@ -6789,7 +6808,7 @@ def flush_decision_notices(*, recover_answers=True, rows=None):
         except Exception as e:
             log("decision log recovery: %s" % type(e).__name__)
     for row in rows:
-        notices = row.get("pendingNotices") or []
+        notices = [n for n in row.get("pendingNotices") or [] if was_it_you or not is_was_it_you(n)]
         progress = {}
         for item in notices:
             relay_done = "relayTo" not in item
@@ -8220,7 +8239,9 @@ def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=No
     clear_decision_answer_fields(row)
     row.update(status=status, answer=answer, answeredAt=stamp or now())
     row.update(fields or {})
-    if row.get("answerCaller") in DOUBTFUL_CALLERS and not row.get("joinedAnswerOf"):
+    for notice in row.get("pendingNotices") or []:
+        notice.pop("about", None)  # a question about an earlier answer keeps that answer's text
+    if not row.get("joinedAnswerOf") and asks_was_it_you(row.get("answerCaller")):
         queue_was_it_you(row, row, answer)
     if explicit:
         try:
@@ -8233,27 +8254,59 @@ def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=No
 
 
 def was_it_you(did, caller, answer, at, frontend, kind="pick"):
-    """The one line DECIDE gets for an answer whose caller is in DOUBTFUL_CALLERS (issue #1045). The answer stands; DECIDE
+    """The one line DECIDE gets for an answer asks_was_it_you is true for (issue #1045). The answer stands; DECIDE
     asks the human once. It takes the place of the plain ANSWERED-ELSEWHERE line, so an answer never sends both."""
     import fleet_caller
     text = " ".join(str(answer).split())
     letter = re.match(r"([a-z]):", text)
     what = letter.group(1) if letter and kind == "pick" else kind
-    return 'ANSWERED-ELSEWHERE %s %s (%s). Ask the human once, was this you? Answer: "%s". Caller: %s (%s). At: %s' % (
+    line = 'ANSWERED-ELSEWHERE %s %s (%s). Ask the human once, was this you? Answer: "%s". Caller: %s (%s). At: %s' % (
         did, what, frontend, text if len(text) <= 300 else text[:297] + "...", caller, fleet_caller.CALLERS[caller], at)
+    if caller == "decide-unverified":  # asked at every answer until the session is registered (issue #1093)
+        line += ". To stop these questions, ROUTE or the human can run `fleet desks adopt DECIDE`."
+    return line
+
+
+def is_was_it_you(notice):
+    return notice["from"] == HUMAN and notice["text"].startswith("ANSWERED-ELSEWHERE ")
 
 
 def queue_was_it_you(row, source, answer, kind=None):
-    """Queue that line with the answer, in the same store write; flush_decision_notices sends it once."""
-    caller = source.get("answerCaller") or source.get("caller")
-    _queue_decision_notice(row, HUMAN, desk_name(), was_it_you(
-        row["id"], caller, answer, source.get("answeredAt") or source.get("at"),
-        source.get("answerFrontend") or source.get("via") or "desk", kind or source.get("answerKind") or "pick"))
+    """Queue that line with the answer, in the same store write; flush_decision_notices sends it once. `about` holds
+    what the line says besides the answer, for requeue_was_it_you."""
+    about = {"caller": source.get("answerCaller") or source.get("caller"),
+             "at": source.get("answeredAt") or source.get("at"),
+             "frontend": source.get("answerFrontend") or source.get("via") or "desk",
+             "kind": kind or source.get("answerKind") or "pick"}
+    _queue_decision_notice(row, HUMAN, desk_name(), was_it_you(row["id"], answer=answer, **about))
+    row["pendingNotices"][-1]["about"] = about
+
+
+def requeue_was_it_you(row, line, asks):
+    """An amendment saved while the "was this you?" line still waits: the line quotes the current answer. If who amended
+    is in doubt too (ASKS), one about them takes its place. Else it keeps its caller and its key, so a line that did go
+    out and isn't marked yet is not sent again. False when no line about this answer waits."""
+    waiting = [n for n in row.get("pendingNotices") or [] if is_was_it_you(n) and n.get("about") and not n.get("sent")]
+    if waiting and asks:
+        row["pendingNotices"] = [n for n in row["pendingNotices"] if n not in waiting]
+        queue_was_it_you(row, line, line["verbatim"], kind="amend")
+    elif waiting:
+        for notice in waiting:
+            notice["text"] = was_it_you(row["id"], answer=line["verbatim"], **notice["about"])
+    return bool(waiting)
+
+
+def ask_was_it_you(rows):
+    """Send only the "was this you?" lines waiting in ROWS, once their answers went out."""
+    asking = [dict(row, pendingNotices=[n for n in row.get("pendingNotices") or [] if is_was_it_you(n)]) for row in rows]
+    asking = [row for row in asking if row["pendingNotices"]]
+    if asking:
+        flush_decision_notices(recover_answers=False, rows=asking)
 
 
 def flush_was_it_you(caller):
     """Send what queue_was_it_you left. A failure stays queued for upkeep and never fails the answer."""
-    if caller not in DOUBTFUL_CALLERS:
+    if not asks_was_it_you(caller):
         return {}
     try:
         return flush_decision_notices(recover_answers=False)
@@ -8696,8 +8749,9 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
 
         def commit(target):
             check_target(target)
+            asks = joined and asks_was_it_you(caller)
             _save_amendment(target, line)
-            if joined and caller in DOUBTFUL_CALLERS:
+            if not requeue_was_it_you(target, line, asks) and asks:
                 queue_was_it_you(target, line, addendum, kind="amend")
             if damaged_before:
                 target["answerLogDamageBefore"] = damaged_before
@@ -8742,7 +8796,7 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
 
 def tell_was_it_you(line, answer, kind):
     """was_it_you for an answer no store row could hold, so nothing is queued: sent at once."""
-    if line.get("caller") not in DOUBTFUL_CALLERS:
+    if not asks_was_it_you(line.get("caller")):
         return None
     text = was_it_you(line["id"], line["caller"], answer, line.get("at") or now(), line.get("via") or "desk", kind)
     try:
@@ -8871,7 +8925,15 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
                             expected_key=None, locked=False):
     """Finish missing inbox writes and wakes within the call's amendment lock."""
     if recover_notices:
-        flush_decision_notices(recover_answers=False)
+        flush_decision_notices(recover_answers=False, was_it_you=False)
+        try:
+            return retry_decision_delivery(did, retry_wakes=retry_wakes, record_log=record_log, recover_notices=False,
+                                           automatic=automatic, expected_key=expected_key, locked=locked)
+        finally:  # after this answer, and only about this one: another call's answer may still wait
+            try:
+                ask_was_it_you(filter(None, [get_decision(did)]))
+            except Exception as e:
+                log("was-it-you notice: %s" % type(e).__name__)
     if not locked:
         row = get_decision(did)
         if row is None:
@@ -9002,7 +9064,7 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
 def retry_pending_decision_deliveries():
     """WATCH recovers answers and notices that outlived the original process."""
     rows = decisions()
-    flush_decision_notices(recover_answers=False, rows=rows)
+    flush_decision_notices(recover_answers=False, rows=rows, was_it_you=False)
     when = time.time()
     adopted_legacy = False
     for row in rows:
@@ -9015,6 +9077,8 @@ def retry_pending_decision_deliveries():
             adopted_legacy |= legacy
         except Exception as e:
             log("decision delivery %s: %s" % (row["id"], type(e).__name__))
+    if any(is_was_it_you(n) for row in rows for n in row.get("pendingNotices") or []):
+        ask_was_it_you(decisions())
     _recover_answer_logs(decisions() if adopted_legacy else rows)
 
 
@@ -10216,7 +10280,7 @@ def decision_cli(args):
                     if current and current_answer_amendment(current):
                         raise Refused("%s has an amended answer" % cid)
                     _append_line(decisions_log_path(), json.dumps(rec))
-                asked = current and current.get("answer") == rec["verbatim"] and current.get("answerCaller") in DOUBTFUL_CALLERS
+                asked = current and current.get("answer") == rec["verbatim"] and asks_was_it_you(current.get("answerCaller"))
                 if not rec.get("frontend") and not asked:  # a pick (it names its frontend) or the stored answer did it
                     tell_was_it_you(rec, rec["verbatim"], "pick")
             return 0

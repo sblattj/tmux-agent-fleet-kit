@@ -1118,7 +1118,10 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   relayed as any other, and DECIDE gets one woken line in place of the plain notice: `ANSWERED-ELSEWHERE <id> <letter|
   own|edit|refuse|amend> (<frontend>). Ask the human once, was this you? Answer: "...". Caller: <caller> (<meaning>). At:
   <time>`. It is queued in the call's `pendingNotices` with the answer, so a failed send is retried and never repeated;
-  a joined call adds none. An answer with no store row (`desk.sh elsewhere` on a desk item included) sends it at once.
+  a joined call adds none. An amendment saved while it waits updates its text, not its key; the notice's `about` holds
+  the rest. An answer with no store row (`desk.sh elsewhere` on a desk item included) sends it at once.
+  roles.toml top level `decide_was_this_you` = `on` (kit default) | `off` (#1093) covers one more doubtful case, whose
+  line ends with the command that stops these questions; a value that can't be read counts as `on`. `fleet_mesh.asks_was_it_you(caller)` is the one place that decides.
 - `decision_refresh {id, note?, ttl?, recheckAfter?, subject?}`: the asker (or the desk) says the open call still holds.
   It re-pins the subject (a failed read refuses), sets `refreshedAt`/`refreshedBy`, drops `recheckAfter` unless given,
   appends `refreshes[]` and tells the other side `[refreshed Qn by X] still holds ...`. `decision_revise` also sets
