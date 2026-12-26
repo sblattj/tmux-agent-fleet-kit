@@ -38,7 +38,7 @@ old_line	old_phrase	to_file	phrase	why
 16	WATCH babysits the cheap PRs	skills/fleet-rules-detail/SKILL.md	Only while an old WATCH runs (fleet still on 0.x) does `prSweep.watchBabysits` leave cheap PRs to it	retired desk
 17	Verify your own work by running it, and say what you observed in the status message	roles/worker.md	Verify your own work by running it, and say what you observed in the status message	kept
 18	is a draft you never send: with OUTBOX live (`peer_list`)	roles/worker.md	is a draft you never send: with OUTBOX live (`peer_list`)	kept
-18	`fleet outbox add ID --chat C --topic T --text-file F` and a `peer_send` to OUTBOX	roles/worker.md	`fleet outbox add ID --chat C --topic T --text-file F` and a `peer_send` to OUTBOX	kept
+18	`fleet outbox add ID --chat C --topic T --text-file F` and a `peer_send` to OUTBOX	roles/worker.md	`fleet outbox add ID --chat C --topic T --text-file F`; it tells OUTBOX itself	the add sends the line (#1104)
 18	a question about its wording or recipient still goes to DECIDE	rules/AGENTS.fleet.md	wording and recipient questions go to {{DECIDE}}	said by the shared rules
 18	read `fleet outbox ll --all --json`	roles/worker.md	`fleet outbox ll --all --json` shows where your own drafts stand	kept
 19	Commit only what your goal file allows, by explicit pathspec, never with add -A	roles/worker.md	Commit only what your goal file allows, by explicit pathspec, never with add -A	kept word for word
