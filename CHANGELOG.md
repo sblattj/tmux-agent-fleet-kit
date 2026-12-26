@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Draft lists (`fleet outbox ll`, `show`, `status`, the info pane, `fleet ui`) and `fleet outbox tell` offer a send only when one is allowed, and otherwise say what the draft waits for, also while it is snoozed. Who can approve or send, and when, is unchanged. (fixes #1120)
+
 ## v1.0.48 (2026-12-25)
 
 ### Added
@@ -61,7 +65,6 @@
 - `fleet decisions queue`, `ll`, `lc` and `lr` no longer crash when the store has a call with an alias that has no row of its own (fixes #1090). In that case the info pane also drew its "waiting on you" calls with no labels; it shows them again.
 - A `fleet restore` that was killed while the desks came up, then run again, left the desks in a window named after one of them, a spare `home` window, and a lane that started late at the end of the list (refs #1075). `fleet restore` now also runs `fleet desks up` when a desk that runs is not in its recorded window, `desks up` names the shared desk window and drops the idle `home` placeholder, and the workers' windows go back to their recorded order.
 - A goal lane could come back from a pause or a restore without its goal: if it waited on `fleet resume` again just before reading that the fleet had resumed, the kit dropped the re-arm and nothing typed `/goal` back. A wait for a resume that has already come now keeps the re-arm (refs #1075).
-- Draft lists (`fleet outbox ll`, `show`, `status`, the info pane, `fleet ui`) and `fleet outbox tell` offer a send only when one is allowed, and otherwise say what the draft waits for, also while it is snoozed. Who can approve or send, and when, is unchanged.
 
 ## v1.0.47 (2026-12-24)
 
