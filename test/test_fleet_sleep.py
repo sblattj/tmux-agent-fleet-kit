@@ -823,6 +823,10 @@ class Wakers(Sleep):
         fs.tell_stopped(rec)
         text, = [m["text"] for m in self.inbox("sub-lane")]
         self.assertEqual((False, True, True), tuple(c in text for c in ("sub watch", "sub build", "own watch")))
+        self.ready("part-lane")
+        fs.tell_stopped({"id": "y", "lanes": {"part-lane": {"stopped": [dict(mon, still=[4242])]}}})
+        text, = [m["text"] for m in self.inbox("part-lane")]
+        self.assertEqual((False, True), ("Start again" in text, 'Monitor "sub watch" (process 4242)' in text))
 
     def test_a_sleep_whose_pause_is_gone_still_tells_what_was_stopped(self):
         self.ready("told-lane")

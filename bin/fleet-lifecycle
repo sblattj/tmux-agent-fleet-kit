@@ -2770,10 +2770,10 @@ bg_names() { # name idle turn -> the background commands of a claude lane that s
     tx=$(compgen -G "$FLEET_CLAUDE_HOME/projects/*/$sid.jsonl" | head -1 || true)
     if [ -n "$tx" ]; then txs+=(--transcript "$tx"); else lost=1; fi
   done
-  # a session nobody can read the status of may never have started, and an ACP agent that is stuck before it took its first
+  # a session nobody can read the status of may never have started (one that went on in another session did), and an ACP agent that is stuck before it took its first
   # prompt has no transcript: nothing of those runs, and a park is the way to clear them
   if [ ${#txs[@]} = 0 ]; then
-    [ "$3" = unknown ] || [ "$(roster_get "$1" transport)" = acp ] || echo "can't tell which: its transcript was not found"
+    { [ "$3" = unknown ] && [ -z "$now" ]; } || [ "$(roster_get "$1" transport)" = acp ] || echo "can't tell which: its transcript was not found"
     return 0
   fi
   runs=$(python3 "$HERE/../lib/fleet_bg_tasks.py" names "${txs[@]}" ${since:+--since "$since"} $shells 2>/dev/null) \
@@ -2838,7 +2838,7 @@ cmd_park() {
     fi
     if [ "$bg" = true ] || [ -n "$runs" ]; then
       case $bg:$runs in  # Claude didn't say that something runs, and its transcript could not be read
-        false:"can't tell"*) die "$name $([ "$(jq -r .turn <<< "$fj")" = unknown ] && echo "does not say whether a turn runs," || echo "is in a turn") and may have a background command running ($runs), which a park would kill; not parked (wait for the turn to end, or fleet park $name --force parks it anyway)" ;;
+        false:"can't tell"*) die "$name $([ "$(jq -r .turn <<< "$fj")" = unknown ] && echo "may be in a turn," || echo "is in a turn") and may have a background command running ($runs), which a park would kill; not parked (wait for the turn to end, or fleet park $name --force parks it anyway)" ;;
       esac
       die "$name has a background command running in its session${runs:+ ($runs)}, which a park would kill; not parked (wait for it, or fleet park $name --force parks it anyway)"
     fi

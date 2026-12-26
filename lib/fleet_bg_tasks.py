@@ -23,7 +23,7 @@ A task started before --since (the current pane's launch time: anything older di
                                                                       the background that are inside their own timeout
   fleet_bg_tasks.py prompt --spec F --desk D                          the resume prompt that re-arms them
 
-Each task: {tool: Monitor|Bash, task_id, started, description, command, input, name}. `name` is the description, and with
+Each task: {tool: Monitor|Bash, task_id, started, description, command, input, name}, and sub: true when a subagent started it. `name` is the description, and with
 none the program and the task id: a command's text can hold a secret. Identical inputs are listed once (--moved looks at each).
 A transcript line that is not JSON is skipped. Exit 0 with [] when nothing is running; 2 on a usage error.
 """

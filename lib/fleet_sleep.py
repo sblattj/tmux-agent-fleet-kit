@@ -867,15 +867,17 @@ def tell_stopped(rec, coming=()):
     roster, up = mesh.load_roster(), {f["name"] for f in fp._facts() if f.get("paneAlive")} | set(coming)
     for n, x in sorted(rec["lanes"].items()):
         # a subagent's Monitor is not the session's to start again
-        tasks = [] if x.get("told") else [t for t in x.get("stopped") or [] if not (t.get("sub") and t.get("tool") == "Monitor")]
-        part = ["%s (process %s)" % (task_name(t), ", ".join(map(str, t["still"]))) for t in tasks if t.get("still")]
-        if not tasks or n not in roster:
+        stopped = [] if x.get("told") else x.get("stopped") or []
+        tasks = [t for t in stopped if not (t.get("sub") and t.get("tool") == "Monitor")]
+        part = ["%s (process %s)" % (task_name(t), ", ".join(map(str, t["still"]))) for t in stopped if t.get("still")]
+        if not (tasks or part) or n not in roster:
             continue
-        text = ("The fleet was asleep and is awake. These background tasks of yours were stopped for it. Start again each Monitor "
-                "and each command that is a standing watch, never a one-time job such as a push: ") + "; ".join(
-                    "%s %s" % (t.get("tool"), json.dumps(t.get("input"), ensure_ascii=False, sort_keys=True)) for t in tasks)
+        text = "The fleet was asleep and is awake. Background tasks of yours were stopped for it."
+        if tasks:
+            text += (" Start again each Monitor and each command that is a standing watch, never a one-time job such as a push: "
+                     + "; ".join("%s %s" % (t.get("tool"), json.dumps(t.get("input"), ensure_ascii=False, sort_keys=True)) for t in tasks) + ".")
         if part:
-            text += ". Look first at what ended only in part, or two of it may run: " + "; ".join(part)
+            text += " Look first at what ended only in part, or two of it may run: " + "; ".join(part)
         # wake_duplicate: a run killed between the inbox line and its marker left a message nobody is pointed at
         try:
             mesh.deliver("fleet", n, text, record_only=n not in up, wake_duplicate=True, message_id="sleep-stopped-%s-%s-%s" % (

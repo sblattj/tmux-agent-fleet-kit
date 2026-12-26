@@ -124,7 +124,7 @@ chmod 000 "$f14"
 out=$("$LC" park m14 --no-compact 2>&1); rc=$?
 chmod 600 "$f14"
 eq "no session status and a transcript that can't be opened: refused" "1 live" "$rc $(lstat m14)"
-t "and is not said to be in a turn" has "$out" "m14 does not say whether a turn runs, and may have" || printf '    %s\n' "$out"
+t "and is not said to be in a turn" has "$out" "m14 may be in a turn, and may have" || printf '    %s\n' "$out"
 bgrec 14 bmoved14 "No status file"
 out=$("$LC" park m14 --no-compact 2>&1); rc=$?
 eq "with no session status, the transcript still holds the lane" "1 live" "$rc $(lstat m14)"
@@ -194,6 +194,12 @@ mv "$FLEET_CLAUDE_HOME/projects/slug/$(uid 20).jsonl" "$T/first.jsonl"
 out=$("$LC" park m20 --no-compact 2>&1); rc=$?
 eq "the first session's transcript is gone: nothing can say what it started, so refused" "1 live" "$rc $(lstat m20)" || printf '    %s\n' "$out"
 t "and says so" has "$out" "one of its transcripts was not found" || printf '    %s\n' "$out"
+mv "$FLEET_CLAUDE_HOME/projects/slug/$(uid 21).jsonl" "$T/second.jsonl"
+jq -c '.status = "busy"' "$FLEET_CLAUDE_HOME/sessions/$$.json" > "$T/s.json"; cp "$FLEET_CLAUDE_HOME/sessions/$$.json" "$T/was.json"; cp "$T/s.json" "$FLEET_CLAUDE_HOME/sessions/$$.json"
+out=$("$LC" park m20 --no-compact 2>&1); rc=$?
+eq "both transcripts are gone and Claude says busy: refused" "1 live" "$rc $(lstat m20)" || printf '    %s\n' "$out"
+t "and is said to be maybe in a turn" has "$out" "m20 may be in a turn, and may have a background command running (can't tell which" || printf '    %s\n' "$out"
+cp "$T/was.json" "$FLEET_CLAUDE_HOME/sessions/$$.json"; mv "$T/second.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 21).jsonl"
 mv "$T/first.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 20).jsonl"
 printf '{"pid":%s,"sessionId":"%s","status":"shell","statusUpdatedAt":%s000}\n' "$$" "$(uid 21)" "$(date +%s)" > "$FLEET_CLAUDE_HOME/sessions/$$.json"
 out=$("$LC" park m20 --no-compact 2>&1); rc=$?
