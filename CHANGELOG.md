@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Lean probes: a probe can start on its role text, a short rules file from the kit and your own short rules, instead of all your home instruction files and the shared fleet rules (#1130). Copy `docs/probe-rules.example.md` to `~/.config/fleet/probe-rules.md` and put your rules in it to turn it on. Claude and OpenCode 1.x; Kiro and OpenCode 2.x start as before.
+  - The read-only limits do not change. Without that file a probe starts as it did; with it empty, unreadable or cut short too, and the launch says so. The lane's `OK` line ends with `start=lean` or `start=full`.
+  - `lean_probe = "off"` in roles.toml turns it off.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added

@@ -2866,6 +2866,15 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   error}]}`. `blockedBy` reads the user's `settings.json` (`FLEET_CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, `~/.claude`) and the
   managed settings for `enableArtifact` false, env `CLAUDE_CODE_DISABLE_ARTIFACT` truthy or `permissions.deny` with
   `Artifact`; `lanes` is `off` with any. Read-only. Usage error: exit 2.
+- Lean probes (#1130, lib/fleet_lean_probe.py): roles.toml top level `lean_probe` = `on` (kit default) | `off`.
+  `fleet_lean_probe.py plan --cli CLI` prints one JSON object, exit 0: `{lean: false, why}` or `{lean: true, text,
+  settings: {claudeMdExcludes, deny, env}}` (claude) / `{lean: true, text, plugin: [url, {files}]}` (opencode 1.x). Lean
+  needs a readable `$FLEET_CONFIG_DIR/probe-rules.md` with rules in it and the last line `<!-- end of probe rules -->`;
+  a `why` starting `warn: ` is printed by the launcher. `text` = `roles/probe.md` + `roles/probe-rules.txt` + that file,
+  written to `launch/<lane>.role.md` in either rules scope. Claude: `settings` is added to
+  `launch/<lane>.settings.json`, never replacing a deny or a hook. OpenCode: `OPENCODE_CONFIG_CONTENT` gains
+  `agent.fleet-probe.prompt` and the plugin; the agent's tools and permission stay. A probe's `OK` line ends with
+  `start=lean|full`, its dry run prints `## start lean|full`.
 - Claude fullscreen (#1071, bin/fleet): roles.toml top level `claude_fullscreen` = `on` (kit default) | `off`. On: every
   tmux claude lane's `launch/<lane>.settings.json` env block has `CLAUDE_CODE_NO_FLICKER` `1`,
   `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` `0` and `CLAUDE_CODE_DISABLE_MOUSE` `0`; an `--env` of the same name wins and is

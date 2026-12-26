@@ -712,6 +712,21 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 # ---------------------------------------------------------------- ACP transport (issue #291)
 # acp_config and acp_start run inside cmd_launch and read its locals (bash dynamic scope): cli bin port model role dir
 # name mode resume sid text rpin rflags mcpargs mcpnames. The host is lib/fleet_acp_host.py; see its header.
+lean_probe_plan() { # issue #1130, cmd_launch locals: sets lean to the plan (JSON) for a lean probe start, or leaves it
+  # empty for the full start. It reads the env the lane gets, so an --env home or config folder counts.
+  local k v e=() why
+  [ "$cli:${ocgen:-}" != opencode:v2 ] || return 0  # v2 has another plugin interface; not measured
+  for k in HOME XDG_CONFIG_HOME CLAUDE_CONFIG_DIR; do
+    v=$(launch_config_env "$k"); [ -z "$v" ] || e+=("$k=$v")
+  done
+  lean=$(env ${e[@]+"${e[@]}"} FLEET_CONFIG_DIR="$FLEET_CONFIG_DIR" python3 "$ROOT/lib/fleet_lean_probe.py" plan --cli "$cli") || lean=
+  if [ "$(jq -r '.lean' <<< "${lean:-null}" 2>/dev/null)" != true ]; then
+    why=$(jq -r '.why // ""' <<< "${lean:-null}" 2>/dev/null) || why=
+    lean=
+    case $why in 'warn: '*) printf 'warn: %s starts with the full home files, not lean: %s\n' "$name" "${why#warn: }" >&2 ;; esac
+  fi
+}
+
 opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP), so prompts never stall a lane
   # Autoupdate off, unattended permissions (every action key allowed so project opencode.json "ask" rules cannot win by
   # key ordering, while question/plan_enter/plan_exit stay denied so --bypass never re-enables blocking QuestionTool),
@@ -729,6 +744,11 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   fi
   strip="$strip OPENCODE_PURE OPENCODE_CONFIG OPENCODE_PERMISSION OPENCODE_ALWAYS_NOTIFY_UPDATE OPENCODE_ENABLE_QUESTION_TOOL OPENCODE_EXPERIMENTAL OPENCODE_EXPERIMENTAL_PLAN_MODE OPENCODE_EXPERIMENTAL_WORKSPACES"
   if [ "$role" = probe ]; then
+    if [ -n "${lean:-}" ]; then # issue #1130: only the agent's prompt text and one plugin; its tools and permissions stay
+      if [ "$dry" = 0 ]; then mkdir -p "$ldir"; jq -r .text <<< "$lean" > "$ldir/$name.role.md" || die "could not write $ldir/$name.role.md"; fi
+      goalcmd=$(jq -c --argjson l "$lean" --arg a "$selected_profile" --arg f "$ldir/$name.role.md" \
+        '. * {agent: {($a): {prompt: "{file:\($f)}"}}, plugin: [$l.plugin]}' <<< "$goalcmd") || die "could not build the lean probe config"
+    fi
     occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$goalcmd") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
     exports="export OPENCODE_DISABLE_AUTOUPDATE=1"
     [ "$occ" = '{}' ] || exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
@@ -1098,7 +1118,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   fi
   [ "$noproof" = 1 ] || proof_acp "$name"
   roster_merge "$name" '{"launchPending":false}'
-  printf 'OK %s cli=%s mode=%s pane=none transport=acp session=%s goal=%s\n' "$name" "$cli" "$mode" "${sid:-pending}" "$gstate"
+  printf 'OK %s cli=%s mode=%s pane=none transport=acp session=%s goal=%s%s\n' "$name" "$cli" "$mode" "${sid:-pending}" "$gstate" "${pstart:+ start=$pstart}"
 }
 
 proof_acp() { # name: issue #299, the ACP twin of env_check and the claude/kiro launch proofs (lib/fleet_acp_check.py).
@@ -2084,12 +2104,17 @@ cmd_launch() {
 
   local rdir=$ROOT/roles
   [ -f "$rdir/$role.md" ] || die "role file missing: $rdir/$role.md"
+  local lean= pstart=  # issue #1130: the plan of a probe that starts on the short rules, and which start it got
+  if [ "$role" = probe ]; then lean_probe_plan; pstart=full; [ -z "$lean" ] || pstart=lean; fi
   local bglines= first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext= deskkeep='[]'
   case $cli in
     claude)
       [ -f "$rdir/$role.claude.json" ] || die "role file missing: $rdir/$role.claude.json"
       local rprompt=$rdir/$role.md
-      if [ "$(rules_scope)" = lanes ]; then
+      if [ -n "$lean" ]; then # issue #1130: role, short rules and the human's own, whatever the rules scope is
+        rprompt=$ldir/$name.role.md
+        if [ "$dry" = 0 ]; then mkdir -p "$ldir"; jq -r .text <<< "$lean" > "$rprompt" || die "could not write $rprompt"; fi
+      elif [ "$(rules_scope)" = lanes ]; then
         # issue #94: rules scope lanes. No home CLAUDE.md imports the fleet rules, so the lane gets them here, after
         # its role text, in ONE file: claude keeps only the last --append-system-prompt-file when it is given twice.
         # Rebuilt on every launch and resume, so a kit update or a rules refresh reaches the next start.
@@ -2150,6 +2175,10 @@ cmd_launch() {
             + (if $ttl == "" then {} else {CLAUDE_CODE_PROMPT_CACHE_TTL: $ttl} end))}
         + (if $lrs == 1 then {autoContinueAtUsageLimit: false} else {} end)' "$rdir/$role.claude.json") \
         || die "could not build the lane settings from $rdir/$role.claude.json"
+      if [ -n "$lean" ]; then # issue #1130: leave out the home files and the tools a probe never uses
+        rsetjson=$(printf '%s' "$rsetjson" | jq --argjson l "$lean" '. + {claudeMdExcludes: $l.settings.claudeMdExcludes}
+          | .permissions.deny += $l.settings.deny | .env += $l.settings.env') || die "could not build the lean probe settings"
+      fi
       # issue #920: the box's [mcp_deny] list for this role (roles.toml) leaves those MCP servers out of the lane
       local mcpdeny
       mcpdeny=$(python3 "$ROOT/lib/fleet_roles.py" mcp-deny "$role" 2>/dev/null) || mcpdeny='[]'
@@ -2756,6 +2785,7 @@ EOF
     printf '## cli %s source=%s%s\n' "$cli" "$clirecsrc" "${clireason:+ reason=$clireason}"  # issue #754
     [ -z "$decisionsjson" ] || jq -r '"## decisions \(.decisionIds | join(",")) source=\(.decisionSource)"' <<< "$decisionsjson"  # issue #854
     printf '## script %s\n%s\n' "$sh" "$body"
+    [ -z "$pstart" ] || printf '## start %s\n' "$pstart"
     # issue #1024: the file is 0600; the dry run hides the direct servers' env values
     local jqc=-c; [ "$acpcfg" = "${acpcfg%%$'\n'*}" ] || jqc=-M  # -c, or (no-op) -M: keep the config's own layout
     [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" \
@@ -2899,7 +2929,7 @@ EOF
     die "the $cli CLI of $name could not be started (rc 126 or 127 in $STATE/log/fleet.log); run bash $sh to see why"
   fi
   roster_merge "$name" '{"launchPending":false}'
-  printf 'OK %s cli=%s mode=%s pane=%s session=%s goal=%s\n' "$name" "$cli" "$mode" "$pane" "${sid:-pending}" "$goal"
+  printf 'OK %s cli=%s mode=%s pane=%s session=%s goal=%s%s\n' "$name" "$cli" "$mode" "$pane" "${sid:-pending}" "$goal" "${pstart:+ start=$pstart}"
 }
 
 # ---------------------------------------------------------------- proofs
