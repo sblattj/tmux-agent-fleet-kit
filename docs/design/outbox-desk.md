@@ -143,6 +143,8 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    when `holds.json` can't be written, the text stays held until `not sent N` is typed again, also after
    an edit, a join or a drop. The reply to an answer that couldn't be recorded in full says so.
    A `saidNotSent` that can't be read stops every send and says why.
+   The sender gets the approval row's own fields, so right before the press the row is hashed again and must match the
+   fingerprint the human approved (`row_as_approved`). A row that doesn't match voids the approval and asks for a new card.
    Sync does not flip an undone draft back to sent from the whosaid list. Whosaid's copy, closed when the send was
    recorded, stays closed (whosaid has no reopen), so while whosaid lists it sent (`whosaidClosed`) the card is a
    copy card: copy it, paste it, type `sent N`. When that close never happened the card stays a send card.

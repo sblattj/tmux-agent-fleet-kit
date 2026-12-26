@@ -63,6 +63,7 @@
   - A `sent N` after `not sent N` counts too, and the other way round, as often as needed and also when that card is gone. A card that calls a draft not sent is refused once when that draft was called sent since.
   - When the answer can't be written down, or the records can't be read, the reply says so and the text stays held for every draft, the edited, joined or dropped one included. Only when nothing at all can be written is it not held, and then the reply says that.
   - A draft whose words were typed before this update and that is still unclear asks once more.
+- Outbox: right before the press, the recorded approval must still match what was approved, in every field that says where, to whom, from which account and what. One that doesn't match sends nothing, is void, and asks for a new card.
 
 ## v1.0.48 (2026-12-25)
 

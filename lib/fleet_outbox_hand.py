@@ -679,6 +679,7 @@ def cmd_hand_begin(a):
         with ob.checked_payload(a.id, cfg, "hand-begin") as (d, m, (binding, _text, _files, fingerprint)):
             ob.clean_snapshots()
             shown, ap = ob.sendable(a, m, binding, fingerprint, cfg, ap["approval"], read_at, "hand-begin")
+            ob.row_as_approved(d, m, ap, cfg)
             refuse(d, m, binding, "hand-begin")
             told_on_card(d, m, binding, "hand-begin")
             # The hold first, then the spend, then the ledger: a run that dies in between leaves the text held or nothing

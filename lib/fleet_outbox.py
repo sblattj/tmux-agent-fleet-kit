@@ -2123,8 +2123,35 @@ def send_payload(m, cfg, verb):
                   target=m.get("channelTarget") if not extra else None), **extra,
         **(living.bound_chat(cfg, app, m) if verb != "copy" and not spent_view else {}),
     }
-    encoded = json.dumps([binding, living.for_app(cfg, app)["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
-    return binding, text, files, hashlib.sha256(encoded).hexdigest()
+    return binding, text, files, fingerprint_of(binding, cfg, app)
+
+
+def fingerprint_of(binding, cfg, app):
+    encoded = json.dumps([binding, living.for_app(cfg, app)["send"], cfg["adapter"]["show"]], sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+# What an approval row holds besides the binding the human approved. Any other field counts as part of it, so a row with a
+# field this kit doesn't know sends nothing.
+ROW_ONLY = ("approval", "number", "label", "version", "fingerprint", "words", "by", "decision_id", "at", "used", "maskedCount",
+            "replies", "turn", "frontend", "typedLine", "retryOf", "takenOver")
+
+
+def row_as_approved(d, m, ap, cfg):
+    """The sender gets the approval row's own fields, so right before the press they must still hash to the fingerprint the
+    human approved: where, to whom, from which account and what. A row that doesn't match voids the approval."""
+    shown = m.get("sendPreview") or {}
+    try:
+        same = (fingerprint_of({k: v for k, v in ap.items() if k not in ROW_ONLY}, cfg, ap["app"]) == ap["fingerprint"]
+                and (ap["number"], ap["words"]) == (shown.get("number"), "send %s" % desk.label(shown)))
+    except (KeyError, TypeError, ValueError, RecursionError):
+        same = False
+    if not same:
+        living.new_revision(m)
+        save_ledger(d)
+        log("approval-changed", m, approval=ap.get("approval"))
+        raise Changed("send: the recorded approval of %s doesn't match what the human approved, so nothing was sent and it is "
+                      "void; show a new card in DECIDE" % m["id"])
 
 
 # First protect ordinary content. Context alone cannot turn it into a
@@ -3578,7 +3605,7 @@ def asked_by_hand(mid, m):
 
 def send_readback_approval(a, cfg):
     """The live approval send N will spend, read under the lock with the checks cmd_send makes again before spending."""
-    with checked_payload(a.id, cfg, "send") as (_, m, (binding, _text, _files, fingerprint)):
+    with checked_payload(a.id, cfg, "send") as (d, m, (binding, _text, _files, fingerprint)):
         shown = m.get("sendPreview")
         if not shown:
             raise Fail("send: show the current preview in DECIDE first")
@@ -3587,7 +3614,9 @@ def send_readback_approval(a, cfg):
             raise Fail(asked_by_hand(a.id, m))
         if shown["fingerprint"] != fingerprint:
             raise Fail("send: draft changed; show a fresh preview in DECIDE")
-        return live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
+        ap = live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
+        row_as_approved(d, m, ap, cfg)  # before its fields say which chat is read, and once more right before the press
+        return ap
 
 
 def check_replies(a, cfg, staged=False):
@@ -3755,6 +3784,7 @@ def cmd_send(a):
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
             clean_snapshots()
             shown, ap = sendable(a, m, binding, fingerprint, cfg, checked, read_at)
+            row_as_approved(d, m, ap, cfg)
             hand.refuse(d, m, binding, "send")
             hand.told_on_card(d, m, binding, "send")
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
