@@ -590,6 +590,17 @@ def _commands(entry, sid):
 COMMAND_RUNS = "busy: a background command still runs"
 
 
+def _dialog_gone(pane):
+    """Two readable screens without the dialog: a failed read or a half-drawn screen proves nothing."""
+    for again in (False, True):
+        if again:
+            time.sleep(0.5)
+        got = mesh._read_screen(pane)
+        if not got or got[0] is None or mesh.account_dialog(got[0]):
+            return False
+    return True
+
+
 def _command_over(name, sid, pane):
     """The dialog is gone or nothing runs now: the next command gets its own full wait."""
     row = _row(name, sid, pane)
@@ -812,7 +823,7 @@ def handle(name, how, only_continue=False, explicit=False):
     stop = None
     already = None
     if not _shows(pane):
-        if _row(name, sid, pane).get("commandSince") and _pane_there(pane):
+        if _row(name, sid, pane).get("commandSince") and _dialog_gone(pane):
             _command_over(name, sid, pane)
         stop = None if only_continue or not _pane_there(pane) else _refused_turn(sid)
         if not stop:

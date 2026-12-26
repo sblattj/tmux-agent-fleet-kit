@@ -28,7 +28,8 @@ run; the state is a small machine in $FLEET_STATE/account-rollover/state.json:
   moving  the login is machine-wide, so a lane moves when it gets past Claude's account dialog. The account-dialog
           watcher holds that dialog (holds()) for every lane the rollover has not reached yet. The rollover takes the
           groups in order: idle workers, busy workers (each at its next idle point), the other desks, ROUTE, DECIDE last;
-          a group starts once the ones before it are through. Each lane gets fleet_account_dialog.handle() with the
+          a group starts once the ones before it are through; a lane whose dialog waits for a background command holds
+          back only itself. Each lane gets fleet_account_dialog.handle() with the
           account_dialog mode, so Copy, Continue or a fresh start do exactly what that setting does (Copy forks a new
           session id the roster follows; an active goal is set again). A lane with no dialog and no refused turn is
           released and moves on its next turn. Bounded by FLEET_ROLLOVER_MOVE (default 1800 s): then every hold is lifted.

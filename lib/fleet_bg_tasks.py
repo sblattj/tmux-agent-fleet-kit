@@ -180,13 +180,16 @@ def label(inp, tid):
     if not text.strip():
         first = (str(inp.get("command") or "").split() or [""])[0]
         text = "%s(task %s)" % (first + " " if re.fullmatch(r"(?:[\w./-]*/)?[\w.-]{1,24}", first) else "", tid)
+    return one_line(text)
+
+
+def one_line(text):
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:80]
 
 
 def plain(t):
     """What to call a task where not one word of its command may show: its description, else its task id."""
-    text = str((t.get("input") or {}).get("description") or "")
-    return label({"description": text}, "") if text.strip() else "no description, task %s" % t.get("task_id")
+    return one_line(str((t.get("input") or {}).get("description") or "")) or "no description, task %s" % t.get("task_id")
 
 
 def names(tasks):

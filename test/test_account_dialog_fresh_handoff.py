@@ -223,6 +223,11 @@ class RunningCommand(unittest.TestCase):
         self.assertIn("no description, task b1", "\n".join(self.said))
         self.assertNotRegex(res + "\n".join(self.said), "deploy|made-up-secret")
 
+    def test_a_blank_description_still_holds_the_lane(self):
+        self.start(command="make all", description="\u200b", run_in_background=True)
+        self.assertIn("no description, task b1", ad.handle("acfh-cmd", "fresh"))
+        self.assertEqual(self.pressed, [])
+
     def test_a_failed_fresh_start_names_the_command_that_exit_ended(self):
         self.command()
         run = ad._fleet_run
@@ -233,13 +238,27 @@ class RunningCommand(unittest.TestCase):
         self.assertIn("Build it all", res)
         self.assertTrue(any("Build it all" in s for s in self.said), "whoever is asked to look reads it too")
 
+    def look_without_dialog(self, *screens):
+        screens = list(screens)
+        with mock.patch.object(ad, "_shows", lambda pane: False), mock.patch.object(ad, "_pane_there", lambda pane: True), \
+                mock.patch.object(ad, "_refused_turn", lambda sid: None), mock.patch.object(ad.time, "sleep", lambda s: None), \
+                mock.patch.object(mesh, "_read_screen", lambda pane: screens.pop(0)):
+            self.assertEqual(ad.handle("acfh-cmd", "fresh"), "none")
+        self.assertEqual(screens, [])
+
+    def test_a_screen_that_cannot_be_read_does_not_start_the_wait_again(self):
+        self.command()
+        self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("busy"))
+        since = ad.load_tries()["acfh-cmd"]["commandSince"]
+        self.look_without_dialog(None)
+        self.look_without_dialog(("", 0, 0, False), None)
+        self.assertEqual(ad.load_tries()["acfh-cmd"]["commandSince"], since)
+
     def test_the_next_dialog_gives_a_command_its_own_full_wait(self):
         self.command()
         t = ad.time.time()
         self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("busy"))
-        with mock.patch.object(ad, "_shows", lambda pane: False), mock.patch.object(ad, "_pane_there", lambda pane: True), \
-                mock.patch.object(ad, "_refused_turn", lambda sid: None):
-            self.assertEqual(ad.handle("acfh-cmd", "fresh"), "none")
+        self.look_without_dialog(("> ", 0, 0, False), ("> ", 0, 0, False))
         self.assertNotIn("acfh-cmd", ad.load_tries())
         with mock.patch.object(ad.time, "time", lambda: t + 90000):
             self.assertTrue(ad.handle("acfh-cmd", "fresh").startswith("busy"))
