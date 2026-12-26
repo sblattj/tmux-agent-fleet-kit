@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `pr_merge_check` in `roles.toml`, off by default (#1110). Turn it on and a PR lane on Claude or Codex needs your grant for a PR before it merges it or pushes to the branch it merges into; the refusal says how to grant that one PR. Release lanes and other workers with a goal of their own land work as before. The README says what it can't see
+
 ## v1.0.48 (2026-12-25)
 
 ### Added

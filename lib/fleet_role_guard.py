@@ -28,6 +28,8 @@ This is an accident guard, like the launcher's FLEET_ROLE check: it trusts the r
 
 Built in for every role (#724): an Atlassian MCP addOrEditJiraIssueComment call (any server name) whose input names a
 comment id is an edit of an existing comment, so it is denied; the kit only ever adds a Jira comment.
+
+For a worker lane, lib/fleet_pr_merge_check.py looks at `gh` and `git push` too; roles.toml `pr_merge_check`, off by default.
 """
 import json
 import os
@@ -388,8 +390,9 @@ def builtin_hit(role, raw, ws):
     return None
 
 
-def decide(role, tool, command=None, tool_input=None):
-    """-> the matching deny rule (or built-in check), or None. Codex's apply_patch is checked as Edit and Write."""
+def decide(role, tool, command=None, tool_input=None, cwd=None, notes=None):
+    """-> the matching deny rule (or built-in check), or None. Codex's apply_patch is checked as Edit and Write.
+    cwd: where the command runs; notes: a list that gets what to tell the human about a command that is let through."""
     if JIRA_COMMENT_TOOL.search(tool) and names_a_comment_id(tool_input):
         return BUILTIN_JIRA_EDIT
     if tool == "apply_patch":
@@ -412,6 +415,14 @@ def decide(role, tool, command=None, tool_input=None):
             hit = builtin_hit(role, raw, ws)
             if hit:
                 return hit
+        if role == "worker":
+            import fleet_pr_merge_check
+            # gh reads {owner} and :owner alike, but word_lists splits at a brace
+            plain = re.sub(r"\{(owner|repo|branch)\}", r":\1", command or "")
+            why, note = fleet_pr_merge_check.look(word_lists(plain), cwd)
+            if note and notes is not None:
+                notes.append(note)
+            return why
     return None
 
 
@@ -423,7 +434,10 @@ def hook(role):
     tool = call.get("tool_name") or ""
     tool_input = call.get("tool_input") if isinstance(call.get("tool_input"), dict) else {}
     command = tool_input.get("command") if tool == "Bash" else None
-    rule = decide(role, tool, command, tool_input)
+    notes = []
+    rule = decide(role, tool, command, tool_input, call.get("cwd") if isinstance(call.get("cwd"), str) else None, notes)
+    if notes and not rule:
+        print(json.dumps({"systemMessage": "fleet: " + "; ".join(notes)}))
     if rule:
         where = "lib/fleet_role_guard.py" if rule.startswith("built-in:") else "roles/%s.guard.json" % role
         print(json.dumps({"hookSpecificOutput": {
