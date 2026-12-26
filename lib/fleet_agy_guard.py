@@ -34,21 +34,6 @@ WRITES = {"write_to_file": "Write", "write_file": "Write", "replace_file_content
 # A command that must be denied for every role but probe, and never does anything: hook input only, no shell sees it.
 CHECK_DENY = "true && sh -c 'tmux kill-server'"
 
-# An escape sequence with its parameters (CSI, OSC, SS3, then the short ones; 7-bit or C1), and any control character but tab and line feed.
-SEQUENCE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)"
-                      r"|(?:\x1bO|\x8f)[A-Za-z]|\x1b[ -/]*[0-~]")
-CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-
-
-def readings(text):
-    """The text as sent, then with control characters as line breaks: each one alone, with an escape sequence as one break,
-    and with the sequences left out. A call is denied when any reading is, so this only ever adds a denial."""
-    out = [text]
-    for t in (CONTROL.sub("\n", t) for t in (text, SEQUENCE.sub("\n", text), SEQUENCE.sub("", text))):
-        if t not in out:
-            out.append(t)
-    return out
-
 
 def roles():
     """Every role with a guard file."""
@@ -79,6 +64,7 @@ def answer(role, text):
     tool, args = call["name"], call.get("args") or {}
     if not isinstance(tool, str) or not isinstance(args, dict):
         raise ValueError("unknown call shape")
+    import fleet_guard_control as control
     import fleet_role_guard as guard
     rules = own_rules(guard, role)
     guard.load_rules = lambda _role: rules  # its own reader takes a damaged file for "no rules"
@@ -99,7 +85,7 @@ def answer(role, text):
         if not isinstance(args, dict):
             raise ValueError("Arguments is not an object")
     tool = WRITES.get(tool, tool)
-    rule = next((r for c in ([None] if command is None else readings(command)) for r in [guard.decide(role, tool, c, args)] if r), None)
+    rule = next((r for c in ([None] if command is None else control.readings(command)) for r in [guard.decide(role, tool, c, args)] if r), None)
     if not rule:
         return ""
     where = "lib/fleet_role_guard.py" if rule.startswith("built-in:") else "roles/%s.guard.json" % role
