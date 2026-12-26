@@ -750,7 +750,7 @@ fleet probe report <id> ... --answer TEXT  (or probe_report answer) the engine s
                                          only for a probe queued with a reply-to; any other probe's answer is dropped
                                          (capped at 6000 bytes), then ROUTE `PROBE-DONE <id> found=yes|no call=<Qn|-> answered=<lane>`
 fleet probe repos                        list probe-repos.json: `local:NAME path[ (remote)]` or `BAD local:NAME <why>`
-fleet probe git-grep --id ID --pattern P [--fixed] [--icase] [--ref R] [--path P]   (no matches) on exit 1
+fleet probe git-grep --id ID --pattern P [--fixed] [--icase] [--ref R] [--path P]   (no matches) when files were searched; a path is one folder or file name, and one that matches nothing is named
 fleet probe git-fetch --id ID [--ref BRANCH]   re-fetch the probe's own clone (upstream, else origin); lists its branches
 fleet probe call tick|status [CALL_ID] [--json]|findings [CALL_ID] [--unopened] [--json]   INBOX's call probes, off unless inboxProbes (#493)
 fleet probe call open FINDING_ID | start ITEM_ID   role decide or the human: show a finding, open its call; start an item the call left unstarted

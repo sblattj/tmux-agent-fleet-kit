@@ -632,6 +632,22 @@ def run_git(repo, args, ok_codes=(0,), target=None, extra_env=None):
     return cap(p.stdout.decode("utf-8", "replace"), OUT_CAP)
 
 
+def _tree_has(repo, ref, rel, literal):
+    """Does REL match a file at REF? Asked of git the way the verb asked it (LITERAL: word for word)."""
+    empty = run_git(repo, ["hash-object", "-t", "tree", os.devnull]).strip()
+    return bool(run_git(repo, ["diff", "--name-only", "--no-ext-diff", "--no-textconv", empty, ref, "--", rel],
+                        extra_env={"GIT_LITERAL_PATHSPECS": "1"} if literal else None))
+
+
+def no_file(path, refs, literal, done="looked at"):
+    """What a verb says instead of an empty answer when PATH matched nothing, so "nothing was searched" never reads
+    as "searched, and not there" (#1131). Only for a path check_path let through: a refused one keeps its refusal."""
+    return "the path %s matches no file at %s, so nothing was %s; %s" % (
+        cap(path, 200), " or ".join(refs), done,
+        "paths are taken word for word (no wildcards, no lists): give one folder or file name" if literal
+        else "give a folder or a file name")
+
+
 def cap(text, n):
     b = text.encode("utf-8")
     if len(b) <= n:
@@ -653,16 +669,24 @@ def v_git_log(pid, a):
             "--format=%H %ad %an%n    %s", "--date=short"]
     if a.get("ref"):
         args.append(check_ref(a["ref"], allow_range=True))
-    if a.get("path"):
-        args += ["--", check_path(repo, a["path"])]
-    return run_git(repo, args)
+    rel = check_path(repo, a["path"]) if a.get("path") else None
+    if rel:
+        args += ["--", rel]
+    out = run_git(repo, args)
+    if out:
+        return out
+    ends = re.split(r"\.\.\.?", a.get("ref") or "HEAD")
+    if rel and not any(_tree_has(repo, e, rel, False) for e in ends):
+        return no_file(a["path"], ends, False)
+    return "(no commits)"
 
 
 def v_git_show(pid, a):
     repo = clone_dir(pid)
     ref = check_ref(a.get("ref") or "HEAD")
     if a.get("path"):
-        return run_git(repo, ["show", "--no-color", "--no-ext-diff", "--no-textconv", ref + ":" + check_path(repo, a["path"])])
+        return run_git(repo, ["show", "--no-color", "--no-ext-diff", "--no-textconv",
+                              ref + ":" + check_path(repo, a["path"]), "--"]) or "(empty file)"  # --: a name only
     return run_git(repo, ["show", "--no-color", "--no-ext-diff", "--no-textconv", "--stat", "-p", ref])
 
 
@@ -672,9 +696,16 @@ def v_git_diff(pid, a):
     args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", base]
     if a.get("head"):
         args.append(check_ref(a["head"]))
-    if a.get("path"):
-        args += ["--", check_path(repo, a["path"])]
-    return run_git(repo, args)
+    rel = check_path(repo, a["path"]) if a.get("path") else None
+    if rel:
+        args += ["--", rel]
+    out = run_git(repo, args)
+    if out:
+        return out
+    ends = [base, a.get("head") or "HEAD"]
+    if rel and not any(_tree_has(repo, e, rel, False) for e in ends):
+        return no_file(a["path"], ends, False, "compared")
+    return "(no differences)"
 
 
 def v_git_blame(pid, a):
@@ -685,12 +716,13 @@ def v_git_blame(pid, a):
     if a.get("ref"):
         args.append(check_ref(a["ref"]))
     args += ["--", check_path(repo, a["path"])]
-    return run_git(repo, args)
+    return run_git(repo, args) or "(empty file)"
 
 
 def v_git_grep(pid, a):
     """git grep in the clone: one pattern (-e, so it can't be a flag), an optional ref (any branch the clone has,
-    e.g. upstream/main) and path. Output is capped; no match is an answer, not an error."""
+    e.g. upstream/main) and path, taken word for word. Output is capped; no match is an answer, not an error, and
+    "(no matches)" is only said when files were really searched (#1131)."""
     repo = clone_dir(pid)
     pat = a.get("pattern")
     if not isinstance(pat, str) or not pat or len(pat) > 500 or "\x00" in pat:
@@ -699,12 +731,20 @@ def v_git_grep(pid, a):
     if a.get("icase"):
         args.append("-i")
     args += ["-e", pat]
-    if a.get("ref"):
-        args.append(check_ref(a["ref"]))
-    if a.get("path"):
-        args += ["--", check_path(repo, a["path"])]
-    out = run_git(repo, args, ok_codes=(0, 1), extra_env={"GIT_LITERAL_PATHSPECS": "1"})
-    return out or "(no matches)"
+    ref = [check_ref(a["ref"])] if a.get("ref") else []
+    rel = check_path(repo, a["path"]) if a.get("path") else None
+    where = ref + (["--", rel] if rel else [])
+    literal = {"GIT_LITERAL_PATHSPECS": "1"}
+    out = run_git(repo, args + where, ok_codes=(0, 1), extra_env=literal)
+    if out:
+        return out
+    at = ref or ["HEAD"]
+    if rel and not _tree_has(repo, at[0], rel, True):
+        return no_file(a["path"], at, True, "searched")
+    if not run_git(repo, ["grep", "-l", "-I", "-e", ""] + where, ok_codes=(0, 1), extra_env=literal):
+        return "nothing was searched: %s at %s holds no text (only binary or empty files)" % (
+            "the path " + cap(a["path"], 200) if rel else "the clone", at[0])
+    return "(no matches)"
 
 
 def v_git_fetch(pid, a):
@@ -735,10 +775,13 @@ def v_read(pid, a):
     full = os.path.join(os.path.realpath(repo), rel)
     if os.path.isdir(full):
         names = sorted(os.listdir(full))
-        return "\n".join(n + ("/" if os.path.isdir(os.path.join(full, n)) else "") for n in names if n != ".git")
+        return "\n".join(n + ("/" if os.path.isdir(os.path.join(full, n)) else "") for n in names
+                         if n != ".git") or "(empty folder)"
+    if not os.path.exists(full):
+        raise ValueError(no_file(a["path"], ["HEAD"], True, "read"))
     with open(full, "rb") as f:
         data = f.read(READ_CAP + 1)
-    return cap(data.decode("utf-8", "replace"), READ_CAP)
+    return cap(data.decode("utf-8", "replace"), READ_CAP) or "(empty file)"
 
 
 # ---------------------------------------------------------------- GitHub GET (read-scoped probe.auth only)
@@ -1781,15 +1824,19 @@ def _schema(props, required=()):
 
 
 MCP_TOOLS = [
-    ("probe_git_log", "git log in this probe's throwaway clone. ref may be a range a..b.",
+    ("probe_git_log", "git log in this probe's throwaway clone. ref may be a range a..b; path may hold"
+     " wildcards.",
      _schema({"ref": _S, "path": _S, "n": {"type": "integer"}}), "git-log"),
-    ("probe_git_show", "git show a commit (stat + patch), or ref + path for one file at that ref.",
+    ("probe_git_show", "git show a commit (stat + patch), or ref + path for one file at that ref (its exact"
+     " name, no wildcards).",
      _schema({"ref": _S, "path": _S}), "git-show"),
-    ("probe_git_diff", "git diff base [head] [-- path] in the clone.", _schema({"base": _S, "head": _S, "path": _S}),
+    ("probe_git_diff", "git diff base [head] [-- path] in the clone; path may hold wildcards.",
+     _schema({"base": _S, "head": _S, "path": _S}),
      "git-diff"),
-    ("probe_git_blame", "git blame one file in the clone.", _schema({"path": _S, "ref": _S}, ["path"]), "git-blame"),
+    ("probe_git_blame", "git blame one file in the clone (its exact name, no wildcards).",
+     _schema({"path": _S, "ref": _S}, ["path"]), "git-blame"),
     ("probe_git_grep", "git grep one pattern (extended regex, or fixed with fixed:true) in the clone, at an optional"
-     " ref such as upstream/main, under an optional path.",
+     " ref such as upstream/main, under an optional path (one folder or file name, no wildcards).",
      _schema({"pattern": _S, "ref": _S, "path": _S, "fixed": {"type": "boolean"}, "icase": {"type": "boolean"}},
              ["pattern"]), "git-grep"),
     ("probe_git_fetch", "Re-fetch the clone's remote (upstream for a local:<name> target), optionally one branch, and"
@@ -1798,7 +1845,8 @@ MCP_TOOLS = [
      _schema({"path": _S}, ["path"]), "gh-get"),
     ("probe_ci_status", "CI check runs and combined status for a ref of the target repo.", _schema({"ref": _S}),
      "ci-status"),
-    ("probe_read", "Read a file (or list a directory) in the clone, by relative path.", _schema({"path": _S}), "read"),
+    ("probe_read", "Read a file (or list a directory) in the clone, by relative path (exact name, no wildcards).",
+     _schema({"path": _S}), "read"),
     ("probe_ado_get", "Azure DevOps REST GET under the configured org and project, e.g. /_apis/wit/workitems/42 or"
      " /_apis/git/repositories/<repo>/pullrequests/7.", _schema({"path": _S}, ["path"]), "ado-get"),
     ("probe_jira_get", "Jira REST GET on the configured site (probe.jira.api), e.g. /rest/api/3/issue/PROJ-12 or"

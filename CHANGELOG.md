@@ -9,6 +9,10 @@
   - `lean_probe = "off"` in roles.toml turns it off.
   - Measured on one box: a probe's first request, its question included, is about 12,200 tokens on Claude instead of 33,000, and about 3,700 on OpenCode instead of 13,000. Yours depend on how long your home files are.
 
+### Fixed
+
+- A probe's search no longer says `(no matches)` when its path matched no file, such as `test/*.ts` (paths are taken word for word) or a typo (fixes #1131). It says that nothing was searched, and why. The probe's log, diff, show, blame and read tools no longer give an empty answer either. A path a probe may not read is refused as before.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added
