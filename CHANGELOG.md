@@ -44,7 +44,7 @@
 - A pause at a bad moment no longer costs a message its retries or wakes a lane twice (fixes #1119). A retry that meets a pause is not counted, nor is the paused time. A lane that a later message woke is not woken again for what the pause held. A wake that waits for an input box presses nothing once the fleet is paused.
 - A message to a desk that is still starting is no longer lost (fixes #1119). When the start screen swallowed the typed pointer, the kit types it once more; before, it waited for good. It is not typed again in a pane too small to show two pointers, with a blank in the state folder's path or a non-ASCII letter in the pointer, or once a person pressed a key there: that message still waits, and ROUTE is told.
   - Known limit: a lane started less than a minute ago has not drawn its input box yet, and a person presses an arrow key in it, then switches window or detaches before the box is drawn. The second pointer can then land in the middle of the first one or of the person's words. Nothing is deleted or sent, but the lane's later messages wait until someone clears its input box, and ROUTE is told.
-- A lock left by a crash or a power cut no longer blocks anything when another program has its process number now (fixes #1119). This covers `fleet desks restart`, `fleet desks move`, desktop lanes and the release gate. Two commands that find the same old lock at once can't both take it.
+- A lock left by a crash or a power cut no longer blocks anything when another program has its process number now (fixes #1119). This covers `fleet desks restart`, `fleet desks move`, desktop lanes and the release gate. Two commands that find the same old lock at once can't both take it. A lock that can't be taken at all (a full disk, an unwritable state folder) is no longer reported as a restart that is already pending.
 - `fleet desks move` and its `--recover` say a desk is back only when it is (fixes #1068).
   - The rollback wants the old session's start confirmed. A pane that is up but was not confirmed gets its own message, and the move record stays.
   - `--recover` changes nothing while tmux does not answer, or while the desk's start was never confirmed and nothing shows that it works now.
@@ -54,6 +54,9 @@
 - A failed Claude sign-in on macOS always says why (fixes #1123). When Claude printed its error and ended while the kit was busy with the browser, the reason was lost and only "ended early" was left.
 - `fleet outbox add --reply-to` for a chat is refused with a text that says to leave `--reply-to` out (fixes #1123). Before, it named only the options of a Teams channel.
 - AUTH asks a question that needs your answer as a numbered call, never as a plain message (fixes #1123).
+- A background command (a test run, a build) is no longer ended unannounced in two more places (fixes #1124).
+  - A Claude desk idle past its `idle_park`, from roles.toml or the cost mode, stays up while one runs, and is parked once it is over. A desk that only has Monitors is parked as before.
+  - When the account-dialog watcher or the account rollover would pick Exit, a lane whose command still runs waits at the dialog, for at most 30 minutes (`FLEET_ROLLOVER_MOVE`). Past that it goes on, and the new session's first message names the command that was ended. An `answer --mode` typed by hand doesn't wait.
 
 ## v1.0.48 (2026-12-25)
 
