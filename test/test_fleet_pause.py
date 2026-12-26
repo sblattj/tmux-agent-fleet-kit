@@ -1155,30 +1155,43 @@ class Commands(Base):
         self.assertEqual(["W1"], self.wakes)
 
     def test_a_second_restore_waits_for_the_first(self):
-        """#1053: also when the lock file still names the run before, as in the moment after the first one took it."""
+        """#1053: also when the lock file still names the run before, as in the moment after the first one took it.
+        #1122: an unnamed holder gets 2 s. On a busy machine they were over before this test had written the name back,
+        so the second restore's clock is the test's own, and the test waits for its looks at the lock."""
         import fleet_restart as restart
         old = "a run that stops, holds or frees the fleet (pid 1)\n"
+        now, looks = [0.0], []
+        clock = mock.Mock(monotonic=lambda: now[0], sleep=lambda secs: (looks.append(secs), time.sleep(0.01)))
         for text in (old, ""):
             got = []
 
             def second():
                 with restart.only_one(restoring=True):
                     got.append(1)
-            with restart.only_one(restoring=True):
-                lock = os.path.join(restart.restart_dir(), ".lock")
-                with open(lock) as f:
-                    mine = f.read()
-                with open(lock, "w") as f:
-                    f.write(text)
-                t = threading.Thread(target=second)
-                t.start()
-                t.join(0.3)
-                self.assertTrue(t.is_alive())
-                with open(lock, "w") as f:
-                    f.write(mine)
-                t.join(2.5)  # past the time an unnamed holder gets
+
+            def looked():
+                """A whole look has begun and ended since this call, or the second restore is over."""
+                n, end = len(looks) + 2, time.monotonic() + 60
+                while t.is_alive() and len(looks) < n:
+                    self.assertLess(time.monotonic(), end, "it never looked at the lock")
+                    time.sleep(0.01)
                 self.assertEqual((True, []), (t.is_alive(), got))
-            t.join(10)
+            with mock.patch.object(restart, "time", clock):
+                with restart.only_one(restoring=True):
+                    lock = os.path.join(restart.restart_dir(), ".lock")
+                    with open(lock) as f:
+                        mine = f.read()
+                    with open(lock, "w") as f:
+                        f.write(text)
+                    t = threading.Thread(target=second, daemon=True)
+                    t.start()
+                    looked()
+                    with open(lock, "w") as f:
+                        f.write(mine)
+                    looked()
+                    now[0] += 60  # past the time an unnamed holder gets
+                    looked()
+                t.join(60)
             self.assertEqual([1], got)
             with open(lock) as f:
                 self.assertEqual("", f.read())
