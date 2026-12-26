@@ -31,7 +31,7 @@ class Locks(unittest.TestCase):
             f.write("#!/bin/sh\nexit 1\n")
         os.chmod(os.path.join(bin_, "tmux"), 0o755)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "TAFK_"))}
-        self.env.update(FLEET_STATE=self.state, STATE=self.state, FLEET_TMUX_SOCKET="stalelocks-%d" % os.getpid(),
+        self.env.update(FLEET_WAKE_SPAWN="0", FLEET_STATE=self.state, STATE=self.state, FLEET_TMUX_SOCKET="stalelocks-%d" % os.getpid(),
                         FLEET_CLAUDE_BIN="/usr/bin/false", PATH=bin_ + os.pathsep + self.env["PATH"],
                         FLEET_CONFIG_DIR=os.path.join(self.tmp, "config"), FLEET_CLAUDE_HOME=os.path.join(self.tmp, "claude"))
 
