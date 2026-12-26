@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- After a computer restart, a later program with the same process number as the one named in a leftover roster lock could let two writers hold the lock at once (refs #1053, refs #1114). A waiter now asks again whether the old owner is gone before it finishes a takeover. A takeover that cannot finish (full disk, unwritable lock dir) also no longer runs past its timeout. Rarer takeover timing cases remain.
+
 ## v1.0.48 (2026-12-25)
 
 ### Added

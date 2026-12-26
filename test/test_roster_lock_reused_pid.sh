@@ -141,6 +141,159 @@ for r in 1 2 3; do
   for p in $ws; do wait "$p"; done
   eq "burst $r: every row is there" "$(jq -r 'keys | join(" ")' "$STATE/roster.json")" "B1 B2 B3 SEED Y1 Y2 Y3"
 done
+# The leftover pid is the writer's OWN (after a restart it can be given the same number again). Two forced orders:
+#   judged: a waiter judged that pid dead, then the writer took the lock over before the waiter's rename
+#   putback: the writer is about to link its pid; another waiter looks at the writer's claim of the old pid file
+cat > "$T/own.sh" <<'EOS'
+# role scenario: owner plants the leftover lock with its own pid; other is the second writer
+ROSTER=$STATE/roster.json; die() { echo "$*" >&2; exit 1; }
+. "$1/lib/fleet_roster.sh"
+role=$2 sc=$3
+w() { local i=0; while [ ! -e "$F/$1" ] && [ "$i" -lt "$2" ]; do sleep 0.05; i=$((i + 1)); done; }
+case $role.$sc in
+  other.judged) mv() { case $1 in */pid) [ -e "$F/judged" ] || { : > "$F/judged"; w owner.in 100; command mv "$@"; local rc=$?; : > "$F/renamed"; return $rc; } ;; esac; command mv "$@"; } ;;
+  owner.putback) ln() { case $2 in */pid) [ -e "$F/linking" ] || { : > "$F/linking"; local i=0; while [ ! -e "$2" ] && [ "$i" -lt 30 ]; do sleep 0.05; i=$((i + 1)); done; } ;; esac; command ln "$@"; } ;;
+esac
+if [ "$role" = owner ]; then
+  mkdir "$L"; echo $$ > "$L/pid"; : > "$L/boot.$$.$OLD"; : > "$F/planted"
+  [ "$sc" != judged ] || w judged 100
+else
+  w planted 100; [ "$sc" != putback ] || w linking 100
+fi
+roster_lock || { echo "timeout $role" >> "$F/log"; exit 1; }
+mkdir "$F/in" 2>/dev/null || echo "OVERLAP $role" >> "$F/log"
+: > "$F/$role.in"
+if [ "$role.$sc" = owner.judged ]; then w renamed 100; w other.in 20; fi
+rmdir "$F/in" 2>/dev/null
+roster_unlock
+echo "got $role" >> "$F/log"
+EOS
+cat > "$T/own.py" <<'EOS'
+import os, sys, time
+sys.path.insert(0, os.path.join(sys.argv[1], "lib"))
+import fleet_roster as r
+role, sc = sys.argv[2], sys.argv[3]
+F, L = os.environ["F"], os.environ["L"]
+def w(n, tries):
+    for _ in range(tries):
+        if os.path.exists(os.path.join(F, n)):
+            break
+        time.sleep(0.05)
+def flag(n):
+    open(os.path.join(F, n), "w").close()
+def log(s):
+    with open(os.path.join(F, "log"), "a") as f:
+        f.write(s + "\n")
+if (role, sc) == ("other", "judged"):
+    rename = os.rename
+    def hooked(a, b):
+        if os.path.basename(a) != "pid" or os.path.exists(os.path.join(F, "judged")):
+            return rename(a, b)
+        flag("judged"); w("owner.in", 100)
+        try:
+            rename(a, b)
+        finally:
+            flag("renamed")
+    os.rename = hooked
+if (role, sc) == ("owner", "putback"):
+    link = os.link
+    def hooked(a, b):
+        if os.path.basename(b) == "pid" and not os.path.exists(os.path.join(F, "linking")):
+            flag("linking")
+            for _ in range(30):
+                if os.path.exists(b):
+                    break
+                time.sleep(0.05)
+        return link(a, b)
+    os.link = hooked
+if role == "owner":
+    os.mkdir(L)
+    with open(os.path.join(L, "pid"), "w") as f:
+        f.write("%d\n" % os.getpid())
+    open(os.path.join(L, "boot.%d.%s" % (os.getpid(), os.environ["OLD"])), "w").close()
+    flag("planted")
+    if sc == "judged":
+        w("judged", 100)
+else:
+    w("planted", 100)
+    if sc == "putback":
+        w("linking", 100)
+try:
+    with r.locked():
+        try:
+            os.mkdir(os.path.join(F, "in"))
+        except FileExistsError:
+            log("OVERLAP " + role)
+        flag(role + ".in")
+        if (role, sc) == ("owner", "judged"):
+            w("renamed", 100); w("other.in", 20)
+        try:
+            os.rmdir(os.path.join(F, "in"))
+        except OSError:
+            pass
+except r.RosterLockTimeout:
+    log("timeout " + role)
+    sys.exit(1)
+log("got " + role)
+EOS
+export L OLD
+own() { # bash|python role scenario
+  if [ "$1" = bash ]; then exec bash "$T/own.sh" "$ROOT" "$2" "$3"; else exec python3 -B "$T/own.py" "$ROOT" "$2" "$3"; fi
+}
+for sc in judged putback; do for o in bash python; do for w in bash python; do
+  rm -rf "${STATE:?}"; mkdir -p "$STATE"; export F=$T/own.$sc.$o.$w; mkdir "$F"; : > "$F/log"
+  FLEET_ROSTER_LOCK_TIMEOUT=8; export FLEET_ROSTER_LOCK_TIMEOUT FLEET_ROSTER_LOCK_NOPID_SECS=5
+  ( own "$o" owner "$sc" ) 2>/dev/null & a=$!; ( own "$w" other "$sc" ) 2>/dev/null & b=$!; PIDS="$PIDS $a $b"
+  wait "$a"; wait "$b"
+  l="own pid, $sc: $o writer, $w waiter"
+  if [ "$sc" = judged ]; then t "$l: control: the waiter renamed after the writer had the lock" test -e "$F/renamed" -a -e "$F/owner.in"
+  else t "$l: control: the writer stopped just before linking its pid" test -e "$F/linking"; fi
+  eq "$l: one holder at a time, both got in" "$(sort "$F/log" | tr '\n' ';')" "got other;got owner;"
+  t "$l: no lock is left" test ! -e "$L"
+done; done; done
+export FLEET_ROSTER_LOCK_NOPID_SECS=1; unset FLEET_ROSTER_LOCK_TIMEOUT
+
+# a takeover that can't finish (a full disk, a lock dir that can't be written) still ends at the timeout
+ends() { # bash|python full|ro|nopid (nopid: a full disk, a dir with no owner pid, no grace)
+  rm -rf "${STATE:?}"; mkdir -p "$L"; [ "$2" = nopid ] || echo 999999 > "$L/pid"
+  [ "$2" != ro ] || chmod 555 "$L"
+  local full=$2 grace=1; [ "$2" != nopid ] || { full=full; grace=0; }
+  if [ "$1" = bash ]; then
+    local h=:; [ "$full" != full ] || h='mktemp() { return 1; }'
+    FLEET_ROSTER_LOCK_NOPID_SECS=$grace bash -c "die() { exit 1; }; ROSTER=x; . '$ROOT/lib/fleet_roster.sh'; $h; roster_lock" >/dev/null 2>&1 &
+  else
+    FLEET_ROSTER_LOCK_NOPID_SECS=$grace python3 -B -c "
+import sys; sys.path.insert(0, '$ROOT/lib'); import fleet_roster as r
+if '$full' == 'full':
+    def f(**k): raise OSError(28, 'no space')
+    r.tempfile.mkstemp = f
+with r.locked(): pass" >/dev/null 2>&1 &
+  fi
+  local p=$! i=0; PIDS="$PIDS $p"
+  while kill -0 "$p" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  local rc=0; kill -0 "$p" 2>/dev/null && { kill "$p"; rc=1; }
+  wait "$p" 2>/dev/null; chmod 755 "$L"
+  return "$rc"
+}
+export FLEET_ROSTER_LOCK_TIMEOUT=2
+for w in bash python; do for how in full ro nopid; do t "$w: takeover fails ($how): the writer stops at its timeout" ends "$w" "$how"; done; done
+unset FLEET_ROSTER_LOCK_TIMEOUT
+
+# a taker that lost the rename to a writer who has since let go gets the free lock, even past its deadline
+lost() {
+  rm -rf "${STATE:?}"; mkdir -p "$L"; echo 999999 > "$L/pid"
+  FLEET_ROSTER_LOCK_TIMEOUT=1 python3 -B -c "
+import os, shutil, sys, time; sys.path.insert(0, '$ROOT/lib'); import fleet_roster as r
+real = os.rename
+def other(a, b):
+    r.os.rename = real
+    shutil.rmtree(os.path.dirname(a)); time.sleep(1.5)
+    real(a, b)
+r.os.rename = other
+with r.locked(): pass"
+}
+t "python: lost the rename past its deadline, lock free: the writer gets it" lost
+
 t "guard: the planted pid ran all along" kill -0 "$P"
 
 if [ "$FAILS" -gt 0 ]; then echo "FAILED $FAILS"; exit 1; fi

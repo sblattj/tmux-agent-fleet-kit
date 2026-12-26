@@ -16,7 +16,9 @@
 # the pid) is taken by that same exclusive link, unless a claim in it holds a live pid: then a taker renamed a live
 # owner's pid file (the lock changed hands after it judged the old owner dead) and hasn't put it back yet, maybe
 # because it is frozen, so a waiter links that claim back as the pid instead (issue #248).
-# After a power cut a leftover lock can name a pid that a later program has: see roster_holds (#1053).
+# After a power cut a leftover lock can name a pid that a later program has: see roster_holds (#1053). That program may
+# be a writer itself, so a taker asks roster_holds again after its rename (the writer may have taken the lock between),
+# and a writer taking over a lock that names its own pid drops the old claim before its new note goes in (#1053).
 
 ROSTER_LOCK_FD=9
 unset ROSTER_BOOT
@@ -61,10 +63,17 @@ roster_holds() { # dir pid -> 0 when that pid, which the lock names, still holds
 
 roster_install_pid() { # dir -> 0 when this (sub)shell now owns dir: its pid linked to dir/pid in one exclusive step.
   # The boot note goes in first, so no reader sees the pid without it; one an earlier boot left for this pid goes out.
-  local tmp me rc=1
+  # While the notes name only earlier boots, a claim holding this pid is the leftover pid file, not a live owner's: it
+  # goes out first, or a waiter would put it back as ours once the new note is in, and we would wait for ourselves.
+  local tmp me c rc=1
   tmp=$(mktemp "$1/own.XXXXXX" 2>/dev/null) || return 1
   roster_boot
   if roster_write_owner "$tmp" && me=$(cat "$tmp") && [ -n "$me" ]; then
+    if ! roster_holds "$1" "$me"; then
+      for c in "$1"/claim.*; do
+        [ "$(cat "$c" 2>/dev/null)" != "$me" ] || rm -f "$c"
+      done
+    fi
     rm -f "$1/boot.$me."*
     [ -z "$ROSTER_BOOT" ] || { : > "$1/boot.$me.$ROSTER_BOOT"; } 2>/dev/null || true
   fi
@@ -110,14 +119,14 @@ roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
       if ! roster_holds "$d" "$pid"; then
         claim=$d/claim.$$.$RANDOM$RANDOM
         if mv "$d/pid" "$claim" 2>/dev/null; then # only one claimer can take this pid file
-          if [ "$(cat "$claim" 2>/dev/null || true)" = "$pid" ] && roster_install_pid "$d"; then
+          # asked again after the mv: a later program with this pid may have taken the lock since we judged it
+          if [ "$(cat "$claim" 2>/dev/null || true)" = "$pid" ] && ! roster_holds "$d" "$pid" && roster_install_pid "$d"; then
             rm -f "$claim"
             echo "WARN took over a stale roster lock (owner pid $pid is gone)" >&2
             ROSTER_LOCK_HELD=mkdir; return 0
           fi
-          ln "$claim" "$d/pid" 2>/dev/null # not the dead owner's: put it back, never over anyone's
-          rm -f "$claim"
-          continue
+          ln "$claim" "$d/pid" 2>/dev/null # not a dead owner's: put it back, never over anyone's
+          rm -f "$claim" # no return to the top from here: every failed try meets the deadline and the sleep
         fi
       fi
     elif roster_live_claim "$d"; then
@@ -130,7 +139,6 @@ roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
           echo "WARN took over a roster lock with no owner pid" >&2
           ROSTER_LOCK_HELD=mkdir; return 0
         fi
-        continue
       fi
     fi
     waited=$((waited + 1))
