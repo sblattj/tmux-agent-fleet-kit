@@ -42,7 +42,7 @@ while [ $# -gt 0 ]; do
     --cli) [ $# -ge 2 ] || fc_die "--cli needs a list"; CLIS=$2; shift 2 ;;
     --rules-scope) [ $# -ge 2 ] || fc_die "--rules-scope needs global or lanes"; fc_check_scope "$2"; NEW_SCOPE=$2; shift 2 ;;
     --human|--decide|--route) fc_name_flag "$@"; shift 2 ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -61,6 +61,15 @@ AGY_AGENTS=${FLEET_AGY_HOME:-$HOME/.gemini}/config/agents
 AGY_SKILLS=${FLEET_AGY_HOME:-$HOME/.gemini}/config/skills
 some() { local f; for f in "$@"; do [ -e "$f" ] && return 0; done; return 1; }
 oc_agents() { [ -f "$OC/opencode.json" ] && jq -e '(.agent // {}) | keys | any(startswith("fleet-"))' "$OC/opencode.json" >/dev/null 2>&1; }
+
+# the same for a file jq can't read: a kit agent's name as a key (not just any "fleet-..." of your own)
+oc_agents_text() {
+  local f
+  for f in "$FC_ROLES_DIR"/*.opencode.json; do
+    if grep -q "\"fleet-$(basename "$f" .opencode.json)\"[[:space:]]*:" "$OC/opencode.json"; then return 0; fi
+  done
+  return 1
+}
 
 # issue #94: the role prompts that carry the rules in lanes scope, re-rendered where a CLI's fleet roles are installed
 # (in global scope this writes them without the rules, so a move back to global cleans them up)
@@ -95,7 +104,7 @@ skills_refresh() {
   done
   [ "$any" = 1 ] || return 0
   FC_LINK=$link
-  if ! (fc_guard_skills "$AGY_SKILLS"); then
+  if fc_skills_differ "$AGY_SKILLS" && ! (fc_guard_skills "$AGY_SKILLS"); then
     fc_warn "the agy skills in $AGY_SKILLS were not refreshed; rerun: fleet install agy --no-desks (add --allow-git-dir for a dir in a git repo)"
     exit 5  # refresh_every: the command needs --allow-git-dir
   fi
@@ -143,7 +152,7 @@ gone_note() { # cli
 # CLI never keeps the next one old.
 refresh_one() { # cli
   local cli=$1 mark err
-  if [ "$cli" = opencode ] && [ -f "$OC/opencode.json" ] && grep -q '"fleet-' "$OC/opencode.json"; then
+  if [ "$cli" = opencode ] && [ -f "$OC/opencode.json" ] && oc_agents_text; then
     # without this check oc_agents says "no fleet agents" and OpenCode would be skipped without a word
     fc_need jq
     err=$(jq . "$OC/opencode.json" 2>&1 >/dev/null) \
@@ -184,6 +193,28 @@ refresh_one() { # cli
   mark=$FC_FLEET_DIR/installed/$cli
   if [ "$FC_DRY" = 0 ] && [ -f "$mark" ] && [ "$(cut -d' ' -f1 "$mark")" != "v$(tr -d ' \n' < "$FC_REPO/VERSION")" ]; then fc_mark_installed "$cli"; fi
 }
+# issue #542: after `fleet uninstall` the role files and skills stay, but the names they carry are gone with rules.env, so
+# a refresh can't render them again. Name each CLI that still has some from an older kit; for the others there is nothing
+# left to refresh, so their marker moves on.
+no_layer_behind() {
+  local cli v rc=0
+  v=v$(tr -d ' \n' < "$FC_REPO/VERSION")
+  for cli in claude codex opencode kiro agy; do
+    want "$cli" || continue
+    [ -f "$FC_FLEET_DIR/installed/$cli" ] && [ "$(cut -d' ' -f1 "$FC_FLEET_DIR/installed/$cli")" != "$v" ] || continue
+    if case $cli in
+      codex) some "$CODEX_HOME_DIR"/fleet-*.config.toml ;;
+      opencode) oc_agents || { [ -f "$OC/opencode.json" ] && oc_agents_text; } ;;
+      kiro) some "$KIRO_AGENTS"/fleet-*.json ;;
+      agy) some "$AGY_AGENTS"/fleet-*.md ;;
+      *) false ;;
+    esac; then
+      printf 'STILL OLD: %s has role files from an older kit, and without the rules layer they are not refreshed; to bring both back up to date, run: fleet install %s --no-desks\n' "$cli" "$cli" >&2
+      rc=4
+    else fc_mark_installed "$cli"; fi
+  done
+  return $rc
+}
 BEHIND="" GIT_DIR_FLAG="" FC_NOTE_LATER=1
 refresh_every() {
   local cli rc
@@ -198,7 +229,22 @@ refresh_every() {
 }
 fc_rm_dir() {
   if [ "$FC_DRY" = 1 ]; then fc_say "would remove: lanes-scope prompts ($1)"; return 0; fi
-  rm -rf "$1"; fc_say "removed: lanes-scope prompts ($1)"
+  # issue #542: a prompt you had edited, or the copy of one, is never deleted
+  local f mine=0 bdir
+  for f in "$1"/*; do
+    [ -f "$f" ] || continue
+    case $f in
+      *.fleet-bak.*) mine=1 ;;
+      *) [ "$(fc_known "$f")" = "$(fc_sum "$f")" ] || mine=1 ;;
+    esac
+    fc_remember "$f" ""
+  done
+  if [ "$mine" = 1 ]; then
+    bdir=$(fc_state_dir)/install-backups/$FC_RUN_ID
+    mkdir -p "$bdir" && mv "$1" "$bdir/lanes" || fc_die "could not move $1 to $bdir/lanes"
+    fc_say "removed: lanes-scope prompts ($1; kept in $bdir/lanes)"; return 0
+  fi
+  rm -rf "${1:?}"; fc_say "removed: lanes-scope prompts ($1)"
 }
 
 agy_render() {
@@ -267,7 +313,8 @@ case $cmd in
     fc_load_names
     OLD_SCOPE=$FC_RULES_SCOPE
     if [ -z "$NEW_SCOPE" ] && [ ! -f "$FC_FLEET_MD" ] && ! has_block "$CODEX_MD" && [ ! -f "$KIRO_STEER" ] && [ ! -f "$AGY_RULE" ]; then
-      fc_say "no fleet rules layer installed; nothing to refresh (run an installer, or: fleet rules refresh --rules-scope lanes)"; exit 0
+      fc_say "no fleet rules layer installed; nothing to refresh (run an installer, or: fleet rules refresh --rules-scope lanes)"
+      no_layer_behind; exit $?
     fi
     [ -z "$NEW_SCOPE" ] || FC_RULES_SCOPE=$NEW_SCOPE
     fc_write_fleet_md
@@ -308,6 +355,7 @@ case $cmd in
     else
       fc_say "kept: $FC_FLEET_MD (other CLIs may still load it; uninstall without --cli removes it)"
     fi
+    fc_unknown_note
     fc_say "done: fleet rules layer removed ($CLIS)"
     ;;
   *) fc_die "usage: fleet rules refresh|uninstall|path|scope [--dry-run] [--cli LIST] [--rules-scope global|lanes]" ;;

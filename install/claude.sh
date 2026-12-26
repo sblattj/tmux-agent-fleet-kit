@@ -82,12 +82,13 @@ mkt_source() {
   jq -r --arg m "$MKT" '.extraKnownMarketplaces[$m].source // empty
     | if .source == "directory" then .path else tojson end' "$SETTINGS" 2>/dev/null || true
 }
-# the plugin as `claude plugin list --json` sees it: ok | disabled | absent | gone:<dir> | elsewhere:<dir>
+# the plugin as `claude plugin list --json` sees it: ok | disabled | absent | unknown (the call failed) | gone:<dir> | elsewhere:<dir>
 # gone: the fleet-kit marketplace is a directory that no longer exists (claude 2.1.334 then lists the plugin with
 # readFromFolder null and keeps serving its cached copy; issue #284)
 plugin_state() {
   local row dir en src
-  row=$(cl plugin list --json 2>/dev/null | jq -r --arg id "$PLUGIN_ID" \
+  row=$(cl plugin list --json 2>/dev/null) || { echo unknown; return; }
+  row=$(printf '%s\n' "$row" | jq -r --arg id "$PLUGIN_ID" \
     '[.[]? | select(.id == $id)][0] // empty | "\(.enabled)\t\(.readFromFolder // "")"' 2>/dev/null) || row=
   [ -n "$row" ] || { echo absent; return; }
   en=${row%%$'\t'*}; dir=${row#*$'\t'}
@@ -118,11 +119,11 @@ settings_managed() {
 # (that step is the one that failed with "Marketplace 'fleet-kit' not found" in the issue).
 repoint_plugin() {
   local was=$1 add="$CLAUDE_BIN plugin marketplace add $FC_REPO" st
-  settings_managed "marketplace add" && return 0
+  settings_managed "marketplace add" && return 1  # still the old one until the keys are set by hand
   if [ "$FC_DRY" = 1 ]; then fc_say "would re-point: claude plugin marketplace $MKT $was (gone) -> $FC_REPO ($add)"; return 0; fi
   if ! cl plugin marketplace add "$FC_REPO" >/dev/null; then fc_warn "failed or timed out: $add (run it by hand)"; return 1; fi
   st=$(plugin_state)
-  if [ "$st" = absent ] || [ "$st" = disabled ]; then
+  if [ "$st" = absent ] || [ "$st" = unknown ] || [ "$st" = disabled ]; then
     cl plugin install "$PLUGIN_ID" --scope user >/dev/null || { fc_warn "failed or timed out: $CLAUDE_BIN plugin install $PLUGIN_ID --scope user (run it by hand)"; return 1; }
     st=$(plugin_state)
   fi
@@ -142,11 +143,12 @@ claude_plugin() {
   case $st in
     ok) fc_say "unchanged: plugin $PLUGIN_ID (skills fleet:<name>, MCP plugin:fleet:fleet) loads from $FC_REPO"; return 0 ;;
     disabled) fc_warn "plugin $PLUGIN_ID is installed but disabled; leaving it (enable it with: $CLAUDE_BIN plugin enable $PLUGIN_ID)"; return 0 ;;
-    gone:*) repoint_plugin "${st#gone:}"; return 0 ;;
+    gone:*) repoint_plugin "${st#gone:}" || [ "$PLUGIN_ONLY" != 1 ] || return 1; return 0 ;;  # issue #542: fleet update names it
     elsewhere:*)
       fc_warn "plugin $PLUGIN_ID loads from ${st#elsewhere:}, not this checkout; leaving it. To move it here run: $add (re-points the $MKT marketplace in place)"
       return 0 ;;
   esac
+  if [ "$PLUGIN_ONLY" = 1 ] && [ "$st" = unknown ]; then fc_warn "failed or timed out: $CLAUDE_BIN plugin list --json"; return 1; fi
   [ "$PLUGIN_ONLY" = 1 ] && return 0  # fleet update: never installs a plugin that was not there
   settings_managed install && return 0
   if [ "$FC_DRY" = 1 ]; then fc_say "would run: $add && $ins"; return 0; fi
@@ -179,7 +181,7 @@ old_skills() {
 
 if [ "$PLUGIN_ONLY" = 1 ]; then  # fleet update (issue #284): only re-point a stale marketplace
   command -v "$CLAUDE_BIN" >/dev/null 2>&1 || { fc_warn "claude is not on PATH: the fleet-kit marketplace still points at $(mkt_source); run: $CLAUDE_BIN plugin marketplace add $FC_REPO"; exit 0; }
-  claude_plugin; exit 0
+  claude_plugin || exit 1; exit 0
 fi
 fc_link_bins
 claude_plugin

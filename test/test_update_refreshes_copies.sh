@@ -17,8 +17,9 @@ unset CODEX_HOME KIRO_HOME CLAUDE_CONFIG_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_S
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-refreshcopies.XXXXXX")
 tmp=$(cd "$tmp" && pwd -P)
-cleanup() { local rc=$?; rm -rf "${tmp:?}"; exit "$rc"; }
+cleanup() { local rc=$?; own_tmux_clean; rm -rf "${tmp:?}"; exit "$rc"; }
 trap cleanup EXIT
+. "$ROOT/test/own_tmux.sh"  # never the live tmux server
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
@@ -137,5 +138,6 @@ grep -q '^STILL OLD: agy .*run: fleet install agy --no-desks --allow-git-dir$' "
 eq "git dir: skill left as it was" "$(state "$H/.gemini/config/skills/running-the-decisions-desk/SKILL.md")" stale
 eq "git dir: agy agent still refreshed" "$(state "$H/.gemini/config/agents/fleet-decide.md")" fresh
 
+own_tmux_check
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAILED"
 [ "$fails" = 0 ]

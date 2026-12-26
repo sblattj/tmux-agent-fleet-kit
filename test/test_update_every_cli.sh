@@ -15,7 +15,7 @@ unset CODEX_HOME KIRO_HOME CLAUDE_CONFIG_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_S
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-everycli.XXXXXX")
 tmp=$(cd "$tmp" && pwd -P)
-cleanup() { local rc=$?; rm -rf "${tmp:?}"; exit "$rc"; }
+cleanup() { local rc=$?; own_tmux_clean; rm -rf "${tmp:?}"; exit "$rc"; }
 trap cleanup EXIT
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }
@@ -34,6 +34,7 @@ for c in claude codex opencode kiro-cli; do
   printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$c" "$tmp/calls.log" > "$tmp/bin/$c"; chmod +x "$tmp/bin/$c"
 done
 export PATH="$tmp/bin:$PATH"
+. "$ROOT/test/own_tmux.sh"  # never the live tmux server
 : > "$tmp/calls.log"
 
 A=$(tr -d ' \n' < "$ROOT/VERSION")
@@ -48,6 +49,7 @@ for f in roles/decide.md roles/codex-outbox-deny.rules roles/decide.codex.toml s
 done
 jq --arg m "$M" '.description += " " + $m' "$src/roles/decide.opencode.json" > "$tmp/oc.json" && mv "$tmp/oc.json" "$src/roles/decide.opencode.json"
 git -C "$src" rm -q skills/running-the-decisions-desk/desk.sh  # a file the new release no longer has
+git -C "$src" rm -rq skills/retiring-the-fleet-into-handoffs  # and a whole skill
 echo "$B" > "$src/VERSION"
 git -C "$src" commit -qam "v$B" && git -C "$src" tag "v$B"
 
@@ -94,6 +96,8 @@ eq "opencode goal plugin at the pin" "$(git -C "$P" describe --tags)" "$PIN"
 eq "opencode /goal entry" "$(jq -r '.command.goal.template' "$OC")" '$ARGUMENTS'
 for c in codex opencode kiro agy; do eq "$c marker" "$(marker "$c")" "v$B"; done
 eq "a skill file the release dropped is gone" "$([ -e "$H/.gemini/config/skills/running-the-decisions-desk/desk.sh" ] && echo there || echo gone)" gone
+eq "a skill the release dropped is retired" "$([ -e "$H/.gemini/config/skills/retiring-the-fleet-into-handoffs" ] && echo there || echo gone)" gone
+has "a dropped skill: its copy is named" '^retired: skill retiring-the-fleet-into-handoffs.*kept in .*install-backups' "$tmp/update.log"
 hasnt "no edit is reported when nothing was edited" "had changed" "$tmp/update.log"
 eq "doctor: codex files fine" "$(doc codex)" none
 printf 'v0.0.1 2026-01-01T00:00:00Z\n' > "$H/.config/fleet/installed/codex"
@@ -181,6 +185,81 @@ for d in .codex .kiro .gemini .config/opencode; do eq "claude only: no $d writte
 eq "claude only: no plugin fetched" "$(git -C "$P" describe --tags)" v0.0.1
 eq "claude only: one marker, moved" "$(ls "$H/.config/fleet/installed" | grep -v '^\.' | tr '\n' ' ')$(marker claude)" "claude v$B"
 hasnt "claude only: no other CLI is mentioned" 'codex|opencode|kiro|agy' "$tmp/update.log"
+
+# 8. agy's config is in a git repo: named with the command that works, and only while there is something to write
+new_home gitdir; mkdir -p "$H/.gemini"; git -C "$H/.gemini" init -q
+inst agy --allow-git-dir
+update
+eq "git repo: update exits 4" "$rc" 4
+has "git repo: names the flag too" '^STILL OLD: agy.*fleet install agy --no-desks --allow-git-dir$' "$tmp/update.log"
+fleet install agy --no-desks --allow-git-dir > "$tmp/install.log" 2>&1; eq "git repo: the named command works" "$?" 0
+update
+eq "git repo: with nothing to write, an update exits 0" "$rc" 0
+hasnt "git repo: and names nothing" 'STILL OLD' "$tmp/update.log"
+
+# 9. an opencode.json the kit never wrote to, with a comment and a "fleet-..." of the user's own
+new_home notours; inst codex; mkdir -p "$H/.config/opencode"
+printf '// mine\n{"mcp": {"fleet-of-cars": {"type": "local"}}}\n' > "$H/.config/opencode/opencode.json"
+update
+eq "not ours: update exits 0" "$rc" 0
+hasnt "not ours: opencode is not named" 'STILL OLD' "$tmp/update.log"
+
+# 10. lanes scope: an edited OpenCode prompt is named, and its copy outlives a move back to global
+all lanes; fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+L=$H/.config/fleet/lanes/decide.md
+printf '\n%s\n' "$E" >> "$L"
+update
+eq "lanes: update exits 0" "$rc" 0
+has "lanes: names the prompt" '^WARN: you had changed .*lanes/decide.md; .* is in ' "$tmp/update.log"
+fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
+eq "lanes: the prompts are gone after the move to global" "$([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" gone
+eq "lanes: the edit is still kept" "$(grep -rlq "$E" "$H" && echo kept || echo lost)" kept
+
+# 11. after `fleet uninstall` the role files stay and can't be refreshed: named; Claude has nothing left, so it is not
+all unlayered; mkdir -p "$H/.claude"; inst claude
+fleet uninstall > "$tmp/uninstall.log" 2>&1
+update
+eq "uninstalled: update exits 4" "$rc" 4
+for c in codex opencode kiro agy; do has "uninstalled: names $c" "^STILL OLD: $c .*fleet install $c --no-desks" "$tmp/update.log"; done
+hasnt "uninstalled: not Claude" '^STILL OLD: claude' "$tmp/update.log"
+eq "uninstalled: doctor has nothing on Claude's files" "$(doc claude)" none
+eq "uninstalled: the rules are not put back" "$([ -e "$H/.config/fleet/AGENTS.fleet.md" ] && echo back || echo out)" out
+
+# 12. the Claude plugin's marketplace is gone and can't be put back
+new_home plugin; mkdir -p "$H/.claude"; inst claude
+printf '{"extraKnownMarketplaces": {"fleet-kit": {"source": {"source": "directory", "path": "%s"}}}}\n' "$tmp/moved-away" > "$H/.claude/settings.json"
+mkdir -p "$tmp/failbin"; printf '#!/bin/sh\nexit 1\n' > "$tmp/failbin/claude"; chmod +x "$tmp/failbin/claude"
+PATH=$tmp/failbin:$PATH update
+eq "plugin: claude can't be asked: update exits 4" "$rc" 4
+has "plugin: names Claude and its command" '^STILL OLD: claude.*fleet install claude --no-desks' "$tmp/update.log"
+cat > "$tmp/failbin/claude" <<'EOF'
+#!/bin/sh
+[ "$2" = list ] || exit 1
+echo '[{"id": "fleet@fleet-kit", "enabled": true, "readFromFolder": null}]'
+EOF
+PATH=$tmp/failbin:$PATH update
+eq "plugin: it can't be re-pointed: update exits 4" "$rc" 4
+has "plugin: names it again" '^STILL OLD: claude.*fleet install claude --no-desks' "$tmp/update.log"
+
+# 13. a run id left in the environment (a tmux server can hand one to every lane) never reuses the older run's copies
+all runid; S=$H/.gemini/config/skills/running-the-decisions-desk/SKILL.md; C=$H/.codex/fleet-decide.config.toml
+export FC_RUN_ID=left-over
+for e in edit-one edit-two; do
+  printf '\n# %s\n' "$e" | tee -a "$S" >> "$C"
+  fleet rules refresh > "$tmp/$e.log" 2>&1
+  while IFS= read -r c; do grep -rq "$e" "$c" 2>/dev/null || fail "run id: $c does not hold $e"; done < <(sed -n 's/^WARN: you had changed .* is in //p' "$tmp/$e.log")
+  eq "run id: $e, both files named" "$(grep -c 'you had changed' "$tmp/$e.log")" 2
+done
+unset FC_RUN_ID
+
+# 14. a file that was already right is remembered too, so a later edit of it is named
+rm "$H/.config/fleet/installed/.files"; fleet rules refresh > "$tmp/again.log" 2>&1
+eq "an unchanged Kiro agent is on the list" "$(grep -c 'agents/fleet-decide.json$' "$H/.config/fleet/installed/.files")" 1
+
+fleet rules refresh --help > "$tmp/help.log" 2>&1
+hasnt "the help shows no code" '^set -eu' "$tmp/help.log"
+
+own_tmux_check
 
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAILED"
 [ "$fails" = 0 ]

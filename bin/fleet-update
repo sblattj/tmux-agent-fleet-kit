@@ -66,6 +66,7 @@ update_main() {
   [ "$dry" = 0 ] || python_prefix="fleet update: real update would refuse: "
   fleet_python_check "$python_prefix" "; nothing changed" || return $?
   STAGE= REFRESH_RC=0
+  unset FC_RUN_ID  # an id left in the environment by an older run would skip this run's copies of your edits (#542)
   T=${FLEET_UPDATE_TIMEOUT:-20}
   REPO=${FLEET_UPDATE_REPO:-sblattj/tmux-agent-fleet-kit}
   PREFIX_BIN=${FLEET_PREFIX:-$HOME/.local}/bin
@@ -232,7 +233,11 @@ print(s.get("path","") if s.get("source")=="directory" else (json.dumps(s) if s 
   [ -n "$src" ] || return 0
   if [ -d "$src" ] && [ "$(cd "$src" && pwd -P)" = "$ROOT" ]; then echo "unchanged: claude plugin marketplace fleet-kit -> $ROOT"; return 0; fi
   local a=(--plugin-only --no-desks); [ "$dry" = 1 ] && a+=(--dry-run)
-  bash "$ROOT/install/claude.sh" "${a[@]}" || echo "WARN: the claude plugin check failed; rerun: fleet install claude --no-desks" >&2
+  bash "$ROOT/install/claude.sh" "${a[@]}" && return 0
+  echo "WARN: the claude plugin check failed; rerun: fleet install claude --no-desks" >&2
+  [ "$dry" = 0 ] || return 0
+  echo "STILL OLD: claude loads the fleet plugin from $src, not from this kit; fix what the lines above name, then run: fleet install claude --no-desks" >&2
+  [ "$REFRESH_RC" != 0 ] || REFRESH_RC=4
 }
 
 # The destination release owns the migration. A same-version call lets it resume

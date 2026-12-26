@@ -80,7 +80,7 @@ fc_same_plus_newline() {
 # the files the kit owns whole; a file it only merges into (config.toml, CLAUDE.md, AGENTS.md) is not one
 fc_owned() {
   case $1 in
-    */fleet-*.config.toml|*/rules/fleet-outbox.rules|*/agents/fleet-*.json|*/agents/fleet-*.md|*/steering/AGENTS.fleet.md|*/rules/fleet-rules.md|"$FC_FLEET_MD") return 0 ;;
+    */fleet-*.config.toml|*/rules/fleet-outbox.rules|*/agents/fleet-*.json|*/agents/fleet-*.md|*/steering/AGENTS.fleet.md|*/rules/fleet-rules.md|"$FC_LANES_DIR"/*.md|"$FC_FLEET_MD") return 0 ;;
   esac
   return 1
 }
@@ -93,11 +93,11 @@ fc_known() { # key: the checksum the kit last wrote, empty when it has none
   [ -f "$FC_FLEET_DIR/installed/.files" ] || return 0
   K=$1 awk -F '\t' '$2 == ENVIRON["K"] {print $1}' "$FC_FLEET_DIR/installed/.files"
 }
-fc_remember() { # key sum
+fc_remember() { # key sum (an empty sum takes the key off the list)
   local list=$FC_FLEET_DIR/installed/.files stage
   [ "$FC_DRY" != 1 ] && [ "$(fc_known "$1")" != "$2" ] || return 0
   mkdir -p "$FC_FLEET_DIR/installed" && stage=$(mktemp "$list.XXXXXX") || return 0
-  { [ ! -f "$list" ] || K=$1 awk -F '\t' '$2 != ENVIRON["K"]' "$list"; printf '%s\t%s\n' "$2" "$1"; } > "$stage" && mv -f "$stage" "$list"
+  { [ ! -f "$list" ] || K=$1 awk -F '\t' '$2 != ENVIRON["K"]' "$list"; [ -z "$2" ] || printf '%s\t%s\n' "$2" "$1"; } > "$stage" && mv -f "$stage" "$list"
 }
 fc_replaced() { # key, the sum it had, what to call it, where its copy is
   local known; known=$(fc_known "$1")
@@ -105,11 +105,17 @@ fc_replaced() { # key, the sum it had, what to call it, where its copy is
   elif [ "$known" != "$2" ]; then fc_warn "you had changed $3; the kit's version replaced it, and your text is in $4"; fi
 }
 fc_unknown_note() {
-  local list=$FC_FLEET_DIR/installed/.replaced.$FC_RUN_ID
-  [ -s "$list" ] || return 0
-  fc_say "note: $(LC_ALL=C sort -u "$list" | grep -c .) kit file(s) replaced; any change of your own in them is in these copies:"
-  LC_ALL=C sort -u "$list" | sed 's/^/  /'
-  rm -f "$list"
+  local list all=""
+  for list in "$FC_FLEET_DIR"/installed/.replaced.*; do  # also the ones of a run that stopped before it said so
+    [ -s "$list" ] || continue
+    all="$all$(cat "$list")
+"
+    [ "$FC_DRY" = 1 ] || rm -f "$list"
+  done
+  [ -n "$all" ] || return 0
+  all=$(printf '%s' "$all" | LC_ALL=C sort -u)
+  fc_say "note: $(printf '%s\n' "$all" | grep -c .) kit file(s) replaced; any change of your own in them is in these copies:"
+  printf '%s\n' "$all" | sed 's/^/  /'
 }
 
 # Write $1 (temp file) to $2 (target) when different (fc_same); backs up an existing target first.
@@ -450,6 +456,7 @@ fc_jq_edit() {
   # issue #1051: the same JSON in the same key order is no change, however the file is spaced or ends. Both sides go
   # through jq, so a number it respells (1e-7) does not count either.
   if [ "$in" = "$target" ] && [ "$(jq -c . "$target")" = "$(jq -c . "$out")" ]; then
+    if [ "$FC_DRY" != 1 ] && fc_owned "$target"; then fc_remember "$target" "$(fc_sum "$target")"; fi
     fc_say "unchanged: $label ($target)"; rm -f "$out"; return 0
   fi
   [ "$in" = "$target" ] || rm -f "$in"
@@ -544,6 +551,28 @@ fc_link_skill() {
   fc_say "linked: skill $n $dst -> $src"
 }
 
+# The skills the kit wrote to $1 (its list has them) that this release no longer has, one name a line.
+fc_dropped_skills() {
+  local k n
+  [ -f "$FC_FLEET_DIR/installed/.files" ] || return 0
+  D=$1/ awk -F '\t' 'index($2, ENVIRON["D"]) == 1 {print $2}' "$FC_FLEET_DIR/installed/.files" | while IFS= read -r k; do
+    n=${k#"$1/"}
+    if [ -d "$k" ] && [ ! -L "$k" ] && [ ! -d "$FC_REPO/skills/$n" ]; then printf '%s\n' "$n"; fi
+  done
+}
+
+# True when fc_copy_skills has something to write in $1: nothing to write needs no --allow-git-dir (issue #542).
+fc_skills_differ() {
+  local dest=$1 d n
+  for d in "$FC_REPO"/skills/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    [ ! -L "$dest/$n" ] || continue  # a link is never written through
+    [ -d "$dest/$n" ] && diff -rq -x .DS_Store -x __pycache__ "$d" "$dest/$n" >/dev/null 2>&1 || return 0
+  done
+  [ -n "$(fc_dropped_skills "$dest")" ]
+}
+
 # Copy every skills/<name>/ into $1/<name>/ (--link: symlink it instead, issue #81). A copy that differs moves whole to
 # the backup dir first (issue #542: your edits are kept, and a file the new release dropped does not stay behind).
 fc_copy_skills() {
@@ -574,6 +603,17 @@ fc_copy_skills() {
       fc_remember "$dest/$n" "$(fc_sum "$dest/$n")"
       fc_say "copied: skill $n -> $dest/$n"
     fi
+  done
+  fc_dropped_skills "$dest" | while IFS= read -r n; do
+    if [ "$FC_DRY" = 1 ]; then fc_say "would retire: skill $n, which this kit no longer has ($dest/$n)"; continue; fi
+    if [ "$(fc_known "$dest/$n")" = "$(fc_sum "$dest/$n")" ]; then
+      mkdir -p "$bdir"
+      mv "$dest/$n" "$bdir/$n" || fc_die "could not move $dest/$n to $bdir/$n"
+      fc_say "retired: skill $n, which this kit no longer has (kept in $bdir/$n)"
+    else
+      fc_warn "this kit no longer has the skill $n, but you had changed your copy, so it stays: $dest/$n"
+    fi
+    fc_remember "$dest/$n" ""
   done
 }
 
@@ -671,7 +711,7 @@ fc_retire_role_files() {
     case " $FC_DESK_ROLES_1X " in *" $r "*) why="desk retired in 1.0" ;; esac
     if [ "$FC_DRY" = 1 ]; then fc_say "would retire: stale $label fleet-$r ($f, $why)"; continue; fi
     mv "$f" "$f.fleet-bak.$FC_RUN_ID"
-    fc_say "retired: stale $label fleet-$r ($f, $why)"
+    fc_say "retired: stale $label fleet-$r ($f, $why; kept in $f.fleet-bak.$FC_RUN_ID)"
   done
 }
 
@@ -774,6 +814,7 @@ fc_install_opencode_roles() {
   if [ -f "$target" ] && jq -e --argjson o "$old" '(.agent // {}) | keys | any(. as $k | $o | index($k))' "$target" >/dev/null 2>&1; then
     fc_jq_edit "$target" "retired opencode agents $(jq -r --argjson o "$old" '[(.agent // {}) | keys[] | select(. as $k | $o | index($k))] | join(", ")' "$target")" \
       --argjson o "$old" '.agent |= with_entries(select(.key as $k | $o | index($k) | not))'
+    [ "$FC_DRY" = 1 ] || fc_say "kept: $target as it was, with those agents, is in $target.fleet-bak.$FC_RUN_ID"
   fi
   for f in "$FC_ROLES_DIR"/*.opencode.json; do
     [ -f "$f" ] || continue
@@ -920,5 +961,6 @@ fc_desks_up() { # cli
     return 0
   fi
   fc_say "running: $fb desks up --cli $cli"
-  "$fb" desks up --cli "$cli" || fc_die "fleet desks up failed (install itself is done); rerun it by hand: fleet desks up --cli $cli, or install with --no-desks"
+  # not FC_RUN_ID: a tmux server started here would hand it to every lane, and a later run would reuse this run's copies
+  env -u FC_RUN_ID "$fb" desks up --cli "$cli" || fc_die "fleet desks up failed (install itself is done); rerun it by hand: fleet desks up --cli $cli, or install with --no-desks"
 }

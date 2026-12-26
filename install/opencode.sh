@@ -92,7 +92,8 @@ fc_jq_edit "$STATE_OC/kv.json" "opencode upsell dialogs off in kv.json" \
 
 fc_opencode_rules "$CONF"
 
-fc_mark_installed opencode
+# issue #542: with a plugin left on an older release, the marker keeps the old version, so fleet doctor still says so
+if [ -n "$OC_PLUGIN_KEPT" ] && [ -f "$FC_FLEET_DIR/installed/opencode" ]; then fc_unknown_note; else fc_mark_installed opencode; fi
 fc_ui_page
 fc_desks_up opencode
 fc_say "done: OpenCode install (config in $CONF)"

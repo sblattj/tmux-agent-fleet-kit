@@ -6,6 +6,7 @@ REF=${FLEET_OC_GOAL_PLUGIN_REF:-v1.6.0}
 PLUGIN_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/opencode-goal-pro-max-complete-plugin
 C_URL=${FLEET_OC_COMPACT_PLUGIN_URL:-https://github.com/sblattj/opencode-compact-at-token-limit}
 C_REF=${FLEET_OC_COMPACT_PLUGIN_REF:-v0.1.2}
+OC_PLUGIN_KEPT=  # set when oc_plugin left an older clone in place
 C_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/opencode-compact-at-token-limit
 
 # oc_plugin LABEL URL REF DIR: clone a plugin at REF into DIR, or reuse what is there
@@ -19,6 +20,7 @@ oc_plugin() {
       fc_say "unchanged: $label already cloned at $dir ($old)"
     elif [ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]; then
       fc_warn "$label at $dir has local changes, so it stays at $old (wanted $ref); commit or drop them and run this again"
+      OC_PLUGIN_KEPT=1
     elif [ "$FC_DRY" = 1 ]; then
       fc_say "would run: git -C $dir fetch --depth 1 origin tag $ref && git -C $dir checkout $ref (now $old)"
     else
