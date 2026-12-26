@@ -25,6 +25,7 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 import fleet_mesh as mesh  # noqa: E402
+import fleet_rows  # noqa: E402
 import fleet_side as side  # noqa: E402
 
 TERMINAL = {"success": "done", "error": "failed", "aborted": "failed", "unavailable": "failed",
@@ -72,12 +73,11 @@ def is_run_record(d):
 def _ps():
     """{pid: (ppid, args)} from one ps call."""
     try:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace",
-                             timeout=10).stdout
+        out = fleet_rows.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     t = {}
-    for ln in out.splitlines():
+    for ln in fleet_rows.split(out):
         f = ln.split(None, 2)
         if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
             t[int(f[0])] = (int(f[1]), f[2] if len(f) > 2 else "")

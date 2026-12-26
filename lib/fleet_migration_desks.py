@@ -18,6 +18,7 @@ import fleet_desk_tabs
 import fleet_live_nudge
 import fleet_migration_panes as panes
 import fleet_pane_owner as owner
+import fleet_rows
 import fleet_side
 import fleet_side_lifecycle
 import fleet_update_migration as core
@@ -158,10 +159,9 @@ def wait_restart(ctx, desk, pending=False):
 
 def processes():
     """{pid: (parent, command)}"""
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], stdout=subprocess.PIPE, text=True, errors="replace", timeout=20,
-                         check=True).stdout
+    out = fleet_rows.run(["ps", "-axo", "pid=,ppid=,command="], stdout=subprocess.PIPE, timeout=20, check=True).stdout
     return {int(pid): (int(up), command) for pid, up, command in
-            ((ln.split(None, 2) + [""])[:3] for ln in out.splitlines() if ln.strip())}
+            ((ln.split(None, 2) + [""])[:3] for ln in fleet_rows.split(out) if ln.strip())}
 
 
 def above():

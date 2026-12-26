@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_name_holder as nh  # noqa: E402  a process's exact argv
+import fleet_rows  # noqa: E402
 import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
 
 state_dir = adoption.state_dir
@@ -55,7 +56,7 @@ PANE_ID = re.compile(r"^%\d+$")
 
 
 def _ps(args):
-    p = subprocess.run([PS] + args, capture_output=True, text=True, timeout=15, env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/bin:/usr/bin"})
+    p = fleet_rows.run([PS] + args, capture_output=True, timeout=15, env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/bin:/usr/bin"})
     if p.returncode != 0 and not p.stdout:
         raise OSError("ps exited %d" % p.returncode)
     return p.stdout
@@ -64,7 +65,7 @@ def _ps(args):
 def _proc_table():
     """{pid: (ppid, comm)} for every process."""
     out = {}
-    for ln in _ps(["-axo", "pid=,ppid=,comm="]).splitlines():
+    for ln in fleet_rows.split(_ps(["-axo", "pid=,ppid=,comm="])):
         f = ln.split(None, 2)
         if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
             out[int(f[0])] = (int(f[1]), f[2].strip() if len(f) > 2 else "")
@@ -158,25 +159,25 @@ def _pane_id(pane_pid, server_pid):
         return None
     clean = {"LC_ALL": "C", "PATH": "/bin:/usr/bin:/usr/sbin"}
     try:
-        socks = subprocess.run([LSOF, "-a", "-p", str(server_pid), "-U", "-F", "n"], capture_output=True, text=True,
+        socks = fleet_rows.run([LSOF, "-a", "-p", str(server_pid), "-U", "-F", "n"], capture_output=True,
                                timeout=10, env=clean).stdout
-        exe = subprocess.run([LSOF, "-a", "-p", str(server_pid), "-d", "txt", "-F", "n"], capture_output=True,
-                             text=True, timeout=10, env=clean).stdout
+        exe = fleet_rows.run([LSOF, "-a", "-p", str(server_pid), "-d", "txt", "-F", "n"], capture_output=True,
+                             timeout=10, env=clean).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    binary = next((ln[1:] for ln in exe.splitlines() if ln.startswith("n/") and _is_tmux(os.path.basename(ln[1:]))),
+    binary = next((ln[1:] for ln in fleet_rows.split(exe) if ln.startswith("n/") and _is_tmux(os.path.basename(ln[1:]))),
                   None)
     if not binary:
         return None
-    for sock in (ln[1:] for ln in socks.splitlines() if ln.startswith("n/")):
+    for sock in (ln[1:] for ln in fleet_rows.split(socks) if ln.startswith("n/")):
         try:
             if not stat.S_ISSOCK(os.stat(sock).st_mode):
                 continue
-            out = subprocess.run([binary, "-S", sock, "list-panes", "-a", "-F", "#{pane_pid} #{pane_id}"],
-                                 capture_output=True, text=True, timeout=10, env=dict(clean, HOME="/")).stdout
+            out = fleet_rows.run([binary, "-S", sock, "list-panes", "-a", "-F", "#{pane_pid} #{pane_id}"],
+                                 capture_output=True, timeout=10, env=dict(clean, HOME="/")).stdout
         except (OSError, subprocess.SubprocessError):
             continue
-        for ln in out.splitlines():
+        for ln in fleet_rows.split(out):
             f = ln.split()
             if len(f) == 2 and f[0] == str(pane_pid) and PANE_ID.match(f[1]):
                 return f[1]
@@ -358,7 +359,7 @@ class NotAllowed(PermissionError):
 def _commands(pids):
     """{pid: (has a terminal, its argv)}; the argv is exact for the user's own processes, else ps's text split."""
     out = {}
-    for ln in _ps(["-ww", "-o", "pid=,tty=,command=", "-p", ",".join(str(p) for p in pids)]).splitlines():
+    for ln in fleet_rows.split(_ps(["-ww", "-o", "pid=,tty=,command=", "-p", ",".join(str(p) for p in pids)])):
         f = ln.split(None, 2)
         if len(f) >= 2 and f[0].isdigit():
             argv = (nh.procargs(int(f[0])) or ([], []))[0]

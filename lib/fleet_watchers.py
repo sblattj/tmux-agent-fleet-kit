@@ -37,6 +37,7 @@ import fleet_account_dialog as ad  # noqa: E402
 import fleet_cred_env as cred_env  # noqa: E402
 import fleet_desk_layout as dl  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
+import fleet_rows  # noqa: E402
 import fleet_table  # noqa: E402
 
 NAMES = ("account-dialog", "desk-layout")
@@ -72,12 +73,12 @@ def alive(pid):
 def ps_rows():
     """{pid: (ppid, command line)}, {} when ps does not answer."""
     try:
-        out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True,
-                             errors="replace", timeout=10, stdin=subprocess.DEVNULL).stdout
+        out = fleet_rows.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, timeout=10,
+                             stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     rows = {}
-    for line in out.splitlines():
+    for line in fleet_rows.split(out):
         r = line.split(None, 2)
         if len(r) == 3 and r[0].isdigit() and r[1].isdigit():
             rows[int(r[0])] = (int(r[1]), r[2])
@@ -131,10 +132,9 @@ def ad_pane(pid):
     if not pid:
         return None
     try:
-        out = subprocess.run(mesh._tmux_argv("list-panes", "-a", "-F",
+        out = fleet_rows.run(mesh._tmux_argv("list-panes", "-a", "-F",
                                              "#{session_name}\t#{window_name}\t#{pane_id}\t#{pane_pid}\t"
-                                             "#{pane_start_command}"), capture_output=True, text=True,
-                             errors="replace", timeout=15, stdin=subprocess.DEVNULL).stdout
+                                             "#{pane_start_command}"), capture_output=True, timeout=15, stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     rows = ps_rows()
@@ -144,7 +144,7 @@ def ad_pane(pid):
         if not p or p <= 1:
             break
         up.add(p)
-    for line in (out or "").splitlines():
+    for line in fleet_rows.split(out):
         f = line.split("\t", 4)
         if len(f) == 5 and f[0] == ad.bg_session() and f[1] == ad.FROM and "fleet_account_dialog.py" in f[4] \
                 and f[3].isdigit() and int(f[3]) in up:

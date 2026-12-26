@@ -50,6 +50,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_tmux_restart_hold as rh  # noqa: E402
+import fleet_rows  # noqa: E402
 
 PAUSED = "the fleet is paused"  # in every reason; fleet_mesh and fleet_decisions look for it
 NOT_SAFE = 3
@@ -461,8 +462,8 @@ def item(kind, name, what, block=True, lane=None):
 
 
 def _lines(argv, timeout=60, env=None):
-    p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-                       universal_newlines=True, errors="replace", check=False, env=env)
+    p = fleet_rows.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                       check=False, env=env)
     if p.returncode:
         raise OSError((p.stderr.strip() or "exit %d" % p.returncode)[-200:])
     return p.stdout
@@ -575,12 +576,12 @@ def _pushes(mesh, fs, roots=None):
     if not panes and not roots:
         return []
     text = _lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"), timeout=15) if panes else ""
-    for ln in text.splitlines():
+    for ln in fleet_rows.split(text):
         a = ln.split()
         if len(a) == 2 and a[0] in panes:
             roots[int(a[1])] = panes[a[0]]
     kids, cmd = {}, {}
-    for ln in _lines(["ps", "-axww", "-o", "pid=,ppid=,command="]).splitlines():
+    for ln in fleet_rows.split(_lines(["ps", "-axww", "-o", "pid=,ppid=,command="])):
         a = ln.split(None, 2)
         if len(a) == 3 and a[0].isdigit() and a[1].isdigit():
             kids.setdefault(int(a[1]), []).append(int(a[0]))

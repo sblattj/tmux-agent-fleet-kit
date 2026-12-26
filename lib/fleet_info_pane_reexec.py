@@ -32,6 +32,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_rows  # noqa: E402
 
 ROOT = os.path.dirname(HERE)
 SCRIPT = os.path.join(HERE, "fleet_burn_pane.py")
@@ -305,8 +306,7 @@ def busy(st=None, pending=b"", job=None, ui=None):
 def tm(*args):
     sock = os.environ.get("FLEET_TMUX_SOCKET")
     argv = ["tmux", *(["-uL", sock] if sock else ["-u"]), *args]
-    p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       universal_newlines=True, timeout=10)
+    p = fleet_rows.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
     if p.returncode != 0:
         raise RuntimeError((p.stderr or "").strip() or "tmux %s exited %d" % (args[0], p.returncode))
     return p.stdout.rstrip("\n")
@@ -330,7 +330,7 @@ def start_command(raw):
 def tagged_panes():
     """[{pane, dead, pid, command}] for every live pane tagged @fleet-desk-burn-pane; [] without a server."""
     try:
-        sessions = tm("list-sessions", "-F", "#{session_name}").splitlines()
+        sessions = fleet_rows.split(tm("list-sessions", "-F", "#{session_name}"))
     except (RuntimeError, OSError, subprocess.SubprocessError):
         return []
     out, seen = [], set()

@@ -70,6 +70,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_rows  # noqa: E402
 
 PS = "/bin/ps" if os.path.exists("/bin/ps") else "/usr/bin/ps"
 PANE_ID = re.compile(r"^%\d+$")
@@ -101,7 +102,7 @@ def load_roster():
 
 
 def _ps(args):
-    p = subprocess.run([PS] + args, capture_output=True, text=True, timeout=15,
+    p = fleet_rows.run([PS] + args, capture_output=True, timeout=15,
                        env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/bin:/usr/bin"})
     # a list of every process that ps cut short is no list: what is missing would read as dead
     if p.returncode != 0 and (not p.stdout or args[0].startswith("-ax")):
@@ -112,7 +113,7 @@ def _ps(args):
 def proc_table():
     """{pid: (ppid, comm basename)} for every process; raises OSError when ps can't answer."""
     out = {}
-    for ln in _ps(["-axo", "pid=,ppid=,comm="]).splitlines():
+    for ln in fleet_rows.split(_ps(["-axo", "pid=,ppid=,comm="])):
         f = ln.split(None, 2)
         if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
             out[int(f[0])] = (int(f[1]), os.path.basename(f[2].strip()) if len(f) > 2 else "")
@@ -140,7 +141,7 @@ def proc_command(pid):
 def proc_commands():
     """{pid: command line} of every process; raises OSError when ps can't answer."""
     out = {}
-    for ln in _ps(["-axww", "-o", "pid=,command="]).splitlines():
+    for ln in fleet_rows.split(_ps(["-axww", "-o", "pid=,command="])):
         f = ln.split(None, 1)
         if f and f[0].isdigit():
             out[int(f[0])] = f[1].strip() if len(f) > 1 else ""
@@ -220,7 +221,7 @@ def panes():
         UNREAD["tmux"] = "tmux list-panes exit %d: %s" % (p.returncode, " ".join(err.split())[:200] or "no message")
         return None
     out = []
-    for ln in p.stdout.decode("utf-8", "replace").splitlines():
+    for ln in fleet_rows.split(p.stdout.decode("utf-8", "replace")):
         f = ln.split("\t")
         if len(f) >= 2 and PANE_ID.match(f[0]) and f[1].isdigit():
             out.append((f[0], int(f[1]), (f[2] if len(f) > 2 else "").strip().lower()))
