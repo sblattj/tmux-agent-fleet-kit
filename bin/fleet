@@ -1559,6 +1559,7 @@ cmd_launch() {
     [ -z "$split$splitdir$size" ] || die "--transport acp has no pane: --split/--of/--size do not apply"
   fi
   role_guard launch
+  local askrole=$role
   if [ -z "$role" ]; then if [ "$mode" = desk ]; then role=decide; else role=worker; fi; fi
   case $role in
     orchestrator) die "role orchestrator is renamed route (--role route)" ;;  # every mode, resume included (Q110 c)
@@ -1613,7 +1614,9 @@ cmd_launch() {
 
   # issue #1125: a standing desk (by name or role) never holds a goal
   local deskno
-  deskno=$(python3 "$ROOT/lib/fleet_goal_owner.py" is-desk "$name" "$role") || die "could not tell whether $name is a desk"
+  local rowrole=
+  [ -n "$askrole" ] || rowrole=$(roster_get "$name" role)
+  deskno=$(python3 "$ROOT/lib/fleet_goal_owner.py" is-desk "$name" "${rowrole:-$role}") || die "could not tell whether $name is a desk"
 
   local sid= text= resume=0
   case $mode in
@@ -1701,21 +1704,11 @@ cmd_launch() {
     fi
     gpath=${gpath:-$previous_goal}
   fi
-  # issue #1125: a desk whose row still carries an old goal comes back without it, and says so; never leave it down.
-  # Claude Code restores an active /goal with the conversation, so a resume of one gets /goal clear as its first prompt.
-  local deskclear=0
+  # issue #1125: a desk whose row still carries an old goal comes back without it; the line is printed further down,
+  # once the lane's env says where its conversation is
+  local deskclear=0 oldgoal=
   if [ "$deskno" != no ]; then
-    local oldgoal=${gpath:-$(roster_get "$name" goalFile)} oldline=
-    if [ "$resume" = 1 ] && [ "$cli" = claude ] && [ "$(PYTHONPATH="$ROOT/lib" python3 -c \
-        'import sys, fleet_mesh as m; print(m.transcript_goal(sys.argv[1])[0])' "$sid")" = active ]; then deskclear=1; fi
-    if [ -n "$oldgoal" ]; then oldline="started without its old goal ($oldgoal)"; fi
-    if [ "$deskclear" = 1 ]; then oldline="${oldline:-started without its old goal}, clearing the /goal its conversation held"
-    elif [ -n "$oldline" ] && [ "$resume" = 1 ] && [ "$cli" != claude ]; then oldline="$oldline; its $cli session may still hold one of its own, so check it"; fi
-    if [ -n "$oldline" ]; then
-      oldline="$name is a standing desk and a desk never holds a goal: $oldline"
-      printf 'fleet: %s\n' "$oldline" >&2
-      [ "$dry" = 1 ] || flog "$oldline"
-    fi
+    oldgoal=${gpath:-$(roster_get "$name" goalFile)}
     gpath=
     [ "$resumed_mode" != goal ] || resumed_mode=desk
   fi
@@ -1735,8 +1728,6 @@ cmd_launch() {
     # issue #1063, fleet restart --all: a lane whose goal waits or is over comes back with no first prompt, so it takes no turn
     if [ "${FLEET_RESUME_QUIET:-}" = 1 ] && [ -z "$move_resume" ]; then resume_text=; fi
     if [ -n "$rpin" ]; then resume_text="${goal_note:+$goal_note$'\n\n'}$(cat "$rpin")"; fi
-    # issue #1125: the one first prompt goes to /goal clear; desks restart's re-arm prompt then goes to the inbox
-    [ "$deskclear" = 0 ] || resume_text="/goal clear"
   fi
   # issue #152: one lane per independent item. A new worker launch (goal or prompt, not a relaunch) whose goal statement
   # or prompt names 2+ issue/PR refs is refused without --bundle-reason (or the goal JSON's bundleReason), dry runs too.
@@ -1926,6 +1917,35 @@ cmd_launch() {
     done <<< "$hout"
   fi
   for e in ${envs[@]+"${envs[@]}"}; do env_add "$e" "--env"; done
+
+  # issue #1125: never leave a desk down over an old goal; say in one line what happens to it. Claude Code restores an
+  # active /goal with the conversation, so such a resume gets /goal clear as its first prompt (Codex: after the start)
+  if [ "$deskno" != no ]; then
+    local oldline= held= h i
+    if [ "$resume" = 1 ] && [ "$cli" = claude ]; then
+      local homes=("${CLAUDE_CONFIG_DIR:-}" "${FLEET_CLAUDE_HOME:-}" "$HOME/.claude")
+      for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CONFIG_DIR ] || homes+=("${ENVV[$i]}"); done
+      for h in "${homes[@]}"; do
+        [ -n "$h" ] || continue
+        held=$(FLEET_CLAUDE_HOME="$h" PYTHONPATH="$ROOT/lib" python3 -c \
+          'import sys, fleet_mesh as m; print(m.transcript_goal(sys.argv[1])[0])' "$sid")
+        [ "$held" != active ] || break
+      done
+    fi
+    [ -z "$oldgoal" ] || oldline="started without its old goal ($oldgoal)"
+    if [ "$held" = active ]; then
+      oldline=${oldline:-started without its old goal}
+      if [ "$transport" = acp ]; then oldline="$oldline; its conversation still holds a /goal that could not be cleared over ACP"
+      else deskclear=1; resume_text="/goal clear"; oldline="$oldline, clearing the /goal its conversation held"; fi
+    elif [ -n "$oldline" ] && [ "$resume" = 1 ]; then
+      case $cli in claude|codex) ;; *) oldline="$oldline; its $cli session may still hold one of its own, so check it" ;; esac
+    fi
+    if [ -n "$oldline" ]; then
+      oldline="$name is a standing desk and a desk never holds a goal: $oldline"
+      printf 'fleet: %s\n' "$oldline" >&2
+      [ "$dry" = 1 ] || flog "$oldline"
+    fi
+  fi
   # issue #700, Q996: a compaction value from --env, the stored launch env or the prelaunch hook beats the kit's own
   # export, so it is capped at 200000 here too (lib/fleet_compact_cap.py; a lowered value warns on stderr). #704: the
   # same sources could switch compaction off (DISABLE_AUTO_COMPACT, DISABLE_COMPACT, OPENCODE_PURE: refused) or replace
@@ -2930,6 +2950,14 @@ EOF
   elif tail -c "+$((logat + 1))" "$STATE/log/fleet.log" 2>/dev/null | grep -F -e " $name exited rc=126" -e " $name exited rc=127" >/dev/null; then
     # issue #498: no proof, no wait, but never OK when the lane's own script already logged that the CLI could not start
     die "the $cli CLI of $name could not be started (rc 126 or 127 in $STATE/log/fleet.log); run bash $sh to see why"
+  fi
+  if [ "$deskno" != no ] && [ "$cli" = codex ] && [ "$resume" = 1 ] && [ "$transport" != acp ]; then  # issue #1125
+    local cleared
+    if ! cleared=$(python3 "$ROOT/lib/fleet_codex_goal.py" clear "$name" "$pane" "$(min "${FLEET_CODEX_UI_WAIT:-30}" "$PROOF_T")" "$sid" 2>&1); then
+      printf 'fleet: WARN %s: its codex session still holds a goal (%s); type /goal clear in its pane\n' "$name" "$cleared" >&2
+    elif [ -n "$cleared" ]; then
+      printf 'fleet: %s is a standing desk and a desk never holds a goal: cleared the goal its codex session held\n' "$name" >&2
+    fi
   fi
   roster_merge "$name" '{"launchPending":false}'
   if [ "$deskclear" = 1 ] && [ -n "$rpin" ]; then  # issue #1125

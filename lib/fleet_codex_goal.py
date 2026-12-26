@@ -642,6 +642,27 @@ def pane_session(name, pane):
     return next(iter(owners)) if len(owners) == 1 else None
 
 
+def _type_clear(name, pane, sid, wait, confirm, permitted):
+    try:
+        _submit(pane, "/goal clear", wait, permitted)
+    except RuntimeError as err:  # issue #701: first submit of a named resume, as in set_goal
+        if CLEARED_OWN not in str(err):
+            raise
+        _submit(pane, "/goal clear", wait, permitted)
+    if not _poll(lambda: goal_row(name, sid) is None, confirm):
+        raise RuntimeError("the Codex session did not clear its prior goal")
+
+
+def clear_goal(name, pane, sid, wait, permitted):
+    """True when the session held a goal and it was cleared; False when it held none (issue #1125: a desk's)."""
+    if not goal_row(name, sid):
+        return False
+    if _poll(lambda: pane_session(name, pane), min(wait, 5)) != sid or not permitted():
+        raise RuntimeError("the Codex pane does not own the roster session")
+    _type_clear(name, pane, sid, wait, wait, permitted)
+    return True
+
+
 def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None, moving=False,
              before_typing=None):
     # Codex accepts /goal as a slash command in the composer, but treats a startup /goal as ordinary text.
@@ -662,14 +683,7 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None,
                 return expected_sid
             if not moving:
                 raise RuntimeError("the session already has a different active goal")
-            try:
-                _submit(pane, "/goal clear", wait, permitted)
-            except RuntimeError as err:  # issue #701: first submit of a named resume, as below
-                if CLEARED_OWN not in str(err):
-                    raise
-                _submit(pane, "/goal clear", wait, permitted)
-            if not _poll(lambda: goal_row(name, expected_sid) is None, confirm):
-                raise RuntimeError("the archived Codex session did not clear its prior goal")
+            _type_clear(name, pane, expected_sid, wait, confirm, permitted)
 
     # A queued wake can start a turn while the native goal stays blocked. Resume that same objective in place.
     resume_existing = bool(previous and previous[:2] == ("blocked", objective))
@@ -935,6 +949,9 @@ def main(argv):
                 if typed:
                     _check_named(pane, name, sid, 2)
                 print(sid)
+        elif action == "clear":
+            if clear_goal(name, pane, extra[0], float(wait), owned):
+                print("cleared")
         else:
             condition_file, confirm, *saved = extra
             expected = saved[0] if saved and saved[0] else None

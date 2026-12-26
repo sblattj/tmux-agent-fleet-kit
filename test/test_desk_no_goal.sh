@@ -194,9 +194,26 @@ eq "the resume prompt reaches the inbox" 1 "$(grep -c 're-arm the watchers' "$FL
 gone DECIDE
 rm -f "$FLEET_CLAUDE_HOME/projects/p/$(sid 1).jsonl"
 "${L[@]}" w3 goal "$T/cond.txt" >/dev/null 2>&1; seen w3; ws=$(rget w3 session_id); held "$ws"; gone w3
-"${L[@]}" w3 resume "$ws" >/dev/null 2>"$T/err"; seen w3
+"${L[@]}" w3 resume "$ws" >/dev/null 2>"$T/err"
+if seen w3; then ok "the worker's resume runs"; else bad "the worker's resume runs" "$(head -3 "$T/err")"; fi
+eq "the worker resumed that conversation" 1 "$(prompted w3 "$ws")"
 eq "a worker's held goal is left alone" 0 "$(prompted w3 '/goal clear')"
 gone w3
+
+# the lane's own CLAUDE_CONFIG_DIR says where the conversation is
+old_row DECIDE decide "$(sid 8)" desk; rset DECIDE '{"goalFile":null}'
+mkdir -p "$T/cfg2/projects/p"
+printf '{"type":"attachment","attachment":{"type":"goal_status","met":false,"condition":"x"}}\n' > "$T/cfg2/projects/p/$(sid 8).jsonl"
+"${L[@]}" --dry-run --role decide --env "CLAUDE_CONFIG_DIR=$T/cfg2" DECIDE resume "$(sid 8)" >"$T/out" 2>"$T/err"
+eq "a goal under the lane's CLAUDE_CONFIG_DIR is cleared" 1 "$(grep -c 'clearing the /goal' "$T/err")"
+CLAUDE_CONFIG_DIR=$T/cfg2 "${L[@]}" --dry-run --role decide DECIDE resume "$(sid 8)" >"$T/out" 2>"$T/err"
+eq "a goal under the caller's CLAUDE_CONFIG_DIR is cleared" 1 "$(grep -c 'clearing the /goal' "$T/err")"
+
+# no --role: the row's desk role still makes it a desk
+old_row W5 route "$(sid 9)" goal
+"${L[@]}" W5 resume "$(sid 9)" >"$T/out" 2>"$T/err"
+came_back "resume of a route row with no --role" W5
+gone W5
 
 # ---- account-dialog fresh restart and restart --all
 out=$(cd "$KIT/lib" && python3 -c '
