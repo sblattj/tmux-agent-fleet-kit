@@ -39,6 +39,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import fleet_goal_owner  # noqa: E402
 import fleet_pause as fp  # noqa: E402
 import fleet_rows  # noqa: E402
 
@@ -489,6 +490,13 @@ def expected(rec, without):
     return [x for x in rec["lanes"] if x.get("live") and x["name"] not in out]
 
 
+def goals_owed(rows, names):
+    """The lanes of names whose goal must run again. A standing desk never holds one (issue #1125): a row from an older
+    kit can still say its goal was active, and the desk comes back without it."""
+    return {n for n in names if rows[n].get("goalState") == "active" and not rows[n].get("goalWait")
+            and not fleet_goal_owner.is_desk(n, rows[n])}
+
+
 def compare(rec, snap, without=()):
     """What is not as the record says: one line per difference."""
     want, out = {x["name"] for x in expected(rec, without)}, []
@@ -512,7 +520,8 @@ def compare(rec, snap, without=()):
         for k in ("role", "status", "cli") + (("session_id",) if x.get("talked") and x.get("session_id") else ()):
             if y.get(k) != x.get(k):
                 out.append("%s: %s is %s, it was %s" % (n, k, y.get(k), x.get(k)))
-        if x.get("talked") and x.get("goalState") == "active" and y.get("goalState") not in ("active", "achieved"):
+        if (x.get("talked") and x.get("goalState") == "active" and y.get("goalState") not in ("active", "achieved")
+                and not fleet_goal_owner.is_desk(n, x)):
             out.append("%s: its goal is %s, it was active" % (n, y.get("goalState")))
         if x.get("goalWait") and not y.get("goalWait"):
             out.append("%s: its goal waited for an answer, and that note is gone" % n)
@@ -541,7 +550,7 @@ def start_lanes(todo, np, live=()):
         fp.wait_load(out)
         bad = start_group([rows[n] for n in group], np, live)
         failed.extend(bad)
-        goals = {n for n in group if rows[n].get("goalState") == "active" and not rows[n].get("goalWait")}
+        goals = goals_owed(rows, group)
         fp.confirm_wave([n for n in group if n not in bad], goals, out, restoring=rows)
         for line in out:
             print(line)

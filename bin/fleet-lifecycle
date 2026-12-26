@@ -3298,6 +3298,12 @@ cmd_reopen() {
   fi
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
+  if [ "$withgoal" = 1 ]; then  # issue #1125: refused before the lane lock, the handoff and anything else
+    local deskno
+    deskno=$(python3 "$HERE/../lib/fleet_goal_owner.py" is-desk "$name" "$(roster_get "$name" role)") \
+      || die "could not tell whether $name is a desk"
+    [ "$deskno" = no ] || die "$deskno"
+  fi
   # issue #764: a message never reopens a desk that fleet desks restart has stopped, not even through this command
   # (fleet_mesh.py checks first); refused before the lane lock, which the restart's own desks up needs
   if [ "$formsg" = 1 ] && [ "$natv" = 0 ] && rp=$(FLEET_STATE="$STATE" python3 "$HERE/../lib/fleet_mesh.py" restart-pending "$name" 2>/dev/null) \

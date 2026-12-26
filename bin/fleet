@@ -5,6 +5,8 @@
 #   fleet launch [opts] <name> goal   <condition.txt>   first prompt is a /goal condition (living goal JSON)
 #   fleet launch [opts] <name> prompt <text|file>       plain first prompt
 #   fleet launch [opts] <name> desk   [text|file]       standing decisions desk (never a /goal)
+#                                     A standing desk (by name or role) never holds a goal: goal mode and a /goal prompt
+#                                     are refused (issue #1125); an old goal in its row is dropped, with a line.
 #   fleet launch [opts] <name> resume <session-id>      resume a saved session under the same name
 #                                                       the CLI: --cli, else roles.toml [cli]; launch.json and the roster
 #                                                       record cliSource (flag|roles.toml|kit|fallback) and fallbackReason,
@@ -1663,6 +1665,15 @@ cmd_launch() {
     [ -s "$rpin" ] || die "--resume-prompt $rpin: no such file, or empty"
   fi
 
+  # issue #1125: a standing desk (by name or role) never holds a goal. Refused here, before anything starts or is written.
+  local deskno
+  deskno=$(python3 "$ROOT/lib/fleet_goal_owner.py" is-desk "$name" "$role") || die "could not tell whether $name is a desk"
+  if [ "$deskno" != no ]; then
+    local goaltext=$text
+    [ -z "$rpin" ] || goaltext=$(cat "$rpin")
+    if [ "$mode" = goal ] || [[ $goaltext =~ ^[[:space:]]*/goal([[:space:]]|$) ]]; then die "$deskno"; fi
+  fi
+
   # issue #147: a goal-mode worker's goal file (from the condition fleet-goal writes): its costTag and, under cost
   # mode, its complexity. A relaunch is a resume or a fresh start from the lane's own handoff (fleet reopen,
   # fleet restore, fleet desks up); it and a desk launch are not explicit launches for the spend guard.
@@ -1687,6 +1698,17 @@ cmd_launch() {
       previous_goal=$(python3 "$ROOT/lib/fleet_items.py" condition-path < "$previous_prompt")
     fi
     gpath=${gpath:-$previous_goal}
+  fi
+  # issue #1125: a desk whose row still carries an old goal comes back without it, and says so; never leave it down
+  if [ "$deskno" != no ]; then
+    local oldgoal=${gpath:-$(roster_get "$name" goalFile)}
+    if [ -n "$oldgoal" ]; then
+      local oldline="$name is a standing desk and a desk never holds a goal: started without its old goal ($oldgoal)"
+      printf 'fleet: %s\n' "$oldline" >&2
+      [ "$dry" = 1 ] || flog "$oldline"
+    fi
+    gpath=
+    [ "$resumed_mode" != goal ] || resumed_mode=desk
   fi
   # issue #935: --needs desktop checks under the one-desktop-lane lock, before any open or tmux call that starts something
   [ "$desktop_needed" = 0 ] || desktop_preflight

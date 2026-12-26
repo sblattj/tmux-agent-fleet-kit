@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A standing desk can no longer be given a goal (#1125). `fleet launch` in goal mode or with a `/goal` prompt, and `fleet reopen --fresh --with-goal`, refuse a desk (by its name or role) before anything starts or is written, with one line saying to run `fleet desks up` or to give the goal to a worker. A desk whose roster row still names an old goal file comes back without it on restart, reopen and restore, and says so in one line. Workers and probes start as before.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added
