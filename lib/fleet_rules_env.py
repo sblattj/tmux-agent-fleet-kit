@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 DEFAULTS = {"FLEET_HUMAN": "the human", "FLEET_DECIDE": "DECIDE", "FLEET_ROUTE": "ROUTE", "FLEET_RULES_SCOPE": "global"}
 KEYS = tuple(DEFAULTS)

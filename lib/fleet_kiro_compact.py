@@ -30,6 +30,7 @@ import os
 import shutil
 import subprocess
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_THRESHOLD = 175000  # lib/fleet_roles.py KIT_COMPACT_THRESHOLD

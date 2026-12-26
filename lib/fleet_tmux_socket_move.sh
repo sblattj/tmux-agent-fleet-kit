@@ -54,6 +54,7 @@ FLEET=${FLEET_TMUX_SOCKET_MOVE_FLEET:-$ROOT/bin/fleet}
 OWN=${FLEET_TMUX_SOCKET_NAME:-fleet}
 SESS=${FLEET_TMUX_SESSION:-fleet}
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
+. "$ROOT/lib/fleet_state_guard.sh"; fleet_state_guard "$ROOT" "$STATE"  # only the installed kit uses the real records
 ROSTER=$STATE/roster.json
 WAIT=${FLEET_TMUX_SOCKET_MOVE_WAIT:-60}
 case $WAIT in ''|*[!0-9]*) WAIT=60 ;; esac

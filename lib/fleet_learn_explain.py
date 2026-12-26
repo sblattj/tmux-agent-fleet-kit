@@ -29,6 +29,7 @@ import subprocess
 import signal
 import sys
 import time
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FORMATS = ("explain", "apply")

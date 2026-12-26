@@ -20,6 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 import fleet_claude_box as fcb  # noqa: E402
 from fleet_tmux_layout import plain_layout  # noqa: E402
 

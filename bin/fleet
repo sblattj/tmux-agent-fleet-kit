@@ -413,6 +413,13 @@ while [ -L "$SELF" ]; do
 done
 BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
+. "$ROOT/lib/fleet_state_guard.sh"  # only the installed kit uses the real records
+STATE_OK=1
+case ${1:-} in
+  install|version|--version|help|-h|--help)  # these work from any copy; one that may not use the records leaves them alone
+    fleet_state_may "$ROOT" "$STATE" || STATE_OK=0 ;;
+  *) fleet_state_guard "$ROOT" "$STATE" ;;
+esac
 . "$ROOT/lib/fleet_tmux_socket.sh"  # issue #680: fleet_tmux_socket_resolve; #673: the lane TMUX_TMPDIR put back
 . "$ROOT/lib/fleet_cli_bin.sh"  # fleet_cli_bin: FLEET_<CLI>_BIN, PATH, then the standard install dirs (issue #125)
 . "$ROOT/lib/fleet_node_candidates.sh"  # fleet_node_find: the login shell's node, else fnm, nvm, Homebrew (#473)
@@ -4186,13 +4193,15 @@ case $sub:${1:-} in
 esac
 # issue #680: which tmux server is the fleet's (its own -L socket, or an old fleet's default one). Refused when both hold
 # the fleet session, except for the commands that diagnose it.
-case $sub in
-  doctor|tmux-socket|pause|resume|sleep|wake|login-start|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
+[ "$STATE_OK" = 1 ] || SOCKET=
+case $STATE_OK:$sub in
+  0:*) ;;  # install, version or help from a copy that may not read the roster
+  1:doctor|1:tmux-socket|1:pause|1:resume|1:sleep|1:wake|1:login-start|1:help|1:-h|1:--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
   *) fleet_tmux_socket_resolve || exit 1 ;;
 esac
 # issue #790: while fleet tmux-socket restart holds lane starts, only its own restore starts lanes or desks; a dry run
 # changes nothing and a reopen for a message is held (the message waits in the inbox, the restart's follower wakes it)
-if [ -d "$STATE/locks/tmux-restart" ]; then
+if [ "$STATE_OK" = 1 ] && [ -d "$STATE/locks/tmux-restart" ]; then
   case "$sub:${1:-}" in
     launch:*|reopen:*|restore:*|restart:*|desks:up|desks:on|desks:restart)
       case "$sub $* " in

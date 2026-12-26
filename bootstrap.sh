@@ -223,6 +223,10 @@ fleet_bootstrap() {
   local root_script=$state/bootstrap-root.sh
   [ "$dry" = 0 ] || echo "==> dry run: every step is printed, nothing is written"
 
+  if [ -d "$state" ] && [ -f "$kit/lib/fleet_state_guard.sh" ]; then  # this kit may use the real records from here on
+    . "$kit/lib/fleet_state_guard.sh"; fleet_state_adopt "$kit" "$state" "$dry"
+  fi
+
   # ---- 1. you: name and GitHub user. Asked once on the terminal; never from an inherited FLEET_HUMAN.
   fb_step "1/10 you: your name and GitHub user"
   local tty=

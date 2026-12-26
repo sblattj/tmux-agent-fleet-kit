@@ -22,6 +22,7 @@ import sys
 import time
 import unicodedata
 import urllib.parse
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 BUILTIN = "builtin:messages"  # stands for this file in the settings an approval is bound to, so a moved kit changes nothing
 OSASCRIPT = "/usr/bin/osascript"  # never from PATH; the tests run a copy of the kit with another path here

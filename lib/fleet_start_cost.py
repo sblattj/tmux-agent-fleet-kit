@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 DESKS = ("route", "decide", "auth", "inbox", "outbox")
 PROMPT = "Reply with the single word OK."

@@ -27,10 +27,15 @@ fi
 FLEET_TMUX_SOCKET_LIB=${BASH_SOURCE[0]:-$0}
 case $FLEET_TMUX_SOCKET_LIB in */*) FLEET_TMUX_SOCKET_LIB=${FLEET_TMUX_SOCKET_LIB%/*} ;; *) FLEET_TMUX_SOCKET_LIB=. ;; esac
 FLEET_TMUX_SOCKET_LIB=$(cd "$FLEET_TMUX_SOCKET_LIB" && pwd -P)
+[ ! -f "$FLEET_TMUX_SOCKET_LIB/fleet_state_guard.sh" ] || . "$FLEET_TMUX_SOCKET_LIB/fleet_state_guard.sh"
 
 # fleet_tmux_socket_pick: prints the socket name (empty = the default socket); exit 1 with a FAIL line on stderr when
 # both servers hold the session.
 fleet_tmux_socket_pick() {
+  # only the installed kit talks to the live fleet's server; asked before the first tmux call
+  if [ "${FLEET_TMUX_SOCKET:-}" != default ] && [ "${FLEET_TMUX_SOCKET_LEGACY:-}" != 1 ] && type fleet_state_server >/dev/null 2>&1; then
+    fleet_state_server "${FLEET_TMUX_SOCKET_LIB%/lib}" "${FLEET_TMUX_SOCKET:-${FLEET_TMUX_SOCKET_NAME:-fleet}}" || return 3
+  fi
   case ${FLEET_TMUX_SOCKET:-} in
     default) return 0 ;;  # the default socket on purpose: an old fleet, so its lanes keep #673's private TMUX_TMPDIR
     ?*) printf '%s' "$FLEET_TMUX_SOCKET"; return 0 ;;
@@ -90,7 +95,10 @@ fleet_tmux_socket_holds() { # STATE PANES: does a pane run STATE's launch script
 }
 
 fleet_tmux_socket_resolve() { # sets SOCKET, exports FLEET_TMUX_SOCKET (empty = the default socket); 1 on refusal
-  SOCKET=$(fleet_tmux_socket_pick) || return 1
+  local rc=0
+  SOCKET=$(fleet_tmux_socket_pick) || rc=$?
+  [ "$rc" != 3 ] || exit 3  # not the installed kit: it stops here, whatever the command would do without a server
+  [ "$rc" = 0 ] || return 1
   export FLEET_TMUX_SOCKET=$SOCKET
   [ -n "$SOCKET" ] || export FLEET_TMUX_SOCKET_LEGACY=1  # children (python helpers) skip the lookup
 }

@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 NOPID_STALE_SEC = 5.0
 

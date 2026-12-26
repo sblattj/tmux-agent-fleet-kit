@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLIS = ("codex", "kiro", "agy", "opencode")

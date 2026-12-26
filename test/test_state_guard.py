@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Only the installed kit uses the fleet's real records (lib/fleet_state_guard.py and .sh).
+
+Everything is made up: a login home with a state folder full of canary words, an installed copy of the kit that home's
+.local/bin/fleet points to, and work copies next to it. FLEET_LOGIN_HOME names the made-up home, so the folder counts as
+real. FLEET_TEST_ROOT=<an older kit tree> runs the same checks on that tree (the red half of red/green)."""
+import ast
+import glob
+import importlib.util
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.realpath(os.environ.get("FLEET_TEST_ROOT") or os.path.dirname(HERE))
+CANARY = "canary-only-the-installed-kit-reads"
+NOT_INSTALLED, UNSURE = "is not the installed one", "can't tell whether this copy"
+PARTS = ("bin", "lib", "install", "skills", "hooks", "roles", "rules", ".claude-plugin", "bootstrap.sh", "VERSION")
+
+
+def copy_kit(dest):
+    for part in PARTS:
+        src, to = os.path.join(ROOT, part), os.path.join(dest, part)
+        if os.path.isdir(src):
+            shutil.copytree(src, to, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
+        elif os.path.exists(src):
+            os.makedirs(dest, exist_ok=True)
+            shutil.copy2(src, to)
+    return dest
+
+
+def git_file(root):
+    """What `git worktree add` leaves in a linked worktree."""
+    with open(os.path.join(root, ".git"), "w") as f:
+        f.write("gitdir: /made-up/.git/worktrees/work\n")
+
+
+def snapshot(folder):
+    seen = {}
+    for base, dirs, files in os.walk(folder):
+        for name in dirs + files:
+            p = os.path.join(base, name)
+            st = os.lstat(p)
+            body = open(p, "rb").read() if os.path.isfile(p) else None
+            seen[os.path.relpath(p, folder)] = (st.st_mode, st.st_mtime_ns, body)
+    return seen
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="fleet-test-state-guard."))
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        cls.home = os.path.join(cls.tmp, "home")
+        cls.state = os.path.join(cls.home, ".local", "state", "fleet")
+        os.makedirs(os.path.join(cls.home, ".local", "bin"))
+        cls.installed = copy_kit(os.path.join(cls.tmp, "installed"))
+        cls.work = copy_kit(os.path.join(cls.tmp, "work"))
+        git_file(cls.work)
+        cls.second = os.path.join(cls.tmp, "second")  # a second plain copy, no .git at all
+        os.symlink(os.path.join(cls.installed, "bin", "fleet"), os.path.join(cls.home, ".local", "bin", "fleet"))
+
+    def setUp(self):
+        shutil.rmtree(self.state, ignore_errors=True)
+        os.makedirs(os.path.join(self.state, "outbox"))
+        self.put("roster.json", {CANARY: {"cli": "claude", "role": "worker"}})
+        self.put("desk.goal.json", {"goal": CANARY, "openCalls": [{"id": "Q1", "question": CANARY, "status": "open"}]})
+        self.put("lane.goal.json", {"goal": CANARY, "phases": [{"id": "P1", "title": CANARY}]})
+        self.put("outbox/ledger.json", {CANARY: {"id": CANARY}})
+        os.makedirs(os.path.join(self.state, "handoff", "peers"))
+        with open(os.path.join(self.state, "handoff", "peers", CANARY + ".md"), "w") as f:
+            f.write("Was: " + CANARY + "\n")
+
+    def put(self, name, value):
+        with open(os.path.join(self.state, name), "w") as f:
+            json.dump(value, f)
+
+    def env(self, **more):
+        keep = {k: v for k, v in os.environ.items()
+                if k in ("PATH", "LANG", "LC_ALL", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "FLEET_ROLES_FILE")}
+        keep.update(HOME=self.home, FLEET_LOGIN_HOME=self.home, FLEET_SCHEDULE_SPAWN="0", FLEET_UI_PAGES="off",
+                    FLEET_TMUX_SOCKET="fleet-state-guard-none", TMUX_TMPDIR=self.tmp, PYTHONDONTWRITEBYTECODE="1")
+        keep.update(more)
+        return {k: v for k, v in keep.items() if v is not None}
+
+    def run_in(self, root, argv, cwd=None, **env):
+        argv = [a.replace("@", root, 1) if a.startswith("@") else a for a in argv]
+        return subprocess.run(argv, cwd=cwd or self.tmp, env=self.env(**env), stdin=subprocess.DEVNULL, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+
+    def refused(self, p, what):
+        self.assertEqual(p.returncode, 3, "%s: %s%s" % (what, p.stdout, p.stderr))
+        self.assertIn(NOT_INSTALLED, p.stderr, what)
+        self.assertIn("export FLEET_STATE=", p.stderr, what)
+        self.assertEqual(len([x for x in p.stderr.splitlines() if x.strip()]), 2, "%s says it in two lines: %s" % (what, p.stderr))
+        self.assertNotIn(CANARY, p.stdout, what)
+
+    def allowed(self, p, what):
+        self.assertNotIn(NOT_INSTALLED, p.stdout + p.stderr, what)
+        self.assertNotEqual(p.returncode, 3, "%s: %s%s" % (what, p.stdout, p.stderr))
+
+
+def py(body):
+    return ["python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); " + body, "@/lib"]
+
+
+class Refused(Base):
+    def commands(self):
+        s = self.state
+        return {
+            "fleet ls": ["@/bin/fleet", "ls"],
+            "tafk ls": ["@/bin/tafk", "ls"],
+            "fleet outbox ll": ["@/bin/fleet", "outbox", "ll", "--all"],
+            "fleet-goal check": ["@/bin/fleet-goal", "check", s + "/lane.goal.json"],
+            "fleet-goal reads the state folder it picks": ["@/bin/fleet-goal", "check", "home/.local/state/fleet/lane.goal.json"],
+            "fleet-desks status": ["@/bin/fleet-desks", "status"],
+            "fleet-desks-restart": ["@/bin/fleet-desks-restart", "ROUTE", "--dry-run"],
+            "fleet-lifecycle tick": ["@/bin/fleet-lifecycle", "tick", "--dry-run"],
+            "fleet-remote verify": ["@/bin/fleet-remote", "verify"],
+            "fleet-start at sign-in": ["@/bin/fleet-start", "--at-sign-in"],
+            "fleet-test-slot": ["@/bin/fleet-test-slot", "status"],
+            "fleet-release-gate": ["@/bin/fleet-release-gate", "status", "a" * 40],
+            "tmux socket move": ["bash", "@/lib/fleet_tmux_socket_move.sh", "--restart", "--dry-run"],
+            "rules refresh": ["bash", "@/install/rules.sh", "refresh"],
+            "desk.sh": ["bash", "@/skills/running-the-decisions-desk/desk.sh", "open"],
+            "roster.sh": ["bash", "@/skills/retiring-the-fleet-into-handoffs/roster.sh", s + "/handoff/peers"],
+            "the outbox module": ["python3", "@/lib/fleet_outbox.py", "ll", "--all"],
+            "the mesh module": ["python3", "@/lib/fleet_mesh.py", "roster"],
+            "the inbox list": ["python3", "@/lib/fleet_mesh.py", "inbox", "ROUTE"],
+        }
+
+    def test_every_entry_stops_before_it_reads_or_writes(self):
+        for state in (None, self.state):  # the default folder, and the live FLEET_STATE a lane inherits
+            before = snapshot(self.state)
+            for what, argv in self.commands().items():
+                with self.subTest(what, state=state):
+                    self.refused(self.run_in(self.work, argv, FLEET_STATE=state), what)
+                    self.assertEqual(snapshot(self.state), before, what + " left the folder alone")
+
+    def test_a_second_plain_copy_is_refused_too(self):
+        if not os.path.isdir(self.second):
+            copy_kit(self.second)
+        for what in ("fleet ls", "the outbox module"):
+            self.refused(self.run_in(self.second, self.commands()[what]), what)
+
+    def test_other_spellings_of_the_folder(self):
+        link = os.path.join(self.tmp, "link-to-state")
+        if not os.path.islink(link):
+            os.symlink(self.state, link)
+        up = os.path.join(self.tmp, "home", "..", "home", ".local", "state", "fleet")
+        for what, env in {"a symlink": dict(FLEET_STATE=link), "dots": dict(FLEET_STATE=up), "a relative path": dict(FLEET_STATE="home/.local/state/fleet"),
+                          "a folder inside it": dict(FLEET_STATE=self.state + "/outbox"),
+                          "XDG_STATE_HOME": dict(XDG_STATE_HOME=self.home + "/.local/state"),
+                          "another HOME": dict(HOME=self.tmp, FLEET_STATE=self.state)}.items():
+            with self.subTest(what):
+                self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], **env), what)
+                self.refused(self.run_in(self.work, ["python3", "@/lib/fleet_outbox.py", "ll", "--all"], **env), what)
+
+    def test_no_variable_opens_it(self):
+        for env in (dict(FLEET_REAL_RECORDS="write"), dict(FLEET_REAL_RECORDS="1"), dict(CLAUDE_PLUGIN_ROOT=self.work),
+                    dict(FLEET_PREFIX=self.tmp), dict(FLEET_INSTALL_ALLOW_INHERITED="1")):
+            with self.subTest(env):
+                self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], **env), "fleet ls")
+
+    def test_every_path_in_python_is_checked(self):
+        s = self.state
+        for what, body in {
+            "open to read": "import fleet_rows; print(open(%r).read())" % (s + "/roster.json"),
+            "open to write": "import fleet_rows; open(%r, 'w')" % (s + "/new"),
+            "os.open": "import fleet_rows, os; os.open(%r, os.O_CREAT | os.O_WRONLY)" % (s + "/new"),
+            "a list of the folder": "import fleet_rows, os; print(os.listdir(%r))" % s,
+            "a rename into it": "import fleet_rows, os; open(%r, 'w').close(); os.replace(%r, %r)" % (self.tmp + "/a", self.tmp + "/a", s + "/roster.json"),
+            "a rename out of it": "import fleet_rows, os; os.rename(%r, %r)" % (s + "/roster.json", self.tmp + "/b"),
+            "a delete": "import fleet_rows, os; os.unlink(%r)" % (s + "/roster.json"),
+            "a delete by folder handle": "import fleet_rows, shutil; shutil.rmtree(%r)" % (s + "/outbox"),
+            "a new folder": "import fleet_rows, os; os.makedirs(%r)" % (s + "/new"),
+            "new rights": "import fleet_rows, os; os.chmod(%r, 0o600)" % (s + "/roster.json"),
+            "a link into it": "import fleet_rows, os; os.symlink('x', %r)" % (s + "/new"),
+            "a database": "import fleet_rows, sqlite3; sqlite3.connect(%r)" % (s + "/new.db"),
+            "a socket": "import fleet_rows, os, socket; os.chdir(%r); socket.socket(socket.AF_UNIX).bind('home/.local/state/fleet/s')" % self.tmp,
+            "a copy": "import fleet_rows, shutil; shutil.copy(%r, %r)" % (__file__, s + "/new"),
+            "a thread's own open": "import fleet_rows, threading; t = threading.Thread(target=open, args=(%r, 'w')); t.start(); t.join(); sys.exit(3)" % (s + "/new"),
+            "the installed kit as a helper": "import fleet_rows, subprocess; subprocess.run([%r, 'ls'])" % (self.home + "/.local/bin/fleet"),
+        }.items():
+            with self.subTest(what):
+                before = snapshot(s)
+                self.refused(self.run_in(self.work, py(body)), what)
+                self.assertEqual(snapshot(s), before, what)
+
+    def test_the_lane_shims_leave_it_alone(self):
+        fake = os.path.join(self.tmp, "fake-bin")
+        os.makedirs(fake, exist_ok=True)
+        for name in ("gh", "tmux"):
+            with open(os.path.join(fake, name), "w") as f:
+                f.write("#!/bin/sh\necho real-%s\n" % name)
+            os.chmod(os.path.join(fake, name), 0o755)
+        self.put("watch.json", {"lanes": {}})
+        before = snapshot(self.state)
+        env = dict(FLEET_STATE=self.state, FLEET_NAME="made-up", PATH=fake + ":" + os.environ["PATH"])
+        self.refused(self.run_in(self.work, ["@/lib/pr-shim/gh", "pr", "merge", "1"], **env), "gh")
+        p = self.run_in(self.work, ["@/lib/pr-shim/tmux", "kill-server"], TMUX="/made-up/socket,1,0", **env)
+        self.assertEqual(p.returncode, 1, "the tmux guard still refuses: " + p.stderr)
+        self.assertEqual(snapshot(self.state), before)
+
+    def test_the_folder_an_installed_kit_marked(self):
+        other = os.path.join(self.tmp, "other-state")
+        os.makedirs(other, exist_ok=True)
+        marker = os.path.join(other, ".fleet-install.json")
+        for body in (json.dumps({"roots": [self.installed]}), "{broken", '{"roots": 7}', "[]"):
+            with open(marker, "w") as f:
+                f.write(body)
+            with self.subTest(body[:12]):
+                self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], FLEET_STATE=other), "fleet ls")
+                self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], FLEET_STATE=other, FLEET_LOGIN_HOME=None, HOME=self.tmp), "with no login home named")
+                self.allowed(self.run_in(self.installed, ["@/bin/fleet", "ls"], FLEET_STATE=other), "the installed kit")
+
+    def test_a_test_folder_works(self):
+        for env in (dict(FLEET_LOGIN_HOME=self.home), dict(FLEET_LOGIN_HOME=None)):
+            d = tempfile.mkdtemp(dir=self.tmp)
+            for argv in (["@/bin/fleet", "ls"], ["@/bin/fleet", "outbox", "ll", "--all"], ["@/bin/fleet-test-slot", "status"]):
+                p = self.run_in(self.work, argv, FLEET_STATE=d, **env)
+                self.allowed(p, argv)
+                self.assertNotIn("fleet: ", p.stderr)
+
+    def test_help_and_version_work_and_read_nothing(self):
+        for argv in (["@/bin/fleet", "version"], ["@/bin/fleet", "help"], ["@/bin/fleet", "outbox"]):
+            before = snapshot(self.state)
+            p = self.run_in(self.work, argv)
+            self.assertNotIn(CANARY, p.stdout + p.stderr)
+            self.assertEqual(snapshot(self.state), before)
+            if argv[1] != "outbox":
+                self.allowed(p, argv)
+
+
+class LiveTmux(Base):
+    """A test state folder does not keep a work copy off the live fleet's tmux server; the check does. The live one here
+    is a throwaway server in its own socket folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.sock = tempfile.mkdtemp(prefix="fsg.", dir="/tmp")  # a socket path has room for about 100 characters
+        self.addCleanup(shutil.rmtree, self.sock, True)
+        self.live = os.path.join(self.sock, "tmux-%d" % os.getuid(), "fleet")
+        self.t = dict(TMUX_TMPDIR=self.sock, FLEET_TMUX_SOCKET=None, FLEET_LIVE_TMUX_SOCKET=self.live,
+                      FLEET_STATE=tempfile.mkdtemp(dir=self.tmp), FLEET_SCHEDULE_SPAWN=None)
+        self.addCleanup(self.tmux, "kill-server")
+        self.assertEqual(self.tmux("new-session", "-d", "-s", "fleet", "sleep 300").returncode, 0)
+
+    def tmux(self, *args):
+        env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+        return subprocess.run(["tmux", "-L", "fleet"] + list(args), env=dict(env, TMUX_TMPDIR=self.sock), capture_output=True, text=True, timeout=20)
+
+    def panes(self):
+        return self.tmux("list-panes", "-a", "-F", "#{session_name} #{pane_id} #{pane_start_command}").stdout
+
+    def test_a_work_copy_never_reaches_it(self):
+        before, log = self.panes(), os.path.join(self.sock, "calls")
+        fake = os.path.join(self.sock, "bin")
+        os.mkdir(fake)
+        with open(os.path.join(fake, "tmux"), "w") as f:
+            f.write("#!/bin/sh\necho \"$@\" >> %s\nexit 1\n" % log)
+        os.chmod(os.path.join(fake, "tmux"), 0o755)
+        for what, argv, more in (
+                ("fleet ls", ["@/bin/fleet", "ls"], {}),
+                ("fleet ls, the name given", ["@/bin/fleet", "ls"], dict(FLEET_TMUX_SOCKET="fleet")),
+                ("tick", ["@/bin/fleet-lifecycle", "tick"], {}),
+                ("desks", ["@/bin/fleet-desks", "status"], {}),
+                ("remote", ["@/bin/fleet-remote", "verify"], {}),
+                ("the scheduler", ["python3", "@/lib/fleet_schedule.py", "ensure"], {}),
+                ("the scheduler, the name given", ["python3", "@/lib/fleet_schedule.py", "ensure"], dict(FLEET_TMUX_SOCKET="fleet")),
+                ("a message's wake", py("import fleet_mesh; fleet_mesh._run(fleet_mesh._tmux_argv('list-panes', '-a'))"), {}),
+                ("-S", py("import fleet_rows, subprocess; subprocess.run(['tmux', '-S', %r, 'kill-server'])" % self.live), {}),
+                ("-uL", py("import fleet_rows, subprocess; subprocess.run(['env', '-u', 'TMUX', 'tmux', '-uL', 'fleet', 'kill-server'])"), {}),
+                ("$TMUX", py("import fleet_rows, subprocess; subprocess.run(['tmux', 'kill-server'])"), dict(TMUX=self.live + ",1,0"))):
+            with self.subTest(what):
+                p = self.run_in(self.work, argv, **dict(self.t, PATH=fake + ":" + os.environ["PATH"], **more))
+                self.refused(p, what)
+                self.assertIn("live tmux server", p.stderr)
+                self.assertFalse(os.path.exists(log), what + ": no tmux call at all")
+        self.assertEqual(self.panes(), before)
+
+    def test_the_one_question_a_work_copy_may_ask(self):
+        ask = "import fleet_rows, subprocess; print(subprocess.run(['tmux', '-S', %r] + %r, capture_output=True, text=True).stdout)"
+        who = ["list-panes", "-a", "-F", "#{pane_pid} #{pane_id}"]
+        p = self.run_in(self.work, py(ask % (self.live, who)), **self.t)
+        self.assertRegex(p.stdout, r"^\d+ %\d+\n", p.stderr)
+        for more in ([";", "kill-server"], ["-t", "x"]):
+            self.refused(self.run_in(self.work, py(ask % (self.live, who + more)), **self.t), more)
+        with open(os.path.join(ROOT, "lib", "fleet_caller.py")) as f:
+            self.assertIn('"-S", sock, "list-panes", "-a", "-F", "#{pane_pid} #{pane_id}"]', f.read())
+
+    def test_the_installed_kit_and_a_test_server_work(self):
+        p = self.run_in(self.installed, ["@/bin/fleet", "ls"], **self.t)
+        self.allowed(p, "the installed kit")
+        q = self.run_in(self.installed, py("import fleet_mesh; print(fleet_mesh._run(fleet_mesh._tmux_argv('list-sessions')))"), **self.t)
+        self.assertIn("(True", q.stdout, q.stderr)
+        for argv in (["@/bin/fleet", "ls"], ["@/bin/fleet-desks", "status"]):
+            self.allowed(self.run_in(self.work, argv, **dict(self.t, FLEET_TMUX_SOCKET="made-up")), argv)
+            self.allowed(self.run_in(self.work, argv, **dict(self.t, TMUX_TMPDIR=self.tmp)), argv)
+
+
+class ReadMode(Base):
+    def test_it_reads_says_so_and_never_writes(self):
+        before = snapshot(self.state)
+        p = self.run_in(self.work, py("import fleet_rows; print(open(%r).read())" % (self.state + "/roster.json")), FLEET_REAL_RECORDS="read")
+        self.assertEqual((p.returncode, CANARY in p.stdout), (0, True), p.stderr)
+        self.assertIn("reads the fleet's real records", p.stderr)
+        self.assertIn("writes nothing", p.stderr)
+        p = self.run_in(self.work, ["@/bin/fleet-goal", "check", self.state + "/lane.goal.json"], FLEET_REAL_RECORDS="read")
+        self.assertIn("reads the fleet's real records", p.stderr)
+        self.assertNotIn(NOT_INSTALLED, p.stderr)
+        for body in ("open(%r, 'a')" % (self.state + "/roster.json"), "open(%r, 'r+')" % (self.state + "/roster.json"),
+                     "import os; os.unlink(%r)" % (self.state + "/roster.json"),
+                     "import os; d = os.open(%r, os.O_RDONLY); os.open('new', os.O_CREAT | os.O_WRONLY, dir_fd=d)" % self.state,
+                     "import os; d = os.open(%r, os.O_RDONLY); os.unlink('roster.json', dir_fd=d)" % self.state,
+                     "import subprocess; subprocess.run([%r, 'ls'])" % (self.home + "/.local/bin/fleet")):
+            with self.subTest(body):
+                p = self.run_in(self.work, py("import fleet_rows; " + body), FLEET_REAL_RECORDS="read")
+                self.assertEqual(p.returncode, 3, p.stderr)
+                self.assertIn(NOT_INSTALLED, p.stderr)
+        self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], FLEET_REAL_RECORDS="read"), "a shell command can write, so it stays refused")
+        self.assertEqual(snapshot(self.state), before)
+
+
+class Installed(Base):
+    """Every way an installed kit runs. One test each; none may be refused or say anything."""
+
+    def works(self, root, quiet=True, **env):
+        p = self.run_in(root, ["@/bin/fleet", "ls"], **env)
+        self.allowed(p, "fleet ls")
+        self.assertIn(CANARY, p.stdout, p.stderr)
+        q = self.run_in(root, ["python3", "@/lib/fleet_outbox.py", "ll", "--all"], **env)
+        self.allowed(q, "the outbox")
+        w = self.run_in(root, py("import fleet_rows; open(%r, 'w').write('x'); print('wrote')" % (self.state + "/new")), **env)
+        self.assertEqual(w.stdout.strip(), "wrote", w.stderr)
+        if quiet:
+            self.assertNotIn(UNSURE, p.stderr + q.stderr + w.stderr)
+        return p.stderr + q.stderr + w.stderr
+
+    def test_the_link_in_the_login_home(self):
+        self.works(self.installed)
+        p = self.run_in(self.installed, [self.home + "/.local/bin/fleet", "ls"], FLEET_STATE=self.state)
+        self.assertIn(CANARY, p.stdout, p.stderr)
+
+    def test_a_lane_whose_HOME_differs(self):
+        os.makedirs(self.tmp + "/lane-home", exist_ok=True)
+        self.works(self.installed, HOME=self.tmp + "/lane-home", FLEET_STATE=self.state)
+
+    def test_the_link_goes_through_other_links(self):
+        alias = os.path.join(self.tmp, "alias")
+        if not os.path.islink(alias):
+            os.symlink(self.installed, alias)
+        self.works(alias)
+
+    def test_an_installed_checkout_that_is_a_git_worktree(self):
+        git_file(self.installed)
+        try:
+            self.works(self.installed)
+        finally:
+            os.unlink(os.path.join(self.installed, ".git"))
+
+    def test_the_plugin_copies_claude_runs(self):
+        for place in ("cache/market/fleet/1.0.0", "marketplaces/market"):
+            root = os.path.join(self.home, ".claude", "plugins", place)
+            if not os.path.isdir(root):
+                copy_kit(root)
+            for git in (False, True):
+                if git:
+                    git_file(root)
+                with self.subTest(place, git=git):
+                    self.works(root)
+
+    def test_the_hooks_and_the_message_server(self):
+        first = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}\n'
+        for root, ok in ((self.installed, True), (self.work, False)):
+            p = subprocess.run(["python3", root + "/lib/fleet_mesh.py", "serve"], input=first, text=True, capture_output=True,
+                               env=self.env(FLEET_NAME="made-up"), cwd=self.tmp, timeout=60)
+            self.assertEqual(NOT_INSTALLED not in p.stderr, ok, p.stderr)
+            if ok:
+                self.assertIn('"serverInfo"', p.stdout)
+        with open(os.path.join(ROOT, "hooks", "hooks.json")) as f:
+            for cmd in sorted(set(re.findall(r'"command":\s*"((?:[^"\\]|\\.)*)"', f.read()))):
+                p = subprocess.run(["bash", "-c", json.loads('"%s"' % cmd)], input="{}", text=True, capture_output=True, cwd=self.tmp,
+                                   env=self.env(CLAUDE_PLUGIN_ROOT=self.installed, FLEET_NAME="made-up"), timeout=60)
+                self.assertNotIn(NOT_INSTALLED, p.stderr, cmd)
+                self.assertNotIn("Traceback", p.stderr, cmd)
+
+    def test_the_tree_an_update_tries_first_and_the_one_it_puts_aside(self):
+        for name in (".fleet-update.Ab12Cd/tree", "installed.prev-v1.0.0"):
+            root = os.path.join(self.tmp, name)
+            if not os.path.isdir(root):
+                copy_kit(root)
+            with self.subTest(name):
+                self.works(root)
+
+    def test_an_install_the_marker_lists(self):
+        root = os.path.join(self.tmp, "elsewhere")
+        if not os.path.isdir(root):
+            copy_kit(root)
+        self.refused(self.run_in(root, ["@/bin/fleet", "ls"]), "before its installer ran")
+        p = self.run_in(root, ["bash", "-c", '. "$1/lib/fleet_state_guard.sh"; fleet_state_adopt "$1" "$2" 1', "_", "@", self.state])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.refused(self.run_in(root, ["@/bin/fleet", "ls"]), "a dry run changes nothing")
+        p = self.run_in(root, ["bash", "-c", '. "$1/lib/fleet_state_guard.sh"; fleet_state_adopt "$1" "$2" 0', "_", "@", self.state])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.works(root)
+        self.works(self.installed)
+
+    def test_an_installer_run_from_a_worktree_is_refused(self):
+        before = snapshot(self.state)
+        p = self.run_in(self.work, ["bash", "-c", '. "$1/lib/fleet_state_guard.sh"; fleet_state_adopt "$1" "$2" 0; echo went-on', "_", "@", self.state])
+        self.refused(p, "adopt")
+        self.assertNotIn("went-on", p.stdout)
+        self.assertEqual(snapshot(self.state), before)
+
+    def test_when_the_check_cannot_tell_the_kit_goes_on_and_says_so_once(self):
+        link = os.path.join(self.home, ".local", "bin", "fleet")
+        target = os.readlink(link)
+        os.unlink(link)
+        try:
+            said = self.works(self.installed, quiet=False)
+            self.assertEqual(said.count(UNSURE), 1, said)
+            self.assertNotIn(UNSURE, self.works(self.installed, quiet=False))
+            self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"]), "a git worktree is a work copy even then")
+        finally:
+            os.symlink(target, link)
+
+    def test_when_the_check_does_not_run_the_installed_kit_goes_on(self):
+        fake = os.path.join(self.tmp, "no-python")
+        os.makedirs(fake, exist_ok=True)
+        with open(os.path.join(fake, "python3"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(fake, "python3"), 0o755)
+        ask = ["bash", "-c", '. "$1/lib/fleet_state_guard.sh"; fleet_state_guard "$1" "$2"; echo went-on', "_", "@", self.state]
+        path = fake + ":" + os.environ["PATH"]
+        p = self.run_in(self.installed, ask, PATH=path)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "went-on"), p.stderr)
+        self.assertIn("did not run", p.stderr)
+        p = self.run_in(self.work, ask, PATH=path)
+        self.assertEqual((p.returncode, p.stdout.strip()), (3, ""), p.stderr)
+
+
+class Unit(Base):
+    def setUp(self):
+        super().setUp()
+        spec = importlib.util.spec_from_file_location("guard_under_test", os.path.join(self.work, "lib", "fleet_state_guard.py"))
+        self.g = importlib.util.module_from_spec(spec)
+        armed = getattr(sys, "_fleet_state_guard", None)
+        sys._fleet_state_guard = "test"  # this process gets no hook
+        spec.loader.exec_module(self.g)
+        sys._fleet_state_guard = armed
+
+    def test_the_real_login_home_stays_protected(self):
+        os.environ["FLEET_LOGIN_HOME"] = self.home
+        self.addCleanup(os.environ.pop, "FLEET_LOGIN_HOME", None)
+        real = pwd.getpwuid(os.getuid()).pw_dir
+        self.assertEqual(self.g.login_homes(), [real, self.home])
+        found = self.g.real_folder(os.path.join(real, ".local", "state", "fleet", "x"))
+        self.assertIsNotNone(found)
+        self.assertEqual(self.g.live_servers()[0], (real, "/tmp/tmux-%d/fleet" % os.getuid()))
+        self.assertNotEqual(self.g.verdict(self.installed, found), self.g.INSTALLED, "the made-up link says nothing about the real folder")
+
+    def test_an_installed_kit_marks_its_own_folder_and_no_temp_folder(self):
+        self.g.login_homes = lambda: [self.home]
+        folder = tempfile.mkdtemp(dir=self.tmp)
+        self.assertFalse(self.g.mark(folder, self.installed), "a folder under the temp dirs")
+        self.g._temp = lambda p: False
+        self.assertFalse(self.g.mark(folder, self.work), "a work copy marks nothing")
+        self.assertFalse(self.g.mark(self.state, self.installed), "the default folder needs no marker")
+        self.assertTrue(self.g.mark(folder, self.installed))
+        self.assertEqual(self.g._marker_roots(folder), [self.installed])
+        self.assertEqual(self.g.verdict(self.work, self.g.real_folder(folder)), self.g.WORK_COPY)
+        os.chmod(folder, 0o500)
+        self.addCleanup(os.chmod, folder, 0o700)
+        os.makedirs(self.tmp + "/x", exist_ok=True)
+        self.assertIn(self.g._write_marker(folder, ["/x"]), (False, True) if os.getuid() == 0 else (False,), "a folder it can't write is no error")
+
+    def test_an_installed_kit_gets_no_hook(self):
+        for homes, wants in (([self.home], 0), ([self.home, self.tmp], 1)):
+            hooks = []
+            self.g.login_homes, self.g.ROOT = (lambda h=homes: h), self.installed
+            armed, sys._fleet_state_guard = getattr(sys, "_fleet_state_guard", None), None
+            add, sys.addaudithook = sys.addaudithook, hooks.append
+            try:
+                self.g.arm()
+            finally:
+                sys.addaudithook, sys._fleet_state_guard = add, armed
+            self.assertEqual(len(hooks), wants, homes)
+
+
+SHELL_PICK = re.compile(r"\$\{?FLEET_STATE\b|\.local/state")
+PY_PICK = re.compile(r"""(environ|getenv|env)\b[^\n]*["']FLEET_STATE["']|\.local["', /]+state""")
+# Shell files that use the state folder of a caller that already asked, or hand FLEET_STATE on without opening it.
+SHELL_OK = {
+    "lib/fleet_state_guard.sh": "the guard",
+    "lib/fleet_tmux_socket.sh": "sourced by bin/fleet and its siblings after they asked",
+    "install/common.sh": "fc_state_dir; every installer asks with fc_adopt_state, rules.sh with fleet_state_guard",
+}
+
+
+def tracked(*places):
+    for place in places:
+        for base, dirs, files in os.walk(os.path.join(ROOT, place)):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for name in files:
+                yield os.path.relpath(os.path.join(base, name), ROOT)
+    yield "bootstrap.sh"
+
+
+class Lint(unittest.TestCase):
+    """A new file that can be run or picks the state folder must ask first."""
+
+    def test_every_python_file_loads_the_guard_first(self):
+        text, imports = {}, {}
+        for rel in tracked("lib", "bin", "skills", "hooks", "install"):
+            path = os.path.join(ROOT, rel)
+            if os.path.islink(path):
+                continue
+            with open(path, encoding="utf-8", errors="replace") as f:
+                body = f.read()
+            if rel.endswith(".py") or re.match(r"#!.*python", body):
+                name = os.path.basename(rel)[:-3] if rel.endswith(".py") else rel
+                text[name] = (rel, body)
+                imports[name] = [m for n in ast.parse(body).body if isinstance(n, (ast.Import, ast.ImportFrom))
+                                 for m in ([a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""])]
+        self.assertGreater(len(text), 200)
+
+        def loads(name, seen):
+            return any(m == "fleet_state_guard" or (m in imports and m not in seen and loads(m, seen | {m})) for m in imports[name])
+        missing = [rel for name, (rel, body) in sorted(text.items()) if name != "fleet_state_guard"
+                   and ("__main__" in body or PY_PICK.search(body) or not rel.endswith(".py")) and not loads(name, {name})]
+        self.assertEqual(missing, [], "add `import fleet_state_guard` below the other imports")
+
+    def test_every_shell_file_that_picks_the_folder_asks(self):
+        missing = []
+        for rel in tracked("bin", "lib", "install", "skills", "hooks"):
+            path = os.path.join(ROOT, rel)
+            if os.path.islink(path) or rel.endswith((".py", ".md", ".html", ".json")):
+                continue
+            with open(path, encoding="utf-8", errors="replace") as f:
+                body = f.read()
+            if not re.match(r"#!.*\b(ba|z)?sh\b|# shellcheck", body) and not rel.endswith(".sh"):
+                continue
+            code = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
+            if SHELL_PICK.search(code) and rel not in SHELL_OK and not re.search(r"fleet_state_(guard|may|adopt)|fc_adopt_state|import fleet_state_guard", code):
+                missing.append(rel)
+        self.assertEqual(missing, [], "ask fleet_state_guard ROOT STATE before the first use")
+
+    def test_every_installer_asks(self):
+        for path in glob.glob(os.path.join(ROOT, "install", "*.sh")):
+            with open(path) as f:
+                body = f.read()
+            if "fc_link_bins\n" in body and "fc_link_bins()" not in body:
+                self.assertLess(body.index("fc_adopt_state"), body.index("fc_link_bins\n"), path)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

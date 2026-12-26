@@ -30,6 +30,7 @@ import json
 import re
 import sys
 import uuid
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ob = None
 SENDER = "OUTBOX"

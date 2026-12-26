@@ -41,6 +41,7 @@ import json
 import os
 import re
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 STALE_LINE = re.compile(r"^STALE\s+(Q\d+)\s+claim\s+([A-Za-z0-9_.-]+):\s+ref\s+(\S+)\s+changed\s+\(([^)]*)\)\s+(\S+)\s*$")
 RECHECK_LINE = re.compile(r"^RECHECK\s+(Q\d+)\s+from\s+(\S+):\s+recheckAfter\s+(\S+)\s+passed(?:;\s*(.*?))?\s*$")

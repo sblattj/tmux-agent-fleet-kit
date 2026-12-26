@@ -23,6 +23,7 @@ import json
 import os
 import re
 import time
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 XFER = re.compile(r"^[0-9a-f]{32}$")
 LABEL = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")

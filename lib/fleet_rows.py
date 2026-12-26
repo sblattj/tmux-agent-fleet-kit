@@ -7,6 +7,7 @@ text mode (text=True, universal_newlines=True, encoding=) turns a carriage retur
 raises on the last. So run the program with run() and cut its output with split().
 """
 import subprocess
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 
 def decode(data):

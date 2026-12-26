@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ENSURE_MAX = 45  # seconds until `ensure` is ended by its own alarm
 _child = None

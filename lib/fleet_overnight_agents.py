@@ -37,6 +37,7 @@ import platform
 import plistlib
 import re
 import subprocess
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 KEYS = ("label", "source", "schedule", "next_fire", "last_exit", "state")
 CAL_ORDER = ("Month", "Day", "Weekday", "Hour", "Minute")

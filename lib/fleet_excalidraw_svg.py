@@ -19,6 +19,7 @@ import json
 import math
 import sys
 from xml.sax.saxutils import escape
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 PAD = 20
 DRAWN = ("rectangle", "ellipse", "diamond", "arrow", "line", "freedraw", "text", "frame", "magicframe", "image")

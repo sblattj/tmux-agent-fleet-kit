@@ -35,6 +35,7 @@ import os
 import re
 import sys
 import time
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 TERMINAL = re.compile(r"<status>(completed|failed|killed|stopped)</status>")
 EXPIRED = "[Monitor expired after"

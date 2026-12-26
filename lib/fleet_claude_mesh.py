@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 PLUGIN_SERVER = "plugin:fleet:fleet"
 MANAGED_DIRS = ("/Library/Application Support/ClaudeCode", "/etc/claude-code")

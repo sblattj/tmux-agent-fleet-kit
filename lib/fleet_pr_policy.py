@@ -23,6 +23,7 @@ as today, and decision_open never fails over the policy file.
 import json
 import os
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)

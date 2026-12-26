@@ -29,6 +29,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 STUBS = ()
 LIMIT_MAX = 200  # the rows read once and cached; a smaller limit is a slice of them

@@ -17,6 +17,7 @@ import json
 import math
 import os
 from datetime import datetime, timedelta, timezone
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 # py-fsrs DEFAULT_PARAMETERS (FSRS-6), e40a5a7 fsrs/scheduler.py. w[20] is the forgetting-curve decay.
 DEFAULT_WEIGHTS = (

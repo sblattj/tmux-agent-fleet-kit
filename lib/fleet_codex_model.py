@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 OK, ABSENT, UNKNOWN = "ok", "absent", "unknown"
 VERSION_RE = re.compile(r"^codex-cli\s+(\S+)\s*$")

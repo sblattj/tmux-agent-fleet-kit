@@ -97,6 +97,7 @@ BG=${FLEET_BG_SESSION:-fleet-bg}
 ROSTER=$STATE/roster.json
 BINDIR=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
+. "$ROOT/lib/fleet_state_guard.sh"; fleet_state_guard "$ROOT" "$STATE"  # only the installed kit uses the real records
 . "$ROOT/lib/fleet_tmux_socket.sh"; fleet_tmux_socket_resolve || exit 1  # issue #680: the fleet's own -L socket, or an old default one
 FLEET=$BINDIR/fleet
 CHOME=${FLEET_CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}

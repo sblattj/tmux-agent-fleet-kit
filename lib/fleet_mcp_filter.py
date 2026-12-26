@@ -24,6 +24,7 @@ import os
 import subprocess
 import sys
 import threading
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 
 def _err(msg):

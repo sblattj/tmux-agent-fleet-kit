@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 import queue
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("fleet_mesh", os.path.join(HERE, "fleet_mesh.py"))

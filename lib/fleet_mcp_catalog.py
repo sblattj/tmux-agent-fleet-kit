@@ -3,6 +3,7 @@ import http.client
 import json
 import signal
 from urllib.parse import urlsplit
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 PROTOCOL = "2025-06-18"
 BODY_LIMIT = 2 * 1024 * 1024

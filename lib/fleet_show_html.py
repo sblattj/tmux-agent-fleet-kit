@@ -38,6 +38,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 MAX_H = 16384
 

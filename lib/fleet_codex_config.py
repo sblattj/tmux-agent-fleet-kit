@@ -4,6 +4,7 @@ import json
 import re
 import sys
 from pathlib import Path
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 # Read complete TOML statements so header-like text in strings and comments
 # cannot be mistaken for tables. Keep offsets into the original document.

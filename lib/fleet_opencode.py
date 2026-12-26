@@ -39,6 +39,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ACTIVE_ICON = "▶"
 START_WAIT = 45  # seconds for the server to answer, and for its config (agents) to load

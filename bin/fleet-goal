@@ -52,7 +52,7 @@ SELF=$0
 while [ -L "$SELF" ]; do
   _l=$(readlink "$SELF"); case $_l in /*) SELF=$_l ;; *) SELF=$(dirname "$SELF")/$_l ;; esac
 done
-FLEET_GOAL_LIB=$(dirname "$SELF")/../lib  # only `wait` reads it
+FLEET_GOAL_LIB=$(dirname "$SELF")/../lib  # `wait` and the check for the real records read it
 export FLEET_GOAL_LIB
 
 exec python3 - "$@" <<'PY'
@@ -61,6 +61,11 @@ import json
 import os
 import re
 import sys
+
+_lib = os.path.realpath(os.environ['FLEET_GOAL_LIB'])
+if os.path.isfile(os.path.join(_lib, 'fleet_state_guard.py')):  # a fleet-goal copied out of the kit has no lib/
+    sys.path.insert(0, _lib)
+    import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ISO = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$')
 AT_KEYS = ('at', 'answeredAt', 'lastReconciled')

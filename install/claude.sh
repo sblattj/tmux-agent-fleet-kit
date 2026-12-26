@@ -54,6 +54,7 @@ done
 
 fc_require_python
 fc_guard_inherited  # issue #615: no write to the live config through a lane-inherited override
+[ "$TRUST_ONLY$PLUGIN_ONLY" != 00 ] || fc_adopt_state
 fc_need jq
 CLAUDE_BIN=${FLEET_CLAUDE_BIN:-claude}
 

@@ -39,6 +39,7 @@ import re
 import subprocess
 import sys
 import time
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 import fleet_outbox_tab as tabs
 

@@ -34,6 +34,7 @@ import os
 import re
 import shlex
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 from fleet_guard_heredoc import literal_commands
 

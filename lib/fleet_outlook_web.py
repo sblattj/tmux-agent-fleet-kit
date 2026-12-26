@@ -44,6 +44,7 @@ import urllib.parse
 _LIB = os.path.dirname(os.path.abspath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 BUILTIN = "builtin:outlook-web"
 NOT_SENT, UNCLEAR = 3, 4

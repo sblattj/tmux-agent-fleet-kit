@@ -273,3 +273,4 @@ if __name__ == "__main__":
     sub.add_parser("check")
     a = ap.parse_args()
     sys.exit(check() if a.verb == "check" else pack(a.out, a.commit))
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records

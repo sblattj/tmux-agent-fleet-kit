@@ -9,6 +9,7 @@ Keep a cell true to the code, not to older docs. Read-only: this file opens noth
 import os
 import sys
 import textwrap
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

@@ -175,6 +175,7 @@ import json
 import os
 import re
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox", "inbox", "worker")
 MODEL_ROLES = ROLES + ("probe",)  # [model] also takes probe (a probe lane resolves its model like any role)

@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import uuid
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 STOP = []  # the signal that asked this process to end
 

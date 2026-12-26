@@ -52,6 +52,7 @@ import os
 import re
 import sys
 import time
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 PR_LINK = b'"type":"pr-link"'
 # github style owner/repo/pull/N, gitlab group/sub/repo/-/merge_requests/N, bitbucket owner/repo/pull-requests/N

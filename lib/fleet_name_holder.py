@@ -23,6 +23,7 @@ import os
 import struct
 import subprocess
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 
 def _procargs_darwin(pid):

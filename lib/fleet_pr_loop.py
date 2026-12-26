@@ -80,6 +80,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATES = ("waiting-on-us", "waiting-on-them", "done")

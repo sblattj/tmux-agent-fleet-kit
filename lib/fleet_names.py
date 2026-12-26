@@ -9,6 +9,7 @@ usage: fleet_names.py lane NAME   exit 0 when NAME is a lane name the launcher t
 """
 import re
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 # The one real limit: a lane's files are single path components holding the name plus a kit prefix or suffix
 # (inbox/NAME.jsonl, NAME.goal.json, seen-NAME.jsonl ...), and a component is at most 255 bytes (NAME_MAX). 200 leaves

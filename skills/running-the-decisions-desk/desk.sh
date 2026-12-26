@@ -34,6 +34,10 @@ set -euo pipefail
 state=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 f=${FLEET_DESK_GOAL:-$state/desk.goal.json}
 here=$(cd "$(dirname "$0")" && pwd)
+kit=$(cd "$(cd "$here" && pwd -P)/../.." && pwd -P)  # the kit, or no kit when an installer copied this skill
+if [ -f "$kit/lib/fleet_state_guard.sh" ]; then  # only the installed kit uses the real records
+  . "$kit/lib/fleet_state_guard.sh"; fleet_state_guard "$kit" "$state"; fleet_state_guard "$kit" "$f"
+fi
 if [ -n "${FLEET_GOAL_BIN:-}" ]; then v=$FLEET_GOAL_BIN
 elif command -v fleet-goal >/dev/null 2>&1; then v=fleet-goal
 elif [ -x "$here/../../bin/fleet-goal" ]; then v=$here/../../bin/fleet-goal

@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 CONNECT_SECS = 10
 CALL_SECS = 120

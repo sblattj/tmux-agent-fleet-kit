@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 
 # The updater runs this file as a script. Unit modules import it by name and must get these same classes,

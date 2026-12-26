@@ -22,6 +22,7 @@ other packages, since the hook sees every skill load.
 import json
 import os
 import sys
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 MAX_BYTES = 64 * 1024
 

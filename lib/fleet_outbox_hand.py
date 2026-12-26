@@ -23,6 +23,7 @@ import os
 import re
 import time
 import uuid
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 ob = None
 HELD, WATCH, ENDED, INACTIVE = "held", "watch", "ended", "inactive"

@@ -70,6 +70,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.environ.get("FLEET_STATE") or os.path.join(

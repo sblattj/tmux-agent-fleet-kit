@@ -51,6 +51,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+import fleet_state_guard  # noqa: F401  only the installed kit uses the real records
 
 BODY_LIMIT = 65536
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")

@@ -466,6 +466,10 @@ fc_guard_skills() {
   rm -f "$lines"
 }
 
+# This copy of the kit becomes the installed one: it may use the fleet's real records (lib/fleet_state_guard.py). A git
+# worktree next to another install is refused. A dry run asks the same and writes nothing.
+fc_adopt_state() { . "$FC_REPO/lib/fleet_state_guard.sh"; fleet_state_adopt "$FC_REPO" "$(fc_state_dir)" "$FC_DRY"; }
+
 fc_state_dir() { printf '%s' "${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}"; }
 
 # fc_link_skill <kit skill dir> <dest>: issue #81 (--link). A link into this kit stays; a copied dir moves to a
