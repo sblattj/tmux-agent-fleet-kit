@@ -38,6 +38,9 @@ ADOPT_LIB = str(HERE.parent / "lib" / "fleet_desk_adopt.py")
 # shards of one file, and the files that import these, run at once and must never see each other's jobs.
 SID = "6a1d2e3f-aaaa-bbbb-cccc-%012x" % os.getpid()
 OTHER_SID = "7b2e3f40-aaaa-bbbb-cccc-%012x" % os.getpid()
+# The dead desk's pid, above every pid macOS and Linux give out (#1122). The pid of a process that has just ended is given
+# out again within minutes on a busy machine, and adopt then rightly says that the desk may be alive.
+NO_PID = 4194305
 
 # The stub daemon: starts one job (the stub CLI running RUNNER in its own dir) as its child, records both pids, waits.
 DAEMON = r'''
@@ -82,10 +85,8 @@ class AdoptBackgroundJob(LivingBase):
         os.symlink(stub_python(), self.cli)
         (self.root / "runner.py").write_text(RUNNER)
         (self.root / "daemon.py").write_text(DAEMON)
-        dead = subprocess.Popen(["true"])
-        dead.wait()
         self.roster({"DECIDE": {"name": "DECIDE", "role": "decide", "mode": "desk", "cli": "claude", "status": "live",
-                                "pid": dead.pid, "pane": "%999", "session_id": SID, "at": "2026-01-01T00:00:00Z"},
+                                "pid": NO_PID, "pane": "%999", "session_id": SID, "at": "2026-01-01T00:00:00Z"},
                      "ROUTE": {"name": "ROUTE", "role": "route", "mode": "desk", "cli": "claude", "status": "live",
                                "pane": None}})
         self.daemon, self.job = self.start_job("main")
