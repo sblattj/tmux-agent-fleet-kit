@@ -1026,14 +1026,19 @@ def keys_on(shown):
     return [x for x in known if isinstance(x, str)] if isinstance(known, list) else []
 
 
+def card_lacks(d, m, binding):
+    """(what he said since that this draft's card doesn't say, the drafts it calls not sent that he called sent since)."""
+    known = keys_on(m.get("sendPreview") or {})
+    said = said_not_sent(d, binding, m)
+    new = [x for x in said if x[0] not in known]
+    return new, [] if new else sent_since(d, known, said)
+
+
 def told_on_card(d, m, binding, verb):
     """A card shown before he called this text not sent doesn't say so, and nothing goes out on it: one stop, then the new
     card says it and a fresh send N on that one counts. The same once for a card that says it when he called it sent since."""
     shown = m.get("sendPreview") or {}
-    known = keys_on(shown)
-    said = said_not_sent(d, binding, m)
-    new = [x for x in said if x[0] not in known]
-    since = [] if new else sent_since(d, known, said)
+    new, since = card_lacks(d, m, binding)
     if since:
         raise ob.Changed("%s: card %s says that %s was not sent, and it was called sent since; nothing went out. Show a "
                          "new card in DECIDE if this should still go out" % (verb, ob.desk.label(shown) or "shown", ", ".join(since)))
@@ -1065,7 +1070,7 @@ def listed(d, journal):
 def blocked(d, journal):
     """{draft: the hold or the sent text that `refuse` stops it for}, for the lists, which say it before a verb does. The
     same tests in the same order as `refuse`; a draft whose own hold `listed` names is left to that. `part`: the other draft
-    is joined into this one. `asks`: the one draft the list asks the human about that hold with, when its own can't.
+    is joined into this one. `card`: no hold, but `told_on_card` stops the card it has. `asks`: the one draft the list asks the human about that hold with, when its own can't.
     A whosaid draft with the text of another held draft is known once it had a card."""
     found, asked = {}, set()
     rows, journal = everything(d, journal)
@@ -1080,7 +1085,8 @@ def blocked(d, journal):
             sent, held, text = [p["id"] for p in parts if p.get("posted")], [], None
             for r, how in rows:
                 source = d.get(r["id"]) or {}
-                part = r["id"] in ids and any(same_place(x, where) for x in r["places"])
+                part = bool(parts) and any(same_place(x, where) for x in r["places"]) and (
+                    r["id"] in ids or how == HELD and has_text(r, parts, exact=r["reason"] != "said"))
                 if part and how == ENDED and (r.get("answer") == SENT or source.get("state") == "sent"
                                               and source.get("sentBy") in ob.BY_WORD and current(r, source)):
                     sent.append(r["id"])
@@ -1100,8 +1106,13 @@ def blocked(d, journal):
                     or source["state"] != ob.UNCLEAR and r["reason"] == "copied" and ob.desk.copied(source))
                 if asks:
                     asked.add(question)
-                found[m["id"]] = {"id": r["id"], "sent": False, "part": part and r["id"] != m["id"], "asks": asks,
+                found[m["id"]] = {"id": r["id"], "sent": False, "part": r["id"] in ids - {m["id"]} and part, "asks": asks,
                                   "differs": differs(r, journal), "label": next(iter(labels(r, d.get(r["id"]))), None)}
+            elif (m.get("sendPreview") or {}).get("way") == "send":
+                digest, keys = shown_text(m)
+                _KEYS.setdefault(digest, keys)
+                if any(card_lacks(d, m, {**m, "bodyHash": digest})):
+                    found[m["id"]] = {"id": m["id"], "sent": False, "part": False, "asks": False, "card": True}
         except (KeyError, TypeError, AttributeError):  # `refuse` stops on it too; the other drafts still get their line
             found[mid] = {"id": mid, "asks": False, "damaged": ob.desk.DAMAGED_ROW}
     return found

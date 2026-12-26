@@ -485,12 +485,11 @@ class JoinedViews(Views, Joined):
         self.assertIn("1 unreadable", self.counted())
 
     def test_the_lists_agree_with_the_commands(self):
-        """Random ledgers: `blocked` (or the draft's own hold) names a draft exactly when `refuse` stops approve."""
+        """Random ledgers: `blocked` (or the draft's own hold) names a draft exactly when `refuse` or its card stops approve."""
         done = subprocess.run([sys.executable, "-c", AGREE], capture_output=True, text=True, timeout=300,
                               env={**self.env, "PYTHONPATH": str(LIB), "FLEET_STATE": str(self.root / "agree")})
         self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr[-2000:])
-        free, stopped = map(int, done.stdout.split())
-        self.assertGreater(min(free, stopped), 300)
+        self.assertGreater(min(map(int, done.stdout.split())), 300)
 
 
 AGREE = r"""
@@ -504,7 +503,8 @@ h.journal_rows = lambda: journal
 sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
 place = lambda: rnd.choice([{"threadId": "t1"}, {"threadId": "t1"}, {"threadId": "t2"}, {}])
 at, seen = "2026-12-24T00:00:00Z", {True: 0, False: 0}
-for turn in range(4000):
+lacks = 0
+for turn in range(10000):
     d = {k: {"id": k, "app": "teams", "chat": rnd.choice(["Pat", "Pat", "Sam"]), "sha": sha(rnd.choice("12") + k),
              "state": rnd.choice(["dropped", "dropped", "sent"]), "sentBy": rnd.choice(["human", "outbox", None]), **place()}
          for k in "acx"}
@@ -513,6 +513,9 @@ for turn in range(4000):
     if rnd.random() < .3:  # whosaid's: another hash in the ledger, the text's own with its card
         m.update(sha=sha("whosaid"), source="adapter")
         m["sendPreview"] = {"what": ob.desk.what(m), "text": [sha("b")]}
+    if rnd.random() < .5:
+        m.setdefault("sendPreview", {})["way"] = "send"
+        m["sendPreview"]["saidNotSent"] = rnd.sample(["k0 " + at, "k1 " + at, "k9 " + at], rnd.randint(0, 3))
     if rnd.random() < .7:
         m["mergedFrom"] = [{"id": k, "sha": d[k]["sha"], **({"posted": True} if rnd.random() < .08 else {})} for k in "abc"]
     if rnd.random() < .3:
@@ -526,18 +529,26 @@ for turn in range(4000):
         rows.append({"key": "k%d" % n, "id": k, "sha": now, "keys": [],
                      "card": rnd.choice([{}, {"number": n + 1, "letter": ""}]),
                      "places": [{"app": "teams", "thread": p.get("threadId"), "channel": None, "members": [], "name": rnd.choice(["Pat", "Sam"])}],
-                     "hashes": [now, sha("b") if now == m["sha"] else rnd.choice([sha("b"), sha("p" + k)])],
+                     "hashes": [now, sha("b") if now == m["sha"] else rnd.choice([sha("b"), sha("p" + k), *(p["sha"] for p in m.get("mergedFrom", []))])],
                      "since": at, "reason": rnd.choice(["reported", "copied", "send"]), "attempt": attempt,
-                     "answer": rnd.choice([None, None, "sent", "not-sent"]), "differs": rnd.random() < .2})
+                     "answer": rnd.choice([None, None, "sent", "not-sent"]), "answeredBy": rnd.choice(["human", "human", None]),
+                     "answeredAt": at, "differs": rnd.random() < .2})
     said = "b" in h.blocked(d, journal) or any(x["id"] == "b" and x["own"] for x in h.listed(d, journal))
     try:
-        h.refuse(d, m, {**m, "bodyHash": sha("b"), "destination": m["chat"]}, "approve")
-        stops = False
+        binding = {**m, "bodyHash": sha("b"), "destination": m["chat"]}
+        h.refuse(d, m, binding, "approve")
+        stops, card = False, m.get("sendPreview", {}).get("way") == "send"
+        if card:
+            h.told_on_card(d, m, binding, "approve")
+    except ob.Changed:
+        stops = True
+        lacks += 1
+        assert h.blocked(d, journal)["b"].get("card"), (turn, d, rows, journal)
     except ob.Fail:
         stops = True
     assert said == stops, (turn, said, stops, d, rows, journal)
     seen[stops] += 1
-print(seen[False], seen[True])
+print(seen[False], seen[True], lacks)
 """
 
 

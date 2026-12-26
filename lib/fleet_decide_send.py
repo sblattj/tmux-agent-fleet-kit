@@ -616,10 +616,15 @@ DAMAGED_ROW = "hold: a row in ledger.json or holds.json can't be read; see fleet
 
 def put_blocked(entries, blocked):
     """Mark each draft that another hold or a sent part keeps from going out. Its own key: what a typed `send N` does
-    reads `held`."""
+    reads `held`. One whose card lacks what the human said since needs a new card, approved or not: no send takes that one."""
     for entry in entries:
         if entry["id"] in blocked and not entry.get("held") and entry.get("state") not in ("sending", "unclear", "sent"):
-            entry["blocked"] = blocked[entry["id"]]
+            if not blocked[entry["id"]].get("card"):
+                entry["blocked"] = blocked[entry["id"]]
+            elif entry.get("state") in (None, "approved", "expired", "waiting"):
+                entry.update(state="waiting", stale=True, lacks=True)
+                entry.pop("until", None)
+                entry.pop("notSent", None)
 
 
 def blocked_line(entry):

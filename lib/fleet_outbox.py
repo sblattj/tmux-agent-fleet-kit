@@ -1740,15 +1740,16 @@ def add_recs(rs, more, d):
             if entry.get("id"):
                 desk.put_blocked([entry], stops)
         waits = entry and entry.get("blocked")
+        lacks = bool(entry and entry.get("lacks"))  # its card says less than the human did: no send takes its number
         x["held"] = bool(entry and entry.get("held") or waits and waits["asks"]) and m.get("state") in OPEN
         x["rec"] = rec_line(m, entry, x.get("flags") or [])
         if holds is None and m.get("state") in OPEN:  # nothing goes out until the file is right again
             x["rec"] = trouble
-        if m.get("state") in OPEN and (x["held"] or waits or holds is None):
+        if m.get("state") in OPEN and (x["held"] or waits or lacks or holds is None):
             stopped.add(m["id"])
         try:
             known = None not in blocked and m["id"] not in blocked  # can't tell whether its send was used: no number
-            free = known and holds is not None and not x["held"] and not waits
+            free = known and holds is not None and not x["held"] and not waits and not lacks
             x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if free else None
         except Exception:
             x["number"] = None

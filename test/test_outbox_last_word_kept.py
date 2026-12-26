@@ -43,6 +43,51 @@ class Orders:
                 self.make("b", "--separate")
                 self.goes_out_only_with_the_sentence("b")
 
+    def views(self, mid):
+        """What the lists say about mid: the draft list, the status, OUTBOX's line and the text view."""
+        row, = [r for r in json.loads(self.fleet("ll", "--json", desk="human")) if r["id"] == mid]
+        entry, = [e for e in json.loads(self.fleet("status", "--json", desk="decide"))["drafts"] if e["id"] == mid]
+        return row, entry, self.fleet("tell", mid, desk="outbox"), json.loads(self.fleet("text", mid, "--json", desk="human"))
+
+    def test_the_lists_say_that_an_older_card_is_out_of_date(self):
+        for approved in (False, True):
+            with self.subTest(approved=approved):
+                self.fresh()
+                self.play("s")
+                self.make("b", "--separate")
+                label = self.label
+                self.approve("b") if approved else self.card("b")
+                row, entry, tell, text = self.views("b")
+                self.assertEqual("approved" if approved else "waiting", entry["state"])
+                self.assertTrue(row["number"] and text["number"], (row, text))
+                self.label = label
+                self.steps("n")
+                self.assertEqual(self.views("b")[0]["number"], None)
+                self.fleet("drop", "a", "--reason", "x")  # else the list names the other open draft first
+                row, entry, tell, text = self.views("b")
+                self.assertEqual(("hold: its card is out of date; needs a new card", None), (row["rec"], row["number"]))
+                self.assertEqual(("waiting", None), (entry["state"], entry.get("until")))
+                self.assertIn("is out of date", entry["waitsOn"])
+                self.assertIn("It can't be sent now: its card is out of date", tell)
+                self.assertEqual((None, "its last card is out of date; DECIDE shows a new one"), (text["number"], text["cardWhy"]))
+                self.goes_out_only_with_the_sentence("b")
+
+    def test_the_lists_say_that_a_joined_text_of_another_draft_is_held(self):
+        self.make("a")
+        self.approve("a")
+        self.make("d", "--separate", text="Second thing.\n")
+        self.join("Second thing.\n", into="d", text=base.TEXT)
+        self.card("d")
+        self.next_press_unclear()
+        self.send("a", rc=None)
+        self.assertEqual(self.row("a")["state"], "delivery-unclear")
+        row, entry, tell, text = self.views("d")
+        self.assertIn("its text may already be posted by draft a", row["rec"])
+        self.assertEqual((None, None), (row["number"], text["number"]))
+        self.assertIn("may already be posted by draft a", entry["waitsOn"])
+        self.assertIn("It can't be sent now", tell)
+        self.held("d")
+
     def test_the_old_number_unsaved_holds(self):
         self.play("n")
         old = self.label
