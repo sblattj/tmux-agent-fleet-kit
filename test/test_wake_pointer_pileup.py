@@ -547,7 +547,7 @@ class NarrowBoxTest(WakePointerPileupTest):
         self.narrow()
         os.environ["FLEET_WAKE_SPAWN"] = "0"
         self.show()
-        mesh._set_inflight(self.pane, True, "cl")
+        mesh._set_inflight(self.pane, True, "cl", typed=time.time())
         time.sleep(1.2)
         real, busy, looks = mesh._deliver_text, mesh.pane_busy, []
         self.addCleanup(setattr, mesh, "_deliver_text", real)
