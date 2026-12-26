@@ -168,7 +168,8 @@ def live(path, since=None, now=None, repeats=False, also=()):
             continue
         seen.add(key)
         out.append({"tool": rec["tool"], "task_id": tid, "started": rec["started"],
-                    "description": inp.get("description", ""), "command": inp.get("command", ""), "input": inp, "name": label(inp, tid)})
+                    "description": inp.get("description", ""), "command": inp.get("command", ""), "input": inp, "name": label(inp, tid),
+                    **({"sub": True} if rec["sub"] else {})})  # a subagent started it
     out.sort(key=lambda r: epoch(r["started"]) or 0)
     return out
 

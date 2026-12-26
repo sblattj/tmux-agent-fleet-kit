@@ -112,14 +112,20 @@ cfix claude-achieved "$(uid 13)"; p13=$(mkwin m13); addlane m13 claude worker "$
 mkdir -p "$T/pybad"; printf '#!/bin/sh\ncase "$*" in *fleet_bg_tasks.py*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v python3)" > "$T/pybad/python3"; chmod +x "$T/pybad/python3"
 out=$(PATH="$T/pybad:$PATH" "$LC" park m13 --no-compact 2>&1); rc=$?
 eq "a check that fails is not a lane that runs nothing: refused" "1 live" "$rc $(lstat m13)"
-t "and says it can't tell" has "$out" "can't tell which" || printf '    %s\n' "$out"
+t "and says that it did not read" has "$out" "is in a turn and may have a background command running (can't tell which: its transcript did not read)" || printf '    %s\n' "$out"
 
 cfix claude-achieved "$(uid 14)"; p14=$(mkwin m14); addlane m14 claude worker "$(uid 14)" "$p14"; busy 14
 f14=$FLEET_CLAUDE_HOME/projects/slug/$(uid 14).jsonl; mv "$f14" "$T/away.jsonl"
 out=$("$LC" park m14 --no-compact 2>&1); rc=$?
 eq "a turn with no transcript to read is not parked either" "1 live" "$rc $(lstat m14)"
 t "and is not said to run a command, only that it may" has "$out" "may have a background command running (can't tell which: its transcript was not found)" || printf '    %s\n' "$out"
-mv "$T/away.jsonl" "$f14"; rm -f "$FLEET_CLAUDE_HOME/sessions/$$.json"; bgrec 14 bmoved14 "No status file"
+mv "$T/away.jsonl" "$f14"; rm -f "$FLEET_CLAUDE_HOME/sessions/14.json"
+chmod 000 "$f14"
+out=$("$LC" park m14 --no-compact 2>&1); rc=$?
+chmod 600 "$f14"
+eq "no session status and a transcript that can't be opened: refused" "1 live" "$rc $(lstat m14)"
+t "and is not said to be in a turn" has "$out" "m14 does not say whether a turn runs, and may have" || printf '    %s\n' "$out"
+bgrec 14 bmoved14 "No status file"
 out=$("$LC" park m14 --no-compact 2>&1); rc=$?
 eq "with no session status, the transcript still holds the lane" "1 live" "$rc $(lstat m14)"
 t "and the command is named" has "$out" "No status file" || printf '    %s\n' "$out"
@@ -184,6 +190,11 @@ out=$("$LC" park m20 --no-compact 2>&1); rc=$?
 eq "a command of the session before the change holds the lane" "1 live" "$rc $(lstat m20)" || printf '    %s\n' "$out"
 t "and is named" has "$out" "Runs since the first session" || printf '    %s\n' "$out"
 bgend 21 bold20  # the new session hears of its end
+mv "$FLEET_CLAUDE_HOME/projects/slug/$(uid 20).jsonl" "$T/first.jsonl"
+out=$("$LC" park m20 --no-compact 2>&1); rc=$?
+eq "the first session's transcript is gone: nothing can say what it started, so refused" "1 live" "$rc $(lstat m20)" || printf '    %s\n' "$out"
+t "and says so" has "$out" "one of its transcripts was not found" || printf '    %s\n' "$out"
+mv "$T/first.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 20).jsonl"
 printf '{"pid":%s,"sessionId":"%s","status":"shell","statusUpdatedAt":%s000}\n' "$$" "$(uid 21)" "$(date +%s)" > "$FLEET_CLAUDE_HOME/sessions/$$.json"
 out=$("$LC" park m20 --no-compact 2>&1); rc=$?
 eq "status shell in the new session holds the lane" "1 live" "$rc $(lstat m20)" || printf '    %s\n' "$out"

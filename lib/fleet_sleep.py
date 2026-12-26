@@ -362,7 +362,7 @@ def runs(pid):
         return fp._alive(pid)
 
 
-WHAT = ("tool", "input", "task_id")
+WHAT = ("tool", "input", "task_id", "sub")
 
 
 def note_stopped(x, t, over=True):
@@ -866,7 +866,8 @@ def tell_stopped(rec, coming=()):
         return
     roster, up = mesh.load_roster(), {f["name"] for f in fp._facts() if f.get("paneAlive")} | set(coming)
     for n, x in sorted(rec["lanes"].items()):
-        tasks = [] if x.get("told") else x.get("stopped") or []
+        # a subagent's Monitor is not the session's to start again
+        tasks = [] if x.get("told") else [t for t in x.get("stopped") or [] if not (t.get("sub") and t.get("tool") == "Monitor")]
         part = ["%s (process %s)" % (task_name(t), ", ".join(map(str, t["still"]))) for t in tasks if t.get("still")]
         if not tasks or n not in roster:
             continue
