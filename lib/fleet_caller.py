@@ -456,7 +456,6 @@ def _answer_caller():
 #   - a parked or finished row still names its lane while the lane's old process runs (_live_lanes skips those rows);
 #   - the human's shell has a terminal and none of the kit's servers, panes or timers above it;
 #   - a damaged roster row refuses everyone but a ROUTE that its own good row proves, so ROUTE can still mend it.
-# The same limits as the outbox rule.
 
 def tools_caller():
     """("route", its lane name) or ("human", "terminal" or "fleet-pane"); NotAllowed for anyone else. A WARN line on

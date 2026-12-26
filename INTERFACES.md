@@ -5896,7 +5896,7 @@ Not used by any launch yet. Later parts build on these three.
 | Key | What |
 |---|---|
 | `answer`, `names` | the answer in one form; the answer and the adds joined. To see if an add is new, compare `names` |
-| `out` | names for the "left out" line. A denied server is not in it |
+| `out` | names for the "left out" line. A denied server is not in it, and neither is `desktop` |
 | `lean` | false on Kiro and agy workers: they start with everything, whatever the answer, and `out` is empty. `fleet ls` must show it |
 | `notes` | lines for the human: what was dropped, or can't be taken away on this CLI |
 | `servers_off`, `blocked` | servers left out or denied; the denied ones alone, which no add can lift |
@@ -5912,8 +5912,9 @@ Not used by any launch yet. Later parts build on these three.
 | Kiro | `tools`, `rules` | the agent file. Leave `servers_off` out of it (UNPROVEN) |
 | agy | `deny` | its settings. A rule for a whole server is UNPROVEN, so none is made: the launcher must handle `servers_off` |
 
-- `tool:Artifact` in `names` means "keep it" (`lib/fleet_artifact_tool.py`); it isn't in `all`. `desktop` isn't either: a
-  lane that has it can't reopen. `desktop` and `browser` still need the checks `--needs` makes.
+- `tool:Artifact` in `names` means "keep it" (`lib/fleet_artifact_tool.py`); it isn't in `all`. `desktop` isn't either:
+  a lane that has it can't reopen. `desktop` and `browser` still need the checks `--needs` makes. `mcp:cdp-toolkit` is
+  read as `browser`, so `names` has one name for it.
 - `skills` never takes the Skill tool away and is never in `out`. On Claude, without it `set.env` has
   `SLASH_COMMAND_TOOL_CHAR_BUDGET=3000` (`SKILLS_CAP`): every skill's name stays in the list, nearly all descriptions
   go, and `notes` says so. With `skills` or `all` there is no cap from the kit. On Codex and OpenCode skills stay as they
@@ -5935,10 +5936,12 @@ Not used by any launch yet. Later parts build on these three.
   check` still call it an unknown role. The launch part must make `fleet roles check` show the strict findings first.
 - Exit 0 and a JSON list; exit 1, an empty stdout and one `FILE:LINE: key K: why` line per mistake on stderr (`FILE:
   can't read: ...` for the file itself); exit 2 for any other role. No file is `[]`; a link to a missing file is an error.
-- A mistake inside `[mcp_deny]` is an error. So is anything elsewhere that could hide the table or a line of it: a broken,
-  repeated or unknown header (it may be the misspelled `[mcp_deny]`), a line that is not one whole `key = value`, a
-  string or list over several lines, a control character or an odd line end, `mcp_deny` written anywhere but as that
-  table. Any other mistake (a bad value, a key set twice in another table) is not. Some valid TOML is refused this way.
+- A mistake inside `[mcp_deny]` is an error. So is anything elsewhere that could hide the table or a line of it: a
+  broken, repeated or unknown header (it may be the misspelled `[mcp_deny]`), a line that is not one whole `key =
+  value`, a string or list over several lines, a control character or an odd line end, `mcp_deny` written anywhere but
+  as that table, and what may be that table misspelled and without a header: a dotted key, a `{...}` value, or above the
+  first header a role's key or an unknown key with a list. Any other mistake (a bad value, a key set twice in another
+  table) is not. Some valid TOML is refused this way.
 - The fleet's own servers can't be listed, in any spelling (`fleet-probe` too).
 
 **3. `fleet_caller.tools_caller()`**

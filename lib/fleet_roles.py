@@ -1225,7 +1225,8 @@ def _mcp_deny_findings(text):
 
     Its own check, not a filter over validate_lenient, which drops what it can't use. A bad header anywhere counts: its
     keys go nowhere, and it may be the misspelled [mcp_deny]. So does any line that is neither a header nor one whole
-    `key = value`, and any mention of the name outside its table."""
+    `key = value`, any mention of the name outside its table, and any line that may be the table under a wrong name with
+    no header: a dotted key, a `{...}` value, and above the first header a role's key or an unknown key with a list."""
     odd = _ODD_CHARS.search(text)
     if odd:
         return {}, [RolesError(text.count("\n", 0, odd.start()) + 1, ascii(odd.group()),
@@ -1243,6 +1244,13 @@ def _mcp_deny_findings(text):
         elif s and not header and ('"""' in s or "'''" in s or "\\" in s.split("=", 1)[0]
                                    or not _STRICT_LINE.fullmatch(_QUOTED.sub('""', s))):
             bad.append(RolesError(n, s, "not one whole `key = value` line, so it may be a broken table header"))
+        elif s and not header:
+            key, _, value = (x.strip() for x in s.partition("="))
+            bare = key.strip("\"'")
+            if "." in key or value.startswith("{") or (table is None and bare not in TOP and (
+                    value.startswith("[") or bare in ROLES + ("probe", "default"))):
+                bad.append(RolesError(n, key, "this may be a misspelled [mcp_deny]: the list goes in that table, one "
+                                              "key per role"))
     for t, keys in doc.items():
         for k, (_, n) in keys.items():
             if t != "mcp_deny" and _MENTIONS_DENY.search(k):

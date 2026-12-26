@@ -255,6 +255,26 @@ class Names(unittest.TestCase):
     def test_desktop_only_at_launch(self):
         with self.assertRaisesRegex(ft.ToolsError, "only at launch"):
             resolve("worker", "claude", "base", adds=["desktop"])
+        r = resolve("worker", "claude", "base", adds=["desktop"], saved=True)
+        self.assertEqual(r["names"], ["base"])
+        self.assertRegex(" ".join(r["notes"]), "dropped: desktop")
+
+    def test_the_browsers_server_is_the_browser(self):
+        for cli in CLIS:
+            for kw in ({}, {"saved": True}):
+                with self.subTest(cli=cli, **kw):
+                    want = resolve("worker", cli, "browser", **kw)
+                    self.assertEqual(want["names"], ["base", "browser"])
+                    self.assertEqual(resolve("worker", cli, "mcp:cdp-toolkit", **kw), want)
+                    self.assertEqual(resolve("worker", cli, "browser", adds="mcp:cdp-toolkit", **kw), want)
+
+    def test_a_listed_tool_the_role_blocks_is_refused(self):
+        with Sets.role_with("worker.claude.json", "deny", ["Workflow"]):
+            with self.assertRaisesRegex(ft.ToolsError, "Workflow is blocked"):
+                resolve("worker", "claude", "tool:Workflow")
+            r = resolve("worker", "claude", "tool:Workflow", saved=True)
+            self.assertEqual(r["names"], ["base"])
+            self.assertIn("Workflow", r["set"]["deny"])
 
     def test_only_a_worker_or_a_probe(self):
         for role in ("route", "decide", "", None, "Worker"):
@@ -517,7 +537,7 @@ class Probe(unittest.TestCase):
             for answer in ("mcp:docs", "all"):
                 with self.subTest(tools=tools, answer=answer), self.assertRaises(ft.ToolsError):
                     resolve("probe", "claude", answer, probe_servers={"docs": tools})
-        for name in ("fleet", "FLEET", "fleet-probe", "plugin:fleet:fleet"):
+        for name in ("", "fleet", "FLEET", "fleet-probe", "plugin:fleet:fleet"):
             with self.subTest(name), self.assertRaises(ft.ToolsError):
                 resolve("probe", "claude", "all", probe_servers={name: ["decision_answer"]})
 
@@ -606,6 +626,19 @@ class Strict(unittest.TestCase):
             with self.subTest(text):
                 self.write(text)
                 self.bad()
+
+    def test_the_table_written_without_a_header_and_misspelled(self):
+        for line in ('mcp_dney.worker = ["a"]', '"mcp_dney".worker = ["a"]', "mcp_dney = {worker = 7}",
+                     'mcp_dney = ["a"]', 'worker = ["a"]', '"worker" = ["a"]', "probe = []", "default = 7"):
+            with self.subTest(line):
+                self.write(line + "\n[model]\n")
+                self.bad(why=r"roles\.toml:1: key .*(misspelled \[mcp_deny\]|broken table header)")
+        for line in ('mcp_blocked.worker = ["a"]', 'mcp_dney = {worker = ["a"]}'):
+            with self.subTest(line):
+                self.write("[model]\n%s\n" % line)
+                self.bad(why=r"roles\.toml:2: key .*(misspelled \[mcp_deny\]|broken table header)")
+        self.write('desks = ["ROUTE", "DECIDE"]\nnobody = 7\n[model]\nworker = "a.b{c}"\n[mcp_deny]\nworker = ["a"]\n')
+        self.good("worker", ["a"])
 
     def test_a_line_that_could_hide_the_table(self):
         for text in ("mcp_dney]", "\ufeff[mcp_dney]", "\u200b[mcp_dney]", "\uff3bmcp_dney\uff3d", 'x = "y" [mcp_dney]',

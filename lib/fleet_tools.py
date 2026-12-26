@@ -244,10 +244,10 @@ class _Names:
             return "desktop can be given only at launch: a lane that has it can't reopen"
         if (self.role, name) in NOT_YET:
             return "%s can't be given to a %s yet: %s" % (name, self.role, NOT_YET[self.role, name])
-        if name == "all" or name in self.choices:
-            return None
         if kind == "tool" and rest.lower() in self.blocked_tools():
             return "%s is blocked for a %s: no answer can name it" % (name, self.role)
+        if name == "all" or name in self.choices:
+            return None
         return "unknown name %s" % ascii(name)
 
     def blocked_tools(self):
@@ -273,7 +273,7 @@ class _Names:
             names = []
         good, elsewhere = [], []
         for n in names:
-            why = "the answer is empty" if not n else self.why_not(n, adding and not saved)
+            why = "the answer is empty" if not n else self.why_not(n, adding)
             if why and not (saved and n):
                 self.refuse(why)
             if not why and self.elsewhere(n):
@@ -282,7 +282,7 @@ class _Names:
             if why:
                 notes.append("dropped: " + why)
             else:
-                good.append(n)
+                good.append("browser" if self.role == "worker" and n == "mcp:" + BROWSER else n)  # one name for it
         if elsewhere and not saved:
             raise NotOnThisCli(self.cli, elsewhere)
         return self.order(good)
@@ -361,8 +361,8 @@ def _check_probe_servers(probe_servers):
         raise ToolsError("the probe servers must be {server: [its read-only tools]}")
     own = {_norm(x) for x in OWN_SERVERS}
     for s, tools in probe_servers.items():
-        if not isinstance(s, str) or _norm(s) in own:
-            raise ToolsError("a probe server can't be the fleet's own: %s" % ascii(s))
+        if not isinstance(s, str) or not s or _norm(s) in own:
+            raise ToolsError("a probe server needs a name, and can't be the fleet's own: %s" % ascii(s))
         if not isinstance(tools, (list, tuple)) or not tools or not all(
                 isinstance(t, str) and _TOOL.fullmatch(t) and not t.endswith("call_tool") for t in tools):
             raise ToolsError("the probe server %s needs a list of its read-only tools, by name" % ascii(s))
@@ -398,6 +398,6 @@ def resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=Non
     if role == "probe":
         _probe_set(r, cli, have, names.free, probe_servers)
     else:
-        wanted = [s for s in names.free if have("browser" if s == BROWSER else "mcp:" + s) or have("mcp:" + s)]
+        wanted = [s for s in names.free if have("browser" if s == BROWSER else "mcp:" + s)]
         _worker_set(r, cli, have, names.free, wanted, own_env)
     return _put_blocks_last(r, role, cli, servers + list(probe_servers), denied)
