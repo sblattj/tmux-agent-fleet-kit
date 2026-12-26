@@ -14,7 +14,7 @@
 #   (F) an active goal whose goal file is gone: not exited, AUTH asked
 #   (G) the dialog takes no key: three tries, then one ask to AUTH
 #   (H) a desk goes back through fleet desks up, into its own window
-#   (I) the one-lane verb works with the setting off, and only for the human, ROUTE and AUTH
+#   (I) the one-lane verb works with the setting off, and only for the human and AUTH (Q1499)
 #   (K) every desk, ROUTE and AUTH included, and four workers stop at once: with no Claude awake and no fleet command run,
 #       the watcher gets each past it by Continue, one lane at a time, AUTH, ROUTE and DECIDE first; nobody is restarted
 #   (J) a whole copy of the dialog above an input box gets no key; the watcher outlives a broken roles.toml and a kill,

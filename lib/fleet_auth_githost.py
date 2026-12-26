@@ -53,7 +53,7 @@ other account it must never use login followed by `gh auth switch` back. It stor
 non-active user (the keyring entry plus the users map in hosts.yml, backed up and parse-checked first), so that
 `gh auth token --user O` returns the new token while the active account stays put. If it can't do that reliably it
 fails with a clear reason. The kit compares the active account before and after, fails the step if it moved, and
-says how to put it back. It never runs `gh auth switch` itself.
+says AUTH sends ROUTE an AUTH-FIX. It never runs `gh auth switch` itself.
 """
 import datetime
 import json
@@ -661,8 +661,8 @@ def restore(e, mode="restore", ask_id="", baseline=None):
         if not r.get("ok"):
             why = "%s: %s" % (step, r.get("reason") or "failed")
         elif after != before:
-            why = ("%s moved the active gh account on %s from %s to %s; put it back with gh auth switch --hostname %s "
-                   "--user %s" % (step, e["host"], before, after, e["host"], before))
+            why = ("%s moved the active gh account on %s from %s to %s; the kit never switches it back: AUTH sends "
+                   "ROUTE an AUTH-FIX" % (step, e["host"], before, after))
         elif v["result"] != "alive":
             why = "%s said ok but GET /user is %s%s" % (step, v["result"], (" as %s" % v["login"]) if v.get("login")
                                                          else "")

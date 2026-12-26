@@ -19,6 +19,8 @@
   - The test prints each step with its time, and stops a stuck step early with its name and the test's own panes, processes and logs (`test/step_watch.sh`).
   - A test that starts itself again outside a lane (`test/fleet_as.py`) passes its output on as it comes, so a stopped one no longer leaves an empty log.
 - A PR handed back to its shared PR lane (`fleet pr-lanes return`) now stays there (fixes #1105). The next sweep or `find-new` gave it straight back to the live lane whose goal names it, or that opened it. It stays until it is moved with `dedicate`, the lane it left and every lane that claimed it then are off the roster, or PR lanes are turned off; a PR with a failing required check or a needs-work review can still get a lane of its own. `status` and `brief` say when a return is in force.
+- A GitHub token step that moves the active `gh` account no longer tells you to run `gh auth switch`, which AUTH may not run. The error says what moved and that AUTH sends ROUTE an `AUTH-FIX` (refs #1106).
+- ROUTE can no longer answer Claude's "This session belongs to another account" dialog: `fleet account-dialog answer`, `proof` and `run` are for AUTH and the human only. The kit's watcher and launch proof work as before. A leading `--` no longer gets past the role check, here or on `fleet account-rollover run` (fixes #1106).
 
 ## v1.0.48 (2026-12-25)
 

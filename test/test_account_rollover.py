@@ -379,6 +379,12 @@ class Cli(Box):
         return subprocess.run([os.path.join(ROOT, "bin", "fleet"), "account-rollover"] + list(args), env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
 
+    def test_a_leading_double_dash_does_not_get_a_worker_past_the_run_check(self):
+        p = self.fleet("--", "run", "--once", role="worker")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("takes no leading --", p.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_plan_shows_the_target_and_the_order_and_swaps_nothing(self):
         p = self.fleet("plan", "--json")
         self.assertEqual(p.returncode, 0, p.stderr)
