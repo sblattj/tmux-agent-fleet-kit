@@ -2447,6 +2447,8 @@ On mosh, `fleet show` in auto mode picks block art even with passthrough on, and
 
 A Claude lane or desk doesn't sit still while a test run or a build goes on (#1099). After two seconds Claude moves the command to the background, goes on, and hears when it ends. In a tmux pane there is no time limit on such a command. The kit sets this for every Claude lane and desk it launches, resumes, reopens or restarts in tmux, on macOS and on Linux or WSL. Lanes over ACP don't get it: there Claude stops a background command after 30 minutes.
 
+An ACP lane that you hand to its own screen (`fleet acp handoff`) gets it while that screen is open. There your own Claude settings come before roles.toml, because the lane still has the settings file of its ACP launch.
+
 What you set yourself wins: `--env`, roles.toml, your Claude settings or your environment, in that order. A value typed in your shell lasts for that launch only: when a desk or a timer reopens the lane, it isn't there. Put it in roles.toml or your Claude settings to keep it.
 
 | for | do this |
