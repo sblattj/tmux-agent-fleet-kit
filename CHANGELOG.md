@@ -5,7 +5,7 @@
 ### Added
 
 - Right after DECIDE's chat was shortened, by hand or automatically, the kit prints its open calls (id, asker, age or STALE, the question clipped) and the answers that have not reached every asker, from the saved records (fixes #1126). It is a read: no call counts as shown, and a letter still needs a card that was shown. The list is at most 6000 characters and says how many calls are left out. When the record is missing or locked, one line says the open calls are unknown, within about 3 seconds; damaged parts are counted. Claude Code DECIDE only.
-- `fleet decisions undelivered` lists every answer that has not reached every asker (refs #1126).
+- `fleet decisions undelivered` lists every answer that has not reached every asker (refs #1126). An answer changed after it was given has no delivery record, so it is listed on its own; the list after a shortened chat names those of the last 24 hours.
 
 ## v1.0.49 (2026-12-26)
 

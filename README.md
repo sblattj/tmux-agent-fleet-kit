@@ -1856,7 +1856,7 @@ fleet decisions chat                  # the DECIDE chat as cards a UI renders: t
 fleet decisions lc --tui              # a standing pane: the calls grouped by PR, issue or lane, a cursor (j/k, PgUp/PgDn, g/G), the selected call or group in full below, a letter answers it through pick with its version; ? keys, q asks quit y/n
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
 fleet decisions recent               # answered calls, newest first: id, date, pick (the letter, else own/refuse), the question on one line; --limit N, --json (with each call's summary and its options as answered)
-fleet decisions undelivered           # answers that have not reached every lane that asked, one line each: id, lanes
+fleet decisions undelivered           # answers that have not reached every lane that asked, one line each: id, lanes; then the answers changed later
 fleet decisions revise Q12 --summary "Ship the fix today or wait?" --why "short line"   # one plain sentence, up to 90 characters; new question or option text without one drops the old
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
 ```

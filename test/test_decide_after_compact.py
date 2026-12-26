@@ -131,11 +131,48 @@ class AfterCompact(Base):
         self.assertNotIn("Q901", out)
         self.assertNotIn("Q902", out)
 
+    def test_a_changed_answer_is_never_read_as_delivered(self):
+        """The real commands: an answer the lane's inbox did not take, then a change to it."""
+        self.save(self.call("Q901"))
+        env = {"FLEET_NAME": "DECISIONS", "FLEET_ROLE": "decide"}
+        before = self.answered("Q901", {"lane-a": False})
+        self.save(before)
+        self.assertIn("  Q901  to lane-a", self.run_hook())  # control
+        code = "import sys; sys.path.insert(0, %r); import fleet_mesh as m; m.amend_decision('Q901', 'and tell me')" % (
+            os.path.join(ROOT, "lib"))
+        self.run_ok([sys.executable, "-c", code], env=env)
+        self.assertNotIn("answerDelivery", json.loads(self.store.read_text().splitlines()[-1]))
+        out = self.run_hook()
+        self.assertNotIn("no undelivered answers", out)
+        self.assertRegex(out, r"(?m)^Answers changed in the last 24 hours: 1\. The record doesn't say .*\n  Q901  to lane-a$")
+        out = self.run_ok([FLEET, "decisions", "undelivered"]).stdout
+        self.assertRegex(out, r"(?m)^Answers changed after they were given: 1 .*\n  Q901  20\S+Z  to lane-a$")
+
+    def amended(self, cid, hours, **line):
+        at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
+        row = self.call(cid, status="answered", answer="a | amended: x", answeredAt="2026-01-02T03:04:05Z")
+        row["answerAmendment"] = {"id": cid, "at": at.strftime("%Y-%m-%dT%H:%M:%SZ"), "amend": True, "amended": "x",
+                                  "verbatim": "a | amended: x", "amendmentId": "m" + cid, "relayedTo": ["lane-a"], **line}
+        return row
+
+    def test_only_recent_changes_are_printed_and_the_command_lists_all(self):
+        self.save(self.amended("Q901", 23), self.amended("Q902", 25))
+        out = self.run_hook()
+        self.assertIn("hours: 1. ", out)
+        self.assertIn("  Q901  to lane-a", out)
+        self.assertNotIn("Q902", out)
+        listed = self.run_ok([FLEET, "decisions", "undelivered"]).stdout
+        self.assertEqual(re.findall(r"(?m)^  (Q\d+)  ", listed), ["Q901", "Q902"])
+        self.save(self.amended("Q902", 25))
+        self.assertIn("no answer changed in the last 24 hours", self.run_hook())
+        self.save(*(self.amended("Q%d" % (900 + n), 1) for n in range(8)))
+        self.assertIn("  Q904  to lane-a\n  3 more: fleet decisions undelivered\n", self.run_hook())
+
     def test_nothing_open_is_one_line(self):
         self.save(self.answered("Q904", {"lane-a": True}))
         out = self.run_hook()
         self.assertEqual(out.count("\n"), 1)
-        self.assertIn("no open calls and no undelivered answers", out)
+        self.assertIn("no open calls, no undelivered answers and no answer changed", out)
 
     def test_a_call_the_desk_closed_is_named_and_not_listed(self):
         self.save(self.call("Q901"), self.call("Q902"))
@@ -148,6 +185,7 @@ class AfterCompact(Base):
     def test_size_is_fixed_and_the_rest_is_counted(self):
         wide = "\u4e00\u0301" * 3000
         rows = [self.call("Q%d" % (1000 + n), question=wide, **{"from": "l" * 400}) for n in range(60)]
+        rows += [self.amended("Q%d" % (3000 + n), 1, relayedTo=["\u4e00" * 300] * 9) for n in range(40)]
         rows += [self.answered("Q%d" % (2000 + n), {"w" * 300 + str(k): False for k in range(9)}) for n in range(40)]
         self.save(*rows)
         out = self.run_hook()
@@ -292,9 +330,7 @@ class AfterCompact(Base):
                        lambda row: row.update(answer=5), lambda row: row.update(answeredAt=5),
                        lambda row: row.update(answerDelivery={**old, "pending": "lane-b"}),
                        lambda row: row.update(answerDelivery={**old, "pending": [5, "lane-b"]}),
-                       lambda row: row.update(rev=float("inf")),
-                       lambda row: row.update(status=None), lambda row: row.update(status=""),
-                       lambda row: row.update(status="opne")):
+                       lambda row: row.update(rev=float("inf"))):
             row = self.answered("Q903", {"lane-a": False})
             change(row)
             self.save(row)
@@ -305,6 +341,18 @@ class AfterCompact(Base):
                 self.assertIn("  Q901  ", out)
                 self.assertIn("1 part of the record is damaged", out)
                 self.assertNotIn("Q903", out)
+
+    def test_a_call_with_an_unknown_status_is_named(self):
+        for status in (None, "", "opne", "waiting", "Open", "done"):  # the doctor can copy such a status from the desk
+            row = self.call("Q903", status=status)
+            self.save(row)
+            with self.subTest(status=status):
+                self.unknown("damaged (1 part; status not known: Q903)")
+                self.save(self.call("Q901"), row)
+                for out in (self.run_hook(), self.run_ok([FLEET, "decisions", "undelivered"]).stdout):
+                    self.assertRegex(out, r"(?m)^1 part of the record is damaged, .*; status not known: Q903$")
+        self.save(*(self.call("Q%d" % (900 + n), status="x") for n in range(7)))
+        self.unknown("7 parts; status not known: Q900, Q901, Q902, Q903, Q904, …)")
 
     def test_a_call_only_one_reader_can_use_is_never_dropped_in_silence(self):
         self.save(self.call("Q901", at=5))  # the strict reader drops it, the lenient one lists it
