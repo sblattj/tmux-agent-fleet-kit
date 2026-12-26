@@ -374,7 +374,7 @@ test_pause_notice.py	0.6
 test_peer_send_time.py	0.5
 test_plugin.sh	18.2
 test_plugin_hot_enable.sh	2.1
-test_pr_finder.py	51.4
+test_pr_finder.py	63.0
 test_pr_grant.py	302.1
 test_pr_lanes.py	714.8
 test_pr_lanes_answers.py	97.9
@@ -388,7 +388,7 @@ test_pr_loop.sh	18.5
 test_pr_loop_checks.py	1.2
 test_pr_loop_tasks.py	3.4
 test_pr_policy.py	28.5
-test_pr_poller.py	945.0
+test_pr_poller.py	1080.0
 test_pr_repos_rank.py	5.2
 test_pr_shim.sh	11.6
 test_pr_sweep.py	18.9

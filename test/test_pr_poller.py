@@ -30,7 +30,7 @@ EXCLUDED = "example/outside#4"
 SHA = "a" * 40
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 from pathlib import Path
 s = Path(os.environ["FLEET_STATE"])
 args = sys.argv[1:]
@@ -48,6 +48,51 @@ if any("search(" in arg for arg in args if arg.startswith("query=")):
     print(json.dumps({"data": {"qa": {"nodes": rows}, "qr": {"nodes": rows}, "qc": {"nodes": rows}}}))
     sys.exit(0)
 token = os.environ.get("GH_TOKEN")
+def fields(key):
+    pr = {name: {"nodes": []} for name in ("reviewRequests", "reviews", "reviewThreads", "comments", "commits")}
+    pr.update(state="OPEN", headRefOid="a" * 40, author={"login": "fixture-author"})
+    pr.update(cfg.get("extra", {}).get(key, {}))
+    return pr
+def asked_for(part, query):  # only what the query names, as GitHub does
+    if isinstance(part, dict):
+        return {k: asked_for(v, query) for k, v in part.items() if re.search(r"\b%s\b" % k, query)}
+    return [asked_for(v, query) for v in part] if isinstance(part, list) else part
+def quota():
+    if "quota" in cfg:
+        left, reset = cfg["quota"]
+        sys.stdout.write("HTTP/2.0 200 OK\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: %d\r\n"
+                         "X-Ratelimit-Reset: %d\r\nX-Ratelimit-Resource: graphql\r\n\r\n" % (left, reset))
+if "query=query{viewer" in " ".join(args):  # the change check: many PRs, each under its own alias
+    query = next(v for v in args if v.startswith("query="))
+    asked = re.findall(r"(p\d+):repository\(.*?pullRequest\(number:(\d+)\)", query)
+    with (s / "checks").open("a") as log:
+        log.write(json.dumps([token, [n for _alias, n in asked]]) + "\n")
+    broken = cfg.get("checks")  # {"over": n, "err"}: a check of more than n PRs fails with that text
+    if token in cfg.get("limited", []):
+        sys.stdout.write("HTTP/2.0 429 Too Many Requests\r\nRetry-After: 90\r\n\r\n{}")
+        sys.exit(1)
+    if broken and len(asked) > broken["over"]:
+        sys.stderr.write(broken["err"])
+        sys.exit(1)
+    data, errors = {"viewer": {"login": "fixture-author"}}, []
+    for alias, n in asked:
+        if cfg.get(n, "OPEN") not in ("OPEN", "CLOSED", "MERGED"):
+            data[alias] = {"pullRequest": None}
+            errors.append({"type": "NOT_FOUND", "path": [alias, "pullRequest"], "message": "no pull request"})
+            continue
+        node = dict(fields(n), state=cfg.get(n, "OPEN"))
+        # GitHub's own updatedAt moves with nearly everything; "quiet" names PRs where a change does not move it
+        full = json.dumps(node, sort_keys=True)
+        node["updatedAt"] = n if n in cfg.get("quiet", []) else full
+        data[alias] = {"pullRequest": asked_for(node, query)}
+    if "quota" in cfg:
+        quota()
+    elif errors:
+        sys.stdout.write("HTTP/2.0 200 OK\r\n\r\n")
+    print(json.dumps({"data": data, "errors": errors} if errors else {"data": data}))
+    if errors:
+        sys.stderr.write("gh: no pull request")
+    sys.exit(1 if errors else 0)
 key = next(v[2:] for v in args if v.startswith("n="))
 with (s / "api").open("a") as log:
     log.write(json.dumps([token, key]) + "\n")
@@ -56,12 +101,17 @@ if token in cfg.get("limited", []):
     sys.stdout.write("HTTP/2.0 429 Too Many Requests\r\nRetry-After: 90\r\n\r\n{}")
     sys.exit(1)
 mode = cfg.get(key, "OPEN")
+if isinstance(mode, dict):  # {"out", "err", "times"}: that answer for the first `times` reads (default: always)
+    if sum(json.loads(row)[1] == key for row in (s / "api").read_text().splitlines()) <= mode.get("times", 10 ** 9):
+        sys.stdout.write(mode.get("out", ""))
+        sys.stderr.write(mode.get("err", ""))
+        sys.exit(1)
+    mode = "OPEN"
+quota()
 if mode == "ERROR":
     print(json.dumps({"errors": [{"message": "temporary"}]}))
     sys.exit(0)
-pr = {name: {"nodes": []} for name in ("reviewRequests", "reviews", "reviewThreads", "comments", "commits")}
-pr.update(state=mode, headRefOid="a" * 40, author={"login": "fixture-author"})
-pr.update(cfg.get("extra", {}).get(key, {}))
+pr = dict(fields(key), state=cfg.get("extra", {}).get(key, {}).get("state", mode))
 print(json.dumps({"data": {"repository": {"pullRequest": pr}, "viewer": {"login": "fixture-author"}}}))
 '''
 
@@ -188,6 +238,9 @@ class PollerCLI(unittest.TestCase):
                 response = routes.get(path, (404, {}))
                 if callable(response):
                     response = response()
+                if response is None:  # the server hangs up without an answer
+                    self.close_connection = True
+                    return
                 code, value, *options = response
                 size = options[0] if options else None
                 headers = options[1] if len(options) > 1 else {}
@@ -2277,7 +2330,7 @@ os.replace = kill_before_checkpoint
         self.put("api-mode", {"1": "MERGED"})
         report = self.fleet("once", rc=1)
         self.assertEqual((report["sent"], report["errors"]), (1, 2))
-        self.assertEqual(hits.count("/user"), 1)
+        self.assertEqual(hits.count("/user"), 2, "one read, and one more because the answer broke off")
         self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "degraded")
 
     def test_run_progress_while_slow_host_waits_and_mid_pass_kill_is_unhealthy(self):
@@ -2476,8 +2529,10 @@ os.replace = kill_before_checkpoint
             self.assertEqual((until - at).total_seconds(), 90)
         self.put("api-mode", {})
         self.assertEqual(self.fleet("once")["limited"], 2)
-        hits = [json.loads(line) for line in self.lines("api")]
-        self.assertCountEqual(hits, [["fixture-first", "1"], ["fixture-second", "2"], ["fixture-second", "2"]])
+        # The limited account was asked once, by its change check. The other one was asked in both passes, and its PR read once.
+        asked = [json.loads(line)[0] for line in self.lines("checks")]
+        self.assertEqual(sorted(asked), ["fixture-first", "fixture-second", "fixture-second"])
+        self.assertEqual([json.loads(line) for line in self.lines("api")], [["fixture-second", "2"]])
         checkpoint = self.get("pr-poller/checkpoints.json")
         for item in checkpoint["backoff"].values():
             item["until"] = "2000-01-01T00:00:00Z"
@@ -2492,6 +2547,494 @@ os.replace = kill_before_checkpoint
         record["finishedAt"] = "2000-01-01T00:00:00Z"
         self.put("pr-poller/heartbeat.json", record)
         self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "stale")
+
+    # Q1489: a failed read says why, a dropped one is read again, and only what stays broken is told
+
+    EOF = {"err": 'Post "https://api.github.com/graphql": EOF\n'}
+
+    def one_host(self, *numbers):
+        """Tracked PRs of one GitHub account, and desks whose messages stay in their inbox files."""
+        keys = ["example/one#%d" % n for n in numbers]
+        self.tracks(*[(key, {"host": "github", "as": "author", "lane": "test-poll-a"}) for key in keys])
+        self.put("roster.json", dict(self.get("roster.json"), ROUTE={"cli": "codex", "status": "parked"},
+                                     DECIDE={"cli": "codex", "status": "parked"}))
+        self.put("desks-off.json", {desk: {"since": 1, "by": "test"} for desk in ("ROUTE", "DECIDE")})
+        return keys
+
+    def reads_of(self, number):
+        return sum(json.loads(row)[1] == str(number) for row in self.lines("api"))
+
+    def told(self, desk="ROUTE"):
+        return [m["text"] for m in self.inbox(desk) if m["from"] == "pr-poller"]
+
+    def scaled_once(self, code):
+        """The real `poll once` in its own process, after CODE changed the time limits (p: poller, h: hosts)."""
+        proc = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1])\n"
+                               "import fleet_pr_poller as p, fleet_pr_hosts as h, fleet_pr_loop as l\n" + code
+                               + "\nsys.exit(l.main(['poll', 'once']))", str(ROOT / "lib")],
+                              env=self.env, capture_output=True, text=True, timeout=90)
+        self.assertTrue(proc.stdout, proc.stderr)
+        return proc, json.loads(proc.stdout)
+
+    def test_a_failed_read_says_why_without_private_text(self):
+        first, _second, third, fourth = self.one_host(1, 2, 3, 4)
+        private = "ghp_fixtureSECRET https://private.example/team/app /home/someone/.config"
+        self.put("api-mode", {"1": {"out": "HTTP/2.0 502 Bad Gateway\r\n\r\n" + private, "err": "gh: " + private},
+                              "3": self.EOF,
+                              "4": {"err": "To get started with GitHub CLI, please run:  gh auth login\n" + private}})
+        proc = subprocess.run([str(FLEET), "pr-loop", "poll", "once"], env=self.env, text=True, capture_output=True,
+                              timeout=30)
+        for key, why in ((first, "HTTP 502"), (third, "connection dropped"), (fourth, "not signed in")):
+            with self.subTest(why):
+                line = next(row for row in proc.stderr.splitlines() if key in row)
+                self.assertIn(why, line)
+                self.assertIn(why, self.get("pr-poller/heartbeat.json")["failedPRs"][key])
+        said = proc.stderr + proc.stdout + (self.state / "pr-poller/heartbeat.json").read_text()
+        for word in ("ghp_", "private.example", "/home/"):
+            self.assertNotIn(word, said)
+        shown = subprocess.run([str(FLEET), "pr-loop", "poll", "status"], env=self.env, text=True, capture_output=True,
+                               timeout=30).stdout
+        self.assertIn("%s not read: HTTP 502" % first, shown)
+
+    def test_a_rest_read_that_fails_says_the_status_and_no_path(self):
+        key, path, _url, routes, _hits, _pr = self.gitlab()
+        routes[path] = (503, {})
+        proc = self.poll_command("once", rc=1)
+        self.assertIn("%s failed (HTTP 503)" % key, proc.stderr)
+        self.assertNotIn("/projects/", proc.stderr)
+
+    def test_a_dropped_github_read_is_tried_once_more(self):
+        self.one_host(1, 2)
+        self.put("api-mode", {"1": dict(self.EOF, times=1)})
+        report = self.fleet("once")
+        self.assertEqual((report["checked"], report["errors"], self.reads_of(1), self.reads_of(2)), (2, 0, 2, 1))
+
+    def test_a_read_that_drops_twice_is_left_and_a_refusal_is_not_repeated(self):
+        for name, mode, reads in (("dropped", self.EOF, 2),
+                                  ("refused", {"out": "HTTP/2.0 401 Unauthorized\r\n\r\n{}", "err": "gh: EOF"}, 1),
+                                  ("signed out", {"err": "please run: gh auth login\n"}, 1),
+                                  ("missing", {"out": "HTTP/2.0 200 OK\r\n\r\n{}", "err": "gh: Could not resolve"}, 1),
+                                  ("limited", {"out": "HTTP/2.0 429 Too Many\r\nRetry-After: 90\r\n\r\n{}",
+                                               "err": "gh: connection reset"}, 1)):
+            with self.subTest(name):
+                self.one_host(1, 2)
+                for old in ("api", "pr-poller/checkpoints.json"):
+                    (self.state / old).unlink(missing_ok=True)
+                self.put("api-mode", {"1": mode})
+                self.poll_command("once")
+                self.assertEqual(self.reads_of(1), reads)
+
+    def test_a_dropped_rest_read_is_tried_once_more(self):
+        _key, path, _url, routes, hits, pr = self.gitlab()
+        answers = [None, (200, pr)]
+        routes[path] = lambda: answers.pop(0)
+        self.assertEqual(self.fleet("once")["checked"], 1)
+        self.assertEqual(hits.count(path), 2)
+        routes[path] = lambda: None
+        self.assertEqual(self.fleet("once", rc=1)["errors"], 1)
+        self.assertEqual(hits.count(path), 4)
+        routes[path] = (401, {})
+        self.fleet("once", rc=1)
+        self.assertEqual(hits.count(path), 5)
+
+    def test_another_pr_failing_each_run_raises_no_alarm(self):
+        self.one_host(1, 2, 3)
+        for number in ("1", "2", "3", "1", "2", "3"):
+            self.put("api-mode", {number: "ERROR"})
+            report = self.fleet("once")
+            self.assertEqual((report["checked"], report["errors"]), (2, 1))
+        self.assertEqual(self.told() + self.told("DECIDE"), [])
+
+    def test_the_same_pr_failing_three_runs_is_told_once_with_its_reason(self):
+        first, second, _third = self.one_host(1, 2, 3)
+        bad = {"out": "HTTP/2.0 502 Bad Gateway\r\n\r\n{}"}
+
+        def runs(*modes):
+            for mode in modes:
+                self.put("api-mode", mode)
+                self.fleet("once")
+        runs({"1": bad}, {"1": bad, "2": bad})
+        self.assertEqual(self.told(), [])
+        runs({"1": bad})
+        for desk in ("ROUTE", "DECIDE"):
+            self.assertEqual(len(self.told(desk)), 1)
+            self.assertIn(first, self.told(desk)[0])
+            self.assertIn("HTTP 502", self.told(desk)[0])
+            self.assertNotIn(second, self.told(desk)[0])
+        runs({"1": bad}, {"1": bad})
+        self.assertEqual(len(self.told()), 1, "told once for one streak")
+        runs({}, {"1": bad}, {"1": bad})
+        self.assertEqual(len(self.told()), 1, "a good read starts the count again")
+        runs({"1": bad})
+        self.assertEqual(len(self.told()), 2)
+
+    def test_a_host_that_is_down_fails_the_run_and_counts_no_pr(self):
+        self.one_host(1, 2)
+        for _ in range(4):
+            self.put("api-mode", {"1": "ERROR", "2": "ERROR"})
+            self.assertEqual(self.fleet("once", rc=1)["errors"], 2)
+        self.assertEqual(self.told(), [], "the schedule tells about failed runs")
+        for _ in range(2):
+            self.put("api-mode", {"1": "ERROR"})
+            self.fleet("once")
+        self.assertEqual(self.told(), [], "the runs the host was down are not this PR's")
+
+    def test_an_alarm_that_could_not_be_sent_is_sent_by_the_next_run(self):
+        first = self.one_host(1, 2)[0]
+        self.put("api-mode", {"1": "ERROR"})
+        for _ in range(2):
+            self.fleet("once")
+        (self.state / "inbox" / "DECIDE.jsonl").mkdir(parents=True)
+        self.fleet("once", rc=1)
+        (self.state / "inbox" / "DECIDE.jsonl").rmdir()
+        self.fleet("once")
+        self.assertEqual((len(self.told()), len(self.told("DECIDE"))), (1, 1))
+        self.assertIn(first, self.told("DECIDE")[0])
+
+    def test_damaged_failure_counts_are_reset_and_said(self):
+        self.one_host(1, 2)
+        self.put("api-mode", {})
+        self.fleet("once")
+        good = self.get("pr-poller/checkpoints.json")
+        for damage in (5, {"example/one#1": 5}, {"example/one#1": {"runs": "x"}}, {"example/one#1": {"runs": -1}}):
+            with self.subTest(damage=damage):
+                self.put("pr-poller/checkpoints.json", dict(good, unread=damage))
+                self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "degraded")
+                report = self.fleet("once")
+                self.assertTrue(any("unread" in note for note in report["checkpointRepairs"]))
+                self.assertEqual(report["checked"], 2)
+
+    def test_prs_the_time_limit_leaves_over_are_no_failure(self):
+        key, path, _url, routes, _hits, pr = self.gitlab()
+        keys = ["example/lab#%d" % n for n in range(20, 40)]
+        self.tracks(*[(item, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}) for item in keys])
+
+        def slow_open():
+            time.sleep(0.4)
+            return 200, pr
+        for item in keys:
+            ref = path.rsplit("/", 1)[0] + "/" + item.rsplit("#", 1)[1]
+            routes.update({ref: slow_open, ref + "/approvals": (200, {"approved_by": []}), ref + "/discussions": (200, [])})
+        proc, report = self.scaled_once("p.HOST_BUDGET = 1.5; p.PASS_BUDGET = 3")
+        self.assertGreater(report["checked"], 0)
+        self.assertGreater(report["late"], 0)
+        self.assertEqual((proc.returncode, report["errors"]), (0, 0), proc.stderr)
+        self.assertEqual(report["checked"] + report["late"], len(keys))
+        self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "degraded")
+
+    def test_120_prs_of_one_host_are_read_in_one_run(self):
+        # A tenth of the real times: 120 s for a host becomes 12, a read of 1.1 s 0.11, and the pause between two starts
+        # shrinks with them. No FLEET_PR_SWEEP_GAP_SEC here, so the pauses are the shipped ones.
+        self.one_host(*range(1, 121))
+        self.put("api-mode", {})
+        self.env.pop("FLEET_PR_SWEEP_GAP_SEC")
+        gh = (self.state / "gh").read_text().replace("#!/usr/bin/env python3", "#!%s -SE" % sys.executable)
+        (self.state / "gh").write_text(gh.replace("import json, os, re, sys\n", "import atexit, json, os, re, sys, time\nT = time.time()\n")
+                                       .replace('assert args[:2] == ["api", "graphql"], args\n', '''assert args[:2] == ["api", "graphql"], args
+def span():
+    time.sleep(max(0, 0.11 - (time.time() - T)))
+    with (s / "spans").open("a") as log:
+        log.write(json.dumps([T, time.time()]) + "\\n")
+atexit.register(span)
+'''))
+        proc, report = self.scaled_once("p.HOST_BUDGET = 12; p.PASS_BUDGET = 15; h.GAP_SEC /= 10\n"
+                                        "p.READ_GAP = getattr(p, 'READ_GAP', 0) / 10")
+        spans = [json.loads(row) for row in self.lines("spans")]
+        most = max(sum(a <= at < b for a, b in spans) for at, _end in spans)
+        print("120 PRs: %d read, %d requests, at most %d at once, %.1f s, exit %d" % (
+            report["checked"], len(spans), most, max(b for _a, b in spans) - min(a for a, _b in spans), proc.returncode),
+            file=sys.stderr)
+        self.assertEqual((proc.returncode, report["checked"], report["errors"], len(spans)), (0, 120, 0, 126), proc.stderr[-600:])
+        self.assertLessEqual(most, 4)
+
+    def points(self):
+        """What the logged requests cost on GitHub: 2 points for a full read, 1 for a change check of up to 20 PRs."""
+        checks = [json.loads(row)[1] for row in self.lines("checks")] if (self.state / "checks").exists() else []
+        self.assertTrue(all(len(numbers) <= 20 for numbers in checks))
+        return 2 * len(self.lines("api")) + len(checks)
+
+    def age_saved(self, minutes):
+        for path in (self.state / "pr-poller" / "reads").iterdir():
+            row = json.loads(path.read_text())
+            at = datetime.fromisoformat(row["at"].replace("Z", "+00:00"))
+            path.write_text(json.dumps(dict(row, at=(at - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ"))))
+
+    def test_120_quiet_prs_use_a_quarter_of_the_hourly_points_at_most(self):
+        self.one_host(*range(1, 121))
+        self.put("api-mode", {})
+        self.assertEqual(self.fleet("once")["checked"], 120)
+        first = self.points()
+        self.assertEqual(self.fleet("once")["checked"], 120)
+        quiet = self.points() - first
+        self.age_saved(31)
+        self.assertEqual(self.fleet("once")["checked"], 120)
+        full = self.points() - first - quiet
+        hour = 18 * quiet + 2 * full  # a run every 3 minutes, and all PRs in full every 30
+        print("120 PRs: %d points in a quiet run, %d in a full one, %d an hour (before: %d)" % (
+            quiet, full, hour, 20 * 120 * 2), file=sys.stderr)
+        self.assertLessEqual(hour, 1250)
+
+    def test_only_a_pr_that_changed_is_read_in_full(self):
+        self.one_host(1, 2, 3)
+        self.put("api-mode", {})
+        self.fleet("once")
+        self.put("api-mode", {"extra": {"2": {"headRefOid": "b" * 40}}})
+        self.assertEqual(self.fleet("once")["checked"], 3)
+        self.assertEqual([self.reads_of(n) for n in (1, 2, 3)], [1, 2, 1])
+        self.assertEqual(self.get("pr-poller/checkpoints.json")["prs"]["example/one#2"]["head"], "b" * 40)
+
+    def test_a_merge_state_github_is_working_out_is_no_change(self):
+        self.one_host(1)
+        reads = []
+        for merge in ("UNKNOWN", "UNKNOWN", "CLEAN", "UNKNOWN", "CLEAN", "BLOCKED"):
+            self.put("api-mode", {"extra": {"1": {"mergeStateStatus": merge}}, "quiet": ["1"]})
+            self.assertEqual(self.fleet("once")["checked"], 1)
+            reads.append(self.reads_of(1))
+        self.assertEqual(reads, [1, 1, 2, 2, 2, 3])
+
+    def test_the_change_check_sees_checks_threads_and_a_new_config(self):
+        self.one_host(1)
+
+        def checks(conclusion, total=1):
+            return {"commits": {"nodes": [{"commit": {"oid": "a" * 40, "checks": {"contexts": {"totalCount": total, "nodes": [
+                {"__typename": "CheckRun", "name": "unit", "status": "COMPLETED", "conclusion": conclusion}]}}}}]}}
+
+        def thread(resolved):
+            return {"reviewThreads": {"totalCount": 1, "nodes": [{"id": "T", "isResolved": resolved, "comments": {"nodes": []}}]}}
+        review = {"id": "R", "state": "COMMENTED", "updatedAt": "2026-01-01T00:00:00Z", "author": {"login": "reviewer"}}
+        reads = 0
+        for extra, more in (({}, 1), ({"reviewDecision": "APPROVED"}, 1), ({"reviews": {"nodes": [review]}}, 1),
+                            ({"reviews": {"nodes": [dict(review, state="APPROVED")]}}, 1),
+                            ({"comments": {"nodes": [{"id": "C", "updatedAt": "2026-01-01T00:00:00Z"}]}}, 1),
+                            ({"comments": {"nodes": [{"id": "C", "updatedAt": "2026-01-02T00:00:00Z"}]}}, 1),
+                            (checks("SUCCESS"), 1), (checks("SUCCESS"), 0), (checks("FAILURE"), 1), (thread(False), 1),
+                            (thread(False), 0), (thread(True), 1), (checks("SUCCESS", 101), 1), (checks("SUCCESS", 101), 1)):
+            with self.subTest(extra=extra):  # updatedAt stays the same throughout
+                self.put("api-mode", {"quiet": ["1"], "extra": {"1": extra}})
+                self.assertEqual(self.fleet("once")["checked"], 1)
+                reads += more
+                self.assertEqual(self.reads_of(1), reads)
+        self.put("api-mode", {"quiet": ["1"]})
+        self.fleet("once")
+        config = self.get("watch.json")
+        config["prSweep"]["hosts"][0]["me"] = "fixture-other"
+        self.put("watch.json", config)
+        self.fleet("once")
+        self.assertEqual(self.reads_of(1), reads + 2)
+
+    def test_an_edit_the_lane_handled_wakes_it_no_more(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+
+        def comment(body):
+            row = {"databaseId": 1, "body": body, "author": {"login": "reviewer"}, "createdAt": "2026-01-01"}
+            self.put("api-mode", {"quiet": ["1"], "extra": {"1": {"reviewThreads": {"nodes": [
+                {"id": "T", "isResolved": False, "comments": {"nodes": [row]}}]}}}})
+
+        def lane_handles_it():
+            self.put("lane.json", json.loads(self.loop("snapshot", "github", FIRST)))
+            self.loop("update", FIRST, str(self.state / "lane.json"))
+        comment("one")
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        lane_handles_it()
+        comment("edited")
+        lane_handles_it()
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.age_saved(31)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+
+    def test_a_token_command_that_hangs_fails_the_run_and_says_so(self):
+        self.one_host(1, 2)
+        self.put("api-mode", {})
+        gh = self.state / "gh"
+        gh.write_text(gh.read_text().replace('if args[:2] == ["auth", "token"]:',
+                                             'if args[:2] == ["auth", "token"]:\n    import time; time.sleep(8)'))
+        for account in (True, False):
+            for code, why in (("h.TOKEN_TIMEOUT = 0.3", "gh gave no answer in time"),
+                              ("p.HOST_BUDGET = 1; p.PASS_BUDGET = 3", "")):
+                with self.subTest(account=account, code=code):
+                    host = {"kind": "github", "repos": ["example/one"], **({"account": "first"} if account else {})}
+                    self.put("watch.json", {"prSweep": {"repos": ["example/one"], "hosts": [host]}})
+                    proc, report = self.scaled_once(code)
+                    self.assertEqual((proc.returncode, report["checked"], report["errors"]), (1, 0, 2), proc.stderr)
+                    self.assertIn(why, proc.stderr)
+
+    def test_slow_prs_at_the_end_are_first_in_the_next_run(self):
+        _key, path, _url, routes, _hits, pr = self.gitlab()
+        keys = ["example/lab#%d" % n for n in range(100, 116)]
+        self.tracks(*[(item, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}) for item in keys])
+
+        def slow():
+            time.sleep(0.4)
+            return 200, pr
+        for item in keys:
+            ref = path.rsplit("/", 1)[0] + "/" + item.rsplit("#", 1)[1]
+            routes.update({ref: slow, ref + "/approvals": (200, {"approved_by": []}), ref + "/discussions": (200, [])})
+        for _run in range(2):
+            proc, report = self.scaled_once("p.HOST_BUDGET = 1.5; p.PASS_BUDGET = 2")
+            self.assertGreater(report["late"], 0)
+            late = set(keys) - set(self.get("pr-poller/checkpoints.json")["prs"])
+        self.assertEqual(late, set(), proc.stderr)
+
+    def test_a_rate_limit_hides_no_host_that_fails(self):
+        _key, path, _url, routes, _hits, _pr = self.gitlab()
+        self.tracks(*[("example/lab#%d" % n, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}) for n in (10, 11, 12)])
+        base = path.rsplit("/", 1)[0] + "/"
+
+        def limited():
+            time.sleep(0.3)
+            return 429, {}, None, {"Retry-After": "1"}
+        routes.update({base + "10": (503, {}), base + "11": (503, {}), base + "12": limited})
+        proc = self.poll_command("once", rc=1)
+        self.assertEqual({k: json.loads(proc.stdout)[k] for k in ("checked", "limited", "errors")},
+                         {"checked": 0, "limited": 1, "errors": 2})
+        self.put("pr-poller/checkpoints.json", dict(self.get("pr-poller/checkpoints.json"), backoff={}))
+        routes.update({base + "10": (404, {}), base + "11": limited})  # a PR that is gone says nothing about the host
+        report = self.fleet("once")
+        self.assertEqual({k: report[k] for k in ("checked", "errors")}, {"checked": 0, "errors": 1})
+        self.assertEqual(list(self.get("pr-poller/checkpoints.json")["unread"]), ["example/lab#10"])
+
+    def test_a_change_the_check_cannot_see_is_read_within_30_minutes(self):
+        self.one_host(1)
+        self.put("api-mode", {"quiet": ["1"]})
+        self.fleet("once")
+        for minutes, reads in ((25, 1), (6, 2)):
+            self.age_saved(minutes)
+            self.fleet("once")
+            self.assertEqual(self.reads_of(1), reads)
+
+    def test_a_damaged_saved_read_is_read_again(self):
+        self.one_host(1)
+        self.put("api-mode", {})
+        self.fleet("once")
+        path, = (self.state / "pr-poller" / "reads").iterdir()
+        for text in ("{", "[]", json.dumps(dict(json.loads(path.read_text()), snap=[])),
+                     json.dumps(dict(json.loads(path.read_text()), at=5))):
+            with self.subTest(text=text[:20]):
+                before = self.reads_of(1)
+                path.write_text(text)
+                self.assertEqual(self.fleet("once")["checked"], 1)
+                self.assertEqual(self.reads_of(1), before + 1)
+
+    def test_a_token_from_the_environment_gets_the_change_check_too(self):
+        self.one_host(1, 2)
+        self.put("watch.json", {"prSweep": {"repos": ["example/one"], "hosts": [{"kind": "github", "repos": ["example/one"]}]}})
+        self.put("api-mode", {})
+        for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+            with self.subTest(name=name):
+                env = {k: v for k, v in self.env.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+                proc = subprocess.run([str(FLEET), "pr-loop", "poll", "once"], text=True, timeout=60,
+                                      env=dict(env, **{name: "fixture-env"}), capture_output=True)
+                self.assertEqual((proc.returncode, json.loads(proc.stdout)["checked"]), (0, 2), proc.stderr)
+                self.assertNotIn("no change check", proc.stderr)
+        self.assertEqual([self.reads_of(n) for n in (1, 2)], [1, 1])
+
+    def test_a_change_check_that_breaks_leaves_the_full_reads(self):
+        self.one_host(1, 2)
+        self.put("api-mode", {})
+        proc, report = self.scaled_once("def broken(*_a):\n    raise TypeError\n"
+                                        "h.TrackedSnapshots.find_unchanged = broken")
+        self.assertEqual((proc.returncode, report["checked"], report["late"]), (0, 2, 0), proc.stderr)
+        self.assertIn("no change check (TypeError)", proc.stderr)
+
+    def test_the_saved_read_of_an_untracked_pr_is_removed(self):
+        self.one_host(1, 2)
+        self.put("api-mode", {})
+        self.fleet("once")
+        reads = self.state / "pr-poller" / "reads"
+        self.assertEqual({path.stat().st_mode & 0o777 for path in reads.iterdir()}, {0o600})
+        self.one_host(1)
+        self.fleet("once")
+        self.assertEqual(len(list(reads.iterdir())), 1)
+
+    def test_one_missing_pr_of_a_batch_fails_alone(self):
+        keys = self.one_host(*range(1, 11))
+        self.put("api-mode", {})
+        self.fleet("once")
+        gone = {"out": "HTTP/2.0 200 OK\r\n\r\n{}", "err": "gh: Could not resolve to a PullRequest with the number of 4."}
+        self.put("api-mode", {"4": gone})
+        proc = self.poll_command("once")
+        report = json.loads(proc.stdout)
+        self.assertEqual((proc.returncode, report["checked"], report["errors"]), (0, 9, 1), proc.stderr)
+        self.assertEqual(list(report["failedPRs"]), [keys[3]])
+        self.assertIn("no such pull request", report["failedPRs"][keys[3]])
+        self.assertEqual([self.reads_of(n) for n in (1, 4, 10)], [1, 2, 1])
+
+    def test_a_failed_batch_is_asked_in_smaller_ones_before_the_host_counts_as_down(self):
+        self.one_host(*range(1, 21))
+        self.put("api-mode", {})
+        self.fleet("once")
+        for over, reads in ((5, 1), (0, 2)):  # only big batches fail; every batch fails, so each PR is read by itself
+            with self.subTest(over=over):
+                self.put("api-mode", {"checks": {"over": over, "err": "gh: something went wrong"}})
+                proc = self.poll_command("once")
+                report = json.loads(proc.stdout)
+                self.assertEqual((proc.returncode, report["checked"], report["errors"]), (0, 20, 0), proc.stderr)
+                self.assertEqual([self.reads_of(n) for n in (1, 20)], [reads, reads])
+        self.assertEqual(self.get("pr-poller/checkpoints.json")["unread"], {})
+
+    def test_a_low_hourly_quota_stops_the_reads_and_says_so(self):
+        self.one_host(*range(1, 31))
+        later = int(time.time()) + 1800
+        self.put("api-mode", {"quota": [400, later]})
+        proc = self.poll_command("once")
+        report = json.loads(proc.stdout)
+        self.assertFalse((self.state / "api").exists() and self.lines("api"))
+        self.assertEqual((proc.returncode, report["limited"], report["errors"], report["late"]), (0, 30, 0, 0))
+        self.assertEqual(self.get("pr-poller/checkpoints.json")["unread"], {})
+        said, = [row for row in proc.stderr.splitlines() if "hourly quota is low" in row]
+        self.assertIn("400 of 5000 points left, 30 PR(s) not read", said)
+        self.assertIn(time.strftime("%H:%MZ", time.gmtime(later)), said)
+        for quota in ([4000, later], [400, int(time.time()) - 5]):
+            with self.subTest(quota=quota):
+                self.put("api-mode", {"quota": quota})
+                self.assertEqual(self.fleet("once")["checked"], 30)
+
+    def test_a_low_quota_still_serves_quiet_prs_and_starts_with_the_skipped_ones_next(self):
+        self.one_host(*range(1, 31))
+        self.put("api-mode", {})
+        self.fleet("once")
+        later = int(time.time()) + 1800
+        changed = {str(n): {"headRefOid": "b" * 40} for n in range(1, 31)}
+        order = sorted(range(1, 31), key=lambda n: self.get("pr-poller/checkpoints.json")["attempted"]["example/one#%d" % n]["order"])
+        first = str(order[0])
+        self.put("api-mode", {"quota": [400, later], "extra": {first: changed[first]}})
+        report = self.fleet("once")
+        self.assertEqual((report["checked"], report["limited"], report["errors"]), (19, 11, 0))
+        (self.state / "checks").unlink()
+        self.put("api-mode", {})
+        self.assertEqual(self.fleet("once")["checked"], 30)
+        asked = json.loads(self.lines("checks")[0])[1][:11]
+        self.assertEqual(sorted(asked), sorted([first] + [str(n) for n in order[20:]]))
+
+    def test_route_hears_of_a_low_quota_once_until_it_resets(self):
+        self.one_host(1, 2)
+        later = int(time.time()) + 1800
+        for reset in (later, later - 200, later + 200):  # GitHub's answers differ by minutes
+            self.put("api-mode", {"quota": [400, reset]})
+            self.assertEqual(self.fleet("once")["limited"], 2)
+        told, = self.told()
+        self.assertIn("PR-QUOTA", told)
+        self.assertIn("2 PR(s) not read", told)
+        doc = self.get("pr-poller/checkpoints.json")
+        doc["quotaTold"] = {account: int(time.time()) - 400 for account in doc["quotaTold"]}
+        self.put("pr-poller/checkpoints.json", doc)
+        self.fleet("once")
+        self.assertEqual(len(self.told()), 2)
+
+    def test_readers_of_one_host_ask_who_we_are_once(self):
+        _key, path, _url, routes, hits, pr = self.gitlab()
+        keys = ["example/lab#%d" % n for n in range(20, 32)]
+        self.tracks(*[(item, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}) for item in keys])
+
+        def slow_user():
+            time.sleep(0.3)
+            return 200, {"id": 1, "username": "fixture-author"}
+        routes["/user"] = slow_user
+        for item in keys:
+            ref = path.rsplit("/", 1)[0] + "/" + item.rsplit("#", 1)[1]
+            routes.update({ref: (200, pr), ref + "/approvals": (200, {"approved_by": []}), ref + "/discussions": (200, [])})
+        self.assertEqual(self.fleet("once")["checked"], len(keys))
+        self.assertEqual(hits.count("/user"), 1)
 
 
 def _spread(prefix, helper, cases):
@@ -2537,7 +3080,7 @@ _spread("two_unnamed_hosts_keep_polling_after_watch_sweep", "check_two_unnamed_h
 _spread("damaged_watch_backoff_shared_by_poll_and_discover", "check_damaged_watch_backoff",
         [("first_" + first, (first,)) for first in ("poll", "discover")])
 _spread("status_reports_bad_heartbeat_diagnostic_types_without_traceback", "check_bad_heartbeat_diagnostic",
-        [(field, (field,)) for field in ("checkpointRepairs", "hostConfigErrors", "partialPRs", "waitingOwners")])
+        [(field, (field,)) for field in ("checkpointRepairs", "hostConfigErrors", "partialPRs", "waitingOwners", "failedPRs")])
 _spread("damaged_backoff_waits_then_expires_without_blocking_other_hosts", "check_damaged_backoff_waits_then_expires",
         [(label, (index,)) for index, label in enumerate((
             "backoff_int", "until_int", "until_far_future", "streak_str", "expired_huge_streak",

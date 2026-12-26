@@ -3827,11 +3827,24 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
   another loop already holds that name the lane is `prl-<owner>-<repo>-<n>`. `--ticket-re RX` (sweep, eval, update,
   snapshot) overrides the ticket regex for one call.
 - `poll` (lib/fleet_pr_poller.py, issue #450): `fleet schedule` runs `once`; nothing else in the kit starts it.
-  `once` and `run` are for ROUTE or a shell with no role, and one poller runs at a time. `once` exits 1 when a read
-  failed or another poller holds the lock. `run` checks at once, then waits `--interval` (an integer, 180 by default)
+  `once` and `run` are for ROUTE or a shell with no role, and one poller runs at a time. `once` exits 1 when none
+  of a host's PRs could be read, a wake or checkpoint failed, or another poller holds the lock. `run` checks at once, then waits `--interval` (an integer, 180 by default)
   after each pass. `status` is read-only and prints `PR poller: ok|stale|degraded|missing`, exit 0 only for `ok`;
   `--max-age` defaults to three times the interval. A pass needs the WATCH config (`--config`, else `$FLEET_STATE/watch.json`);
   without it the pass fails and `status` says `degraded`.
+  A pass reads up to 4 PRs of a host at a time (`READERS`), GitHub reads 0.7 s apart (`READ_GAP`). A read whose connection
+  dropped is tried once more. A failure names its reason (`HTTP 502`, `not signed in`, ...), on stderr and in `failedPRs` of
+  the JSON and `status`. A PR that fails in 3 runs in a row, while others of its host are read, sends ROUTE and DECIDE one
+  `PR-UNREAD` line with the PR and the reason; a good read ends its count. PRs a pass had no time for are `late`, not failed,
+  and come first in the next one. A PR that is gone (404), in a pass where the host's others were rate limited, counts as
+  that PR's failure and not the host's.
+  On GitHub a pass first asks which PRs changed, 20 per GraphQL query (1 point of the account's 5,000 an hour; a full read
+  is 2), and reads those in full, others every 30 min (`RECHECK`). The snapshots in between are in
+  `$FLEET_STATE/pr-poller/reads/`. Only an edit of an inline review comment is seen no sooner than that full read. A PR the
+  batch has no answer for is read by itself; a failed batch is asked again 5 at a time, and after two failures in a row the
+  rest is read one by one. With under 10% of the hourly points left no PR is read in full: those that need it count as
+  `limited`, not failed, keep their place in front, and ROUTE gets one `PR-QUOTA` line until the points reset, with how many
+  were not read and when that is.
   The owner is `loops[key].lane` in `pr-loops.json` (with PR lanes on, the shared lane for a PR it owns, #496).
   A wake reads `PR-LOOP WAKE <key> [<event id>]: checks-red,
   first-comment`; the reasons are `first-comment`, `new-commit-after-approval`, `needs-work`, `checks-red`, `ready` and
@@ -5378,7 +5391,8 @@ fleet schedule ensure            start unless it runs, was stopped or must wait 
   PR job that runs without `watch.json`; `pr-poll` does not (`status` prints `off: no watch.json` for `pr-poll` only). With no
   `watch.json` and PR lanes off (a fleet that never used them) it takes the human's open PRs from `gh` search (authored, review
   requested, reviewed), reads none, and opens one DECIDE call offering their repos (`fleet_pr_repos.reconcile`). Search or ask failed:
-  exit 1. No `gh`, or `gh` not signed in (`gh auth token` says it found no token): `OK ... skipped`, exit 0; any other `gh` failure goes on to the search and exits 1. When PR lanes were used before (`pr-loops.json` `lanesUsed`)
+  exit 1. A PR that can't be read fails the run only when none of its host's can; one that fails 3 runs in a row sends the same
+  `PR-UNREAD` line. After two reads in a row that hang, the host's other PRs are not asked and count as not read. No `gh`, or `gh` not signed in (`gh auth token` says it found no token): `OK ... skipped`, exit 0; any other `gh` failure goes on to the search and exits 1. When PR lanes were used before (`pr-loops.json` `lanesUsed`)
   the state is `broken` and it asks nothing. With PR lanes on, a PR the one live worker lane whose own goal names it owns
   (#817) is not reported, and a row the shared lane, WATCH or a gone lane holds moves to that lane (`OWNED KEY lane=NAME`).
 - Time limits: `pr-lanes` 3600 s, `pr-poll` 1800 s, `pr-new` 1800 s, `decisions` 600 s, `learn` 300 s for each source plus 300 s.

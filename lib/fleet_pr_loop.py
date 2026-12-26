@@ -2378,6 +2378,7 @@ def discover(cfg, out_path=None, regex=None, env=None, keep=20, ask=True, asker=
     seen = res.get("seen") or []
     return {"file": path, "evals": res["evals"], "pending": pending, "owned": owned, "tickets": res["tickets"],
             "errors": res["errors"], "limited": res.get("limited") or [], "backoff": res.get("backoff") or [],
+            "failures": res.get("failures") or [], "down": res.get("down") or [],
             "noList": not R.allow_list(cfg), "offList": res.get("offList") or 0,
             "suggested": R.suggest(cfg or {}, seen), "seen": seen,
             "repoAsk": R.reconcile(state_dir(), cfg or {}, seen, asker=asker) if ask else None}

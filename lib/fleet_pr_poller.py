@@ -1,7 +1,7 @@
 """Periodic PR checks over the existing loop registry, with a durable mailbox outbox."""
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import datetime
 import fcntl
 import hashlib
@@ -19,6 +19,7 @@ import fleet_mesh as mesh
 import fleet_pr_hosts as hosts
 import fleet_pr_loop as loops
 import fleet_pr_repos as repos
+import fleet_pr_unread as unread
 
 
 INTERVAL = 180
@@ -45,7 +46,13 @@ def spool_refresh_event(kind, key):
         return False
 HOST_BUDGET = 120
 PASS_BUDGET = 150
-WORKERS = 8
+WORKERS = 8  # hosts read at a time
+READERS = 4  # reads at a time per host
+# Seconds between the starts of two GitHub reads: 120 PRs take 84 of the 120 seconds. A tracked read takes GitHub about
+# 0.65 s, and it allows an account 60 s of GraphQL work per minute, so more readers or a shorter gap would hit its limit.
+READ_GAP = 0.7
+HUNG = 30  # a read that ran this long when the time was up failed; a younger one was only late
+LATE = object()
 
 
 def digest(value):
@@ -186,6 +193,11 @@ def repair_attempt_history(doc):
         doc["attemptOrder"] = last_order
         repairs.append("reset attemptOrder")
     return repairs
+
+
+def repair_unread(doc):
+    doc["unread"], note = unread.repair(doc.get("unread", {}))
+    return [note] if note else []
 
 
 def checkpoint(key):
@@ -341,7 +353,7 @@ class Poller:
     def load(self):
         self.doc = read_checkpoints(self.doc_path)
         self.records = self.doc["prs"]
-        return repair_attempt_history(self.doc) + hosts.repair_backoff(self.doc["backoff"])
+        return repair_attempt_history(self.doc) + hosts.repair_backoff(self.doc["backoff"]) + repair_unread(self.doc)
 
     def save(self):
         with self.save_lock:
@@ -501,13 +513,15 @@ class Poller:
             actions = dict(prior, **{fact: revision for fact, (_reason, revision) in current.items()})
             reopening = ({"registryVersion": registry_version(entry)} if reopened and entry.get("state") == "done"
                          else None)
+            # A snapshot read before this pass is no newer look at the PR than the lane's own.
+            observation = snapshot.get("fromSaved") and old.get("observation") or uuid.uuid4().hex
             fresh = dict(old, owner=owner, actions={} if terminal else actions, pending=pending, delivered=delivered,
                          readyDelivered=ready, reviewPin=pin, head=head,
                          closedAt=(old.get("closedAt") or lane_closed_at(entry) or loops.now_iso()) if terminal else None,
                          terminalState=terminal, bindingRevision=entry.get("bindingRevision"), reopening=reopening,
                          threadFacts=dict(prior_threads, **thread_facts),
                          redFacts=sorted(prior_red), comments=dict(old_comments, **comments),
-                         readyUnknown=ready_state is None, observation=uuid.uuid4().hex,
+                         readyUnknown=ready_state is None, observation=observation,
                          laneFingerprint=entry.get("seenFingerprint"), draftHold=True)
             if not draft_hold:
                 fresh.pop("draftHold")
@@ -640,21 +654,48 @@ class Poller:
         mesh._atomic_write(str(self.directory / "heartbeat.json"), json.dumps(data, sort_keys=True) + "\n")
 
     def reads(self, source, entries, results, deadline):
+        """Read one host's PRs, READERS at a time, in their order. On GitHub only those that changed are read in full."""
         hosts._request_deadline.at = deadline
-        for key, entry, cfg in entries:
-            if time.monotonic() >= deadline:
+        hosts._request_deadline.gap = READ_GAP
+        try:
+            source.find_unchanged(entries)
+        except Exception as e:  # it only saves points, so every PR is read in full
+            print("PR poller: no change check (%s)" % type(e).__name__, file=sys.stderr)
+        if time.monotonic() >= deadline:  # nothing can start any more, which must not pass as merely late
+            for key, _entry, _cfg in entries:
+                results.put((key, TimeoutError("host poll deadline"), False))
+            return
+        todo = deque(entries)
+        readers = [threading.Thread(target=self.reader, args=(source, todo, results, deadline), daemon=True)
+                   for _ in range(min(READERS, len(entries)))]
+        for reader in readers:
+            reader.start()
+        for reader in readers:
+            reader.join()
+
+    def reader(self, source, todo, results, deadline):
+        hosts._request_deadline.at = deadline
+        hosts._request_deadline.gap = READ_GAP
+        while time.monotonic() < deadline:
+            try:
+                key, entry, cfg = todo.popleft()
+            except IndexError:
                 break
+            if source.out_of_quota(key, cfg):  # not started, so it keeps its place in front for the next run
+                results.put((key, None, False))
+                continue
             results.put((key, None, True))
+            started = time.monotonic()
             try:
                 result = source.snapshot(key, entry, cfg=cfg)
             except Exception as e:
-                result = e
+                result = LATE if time.monotonic() >= deadline > started > deadline - HUNG else e
             results.put((key, result, False))
 
     def tick(self, config, fixtures):
         report = {"startedAt": loops.now_iso(), "intervalSec": self.interval, "finishedAt": None,
                   "progressAt": loops.now_iso(), "checked": 0, "terminal": 0, "limited": 0,
-                  "errors": 0, "sent": 0, "waiting": 0}
+                  "errors": 0, "late": 0, "sent": 0, "waiting": 0}
         try:
             previous = json.loads((self.directory / "heartbeat.json").read_text())
             report["lastFinished"] = previous if previous.get("finishedAt") else previous.get("lastFinished")
@@ -664,9 +705,18 @@ class Poller:
             pass
         self.heartbeat(report)
 
+        broken = []  # what fails this run; a PR that could not be read does so only when its whole host is down
+        good, limited, failing = set(), set(), {}
+
         def failed(key, error):
-            print("PR poller: %s failed (%s)" % (key, type(error).__name__), file=sys.stderr)
+            print("PR poller: %s failed (%s)" % (key, hosts.failure_reason(error)), file=sys.stderr)
             report["errors"] += 1
+            broken.append(key)
+
+        def not_read(key, error):
+            failed(key, error)
+            broken.remove(key)
+            failing[key] = report.setdefault("failedPRs", {})[key] = hosts.failure_reason(error)
 
         retrying = {}
 
@@ -688,8 +738,14 @@ class Poller:
                     raise result
                 if result is None and fixtures is None:
                     report["limited"] += 1
+                    limited.add(key)
                     return
                 snap = observed_snapshot(result, key, entry.get("host") or "github")
+            except Exception as e:
+                (failed if fixtures is not None else not_read)(key, e)
+                return
+            good.add(key)
+            try:
                 self.observe(key, snap, entry)
                 report["checked"] += 1
                 if snap.get("partialRead"):
@@ -743,7 +799,11 @@ class Poller:
             else:
                 source = hosts.TrackedSnapshots(cfg, loops.state_dir(), self.doc["backoff"], self.save,
                                                lock=self.save_lock)
-                self.poll_hosts(source, tracked, observation, failed, report)
+                groups, late = self.poll_hosts(source, tracked, observation, failed, report)
+                self.count_unread(groups, late, good, limited, source.waiting, failing, not_read, broken)
+                report["late"] = len(late.keys() - failing.keys())
+                self.tell_quota(source.held)
+                source.forget_saved(tracked)
                 if source.invalid_hosts:
                     report["hostConfigErrors"] = sorted(source.invalid_hosts)
         except Exception as e:
@@ -753,10 +813,55 @@ class Poller:
         report["finishedAt"] = loops.now_iso()
         self.heartbeat(report)
         print(json.dumps(report, sort_keys=True), flush=True)
-        return 1 if report["errors"] else 0
+        return 1 if broken else 0
+
+    def count_unread(self, groups, late, good, limited, waiting, failing, not_read, broken):
+        """Count the PRs that failed, and tell about one that keeps failing. A host is down when it was asked and none of
+        its PRs could be read: that fails the run, and says nothing about its single PRs."""
+        failed, asked = {}, set()
+        for keys in groups:
+            started = [key for key in keys if key in failing or late.get(key)]
+            if any(key in good for key in keys) or any(key in limited for key in keys) and hosts.only_gone(
+                    failing[key] for key in keys if key in failing):
+                failed.update({key: failing[key] for key in keys if key in failing})
+                asked.update(key for key in keys if key in good or key in failing)
+            elif (any(key in failing for key in keys) or started and not any(key in limited for key in keys)
+                  ) and not any(key in waiting for key in keys):
+                for key in started:
+                    if key not in failing:
+                        not_read(key, TimeoutError("host poll deadline"))
+                broken.extend(started)
+        tracked = {key for keys in groups for key in keys}
+        rows = self.doc["unread"] = unread.count(self.doc.get("unread", {}), failed,
+                                                 lambda key: key in tracked and key not in asked)
+        if not unread.tell(SENDER, rows):
+            broken.append("unread")
+        self.save()
+
+    def tell_quota(self, held):
+        """Say which reads wait as an account's hourly GitHub quota is low, and tell ROUTE once until that resets. It is
+        no failure, so a message that could not be sent is only tried again."""
+        now = time.time()
+        told = self.doc.get("quotaTold")
+        told = {k: v for k, v in (told if isinstance(told, dict) else {}).items() if type(v) is int and v + 300 > now}
+        # 300: GitHub's answers name reset times that are a few minutes apart
+        for account, row in sorted(held.items()):
+            said = ("%d of %d points left, %d PR(s) not read, it resets at %s. They come first in the next run."
+                    % (row["left"], row["limit"], row["prs"], time.strftime("%H:%MZ", time.gmtime(row["reset"]))))
+            print("PR poller: a GitHub account's hourly quota is low: " + said, file=sys.stderr)
+            if account not in told:
+                try:
+                    mesh.deliver(SENDER, mesh.orch_name(), "PR-QUOTA a GitHub account's hourly quota is low, so the PR "
+                                 "poller stopped early and leaves the rest to other gh commands: " + said)
+                    told[account] = row["reset"]
+                except Exception as e:  # noqa: BLE001
+                    print("PR poller: could not tell ROUTE about it: %s" % type(e).__name__, file=sys.stderr)
+        self.doc["quotaTold"] = told
+        self.save()
 
     def poll_hosts(self, source, tracked, observation, failed, report):
-        groups, outstanding = {}, set()
+        """Read every tracked PR. Returns (the keys of each host, {key: it was started} of those the time left over)."""
+        groups, outstanding, began, late = {}, set(), {}, {}
         attempted = self.doc.setdefault("attempted", {})
         for key in sorted(tracked, key=lambda key: (attempted.get(key) or {}).get("order", 0)):
             entry = tracked[key]
@@ -765,6 +870,7 @@ class Poller:
                 groups.setdefault(json.dumps(cfg, sort_keys=True), []).append((key, entry, cfg))
             except Exception as e:
                 failed(key, e)
+        members = [[key for key, _entry, _cfg in entries] for entries in groups.values()]
         results = queue.Queue()
         deadline = time.monotonic() + PASS_BUDGET
         self.workers = [(identity, worker) for identity, worker in self.workers if worker.is_alive()]
@@ -777,7 +883,7 @@ class Poller:
                 entries = groups.pop(identity)
                 if identity in active:
                     for key, _entry, _cfg in entries:
-                        failed(key, TimeoutError("previous host read has not finished"))
+                        observation(key, TimeoutError("previous host read has not finished"))
                     continue
                 host_deadline = min(deadline, time.monotonic() + HOST_BUDGET)
                 worker = threading.Thread(target=self.reads, args=(source, entries, results, host_deadline),
@@ -791,13 +897,17 @@ class Poller:
             try:
                 key, snapshot, started = results.get(timeout=min(1, remaining))
                 if started:
+                    began[key] = time.monotonic()
                     with self.save_lock:
                         self.doc["attemptOrder"] = self.doc.get("attemptOrder", 0) + 1
                         attempted[key] = {"at": loops.now_iso(), "order": self.doc["attemptOrder"]}
                         self.save()
                 else:
                     outstanding.remove(key)
-                    observation(key, snapshot)
+                    if snapshot is LATE:
+                        late[key] = True
+                    else:
+                        observation(key, snapshot)
             except queue.Empty:
                 if not self.workers and not groups:
                     break
@@ -805,8 +915,15 @@ class Poller:
             self.heartbeat(report)
         outstanding.update(key for group in groups.values() for key, _entry, _cfg in group)
         for key in sorted(outstanding):
-            failed(key, TimeoutError("host poll deadline"))
-
+            if key in began and time.monotonic() - began[key] >= HUNG:
+                observation(key, TimeoutError("host poll deadline"))
+            else:
+                late[key] = key in began
+        for key in late:  # also one that had started, else the slow ones at the end would stay there
+            if key in attempted:
+                attempted[key]["order"] = 0
+        self.save()
+        return members, late
 
 
 def status(directory, args):
@@ -825,7 +942,7 @@ def status(directory, args):
         stale = age > max_age or (not finished and (now - started).total_seconds() > min(max_age, PASS_BUDGET))
         unhealthy = (age < 0 or started > now or not last_at or last_at > now
                      or (now - last_at).total_seconds() > max_age
-                     or any(last.get(field) for field in ("errors", "waiting", "limited")))
+                     or any(last.get(field) for field in ("errors", "waiting", "limited", "late")))
         if not finished:
             with (directory / "poll.lock").open("a") as lock:
                 try:
@@ -839,13 +956,13 @@ def status(directory, args):
     try:
         doc = read_checkpoints(directory / "checkpoints.json", missing_ok=not last)
         invalid = any(not valid_record(record) for record in doc["prs"].values())
-        repairs = repair_attempt_history(doc) + hosts.repair_backoff(doc["backoff"])
+        repairs = repair_attempt_history(doc) + hosts.repair_backoff(doc["backoff"]) + repair_unread(doc)
     except (OSError, ValueError):
         invalid, repairs = True, []
     diagnostics = {}
     damaged = []
     for field, empty in (("checkpointRepairs", []), ("hostConfigErrors", []),
-                         ("partialPRs", []), ("waitingOwners", {})):
+                         ("partialPRs", []), ("waitingOwners", {}), ("failedPRs", {})):
         value = last.get(field, empty)
         valid = isinstance(value, type(empty)) and all(isinstance(item, str) for item in
                     (value.values() if isinstance(empty, dict) else value))
@@ -883,6 +1000,10 @@ def status(directory, args):
             print("  invalid host configuration: " + host)
         for key in sorted(diagnostics["partialPRs"]):
             print("  %s partly read" % key)
+        for key, why in sorted(diagnostics["failedPRs"].items()):
+            print("  %s not read: %s" % (key, why))
+        if type(last.get("late")) is int and last["late"]:
+            print("  %d not read in time; they come first in the next run" % last["late"])
         for key, owner in sorted(diagnostics["waitingOwners"].items()):
             print("  %s waiting for %s (owner missing from roster)" % (key, owner))
     return 0 if state == "ok" else 1

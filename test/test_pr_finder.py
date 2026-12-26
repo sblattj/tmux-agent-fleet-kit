@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -251,6 +252,93 @@ class FindNew(FinderBase):
         S._BB.status = None
         self.find()
         self.assertEqual(self.keys(), [[GH], [BB]])
+
+    # Q1489: a few unread PRs fail no run, the same one three runs in a row is told
+
+    BB8 = "/2.0/repositories/ws/app/pullrequests/8"
+
+    def second_pr(self):
+        """ws/app#8 is open too, but its host only lists it: reading it answers 404."""
+        listing = "/2.0/repositories/ws/app/pullrequests"
+        routes = dict(S._BB.routes)
+        routes[listing] = {"values": [{"id": 7}, {"id": 8}]}
+        was = S._BB.routes
+        S._BB.routes = routes
+        self.addCleanup(setattr, S._BB, "routes", was)
+        self.put("roster.json", {d: {"cli": "codex", "status": "parked"} for d in ("ROUTE", "DECIDE")})
+        self.put("desks-off.json", {d: {"since": 1, "by": "test"} for d in ("ROUTE", "DECIDE")})
+
+    def unread(self, desk="ROUTE"):
+        return [m["text"] for m in self.inbox(desk) if "PR-UNREAD" in m["text"]]
+
+    def test_one_unread_pr_fails_no_run_and_is_told_the_third_time(self):
+        self.second_pr()
+        for n in (0, 0, 1, 1):
+            r = self.find()
+            self.assertIn("ws/app#8: HTTP 404", r.stderr)
+            self.assertIn("1 not read", r.stdout)
+            self.assertEqual(len(self.unread()), n)
+        for desk in ("ROUTE", "DECIDE"):
+            self.assertEqual(len(self.unread(desk)), 1)
+            self.assertIn("ws/app#8 (HTTP 404)", self.unread(desk)[0])
+        S._BB.status = (500, "text/plain", b"down")
+        self.find(rc=1)
+        self.assertEqual(len(self.unread()), 1)
+
+    def test_a_dropped_read_is_tried_once_more(self):
+        real, drops = S._BB.do_GET, [1]
+
+        def do_get(handler):
+            if handler.path.split("?")[0].endswith("/pullrequests/7") and drops[0] > 0:
+                drops[0] -= 1
+                handler.close_connection = True
+                return None
+            return real(handler)
+        S._BB.do_GET = do_get
+        self.addCleanup(setattr, S._BB, "do_GET", real)
+        self.assertIn("0 not read", self.find().stdout)
+        self.assertEqual(self.keys(), [[GH, BB]])
+        drops[0] = 9
+        self.assertIn("ws/app#7: connection dropped", self.find(rc=1).stderr)
+        self.assertEqual(drops[0], 7)
+
+    def test_one_hanging_pr_or_a_later_rate_limit_hides_no_other_pr(self):
+        code = """import json, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import fleet_pr_hosts as h
+BAD = {"hang": subprocess.TimeoutExpired("gh", 120), "502": h.HostError("gh: 502", status=502),
+       "404": h.HostError("gone", status=404), "gone": h.HostError("gone", why=h.GONE),
+       "limit": h.HostLimited(90, None, "primary")}
+asked, plan = [], sys.argv[3].split(",")
+class Host(h.GithubHost):
+    def __init__(self):
+        self.kind, self.cfg, self.token, self.fps, self.cache = "github", {}, "x", {}, {}
+        self.want_tickets, self.tickets = False, None
+    def me(self):
+        return ["me"]
+    def discover(self, *_a, **_k):
+        return ["o/r#%d" % n for n in range(len(plan))]
+    def snapshot(self, key, _ids, **_k):
+        asked.append(key)
+        if plan[len(asked) - 1] in BAD:
+            raise BAD[plan[len(asked) - 1]]
+        return {"pr": {"key": key, "state": "open", "headSha": "a" * 40, "author": "me", "host": "github", "url": ""},
+                "me": {"ids": ["me"]}, "threads": [], "tasks": []}
+h.host_for = lambda *_a, **_k: Host()
+out = h.sweep({"repos": ["o/r"], "hosts": [{"kind": "github"}]}, state=sys.argv[2])
+print(json.dumps([len(asked), len(out["evals"]), [why for _h, _k, why in out["failures"]], [why for _h, why in out["down"]]]))
+"""
+        hang, gone, h_gone = "gh gave no answer in time", "HTTP 502", "no such pull request, or no access to it"
+        skipped = "not asked, two reads before it hung"
+        for plan, want in (("ok,hang,ok", [3, 2, [hang], []]), ("ok,502,hang,hang,ok,ok", [4, 1, [gone, hang, hang, skipped, skipped], []]),
+                           ("hang,hang,ok", [2, 0, [], ["o/r#0: " + hang, "o/r#1: " + hang, "o/r#2: " + skipped]]),
+                           ("404,limit", [2, 0, ["HTTP 404"], []]), ("gone,limit", [2, 0, [h_gone], []]), ("404,404", [2, 0, [], ["o/r#0: HTTP 404", "o/r#1: HTTP 404"]]),
+                           ("ok,502,limit", [3, 1, [gone], []]), ("502,limit", [2, 0, [], ["o/r#0: " + gone]])):
+            with self.subTest(plan=plan):
+                state = tempfile.mkdtemp(dir=self.path("."))
+                r = subprocess.run([sys.executable, "-c", code, S.LIB, state, plan], env=dict(self.env(), FLEET_STATE=state),
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(json.loads(r.stdout or "null"), want, r.stderr)
 
     def test_a_rate_limit_is_no_failure_and_the_host_is_left_alone(self):
         self.find()
