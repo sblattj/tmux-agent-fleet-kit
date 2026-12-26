@@ -45,7 +45,7 @@ def holds_no_goal(name, entry=None):
 
 def desk_refusal(name, role):
     """The one line a launch or reopen dies with when it would give a standing desk a goal (issue #1125)."""
-    return ("%s is a standing desk (role %s), and a desk never holds a goal: start desks with 'fleet desks up'; "
+    return ("%s is a standing desk (role %s), and a desk never holds a goal (no goal mode, no /goal text): start desks with 'fleet desks up'; "
             "give a goal to a worker lane (--role worker) under another name" % (name, role or "worker"))
 
 
