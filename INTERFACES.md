@@ -20,7 +20,6 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_TMUX_SOCKET_LEGACY | empty | `1`: the fleet is on the default socket, skip the lookup. Set by the resolver and in each lane of such a fleet (#680) |
 | FLEET_LANE_TMUX_DIR | set per lane | a lane of a fleet with its own socket: `/tmp/fleet-lt-<uid>/<lane>`, the dir its decoy `TMUX` (`<dir>/no-fleet-server,<pid>,<idx>`) names; nothing listens there (#680) |
 | FLEET_STATE | `${XDG_STATE_HOME:-$HOME/.local/state}/fleet` | roster, inboxes, launch scripts |
-| FLEET_ROSTER_LOCK | `flock` when `flock` is on PATH, else `mkdir` | the roster write lock's mechanism (issue #224); every writer of one fleet must use the same one |
 | FLEET_ROSTER_LOCK_TIMEOUT | `30` | seconds a roster writer waits for the lock, then FAILs `could not lock ...` and writes nothing |
 | FLEET_GH | `gh` | the gh binary `fleet watch active` asks for identities and tokens (issue #149) |
 | FLEET_COST_MODE | empty | `on` or `off` beats `$FLEET_STATE/cost-mode.json` (issue #147) |
@@ -272,19 +271,20 @@ pr-ledger.lock         flock for ledger writes and backfill runs
 ```
 Writers update roster.json atomically (write temp file in the same dir, then `mv`), and only under the roster lock
 (issue #224): every bash writer goes through `roster_merge` / `roster_del` in `lib/fleet_roster.sh`, every Python writer
-through `lib/fleet_roster.py` (`merge`, `delete`, `update`, or `locked()` around its own read-modify-write). The lock
-is flock(1) on `roster.lock` when `flock` is on PATH, else the mkdir lock `roster.lock.d/` holding the owner pid; a
-mkdir lock whose owner pid is gone (or that has no pid for 5 s) is taken over with a WARN, in place (issue #237): the
-owner file is installed by one exclusive hard link (`ln` of a complete temp file to `pid`), a taker first renames the
-dead owner's `pid` to a claim file (one renamer wins) and then asks again whether that owner is gone (a later program
-may have the same pid, issue #1114), and only the holder's unlock renames the dir away. This does not cover every
-takeover timing case. A takeover that fails still ends at the timeout.
-A pid-less dir with a claim holding a live pid is still
-held (a taker grabbed a new owner's pid and hasn't put it back, maybe because it is frozen): a waiter links that claim
-back as `pid` instead of taking the lock after the 5 s grace (issue #248). `FLEET_ROSTER_LOCK=flock|mkdir`
-forces the mechanism (every writer of one fleet must use the same one); `FLEET_ROSTER_LOCK_TIMEOUT` (30 s) bounds the
-wait, after which the writer FAILs `could not lock ...` and writes nothing. `FLEET_ROSTER_LOCK_NOPID_SECS` (whole
-seconds, default 5) sets the pid-less grace, for tests. Readers take no lock.
+through `lib/fleet_roster.py` (`merge`, `delete`, `update`, or `locked()` around its own read-modify-write). Readers take
+no lock. The lock is `lib/fleet_roster_lock.py` for both languages (issue #1114): flock(2) on the state folder and then on
+`roster.lock` in it. The system drops it when the writer and what it started under the lock have ended, so a dead writer
+never holds it and nothing is taken over. No `flock` or `lockf` program is needed. Nothing that stays up may start under it.
+`FLEET_ROSTER_LOCK_TIMEOUT` (30 s) bounds the wait, after which the writer FAILs `could not lock ...` and writes nothing.
+An error other than "busy" fails at once and is named. The state folder must be on a local disk.
+
+Kits up to v1.0.49 on macOS lock with a folder instead, `roster.lock.d/` with the owner's pid in it. A writer that has the
+system lock keeps them out by making a plain file of that name, only while it writes. What may be at that path:
+- a file: a write is running, or its writer was killed with `kill -9` (or a power cut). The next write uses it as it is
+  and removes it; so does every `fleet tick`. Kits up to v1.0.49 can't: see the CHANGELOG for going back.
+- a folder: an older writer has it. We wait, or take it over by the older kits' rules when its owner is gone (issues #237,
+  #248, #1053), then make the file. No writer of this kit makes the folder. `FLEET_ROSTER_LOCK_NOPID_SECS` (whole seconds,
+  default 5) is how long a folder without a pid counts as held, for tests.
 
 A row's `pane` is a tmux pane id, and those start over when the tmux server does, so an old row can name a pane that is
 now another lane's (issue #388). Never trust the id alone: ask `lib/fleet_pane_owner.py` (`state`, `snapshot`; in bash

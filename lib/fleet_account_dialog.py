@@ -995,7 +995,7 @@ def answer_all(how, explicit=False):
 
 def _stamp_files():
     return (__file__, mesh.__file__, stopped.__file__, limit.__file__, resume_dialog.__file__, fleet_table.__file__,
-            fleet_roster.__file__)
+            fleet_roster.__file__, fleet_roster.fleet_roster_lock.__file__)
 
 
 def _stamp():
