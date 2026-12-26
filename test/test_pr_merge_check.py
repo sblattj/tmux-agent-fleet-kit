@@ -354,7 +354,7 @@ class MergeCheck(Box, unittest.TestCase):
         self.two_prs()
         plain = ["git push origin feature/a:main", "git fetch origin && git push origin feature/a:main", "gh pr merge 12"]
         self.silent(plain, cwd=self.other)
-        self.silent(["git push origin HEAD:main"])
+        self.silent(["git push origin HEAD:main", "git remote -v && git merge-base main feature/a && git push origin feature/a:main"])
         self.git("merge", "-q", "--ff-only", "feature/a", cwd=self.other)
         self.silent(["git push", "git push origin main"], cwd=self.other)
         self.change("more.txt")  # not on GitHub yet
@@ -375,6 +375,9 @@ class MergeCheck(Box, unittest.TestCase):
                       "git fetch origin +feature/b:feature/a && git push origin feature/a:main",
                       "git branch -f feature/a feature/b && git push origin feature/a:main",
                       "git push origin feature/b:main"], TWO, cwd=self.other)
+        self.git("fetch", "-q", ".", "feature/a", cwd=self.other)  # FETCH_HEAD is the granted PR until the line fetches again
+        self.refused(["git fetch origin pull/13/head && git push origin FETCH_HEAD:main",
+                      "git fetch origin feature/b\ngit push origin FETCH_HEAD:main"], TWO, "ask DECIDE", cwd=self.other)
         self.git("merge", "-q", "--no-ff", "-m", "a", "feature/a", cwd=self.other)
         for how in (["merge", "--squash"], ["merge", "--no-ff"], ["cherry-pick"]):  # all stop on the conflict
             subprocess.run(["git", *how, "feature/b"], cwd=self.other, capture_output=True)

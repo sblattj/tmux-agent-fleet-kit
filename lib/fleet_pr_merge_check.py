@@ -33,7 +33,8 @@ GIT_VALUED = ("--git-dir", "--work-tree", "--namespace", "--exec-path", "-c")
 PUSH_VALUED = ("-o", "--push-option", "--receive-pack", "--exec", "--repo")
 PR_MUTATION = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest")
 REF_MUTATION = re.compile(r"mergeBranch|updateRefs?\b")
-LOOKS = ("fetch", "status", "log", "diff", "show", "rev-parse", "push")  # git commands that change no local branch
+LOOKS = ("fetch", "status", "log", "diff", "show", "rev-parse", "push", "remote", "merge-base",
+         "ls-remote")  # git commands that change no local branch
 TOO_SLOW = "git took too long to answer; try again, or push in a command of its own"
 WRITE_IT_OUT = "it can't tell which %s this is; write it out, as in `%s`"
 
@@ -462,11 +463,12 @@ def ungranted_base(repo, src, target, lane, moved=False):
     if whose:
         return whose
     # What a merge, a squash or a fixed conflict left on a branch can't be told apart, so only a PR's own head passes.
-    tip = git("rev-parse", "-q", "--verify", src + "^{commit}") if src and "$" not in src and not moved else ""
+    tip = git("rev-parse", "-q", "--verify", src + "^{commit}") if src and not moved and not re.search(r"\$|FETCH_HEAD", src) \
+        else ""  # a fetch on the same line changes FETCH_HEAD
     if tip and any(tip in heads(r, target) for k, r in onto.items() if k not in left):
         return None
-    raise CantTell("it can't tell that this lands only a PR with a grant (none for %s). Land one with `gh pr merge NUMBER -R "
-                   "OWNER/REPO`, or push its branch to GitHub and then, as a command of its own, run `git push origin "
+    raise CantTell("it can't tell that this lands only a PR with a grant. Only the human can give one: ask "
+                   "DECIDE (none for %s). Land a PR that has one with `gh pr merge NUMBER -R OWNER/REPO`, or push its branch to GitHub and then, as a command of its own, run `git push origin "
                    "BRANCH:%s`" % (", ".join(left), "BASE" if target == EVERY else target))
 
 
