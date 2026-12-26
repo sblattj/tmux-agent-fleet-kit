@@ -15,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from no_host_tick import no_host_tick  # noqa: E402
+from test_relay_agent import RelayAgentBase  # noqa: E402
 from test_relay_rename import RenameBase  # noqa: E402
 from test_relay_safety import LABEL, SafetyBase  # noqa: E402
 
@@ -221,6 +222,23 @@ class TestAFurtherRelay(ReachBase):
                     self.assertRefused(role, args)
         self.assertRuns("worker", ["peer", "carol", "--files", "off"])
         self.assertRuns("route", ["peer", "carol", "--files", "on"])
+
+
+class TestAnUpdateIsNotRefused(RelayAgentBase):
+    AGENT_WAIT = 1
+
+    def test_the_agent_starts_again_as_after_an_update(self):
+        # an update ends in `fleet desks restart`, which starts the relay agent again with `relay start`
+        path = os.path.join(self.a.state, "relay.json")
+        with open(path, "rb") as f:
+            before = f.read()
+        for role in OTHERS:
+            with self.subTest(role=role):
+                self.a.env["FLEET_ROLE"] = role
+                self.assert_started(self.a, self.a.start())
+                self.assertEqual(self.a.stop().returncode, 0)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
 
 
 class TestTheAgentIsNotRefused(RenameBase):
