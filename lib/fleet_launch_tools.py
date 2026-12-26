@@ -30,6 +30,7 @@ import re
 import sys
 import time
 import zipfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -53,6 +54,9 @@ HOW_TO_ASK = "Need one: tell ROUTE which one and why (peer_send)."
 
 def state_dir():
     return fleet_roles.state_dir()
+
+
+BUILT_IN = ("claude-in-chrome", "computer-use")  # servers inside Claude Code, in no file
 
 
 def _load(path, unread):
@@ -97,7 +101,8 @@ def _bundle_server(root, spec, unread):
     except FileNotFoundError:
         if "://" not in spec:
             return []
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, zipfile.BadZipFile):
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, zlib.error,
+            zipfile.BadZipFile):
         pass
     unread.append(spec if "://" in spec else path)
     return []
@@ -128,12 +133,16 @@ def _plugin_servers(root, name, unread, entry=None):
 
 
 def _plugins(home, cwd, env, unread):
-    """(directory, name, marketplace entry) of every plugin Claude Code could load: installed or switched on, in place
+    """(directory, name, marketplace entry, not switched off?) of every plugin Claude Code could load: installed or switched on, in place
     from a local marketplace, from a seed, in a skills folder, synced, or named in CLAUDE_CODE_PLUGIN_DIRS."""
-    out, on = [], []
-    for f in fleet_claude_mesh.settings_files(cwd) + [os.path.join(home, "settings.json")]:
+    out, on, known, here = [], {}, {"claude-plugins-official"}, set()
+    managed = fleet_claude_mesh.managed_files()
+    files = [f for f in fleet_claude_mesh.settings_files(cwd) if f not in managed]
+    for f in [os.path.join(home, "settings.json")] + files + managed:  # the later one wins
         doc = _load(f, [])  # a broken one is reported when the lane's own settings are built
-        on += _names(doc.get("enabledPlugins"))
+        plugins = doc.get("enabledPlugins")
+        on.update({k: plugins[k] is not False for k in _names(plugins) if "\0" not in k})
+        known.update(_names(doc.get("extraKnownMarketplaces")))
         more = doc.get("env") if isinstance(doc.get("env"), dict) else {}
         env = dict({k: v for k, v in more.items() if isinstance(v, str)}, **env)
 
@@ -146,6 +155,7 @@ def _plugins(home, cwd, env, unread):
         shops, keys = {}, {k: [] for k in on}
         for f in ("known_marketplaces.json", "known_marketplaces_claudeai.json"):
             for shop, x in _load(os.path.join(base, f), unread).items():
+                known.add(shop)
                 at = x.get("installLocation") if isinstance(x, dict) else None
                 if not isinstance(at, str):
                     continue
@@ -163,7 +173,7 @@ def _plugins(home, cwd, env, unread):
                         shops["%s@%s" % (e["name"], shop)] = (e, top, sub)
         got = _load(os.path.join(base, "installed_plugins.json"), unread).get("plugins")
         for key, installs in (got.items() if isinstance(got, dict) else ()):
-            for x in installs if isinstance(installs, list) else [installs]:
+            for x in installs if isinstance(installs, list) and "\0" not in key else []:
                 if isinstance(x, dict) and isinstance(x.get("installPath"), str):
                     keys.setdefault(key, []).append(x["installPath"])
         for key, dirs in keys.items():
@@ -172,18 +182,21 @@ def _plugins(home, cwd, env, unread):
             if isinstance(entry.get("source"), str):  # its files in the marketplace itself, which load in place
                 dirs = dirs + [os.path.join(top, entry["source"]), os.path.join(top, sub, entry["source"])]
             dirs = dirs + glob.glob(os.path.join(glob.escape(base), "cache", glob.escape(shop), glob.escape(name), "*"))
-            out += [(d, name, entry) for d in dirs or [os.path.join(base, "none")]]
+            here.update(key for d in dirs if os.path.isdir(d))
+            out += [(d, name, entry, on.get(key, True)) for d in dirs or [os.path.join(base, "none")]]
+    for key in [k for k in on if on[k] and k not in here and k.partition("@")[2] in known]:
+        unread.append("the plugin %s, which is on and not downloaded yet" % key)  # Claude Code gets it at the start
     for f in glob.glob(os.path.join(glob.escape(home), "plugins", "synced", "**", ".claude-plugin", "plugin.json"),
                        recursive=True):
-        out.append((os.path.dirname(os.path.dirname(f)), "", None))
+        out.append((os.path.dirname(os.path.dirname(f)), "", None, True))
     for d in [home] + [os.path.join(d, ".claude") for d in _ups(cwd)]:
         for f in glob.glob(os.path.join(glob.escape(d), "skills", "*", ".claude-plugin", "plugin.json")):
-            out.append((os.path.dirname(os.path.dirname(f)), "", None))
+            out.append((os.path.dirname(os.path.dirname(f)), "", None, True))
     for d in paths("CLAUDE_CODE_PLUGIN_DIRS"):
         if os.path.isfile(d):
             unread.append(d)  # a .zip
-        out.append((d, "", None))
-    return [(d, name or os.path.basename(os.path.normpath(d)), e) for d, name, e in out]
+        out.append((d, "", None, True))
+    return [(d, name or os.path.basename(os.path.normpath(d)), e, live) for d, name, e, live in out]
 
 
 def claude_servers(cwd, env, unread):
@@ -204,7 +217,7 @@ def claude_servers(cwd, env, unread):
     projects = doc.get("projects") if isinstance(doc.get("projects"), dict) else {}
     for d, p in projects.items():
         found = _names(p.get("mcpServers")) if isinstance(p, dict) else []
-        if os.path.realpath(d) in ups:
+        if "\0" not in d and os.path.realpath(d) in ups:
             names += found
         else:
             others += found  # a git worktree can count as its main checkout
@@ -215,8 +228,18 @@ def claude_servers(cwd, env, unread):
     managed = os.environ.get("FLEET_CLAUDE_MANAGED_DIRS")
     for d in fleet_claude_mesh.MANAGED_DIRS if managed is None else [d for d in managed.split(":") if d]:
         names += _names(_load(os.path.join(d, "managed-mcp.json"), unread).get("mcpServers"))
-    for d, name, entry in [(ROOT, "fleet", None)] + _plugins(home, cwd, env, unread):
-        names += _plugin_servers(d, name, unread, entry)
+    for f in fleet_claude_mesh.managed_files():
+        names += _names(_load(f, []).get("managedMcpServers"))
+    for d, name, entry, live in [(ROOT, "fleet", None, True)] + _plugins(home, cwd, env, unread):
+        names += _plugin_servers(d, name, unread if live else [], entry)  # one that is off can't start a server
+    # Claude Code's own two: named when they are switched on, left out without a word when not
+    on = ["claude-in-chrome"] if doc.get("claudeInChromeDefaultEnabled") is True else []
+    for d, p in projects.items():
+        opted = p.get("enabledMcpServers") if isinstance(p, dict) and "\0" not in d else None
+        if isinstance(opted, list) and "computer-use" in opted and os.path.realpath(d) in ups:
+            on.append("computer-use")
+    names += on
+    others += [n for n in BUILT_IN if n not in names]
     return names, others
 
 
@@ -340,6 +363,14 @@ def _spelled(answer):
     return ",".join(answer) if isinstance(answer, list) else str(answer)
 
 
+def _good(answer):
+    """Can it be read as an answer? A damaged row counts as one from before tool answers."""
+    try:
+        return bool(_read_names(answer))
+    except ToolsError:
+        return False
+
+
 def read_answer(o):
     """{given, source, answer, record, saved, notes}. record: the row's own, for a lane that starts again."""
     out = {"given": False, "source": "none", "answer": None, "record": None, "saved": False, "notes": []}
@@ -347,7 +378,7 @@ def read_answer(o):
     path, goal = _goal_file(o)
     if again:
         rec = row.get("tools")
-        old = not isinstance(rec, dict) or not rec.get("answer")
+        old = not isinstance(rec, dict) or not _good(rec.get("answer"))
         answer = "what it had (its row is from before tool answers)" if old else rec["answer"]
         given = not old and answer != UNANSWERED
         if o.tools is not None and (not given or _same(o.role, o.tools) != _same(o.role, answer)):
@@ -480,7 +511,13 @@ def line(out):
     if not out:
         return ""
     return "Left out here and in your subagents: %s. A left-out tool looks like it doesn't exist. %s" % (
-        ", ".join(out), HOW_TO_ASK)
+        ", ".join(_shown(n) for n in out), HOW_TO_ASK)
+
+
+def _shown(name):
+    """A server's name comes from any project's file, and this goes into the lane's instructions: one line, no more."""
+    name = "".join(c if c.isprintable() else "?" for c in name)
+    return name if len(name) <= 100 else name[:100] + "..."
 
 
 def _now():

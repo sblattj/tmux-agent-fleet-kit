@@ -1225,7 +1225,7 @@ def _about_keep_tools(value):
     return any(x.strip(" \t\"'") in KEEP_TOOLS for x in value.strip("[] \t").split(","))
 
 
-def _mcp_deny_findings(text):
+def _mcp_deny_findings(text, role=None):
     """(the raw [mcp_deny] table, every RolesError that could hide or change one of its entries).
 
     Its own check, not a filter over validate_lenient, which drops what it can't use. A bad header anywhere counts: its
@@ -1240,7 +1240,9 @@ def _mcp_deny_findings(text):
                                "this character can't be in the file: it can hide a line")]
     found = []
     doc = parse(text, found)
-    has_deny = bool(doc.get("mcp_deny"))
+    listed = doc.get("mcp_deny", {})
+    # a stray `default` list hides nothing from a role with a list of its own; without a role, from any of the two
+    has_deny = "default" in listed or all(r in listed for r in ((role,) if role else STRICT_ROLES))
     lines, table, bad = [_strip_comment(raw) for raw in text.splitlines()], None, []
     for n, s in enumerate(lines, 1):
         errors = [e for e in found if e.line == n]
@@ -1291,7 +1293,7 @@ def mcp_deny_strict(role):
     p = path()
     text = _read_strict(p)
     try:
-        deny, bad = _mcp_deny_findings(text)
+        deny, bad = _mcp_deny_findings(text, role)
     except ValueError as e:  # e.g. a number too long to read
         raise McpDenyError(p, ["can't read: %s" % e])
     if bad:

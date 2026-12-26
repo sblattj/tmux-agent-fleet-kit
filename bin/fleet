@@ -1475,21 +1475,12 @@ cmd_launch() {
   [ "$mode" != desk ] || clirole=${role:-decide}
   # Lean tools, part 2 (lib/fleet_launch_tools.py). Before the CLI is chosen, so it holds on every CLI and over ACP: a
   # roles.toml whose [mcp_deny] can't be trusted starts no worker and no probe. A desk starts as before.
-  [ "$toolsset" = 0 ] || case $mode:$clirole in
-    desk:*) die "--tools is for a worker: a desk's tools are its role's" ;;
-    *:worker|*:probe) ;;
-    *) die "--tools is for a worker: a desk's tools are its role's" ;;
-  esac
   case $clirole in
     worker|probe)
       local tdry= tpick; [ "$dry" = 0 ] || tdry=--quiet
       need jq
       mcpstrict=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_launch_tools.py" gate "$clirole" "$name" $tdry) \
         || die "$name not started: roles.toml may hide an [mcp_deny] entry (the lines above say where). Mend it (fleet roles check), then launch or reopen it"
-  esac
-  case $mode:$clirole in
-    desk:*) ;;
-    *:worker|*:probe)
       targs=(--name "$name" --role "$clirole" --mode "$mode" "--arg=$arg" "--needs=$needs" "--keep-tools=$keep" "--mcp=$mcpadd")
       [ "$toolsset" = 0 ] || targs+=("--tools=$tools")
       [ -z "$mcponly" ] || targs+=("--mcp-only=$mcponly")
@@ -1497,6 +1488,7 @@ cmd_launch() {
       [ "$(jq -r .given <<< "$tpick")" != true ] || toolsgiven=1
       toolsonly=$(jq -r .claude_only <<< "$tpick")
       need1=$(jq -r .needs <<< "$tpick"); needs=${needs:+$needs${need1:+,}}$need1 ;;
+    *) [ "$toolsset" = 0 ] || die "--tools is for a worker: a desk's tools are its role's" ;;
   esac
   for need1 in ${needs//,/ }; do
     case $need1 in

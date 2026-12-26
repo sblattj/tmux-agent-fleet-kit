@@ -5942,7 +5942,7 @@ Part 4 below is how a launch uses the first two.
   as that table, and what may be that table misspelled and without a header: a dotted key, a `{...}` value, or above the
   first header a role's key or an unknown key with a list. Under another good table, a `worker`, `probe` or `default`
   list is refused too, since it may be the deny list without its header, unless it names a `[keep_tools]` tool
-  (`default` only while `[mcp_deny]` is empty). Any other mistake (a bad value, a key set twice in another table) is
+  (`default` only while `[mcp_deny]` has neither one nor the role's own). Any other mistake (a bad value, a key set twice in another table) is
   not. Some valid TOML is refused this way.
 - The fleet's own servers can't be listed, in any spelling (`fleet-probe` too).
 
@@ -5969,8 +5969,8 @@ Part 4 below is how a launch uses the first two.
   start. The text is in one place, `line()` and `HOW_TO_ASK`. On the other CLIs (not in `APPLIED`) the answer is checked
   and recorded, `out` is empty, a note says so, and the lane starts as before.
 - Which servers a Claude lane could load is read from every place Claude Code reads one (user, folder and its parents,
-  plugins from every source, managed, connectors, `mcp.json`). A file there that can't be read, or a plugin's bundle
-  behind a link, refuses a first launch with an answer other than `all`. A
+  plugins from every source, managed, connectors, `mcp.json`). A file there that can't be read, a plugin's bundle
+  behind a link, or a plugin that is on and not downloaded yet, refuses a first launch with an answer other than `all`. A
   connector the box hasn't connected yet has no name to deny: `ENABLE_CLAUDEAI_MCP_SERVERS=false` keeps those out unless
   one is named. A server that only an agent file's front matter starts isn't seen.
 - **Row field `tools`:** `{answer, out, by, at, adds, asks}`. `answer` is a list, or `"unanswered"`. `adds` and `asks` are

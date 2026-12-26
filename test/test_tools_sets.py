@@ -568,6 +568,11 @@ class Strict(unittest.TestCase):
         self.env.update(FLEET_ROLES_FILE=self.p, HOME=self.t, FLEET_STATE=os.path.join(self.t, "state"),
                         PYTHONDONTWRITEBYTECODE="1")
 
+    def test_a_default_list_without_its_header_beside_a_desks_own(self):
+        for table in ("keep_tools", "model"):
+            self.write('[mcp_deny]\nroute = ["a"]\n[%s]\ndefault = ["denied"]\n' % table)
+            self.assertNotEqual(self.run_("--strict", "worker")[0], 0, table)
+
     def write(self, text):
         with open(self.p, "wb") as f:
             f.write(text if isinstance(text, bytes) else text.encode())
@@ -659,6 +664,7 @@ class Strict(unittest.TestCase):
                 self.good("worker", [])
         self.write('[mcp_deny]\nworker = ["a"]\n[model]\ndefault = ["b"]\n')
         self.good("worker", ["a"])
+        self.bad("probe", "without its header")
 
     def test_roles_check_names_what_stops_a_worker_first(self):
         self.write('[effort]\nworker = "SILLY"\n[keep_tools]\nworker = ["oss-search"]\n')

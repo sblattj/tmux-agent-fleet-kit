@@ -48,7 +48,7 @@ export FLEET_ROLES_FILE=$NOFILE
 # dry CLI NAME MODE ARG [flags before the name]: stdout in $OUT, stderr in $ERR
 dry() {
   local cli=$1; shift
-  OUT=$("$FLEET" launch --dry-run --cli "$cli" --dir "$T" "$@" 2>"$T/err"); ERR=$(cat "$T/err")
+  OUT=$("$FLEET" launch --dry-run --cli "$cli" --dir "$T" "$@" 2>"$T/err"); local rc=$?; ERR=$(cat "$T/err"); return "$rc"
 }
 NOTICE_W="fleet: model opus is the kit default for role worker (set [model] in roles.toml: $NOFILE)"
 
