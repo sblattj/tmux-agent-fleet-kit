@@ -86,10 +86,15 @@ tmux launch passes `--dangerously-bypass-hook-trust`, since codex skips an untru
 codex's `apply_patch` as Edit and Write, looks inside `bash|sh|zsh [-l] -c '...'` and `eval` (3 levels), and skips
 `timeout`, `nice`, `xargs`, `sudo`, `stdbuf` and `caffeinate` to the program they run. Three every-lane guards are
 built into the guard, for every role on both CLIs: a bare `tmux kill-server` or `kill-session` (no `-L`/`-S`, and not
-`env -u TMUX TMUX_TMPDIR=<own dir>`), `rm -r` with a bare `$VAR` operand (write `"${VAR:?}"`), and an interactive
-sign-in outside AUTH (`gh auth login|refresh`, `glab auth login`, `az login`, `aws sso login`, `aws configure sso`,
+`env -u TMUX TMUX_TMPDIR=<own dir>`), a recursive delete on a bare `$VAR` path (write `"${VAR:?}"`): `rm -r`, a deleting
+`find`, one piped to `xargs rm -r`, or deleting everything after a `cd` to one; inside its own loop a variable over literal words is fine, unless something else there could change it (its name without the `$` in anything but a plain program's words, a `read "$1"`, an `eval`). In a heredoc it never is: write `${VAR:?}` there. The third is an interactive sign-in outside AUTH (`gh auth login|refresh`, `glab auth login`, `az login`, `aws sso login`, `aws configure sso`,
 `gcloud auth login`, `codex login`; `gh auth login --with-token`, `glab auth login --stdin` and `codex login status`
-stay open). `test/test_codex_role_hooks.py` checks the profiles, the guard and a live codex run against a stub server.
+stay open). The first two also run in the Claude plugin's own Bash hook (`lib/fleet_rm_dialog_gate.py`) wherever
+`FLEET_NAME` is set, so a Claude session that a lane or its helper starts is checked without the lane's `--settings`.
+A `codex exec` or `opencode run` that a lane or its helper starts gets the same two from `lib/pr-shim`, and an OpenCode
+v1 lane from the plugin in its config (`lib/fleet_lane_guard_opencode.js`); all of them ask `fleet_role_guard.py hook lane`.
+`test/fixtures/lane_guard_cases.json` is the one list of refused and allowed commands both are tested with.
+`test/test_codex_role_hooks.py` checks the profiles, the guard and a live codex run against a stub server.
 
 | Rule | Roles | Claude | Codex | Gap, and why |
 |---|---|---|---|---|

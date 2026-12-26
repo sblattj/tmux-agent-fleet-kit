@@ -122,6 +122,21 @@ class GuardHook(unittest.TestCase):
         for c in ('rm -rf "${S:?}/${k:?}"', "rm -f $f", "rm -rf /tmp/literal", "echo rm -rf $S"):
             self.check("worker", c, "allow")
 
+    def test_lane_guard_cases(self):
+        # one list with test_rm_dialog_gate.py and test_lane_checks_other_clis.py; `hook lane` is for a session with no role
+        cases = json.loads((ROOT / "test/fixtures/lane_guard_cases.json").read_text())
+        for r in ("worker", "route", "lane"):
+            for want in ("deny", "allow"):
+                for c in cases[want]:
+                    with self.subTest(role=r, want=want, command=c):
+                        self.check(r, c, want)
+
+    def test_lane_verbs_after_a_shell_word(self):
+        for c in ("for n in a b; do fleet park $n; done", "if true; then fleet launch y goal c; fi", "! fleet stop x"):
+            with self.subTest(command=c):
+                self.check("worker", c, "deny")
+        self.check("worker", "for n in a b; do fleet send $n hi; done", "allow")
+
     def test_sign_ins_outside_auth(self):
         for c in ("gh auth login --web", "gh auth refresh -s repo", "az login", "aws sso login --profile p",
                   "gcloud auth login", "codex login --device-auth", "bash -lc 'gh auth login'"):

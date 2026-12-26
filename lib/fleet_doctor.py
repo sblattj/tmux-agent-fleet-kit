@@ -1367,7 +1367,8 @@ def codex_bin():
     """The codex binary a lane would run (lib/fleet_cli_bin.sh order): FLEET_CODEX_BIN, PATH, ~/.codex/bin, ~/.local/bin."""
     import shutil
     name = os.environ.get("FLEET_CODEX_BIN") or "codex"
-    hit = shutil.which(name)
+    hit = shutil.which(name, path=os.pathsep.join(
+        d for d in os.environ.get("PATH", "").split(os.pathsep) if not d.rstrip("/").endswith("/lib/pr-shim")))
     if hit or "/" in name:
         return hit
     for d in (os.path.join(home(), ".codex", "bin"), os.path.join(home(), ".local", "bin")):

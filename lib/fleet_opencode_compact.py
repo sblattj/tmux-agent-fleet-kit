@@ -17,7 +17,8 @@ to the user's OpenCode config.
                                                    lane at 200000 tokens, so fleet launch refuses it (#704). Input
                                                    that is not a JSON object exits 2. A `limit` the input already
                                                    gives the kit's plugin entry is kept when it is lower (a user's
-                                                   --env OPENCODE_CONFIG_CONTENT may only lower it).
+                                                   --env OPENCODE_CONFIG_CONTENT may only lower it). The lane
+                                                   guard's plugin goes in after it (lib/fleet_lane_checks.py, #1127).
 
 Threshold rule (Q844, Q996): the effective threshold is capped at CAP (200000 tokens) and a user's own setting may
 only go lower, never above. The kit value is roles.toml [compact.opencode] threshold, else [compact] threshold, else
@@ -34,6 +35,8 @@ import os
 import re
 import subprocess
 import sys
+
+import fleet_lane_checks
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI = "opencode"
@@ -132,7 +135,7 @@ def merge(occ, limit, d):
                 limit = u
     plugins = [p for p in plugins if (p[0] if isinstance(p, list) and p else p) != ref]
     occ["plugin"] = plugins + [[ref, {"limit": min(limit, CAP)}]]
-    return occ
+    return fleet_lane_checks.with_plugin(occ)
 
 
 def main(argv):
@@ -162,7 +165,11 @@ def main(argv):
                   "lane's context at %d tokens (#704); run install/opencode.sh (or point FLEET_OC_COMPACT_PLUGIN_DIR "
                   "at the plugin)" % (want, CAP), file=sys.stderr)
             return 3
-        occ = merge(occ, threshold(), d)
+        try:
+            occ = merge(occ, threshold(), d)
+        except fleet_lane_checks.Refused as e:
+            print("refused: %s (#1127); reinstall the kit" % e, file=sys.stderr)
+            return 3
         print(json.dumps(occ, separators=(",", ":")))
         return 0
     print(__doc__, file=sys.stderr)

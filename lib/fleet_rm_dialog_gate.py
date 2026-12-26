@@ -23,6 +23,10 @@ CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS, with and without a project d
 Not denied (ran with no dialog): $D/a after D=..., for-loop variables, "${S:?}/${k:?}", d=$(...) then "${d:?}",
 xargs rm, find -exec rm, zsh glob qualifiers, $=x, and anything inside single quotes, comments or heredoc bodies.
 
+In a lane (FLEET_NAME set) it also answers fleet_role_guard's built-in checks: a delete on a bare variable and a bare
+tmux kill-server or kill-session. The lane itself has them from the hook in its --settings, but a Claude session the
+lane or a helper starts gets no --settings, only the plugin's hooks. Outside a lane only the shapes above are denied.
+
 It only ever answers "deny" or stays silent: a hook "ask" would turn the dangerous-rm waiver off (#88). Issue #373.
 Fails open: any error inside the hook prints nothing and exits 0. Kill switch: FLEET_RM_DIALOG_GATE=off.
 
@@ -262,14 +266,19 @@ def hook(stdin):
     if not isinstance(cmd, str) or not cmd:
         return ""
     v = verdict(cmd)
-    if not v:
+    if v:
+        why = ("fleet rm-dialog gate %s: %s Send the rewritten command instead; the approval dialog would stall this "
+               "unattended session. Off switch: FLEET_RM_DIALOG_GATE=off at launch." % v)
+    elif os.environ.get("FLEET_NAME"):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # PYTHONSAFEPATH leaves it out
+        import fleet_role_guard
+        why = fleet_role_guard.lane_refusal(cmd)
+        if not why:
+            return ""
+    else:
         return ""
     return json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "deny",
-        "permissionDecisionReason": "fleet rm-dialog gate %s: %s Send the rewritten command instead; the "
-                                    "approval dialog would stall this unattended session. Off switch: "
-                                    "FLEET_RM_DIALOG_GATE=off at launch." % v}})
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why}})
 
 
 def main(argv):

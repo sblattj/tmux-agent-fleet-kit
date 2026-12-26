@@ -10,6 +10,8 @@ enforces the rest. It only ever answers "deny" or stays silent: a hook "ask" tur
 
   fleet_role_guard.py hook <role>           PreToolUse hook: reads the tool call on stdin, prints a deny decision
                                             when roles/<role>.guard.json denies it, else prints nothing. Exit 0.
+  fleet_role_guard.py hook lane             the same with only the checks every lane has (lane_hit), for a session
+                                            that has no role: one a lane or its helper started (#1127)
   fleet_role_guard.py match <role> <tool> [<command>]
                                             the same decision for one call, printed as "deny <rule>" or "allow"
   fleet_role_guard.py check <settings.json>...
@@ -71,20 +73,35 @@ def words(segment):
 
 
 RUNNERS = {"timeout": ("-s", "--signal", "-k", "--kill-after"), "gtimeout": ("-s", "--signal", "-k", "--kill-after"),
-           "nice": ("-n", "--adjustment"), "sudo": ("-u", "-g", "-h", "-p", "-C", "-U", "-D", "-r", "-t"),
-           "xargs": ("-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"), "stdbuf": ("-i", "-o", "-e"),
+           "nice": ("-n", "--adjustment"), "sudo": ("-u", "-g", "-h", "-p", "-C", "-U", "-D", "-r", "-t", "-T", "-R"),
+           "xargs": ("-I", "-J", "-R", "-S", "-n", "-P", "-L", "-d", "-s", "-E", "-a"), "stdbuf": ("-i", "-o", "-e"),
            "caffeinate": ("-t", "-w")}
 
 
-def program_words(ws):
-    """Strip assignments and wrappers, return the words from the program name on."""
+# shell words a command can follow in the same simple command: `do rm ...`, `then tmux ...`, `! fleet ...`
+SHELL_WORDS = ("do", "then", "else", "elif", "if", "while", "until", "!", "coproc")
+
+
+def takes_next(opt, valued):
+    """Does this option take the next word as its value? In a cluster the first letter with a value takes what is left
+    of the word (`-uroot`), and the next word only when nothing is left (`-0I {}`)."""
+    if opt in valued:
+        return True
+    if not re.match(r"^-[A-Za-z0-9]+$", opt):
+        return False
+    first = next((n for n, c in enumerate(opt) if n and "-" + c in valued), None)
+    return first is not None and first == len(opt) - 1
+
+
+def program_words(ws, prose=False):
+    """Strip shell words (not in prose), assignments and wrappers, return the words from the program name on."""
     i = 0
     while i < len(ws):
         w = ws[i]
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
             i += 1
             continue
-        if w in ("command", "exec", "builtin", "nohup", "time", "noglob"):
+        if w == "{}" or (w in SHELL_WORDS and not prose) or w in ("command", "exec", "builtin", "nohup", "time", "noglob"):
             i += 1
             continue
         if w == "env":
@@ -104,8 +121,9 @@ def program_words(ws):
                 if ws[i] == "--":
                     i += 1
                     break
-                i += 2 if ws[i] in valued else 1
-            if base == "timeout" and i < len(ws):
+                attached = base == "xargs" and re.match(r"^-[0oprtx]*[iel].", ws[i])  # GNU: these take only attached text
+                i += 2 if takes_next(ws[i], valued) and not attached else 1
+            if base in ("timeout", "gtimeout") and i < len(ws):
                 i += 1
             continue
         break
@@ -118,6 +136,28 @@ def program_words(ws):
             j += 2
         out = ["git"] + out[j:]
     return out
+
+
+# {} (a word to find and xargs) or a brace list like {a,b} and {1..3}: part of a word, not a brace group
+BRACES = re.compile(r"\{([^\s{};|&()<>'\"`$\\]*)\}")
+
+
+def brace_word(s, i):
+    """The match of a brace word that starts at s[i], or None."""
+    m = BRACES.match(s, i)
+    return m if m and (not m.group(1) or "," in m.group(1) or ".." in m.group(1)) else None
+
+
+class Seg(str):
+    """One simple command's text. sep: the separator before it. scope: the subshells it is in, outermost first.
+    shell: the nested `sh -c` scripts it is in. prose: a line of a heredoc that no shell on its line
+    reads, or text whose quotes never close. body: a line of a heredoc. subst: where substitutions were taken out of it.
+    pieces: the text around its brace words, when it has any."""
+    def __new__(cls, text, sep="", scope=(), shell=(), prose=False, body=False, subst=(), pieces=()):
+        o = str.__new__(cls, text)
+        o.sep, o.scope, o.shell, o.prose = sep, scope, shell, prose
+        o.body, o.subst, o.pieces = body, subst, pieces
+        return o
 
 
 def _naive(s):
@@ -181,9 +221,17 @@ def _heredoc_word(s, i):
     return (word, strip, k) if word else None
 
 
-def _scan(s):
-    """-> list of simple-command strings, or None when a quote, $'...' string or substitution never closes."""
+def _scan(s, scope=()):
+    """-> list of simple commands (Seg), or None when a quote, $'...' string or substitution never closes."""
     out, buf, i, dq, pending = [], [], 0, False, []
+    top, last, line = len(scope), "", 0  # line: where the current line's commands start in out
+    subst, cuts = (), []  # of the command being read: where substitutions were, and which items of buf are brace words
+
+    def seg():
+        ends = [-1] + cuts + [len(buf)]
+        pieces = ["".join(buf[a + 1:b]) for a, b in zip(ends, ends[1:])] if cuts else ()
+        return Seg("".join(buf), last, scope, subst=subst, pieces=pieces)
+
     while i < len(s):
         c = s[i]
         if c == "\\":
@@ -219,10 +267,11 @@ def _scan(s):
             body, end = _sub_end(s, i + (1 if c == "`" else 2), "`" if c == "`" else ")")
             if body is None:
                 return None
-            sub = _scan(body)
+            sub = _scan(body, scope + ("$%d" % i,))
             if sub is None:
                 return None
             out.extend(sub)
+            subst += (sum(map(len, buf)),)
             i = end
             continue
         if c == '"':
@@ -234,20 +283,38 @@ def _scan(s):
             k = s.find("\n", i)
             i = len(s) if k < 0 else k
             continue
-        if not dq and s.startswith("<<", i) and not s.startswith("<<<", i):
+        if not dq and s.startswith("<<<", i):  # a here-string has no body: the next line is a command
+            buf.append("<<<")
+            i += 3
+            continue
+        if not dq and s.startswith("<<", i):
             hd = _heredoc_word(s, i + 2)
             if hd:
                 pending.append(hd[:2])
                 buf.append(s[i:hd[2]])
                 i = hd[2]
                 continue
+        braces = brace_word(s, i) if c == "{" and not dq else None
+        if braces:
+            cuts.append(len(buf))
+            buf.append(braces.group(0))
+            i = braces.end()
+            continue
         if not dq:
             sep = next((x for x in SEPARATORS if s.startswith(x, i)), None)
             if sep:
-                out.append("".join(buf))
-                buf = []
+                blank = not "".join(buf).strip()
+                out.append(seg())
+                buf, subst, cuts = [], (), []
                 i += len(sep)
+                last = last if blank and last == "|" else sep
+                if sep == "(":
+                    scope += ("(%d" % i,)
+                elif sep == ")" and len(scope) > top:
+                    scope = scope[:-1]
                 if sep == "\n" and pending:
+                    prose = not any(os.path.basename(w) in SHELLS for done in out[line:]
+                                    for x in words(done) for w in x.split())
                     for delim, strip in pending:
                         body = []
                         while i < len(s):
@@ -258,14 +325,16 @@ def _scan(s):
                             if (line.lstrip("\t") if strip else line) == delim:
                                 break
                             body.append(line)
-                        out.extend(_naive("\n".join(body)))
+                        out.extend(Seg(x, "\n", scope, (), prose, body=True) for x in _naive("\n".join(body)))
                     pending = []
+                if sep == "\n":
+                    line = len(out)
                 continue
         buf.append(c)
         i += 1
     if dq:
         return None
-    out.append("".join(buf))
+    out.append(seg())
     return out
 
 
@@ -282,7 +351,7 @@ def segments(command):
     if literal is not None:
         return literal
     out = _scan(s)
-    return _naive(s) if out is None else out
+    return [Seg(x, prose=True) for x in _naive(s)] if out is None else out
 
 
 SHELLS = ("bash", "sh", "zsh", "dash", "ksh")
@@ -307,18 +376,32 @@ def nested_script(ws):
     return None
 
 
-def word_lists(command, depth=0):
+def seg_words(command, scope=(), shell=()):
+    """(Seg, raw words, program words) for each simple command, a nested shell's script included. The program words
+    are empty for a command that only sets variables. The text around a brace word comes once more by itself (its
+    separator is "{}"): `parallel -I{} fleet stop x` runs a command after it."""
+    for n, seg in enumerate(segments(command)):
+        if not isinstance(seg, Seg):
+            seg = Seg(seg)
+        texts = [(seg, seg.sep)] + [(p, "{}") for p in seg.pieces]
+        for k, (text, sep) in enumerate(texts):
+            one = Seg(text, sep, scope + seg.scope, shell, seg.prose, seg.body, seg.subst)
+            raw = words(one.strip())
+            ws = program_words(raw, one.prose)
+            if raw:
+                yield one, raw, ws
+            inner = nested_script(ws) if ws and len(shell) < NESTED_DEPTH else None
+            if inner:
+                asis = "'%s'" % inner in text  # in single quotes: no variable of it is expanded before that shell runs
+                for item in seg_words(inner, one.scope + ("sh%d.%d" % (n, k),), shell + ((n, k, asis),)):
+                    yield item
+
+
+def word_lists(command):
     """(raw words, program words) for each simple command, a nested shell's script included."""
-    for seg in segments(command):
-        raw = words(seg.strip())
-        ws = program_words(raw)
-        if not ws:
-            continue
-        yield raw, ws
-        inner = nested_script(ws) if depth < NESTED_DEPTH else None
-        if inner:
-            for pair in word_lists(inner, depth + 1):
-                yield pair
+    for _seg, raw, ws in seg_words(command):
+        if ws:
+            yield raw, ws
 
 
 def simple_commands(command):
@@ -340,7 +423,14 @@ SIGN_INS = ("gh auth login", "gh auth refresh", "glab auth login", "az login", "
             "gcloud auth login", "gcloud auth application-default login", "codex login")
 SIGN_IN_READS = ("codex login status", "gh auth login --with-token", "glab auth login --stdin")  # reads, or piped tokens
 BUILTIN_TMUX = "built-in: a bare tmux kill-server or kill-session (name your own server with -L or -S)"
-BUILTIN_RM = "built-in: rm -r on a bare $VAR path (write \"${VAR:?}\")"
+BUILTIN_RM = "built-in: rm -r on a bare $VAR path (write ${VAR:?} there)"
+BUILTIN_FIND = "built-in: find deleting under a bare $VAR path (write ${VAR:?} there)"
+BUILTIN_CD_RM = "built-in: deleting everything here after cd to a bare $VAR (write ${VAR:?} in the cd)"
+BUILTIN_XARGS_RM = "built-in: a bare $VAR path piped to rm -r (write ${VAR:?} there)"
+ALL_HERE = ("*", "./*", ".", "./")
+CHECKED_VAR = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:\?[^}]*\}")
+FIND_FILTER = re.compile(r"^-(?:i?(?:name|path|regex|wholename|lname)|[acm](?:time|min)|newer.*|size|empty|user|perm)$")
+FIND_FLAG = re.compile(r"^-(?:[HLPEXdsx]+|O[0-9])$")
 BUILTIN_SIGN_IN = "built-in: an interactive sign-in outside AUTH (fleet auth ask --what ...)"
 BUILTIN_JIRA_EDIT = "built-in: addOrEditJiraIssueComment with a comment id edits a comment (the kit only adds one)"
 JIRA_COMMENT_TOOL = re.compile(r"(?:^|__)addOrEditJiraIssueComment$")
@@ -357,7 +447,271 @@ def names_a_comment_id(value):
     return False
 
 
-def builtin_hit(role, raw, ws):
+def rm_args(ws):
+    """(recursive?, operands) of an rm's words."""
+    opts, ops, end = [], [], False
+    for a in ws[1:]:
+        if not end and a == "--":
+            end = True
+        elif not end and a.startswith("-") and a != "-":
+            opts.append(a)
+        else:
+            ops.append(a)
+    return any(o == "--recursive" or (not o.startswith("--") and re.search(r"[rR]", o[1:])) for o in opts), ops
+
+
+def find_args(ws):
+    """(deletes?, start paths) of a find's words."""
+    paths = []
+    for a in ws[1:]:
+        if not paths and FIND_FLAG.match(a):
+            continue
+        if a[:1] in ("-", "!", "\\"):
+            break
+        paths.append(a)
+    return "-delete" in ws or any(a in ("-exec", "-execdir") and os.path.basename(b) == "rm"
+                                  for a, b in zip(ws, ws[1:])), paths
+
+
+def bare_hit(rule, ws, safe):
+    """`rule` naming the bare variables in `ws` as they should be written, or None. `safe`: loop variables that can't be
+    empty. Never a whole path: the words here have lost their quotes and substitutions, so one could name a parent."""
+    names = [m.group(0).strip("${}") for w in ws for m in BARE_VAR.finditer(w)]
+    names = [n for n in dict.fromkeys(names) if n not in safe]
+    return rule.replace("${VAR:?}", " and ".join("${%s:?}" % n for n in names)) if names else None
+
+
+# commands that set a variable their words name, and commands that run text or a file in this shell
+SETTERS = {"read", "sysread", "mapfile", "readarray", "unset", "local", "declare", "typeset", "export", "readonly", "private",
+           "integer", "float", "getopts", "vared", "zparseopts"}
+RUNS_TEXT = {"eval", ".", "source", "trap"}
+# programs, and builtins like them: whatever their words say, they set no variable of the shell
+SETS_NOTHING = set("""[ [[ awk basename bun bunx cargo cat chmod chown cmp cp curl cut date dd df diff dirname docker du echo egrep fgrep file
+    find gh git go grep gzip head jq kill kubectl ln ls make md5 mkdir mktemp mv node npm npx open pip pip3 pnpm printf ps pwd
+    python python3 readlink realpath rg rm rmdir rsync sed seq sha256sum shasum sleep sort ssh stat tail tar tee test tmux touch tr uniq
+    unzip uv uvx wc xargs yarn yq zip""".split())
+# with one of these in the command, something before a loop can change its variable inside it
+REACHES_IN = re.compile(r"\(\s*\)|(?<![\w./-])(?:function|trap|alias|declare|typeset|local)(?![\w./-])")
+# a trap that waits for the end or a stop signal, over text that names no command which sets a variable
+END_TRAP = {"EXIT", "0", "INT", "TERM", "HUP", "QUIT", "SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"}
+SETS_WORD = re.compile(r"(?<![\w./-])(?:%s|printf|print|wait|set)(?![\w./-])|(?:^|[\s;&|(])\.\s|^\s*\$" % "|".join(
+    sorted(SETTERS | {"eval", "source", "trap", "alias"})))
+# names the shell itself sets
+SHELL_VARS = re.compile(r"(?:_|BASH\w*|COMP_\w+|COMPREPLY|COMPSTATE|EPOCH(?:SECONDS|REALTIME)|HISTCMD|OPTARG|OPTIND|ZSH_\w+|RANDOM|SRANDOM|"
+                        r"SECONDS|LINENO|REPLY|IFS|PWD|OLDPWD|PPID|UID|EUID|GROUPS|DIRSTACK|PIPESTATUS|FUNCNAME|MAPFILE|COPROC|"
+                        r"TTYIDLE|ERRNO|status|pipestatus|argv|options|reply|signals|watch|aliases|functions|commands|"
+                        r"parameters|dirstack|history)$")
+PROMPT_VARS = re.compile(r"(?i:histchars|prompt\w*|ps[1-4])$")
+MATCH_VARS = re.compile(r"(?i:match|mbegin|mend)$")  # and these only by a match
+MATCHES = re.compile(r"=~|-(?:regex|pcre)-match|\(#")
+TIED = re.compile(r"(?i:path|cdpath|fpath|manpath|mailpath|module_path|psvar|fignore)$")  # in zsh, PATH and path are one
+
+
+class Loops:
+    """The loop variables that can't be empty at each command. One counts only between the `do` and `done` of its own
+    `for` over literal words, in the same shell, and only when nothing in that loop could change it: its name is
+    nowhere else than in `$name`, in the words of a plain program (SETS_NOTHING) and in such a `for`, and no command
+    there sets a variable whose name isn't written out or runs other text. `for` sets it again on every pass, so what
+    came before doesn't matter, except with REACHES_IN: then the whole command has to be like that. In a heredoc body
+    no loop variable counts."""
+
+    def __init__(self, command, items):
+        self.safe = [set() for _ in items]
+        if any(seg.prose and not seg.body for seg, _raw, _ws in items):
+            return
+        self.command, self.items, self.open_, self.whole = command or "", items, {}, {}
+        self.reaches_in = REACHES_IN.search(self.command)
+        # a function or an alias can have the name of a program
+        self.programs = SETS_NOTHING - {n for m in re.findall(r"([\w.-]+|\[)\s*\(\s*\)|\bfunction\s+([\w.-]+)", self.command) for n in m}
+        if re.search(r"\balias\b", self.command):
+            self.programs = frozenset()
+        self.heads = {n: ws[1] for n, (seg, _raw, ws) in enumerate(items) if ws and ws[0] == "for" and self.reads(seg)
+                      and self.literal(seg) and self.then_do(n)}
+        heads, loops = {}, []  # the `for` each scope has just read, and the loops open now: [scope, shell, variable, start]
+        for n, (seg, raw, ws) in enumerate(items):
+            if not self.reads(seg):
+                continue
+            head = heads.pop(seg.scope, None)
+            for w in raw:
+                if w == "do":
+                    loops.append((seg.scope, seg.shell) + (head or (None, n)))
+                elif w not in SHELL_WORDS and w != "time":
+                    break
+            if raw[0] == "done":
+                if loops and loops[-1][0] == seg.scope:
+                    self.close(loops.pop(), n)
+                else:
+                    loops = []
+            if n in self.heads:
+                heads[seg.scope] = (self.heads[n], n + 1)
+
+    def close(self, loop, end):
+        """Trust the variable of a loop that ends at item `end`. Its first items can be the substitutions of the command
+        that holds the `do`, which are read before it."""
+        scope, shell, var, start = loop
+        if var is None or SHELL_VARS.match(var) or PROMPT_VARS.match(var) or MATCH_VARS.match(var) and MATCHES.search(self.command):
+            return
+        if self.reaches_in:
+            if (var, shell) not in self.whole:
+                self.whole[var, shell] = self.changed(var, shell, 0, len(self.items))
+            changed = self.whole[var, shell]
+        else:
+            changed = self.changed(var, shell, start, end)
+        for n in range(start, end) if not changed else ():
+            seg = self.items[n][0]
+            if seg.shell == shell and not seg.body and seg.scope[:len(scope)] == scope:
+                self.safe[n].add(var)
+
+    def changed(self, var, shell, start, end):
+        """Could a command from item `start` to `end` change `var`?"""
+        case = re.I if TIED.match(var) else 0
+        inside = re.compile(r"\$\{%s:{0,2}=|\$%s(?:\[|:[A-Za-z])" % (var, var), case)
+        named = re.compile(r"(?<![\w$/.{-])%s(?![\w/.-])|" % var + inside.pattern, case)
+        for n in range(start, end):
+            seg, raw, ws = self.items[n]
+            if not self.reads(seg) or seg.shell != shell[:len(seg.shell)] or self.heads.get(n) == var:
+                continue
+            if seg.shell != shell:  # around a `bash -c` only an exported function counts, around an `eval` everything
+                if any(w == "eval" or w in ("export", "declare", "typeset") and re.search(r"\s-\w*[fF]", seg) for w in raw):
+                    return True
+                continue
+            if n not in self.open_:
+                self.open_[n] = self.sets_any(seg, raw, ws)
+            if self.open_[n]:
+                return True
+            if not case and var not in seg and "\\\n" not in seg and var not in "".join(raw):
+                continue
+            text = joined(seg)
+            if self.no_setter(ws):
+                if inside.search(text):
+                    return True
+                continue
+            if any(os.path.basename(w) in SETTERS or w in ("printf", "print", "wait") for w in raw) and any(
+                    w[:1] == "-" and len(w) > 2 and w.endswith(var) for w in raw):  # `printf -vd`
+                return True
+            if named.search(text) or named.search(" ".join(w for w in raw if "$" not in w)):
+                return True
+        return False
+
+    @staticmethod
+    def reads(seg):
+        return not (seg.body or seg.prose or seg.sep == "{}") and all(asis for _n, _k, asis in seg.shell)
+
+    def no_setter(self, ws):
+        """A program, or a `printf` that starts with its text (`-v` sets a variable)."""
+        return bool(ws) and ws[0] in self.programs and not (ws[0] == "printf" and (
+            len(ws) < 2 or re.match(r"$|[-$`{]|\d*[<>]", ws[1])))
+
+    def sets_any(self, seg, raw, ws):
+        """Could this command set a variable that it doesn't name?"""
+        if "${(" in seg or "::=" in seg:
+            return True
+        if self.no_setter(ws):
+            return False
+        raw = words(joined(marked(seg)))
+        if ws and ws[0] == "trap" and len(ws) > 2 and END_TRAP.issuperset(ws[2:]) and not SETS_WORD.search(ws[1]):
+            return False
+        if ws and ws[0] in RUNS_TEXT or any(w in RUNS_TEXT and w != "." for w in raw):
+            return True
+        at = next((k for k, w in enumerate(raw) if os.path.basename(w) in SETTERS or w in ("printf", "print", "wait", "set")), None)
+        if at is None:
+            return False
+        name, rest = os.path.basename(raw[at]), raw[at + 1:]
+        if name not in SETTERS and not any(re.match(r"-\w*%s" % {"printf": "v", "print": "v", "wait": "p", "set": "A"}[name], w) for w in rest):
+            return False
+        if name in ("export", "declare", "typeset", "local") and any(re.match(r"-\w*f", w) for w in rest):
+            return True  # a function that another shell gets
+        skip = False
+        for w in rest:
+            if skip:
+                skip = False
+                continue
+            skip = bool(re.match(r"[^\s<>]*[<>]+&?$", w)) or name == "read" and w[:1] == "-" and w[-1:] == "d"  # a file, a delimiter
+            w = re.split("[<>]", w)[0].split("=")[0]
+            if re.search(r"[$`{*?\\%s]" % TAKEN_OUT, w) and not re.search(r"\s", w):
+                return True  # `read "$1"`, `export $(cat env)`
+        return False
+
+    def then_do(self, n):
+        """Does the list end where the text says so, right before the `do`? A brace group or a substitution cuts it, and
+        so does a `(`, but for zsh's `*(/N)`: such letters only choose among the files."""
+        seg = self.items[n][0]
+        same = len(seg.scope)
+        after = next((x for x in self.items[n + 1:] if x[0].sep != "{}" and (
+            x[0].scope == seg.scope or x[0].sep == "(" and not re.match(r"[/.@*DN]+$", x[0]) and x[0].scope[same:][:1] and x[0].scope[same][0] == "(")), None)
+        return bool(after and after[0].sep in (";", "\n") and after[1][0] == "do")
+
+    @staticmethod
+    def literal(seg):
+        """Is this a `for X in` over words that are never empty?"""
+        ws = program_words(words(joined(seg)), False)
+        return len(ws) > 3 and ws[2] == "in" and not seg.subst and all(
+            "$" not in CHECKED_VAR.sub("x", w) and Loops.never_empty(w) for w in ws[3:])
+
+    @staticmethod
+    def never_empty(w):
+        """`x{,.bak}` always has the x; `{,x}` can be empty."""
+        if not re.search(r"\{,|,,|,\}", w):
+            return bool(w) and w == w.strip()
+        return bool(re.sub(r"\{.*\}", "", w))
+
+
+TAKEN_OUT = "\x01"
+
+
+def marked(seg):
+    """The text with TAKEN_OUT in the place of each substitution."""
+    ends = (0,) + seg.subst + (len(seg),)
+    return TAKEN_OUT.join(seg[a:b] for a, b in zip(ends, ends[1:]))
+
+
+def joined(seg):
+    """The text with its continued lines joined, as the shell reads it."""
+    return seg.replace("\\\n", "")
+
+
+def shell_hit(role, command):
+    """The first built-in check one shell command fails, or None. Two of them rest on an earlier command of the same
+    shell: a cd to a bare $VAR (zsh stays where it is when the value is empty), and a pipe that carries one."""
+    items = list(seg_words(command))
+    cds, pipes, loops = {}, {}, Loops(command, items)
+    for (seg, raw, ws), safe in zip(items, loops.safe):
+        if not ws:
+            continue
+        hit = builtin_hit(role, raw, ws, safe)
+        if hit:
+            return hit
+        around = [seg.scope[:n] for n in range(len(seg.scope), -1, -1)]
+        piped = next((pipes[x] for x in around if x in pipes), None) if seg.sep == "|" else None
+        loose = next((cds[x] for x in around if x in cds), None)
+        if ws[0] == "rm" and rm_args(ws)[0]:
+            if loose and any(o in ALL_HERE for o in rm_args(ws)[1]):
+                return loose
+            if piped and any(os.path.basename(w) == "xargs" for w in raw):
+                return piped
+        elif ws[0] == "find":
+            deletes, paths = find_args(ws)
+            if loose and deletes and all(p in ALL_HERE for p in paths) and not any(FIND_FILTER.match(w) for w in ws):
+                return loose
+            piped = bare_hit(BUILTIN_XARGS_RM, paths, safe)
+        elif ws[0] in ("echo", "printf"):
+            piped = bare_hit(BUILTIN_XARGS_RM, ws[1:], safe)
+        elif ws[0] == "cd" and not seg.prose:
+            loose = bare_hit(BUILTIN_CD_RM, ws[1:], safe)
+            if loose or seg.sep != "{}":
+                cds[seg.scope] = loose
+        if piped or seg.sep != "{}":
+            pipes[seg.scope] = piped
+    return None
+
+
+def lane_hit(command):
+    """shell_hit for a session that has no role (`hook lane`, lib/fleet_rm_dialog_gate.py): the deletes and the tmux
+    kill. The sign-in check belongs to the role guards."""
+    return shell_hit("auth", command)
+
+
+def builtin_hit(role, raw, ws, safe=frozenset()):
     if ws[0] == "tmux":
         pre = raw[:len(raw) - len(ws)]
         unset = any(w in ("-uTMUX", "--unset=TMUX", "TMUX=") or (w in ("-u", "--unset") and pre[i + 1:i + 2] == ["TMUX"])
@@ -371,16 +725,11 @@ def builtin_hit(role, raw, ws):
             opts.append(a)
         return None
     if ws[0] == "rm":
-        opts, ops, end = [], [], False
-        for a in ws[1:]:
-            if not end and a == "--":
-                end = True
-            elif not end and a.startswith("-") and a != "-":
-                opts.append(a)
-            else:
-                ops.append(a)
-        recursive = any(o == "--recursive" or (not o.startswith("--") and re.search(r"[rR]", o[1:])) for o in opts)
-        return BUILTIN_RM if recursive and any(BARE_VAR.search(o) for o in ops) else None
+        recursive, ops = rm_args(ws)
+        return bare_hit(BUILTIN_RM, ops, safe) if recursive else None
+    if ws[0] == "find":
+        deletes, paths = find_args(ws)
+        return bare_hit(BUILTIN_FIND, paths, safe) if deletes else None
     if role != "auth":
         cmd = " ".join(ws)
         if any(prefix_hit(cmd, p) for p in SIGN_INS) and not any(prefix_hit(cmd, p) for p in SIGN_IN_READS):
@@ -408,11 +757,14 @@ def decide(role, tool, command=None, tool_input=None):
             if any(prefix_hit(c, prefix) for c in simple_commands(command)):
                 return rule
     if tool == "Bash" and role != "probe":
-        for raw, ws in word_lists(command):
-            hit = builtin_hit(role, raw, ws)
-            if hit:
-                return hit
+        return shell_hit(role, command)
     return None
+
+
+def lane_refusal(command):
+    """The text a lane's session without a role gets for a command lane_hit refuses, or None."""
+    rule = lane_hit(command)
+    return rule and "every fleet lane denies this (%s in lib/fleet_role_guard.py)" % rule
 
 
 def hook(role):
@@ -423,12 +775,16 @@ def hook(role):
     tool = call.get("tool_name") or ""
     tool_input = call.get("tool_input") if isinstance(call.get("tool_input"), dict) else {}
     command = tool_input.get("command") if tool == "Bash" else None
-    rule = decide(role, tool, command, tool_input)
-    if rule:
-        where = "lib/fleet_role_guard.py" if rule.startswith("built-in:") else "roles/%s.guard.json" % role
+    if role == "lane":
+        off = os.environ.get("FLEET_RM_DIALOG_GATE", "").lower() == "off"  # the switch a Claude session's check has
+        why = lane_refusal(command) if isinstance(command, str) and not off else None
+    else:
+        rule = decide(role, tool, command, tool_input)
+        where = "lib/fleet_role_guard.py" if rule and rule.startswith("built-in:") else "roles/%s.guard.json" % role
+        why = rule and "fleet role %s denies this (%s in %s)" % (role, rule, where)
+    if why:
         print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": "fleet role %s denies this (%s in %s)" % (role, rule, where)}}))
+            "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why}}))
     return 0
 
 

@@ -54,7 +54,7 @@ DATA = [
 
 
 def run_hook(payload, env_extra=None, raw=None):
-    env = {k: v for k, v in os.environ.items() if k != "FLEET_RM_DIALOG_GATE"}
+    env = {k: v for k, v in os.environ.items() if k not in ("FLEET_RM_DIALOG_GATE", "FLEET_NAME", "FLEET_ROLE")}
     env.update(env_extra or {})
     data = raw if raw is not None else json.dumps(payload)
     return subprocess.run([sys.executable, GATE, "hook"], input=data, capture_output=True, text=True, env=env,
@@ -146,6 +146,50 @@ class Hook(unittest.TestCase):
             while time.process_time() < end:
                 pass
         self.assertGreaterEqual(best_cpu_per_call(slow, batches=2, calls=1), 0.05)
+
+
+class InALane(unittest.TestCase):
+    """A Claude session that a lane or its helper starts gets the plugin's hooks but not the lane's --settings, so this
+    hook answers the two every-lane checks there: a delete on a bare variable and a bare tmux kill."""
+    LANE = {"FLEET_NAME": "w1", "FLEET_ROLE": "worker"}
+
+    def denied(self, cmd, env):
+        r = run_hook(bash(cmd), env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return bool(r.stdout) and json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    def test_lane_guard_cases(self):
+        with open(os.path.join(ROOT, "test", "fixtures", "lane_guard_cases.json")) as f:
+            cases = json.load(f)
+        self.assertTrue(cases["deny"] and cases["allow"])
+        for want in ("deny", "allow"):
+            for cmd in cases[want]:
+                with self.subTest(want=want, cmd=cmd):
+                    self.assertEqual(self.denied(cmd, self.LANE), want == "deny")
+
+    def test_refusal_names_the_variables(self):
+        # and never a path: `$S/{a,b}` or a substitution read back as a path could name the parent folder
+        for cmd, want in (('S=/tmp/rmgate; rm -rf "$S/$RMGATE_K/build"', 'write ${S:?} and ${RMGATE_K:?} there'),
+                          ("find $RMGATE_K/build -delete", 'write ${RMGATE_K:?} there'),
+                          ('cd "$RMGATE_K" && rm -rf ./*', 'write ${RMGATE_K:?} in the cd'),
+                          ('for d in a b; do rm -rf "$RMGATE_S/$d"; done', 'write ${RMGATE_S:?} there'),
+                          ("S=/tmp/rmgate; rm -rf $S/{a,b}", "write ${S:?} there")):
+            with self.subTest(cmd=cmd):
+                out = json.loads(run_hook(bash(cmd), self.LANE).stdout)["hookSpecificOutput"]
+                self.assertIn(want, out["permissionDecisionReason"])
+
+    def test_safe_path_keeps_the_checks(self):
+        self.assertTrue(self.denied("tmux kill-server", dict(self.LANE, PYTHONSAFEPATH="1")))
+
+    def test_no_lane_no_extra_checks(self):
+        # a person's own Claude session with the plugin keeps the dialog shapes only
+        for cmd in ("tmux kill-server", "S=/tmp/rmgate/q; rm -rf $S/$RMGATE_K/build"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.denied(cmd, self.LANE))
+                self.assertFalse(self.denied(cmd, {}))
+
+    def test_kill_switch(self):
+        self.assertFalse(self.denied("tmux kill-server", dict(self.LANE, FLEET_RM_DIALOG_GATE="off")))
 
 
 def best_cpu_per_call(fn, batches=5, calls=40):
