@@ -7,7 +7,7 @@ owns are refused unless `fleet pr-grant` holds an active grant for that PR. Off 
 A PR lane is a shared PR lane or a lane on a pr-loop goal. A worker with a goal of its own, such as a release lane, is
 never one, also when it owns a PR. A lane whose goal can't be read is one when it owns an open PR.
 
-This is an accident guard: it reads the command's text. README "PR lanes" lists what it can't see.
+This is an accident guard: it reads the command's text (lib/fleet_shell_read.py). README "PR lanes" lists what it can't see.
 """
 import contextlib
 import functools
@@ -15,13 +15,18 @@ import json
 import os
 import re
 import subprocess
+import time
 
 import fleet_pr_gh as gh
+from fleet_shell_read import CLOSE, OPEN, TOP, commands
 
 KEY = "pr_merge_check"
 MARK = "built-in: %s is on" % KEY
 UNKNOWN = "$"  # a branch or repo that the text doesn't say
 EVERY = "*"  # every branch
+# Claude stops this hook after 10 s. A grant read can wait about 5 s on a locked database, a gh lookup as long as we let it.
+START, GRANT_BY, DONE_BY = time.monotonic(), 3.5, 8
+MAYBE = re.compile(r"\bpush\b|merge|enqueue|refs?/|updateref", re.I)
 MERGEISH = re.compile(r"merge|enqueue|refs?/|updateref", re.I)
 TRUNKS = ("main", "master", "develop", "dev", "trunk")
 GIT_VALUED = ("--git-dir", "--work-tree", "--namespace", "--exec-path", "-c")
@@ -52,10 +57,24 @@ def setting():
     return on, "%s is %s: roles.toml %s (fleet roles check)" % (KEY, "on" if on else "off", "; ".join(bad)) if bad else None
 
 
+def spent():
+    return time.monotonic() - START
+
+
+def ask_gh(*args):
+    """gh's JSON answer, or None."""
+    try:
+        r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=max(0.1, min(6, DONE_BY - spent())),
+                           stdin=subprocess.DEVNULL)
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 class Lane:
     def __init__(self, name):
         import fleet_pr_lanes
-        self.name, self.lanes = name, fleet_pr_lanes
+        self.name, self.lanes, self.grants = name, fleet_pr_lanes, {}
 
     @functools.cached_property
     def rows(self):
@@ -75,19 +94,20 @@ class Lane:
         return bool(self.rows) if own is None else not own
 
     def grant(self, key):
-        return self.lanes.grant_facts(key)["state"]
+        if key not in self.grants:
+            if spent() > GRANT_BY:
+                raise CantTell("reading the grants took too long; try again")
+            self.grants[key] = self.lanes.grant_facts(key)["state"]
+        return self.grants[key]
 
 
 @functools.lru_cache(maxsize=None)
 def open_prs(repo):
     """{number: (base, head)} from GitHub. The registry keeps no base branch."""
+    found = ask_gh("pr", "list", "-R", repo, "--state", "open", "--limit", "1000", "--json", "number,baseRefName,headRefName")
     try:
-        r = subprocess.run(["gh", "pr", "list", "-R", repo, "--state", "open", "--limit", "1000", "--json",
-                            "number,baseRefName,headRefName"], capture_output=True, text=True, timeout=6,
-                           stdin=subprocess.DEVNULL)
-        if r.returncode == 0:
-            return {p["number"]: (p["baseRefName"], p["headRefName"]) for p in json.loads(r.stdout)}
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return {p["number"]: (p["baseRefName"], p["headRefName"]) for p in found}
+    except (KeyError, TypeError):
         pass
     raise CantTell("it can't read which branch the open PRs of %s merge into (gh pr list failed); try again" % repo)
 
@@ -97,7 +117,11 @@ def open_prs(repo):
 @contextlib.contextmanager
 def inside(place, repo=None):
     """Run in the command's directory. In "/" git finds no repo, so an unknown directory names none."""
-    before, was = os.getcwd(), os.environ.get("GH_REPO")
+    was = os.environ.get("GH_REPO")
+    try:
+        before = os.getcwd()
+    except OSError:  # a lane that removed its own worktree
+        before = "/"
     try:
         os.chdir(place or "/")
         if repo:
@@ -113,7 +137,9 @@ def inside(place, repo=None):
 
 def moved(place, path):
     """The directory after `cd PATH`, or None when the text doesn't say or it isn't there yet."""
-    if "$" in path or "`" in path or path == "-":
+    if path == TOP:
+        return place
+    if "$" in path or path == "-":
         return None
     path = os.path.expanduser(path)
     if not os.path.isabs(path):
@@ -140,15 +166,34 @@ def checked_out(args, now):
     if "--" in args:
         return now
     for i, a in enumerate(args):
-        if a in ("-b", "-B", "-c", "-C") and i + 1 < len(args):
+        if a in ("-b", "-B", "-c", "-C", "--orphan") and i + 1 < len(args):
             return args[i + 1]
-    name = next((a for a in args if a == "-" or not a.startswith("-")), None)
-    if name is None:
+    names = [a for a in args if a == "-" or not a.startswith("-")]
+    if len(names) != 1:  # none, or files of another branch
         return now
-    if name == "-" or "$" in name or "`" in name:
+    name = names[0]
+    if name == "-" or "$" in name:
         return UNKNOWN
+    if "-t" in args or "--track" in args:
+        return name.partition("/")[2] or name
     known = gh.git("for-each-ref", "--format=%(refname)", "refs/heads/" + name, "refs/remotes/*/" + name)
     return name if known else now
+
+
+def new_worktree(args, place):
+    """(directory, branch) that `git worktree add ARGS` makes, or None."""
+    names, branch, i = [], None, 0
+    while i < len(args):
+        if args[i] in ("-b", "-B", "--reason"):
+            branch = args[i + 1] if args[i] != "--reason" and i + 1 < len(args) else branch
+            i += 1
+        elif not args[i].startswith("-"):
+            names.append(args[i])
+        i += 1
+    if not names or place is None or "$" in names[0]:
+        return None
+    path = os.path.normpath(os.path.join(place, os.path.expanduser(names[0])))
+    return path, branch or (names[1] if len(names) > 1 else os.path.basename(path))
 
 
 def push_targets(args, branch):
@@ -196,9 +241,10 @@ def push_targets(args, branch):
             continue
         dst = dst if colon else src
         src = "" if delete else here if src in ("HEAD", "@") else src
-        dst = here if dst in ("HEAD", "@") else re.sub(r"^refs/heads/|^heads/", "", dst)
+        dst = re.sub(r"^refs/heads/|^heads/", "", dst)
+        dst = here if dst in ("HEAD", "@") else dst
         if not dst.startswith("refs/"):
-            out.append((src, UNKNOWN if not dst or "$" in dst or "`" in dst else dst))
+            out.append((src, UNKNOWN if not dst or "$" in dst else dst))
     return remote, out
 
 
@@ -208,7 +254,7 @@ def pushed_repo(remote, branch):
         here = branch or gh.git("branch", "--show-current")
         remote = gh.git("config", "branch.%s.pushRemote" % here) or gh.git("config", "remote.pushDefault") \
             or gh.git("config", "branch.%s.remote" % here) or "origin"
-    if "$" in remote or "`" in remote:
+    if "$" in remote:
         return UNKNOWN
     url = remote if ":" in remote or "/" in remote else gh.git("remote", "get-url", "--push", remote)
     if not url:
@@ -235,11 +281,9 @@ def named_pr(call, branch, bare, lane):
 def pr_of_node(node):
     query = "query($i:ID!){node(id:$i){... on PullRequest{number repository{nameWithOwner}}}}"
     try:
-        r = subprocess.run(["gh", "api", "graphql", "-f", "query=" + query, "-f", "i=" + node], capture_output=True,
-                           text=True, timeout=6, stdin=subprocess.DEVNULL)
-        pr = json.loads(r.stdout)["data"]["node"]
+        pr = ask_gh("api", "graphql", "-f", "query=" + query, "-f", "i=" + node)["data"]["node"]
         return "%s#%d" % (pr["repository"]["nameWithOwner"], pr["number"])
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+    except (KeyError, TypeError):
         raise CantTell(WRITE_IT_OUT % ("PR", "gh pr merge NUMBER -R OWNER/REPO"))
 
 
@@ -265,11 +309,11 @@ def gh_act(args, branch, lane):
     method = (flags["-X"] + flags["--method"] + ["POST" if fields or flags["--input"] else "GET"])[0].upper()
     path = re.sub(r"^https?://[^/]+/(api/(v3/)?)?", "", named[0]).split("?")[0].strip("/")
     if path == "graphql":
-        text = " ".join(fields)
+        text = values.get("query", "")
         if not re.search(r"\bmutation\b", text):
             return None
         if PR_MUTATION.search(text):
-            nodes = set(re.findall(r"\bPR_[A-Za-z0-9_-]+", text))
+            nodes = set(re.findall(r"\bPR_[A-Za-z0-9_-]+", " ".join(fields)))
             return "merge", pr_of_node(nodes.pop() if len(nodes) == 1 else "")
         return ("write", UNKNOWN, "", UNKNOWN) if REF_MUTATION.search(text) else None
     m = re.fullmatch(r"repos/(.+?)/(pulls/([^/]+)/merge|merges|git/refs/heads/(.+))", path)
@@ -312,7 +356,7 @@ def ungranted_base(repo, src, target, lane):
         raise CantTell(WRITE_IT_OUT % ("branch", "git push origin HEAD:BRANCH"))
     if target not in TRUNKS and any(r.get("branch") == target for r in mine.values()):
         return None  # its own branch, also when another PR is stacked on it
-    if all(lane.grant(k) == "active" for k in mine):
+    if all([lane.grant(k) == "active" for k in mine]):  # a list: every grant is read before the slow lookup
         return None
     onto = {}
     for k, r in mine.items():
@@ -335,16 +379,33 @@ def how_to_grant(key, state, lane):
 
 
 def refusal(acts, cwd, lane):
-    place, branch = cwd, None
-    for raw, ws in acts:
-        if ws[0] == "cd":
-            place, branch = moved(place, ws[1] if len(ws) > 1 else "~"), None
+    place, branch, outer, made = cwd, None, [], {}
+    for act in acts:
+        if act == OPEN:
+            outer.append((place, branch))
+            continue
+        if act == CLOSE:
+            place, branch = outer.pop()
+            continue
+        raw, ws = act
+        if ws[0] in ("cd", "pushd", "popd"):
+            to = next((w for w in ws[1:] if w == "-" or not w.startswith("-")), "~" if ws[0] == "cd" else "-")
+            new = os.path.normpath(os.path.join(place, os.path.expanduser(to))) if place else None
+            if new in made:  # a worktree this command line adds: the same repo, on its own branch
+                branch = made[new]
+            else:
+                place, branch = moved(place, to), branch if to == TOP else None
         elif ws[0] == "git":
             words, there = git_words(raw, place)
             now = branch if there == place else None
+            if there is None:
+                now = now or UNKNOWN
             with inside(there):
                 if words[:1] in (["checkout"], ["switch"]) and there == place:
                     branch = checked_out(words[1:], branch)
+                added = new_worktree(words[2:], there) if words[:2] == ["worktree", "add"] else None
+                if added:
+                    made[added[0]] = added[1]
                 pushed = push_targets(words[1:], now) if words[:1] == ["push"] else None
                 if pushed:
                     repo = pushed_repo(pushed[0], now)
@@ -355,10 +416,10 @@ def refusal(acts, cwd, lane):
         elif ws[0] == "gh":
             env = [w[len("GH_REPO="):] for w in raw if w.startswith("GH_REPO=")]
             with inside(place, env[-1] if env else None):
-                act = gh_act(ws[1:], branch, lane)
-                if act and act[0] == "merge" and lane.grant(act[1]) != "active":
-                    return act[1], "merge %s" % act[1]
-                key = ungranted_base(*act[1:], lane) if act and act[0] == "write" else None
+                did = gh_act(ws[1:], branch, lane)
+                if did and did[0] == "merge" and lane.grant(did[1]) != "active":
+                    return did[1], "merge %s" % did[1]
+                key = ungranted_base(*did[1:], lane) if did and did[0] == "write" else None
                 if key:
                     return key, "write to the branch %s merges into" % key
             if ws[1:3] in (["pr", "checkout"], ["pr", "co"]):
@@ -366,24 +427,25 @@ def refusal(acts, cwd, lane):
     return None
 
 
-def look(pairs, cwd=None):
-    """(why the calling lane may not run this command or None, a note about a bad setting or None).
-
-    pairs: (raw words, program words) of each simple command, in order."""
-    name, pairs = os.environ.get("FLEET_NAME"), list(pairs)
-    if not name or not any((ws[0] == "gh" and MERGEISH.search(" ".join(ws))) or (ws[0] == "git" and "push" in ws)
-                           for _, ws in pairs):
+def look(command, cwd=None):
+    """(why the calling lane may not run this command or None, a note about a bad setting or None)."""
+    name = os.environ.get("FLEET_NAME")
+    if not name or not MAYBE.search(command):
         return None, None
     on, note = setting()
     if not on and not note:
         return None, None
     try:
+        acts = list(commands(command))
+        if not any((a[1][0] == "gh" and MERGEISH.search(" ".join(a[1]))) or (a[1][0] == "git" and "push" in a[1])
+                   for a in acts if a not in (OPEN, CLOSE)):
+            return None, None
         lane = Lane(name)
         if not lane.is_pr_lane():
             return None, None
         if not on:
             return None, note
-        hit = refusal(pairs, cwd or os.getcwd(), lane)
+        hit = refusal(acts, cwd, lane)
         if not hit:
             return None, note
         state = lane.grant(hit[0])

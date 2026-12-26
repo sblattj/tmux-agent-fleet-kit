@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 import tomllib
 import unittest
 
@@ -45,6 +46,17 @@ MERGES = [
     MUTATION % "enablePullRequestAutoMerge",
     "gh api -X PATCH repos/example-lab/fixture/git/refs/heads/main -f sha=feature/a",
     "gh api repos/example-lab/fixture/merges -f base=main -f head=feature/a",
+    "gh pr merge 12 --squash 2>&1 | tail -5",
+    "gh pr merge 12 --squash > /tmp/o",
+    "gh pr merge 12 --squash \\\n  --delete-branch",
+    "gh \\\n pr merge 12 --squash",
+    "if true; then gh pr merge 12 --squash; fi",
+    "for i in 1; do gh pr merge 12; done",
+    "! gh pr merge 12",
+    "{ gh pr merge 12; }",
+    'N=12; gh pr merge "$N" --squash',
+    'echo "$(gh pr merge 12)"',
+    "bash <<'EOF'\ngh pr merge 12\nEOF",
 ]
 PUSHES = [
     "git push origin feature/a:main",
@@ -63,6 +75,14 @@ PUSHES = [
     "cd {other} && git push",
     "git -C {other} push",
     "git -C {other} push origin HEAD",
+    "cd {other} && git push 2>/dev/null",
+    "cd {other} && git push >/dev/null 2>&1",
+    "cd {other} && git push -q &> /tmp/x.log",
+    "pushd {other} && git push",
+    'WT={other}; cd "$WT" && git push',
+    "if true; then git push origin HEAD:main; fi",
+    'b=feature/a; git push origin "${b}:main"',
+    'git push origin "$(git branch --show-current):main"',
 ]
 # On, each stays free without a grant.
 FREE = [
@@ -86,6 +106,17 @@ FREE = [
     "gh api -X PATCH repos/example-lab/fixture/git/refs/heads/feature/a -f sha=abc",
     "gh api graphql -f query='query{viewer{login}}' -f note=mergePullRequest",
     "echo gh pr merge 12",
+    "git push origin feature/a 2>&1 | tail -5",
+    'git push -u origin "$(git branch --show-current)"',
+    'B=$(git rev-parse --abbrev-ref HEAD) && git push -u origin "$B"',
+    'cd "$(git rev-parse --show-toplevel)" && git push -u origin HEAD',
+    "git worktree add ../wt9 -b n9 && cd ../wt9 && git push -u origin HEAD",
+    "(cd {other} && git status); git push",
+    "git checkout main f.txt && git commit -m x && git push",
+    "git commit -F - <<'EOF'\ngit push origin main\nEOF",
+    "gh pr comment 12 -R example-lab/fixture --body-file - <<'EOF'\ngh pr merge 12\nEOF",
+    "gh pr create --title x --body \"$(cat <<'EOF'\ngh pr merge 12 isn't run\nEOF\n)\"",
+    "gh api graphql -f query='mutation($b:String!){addComment(input:{body:$b}){clientMutationId}}' -f b='rename mergeBranch'",
     "fleet pr-grant run example-lab/fixture#12 merge --method squash --request-id m1",
 ]
 # On, the PR or branch can't be read from the text, grant or not.
@@ -95,6 +126,13 @@ UNCLEAR = [
     'git push origin "HEAD:$BASE"',
     "gh pr checkout 13 && gh pr merge",
     "gh pr merge 12 --no-such-flag",
+    "gh pr merge `echo 13`",
+    "gh pr merge $(gh pr list --json number -q '.[1].number') --squash",
+    "echo 13 | xargs gh pr merge --squash",
+    "for n in 12 13; do gh pr merge $n; done",
+    'git push origin "${branch}:$BASE"',
+    'cd "$WT" && git push',
+    'cd "$WT" && git push -u origin HEAD',
 ]
 
 
@@ -269,6 +307,26 @@ class MergeCheck(Box, unittest.TestCase):
         (self.state / "gh-fails").touch()
         self.refused(["git push origin HEAD:main"], "can't read which branch")
         self.silent(["git push", "git push origin feature/a"])
+
+    def test_a_slow_lookup_stays_inside_the_hook_limit(self):
+        self.set('"on"')
+        far = "example-lab/second#7"
+        self.put("watch.json", {"prSweep": {"repos": [REPO, "example-lab/second"]}})
+        self.start(far)
+        (self.bin / "gh").write_text("#!/bin/sh\nexec sleep 30\n")
+        began = time.monotonic()
+        self.refused(['cd "$WT" && git push origin feature/new'], "can't read which branch")
+        self.assertLess(time.monotonic() - began, 9.5)  # Claude gives this hook 10 s
+
+    def test_a_removed_directory_does_not_refuse_a_normal_push(self):
+        self.set('"on"')
+        gone = self.root / "gone"
+        gone.mkdir()
+        run = "cd %s && rmdir %s && exec %s %s hook worker" % (gone, gone, sys.executable, GUARD)
+        call = {"tool_name": "Bash", "tool_input": {"command": "cd %s && git push origin feature/a" % self.work}, "cwd": str(gone)}
+        p = subprocess.run(["sh", "-c", run], input=json.dumps(call), text=True, capture_output=True, timeout=60,
+                           env=dict(self.env, FLEET_ROLE="worker", FLEET_NAME=AUTHORED))
+        self.assertEqual((p.stdout, p.returncode), ("", 0))
 
     def test_an_unreadable_registry_is_refused(self):
         self.set('"on"')

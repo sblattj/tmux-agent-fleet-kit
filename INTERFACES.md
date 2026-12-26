@@ -2812,14 +2812,15 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   roles.toml `tmux_prefix2`, one `migration:` line, none without a live server, a WARN line and never a failure on an
   error. The dry run prints `migration: at the end: ` and the `apply --dry-run` line.
 - PR merge check (#1110, lib/fleet_pr_merge_check.py): roles.toml top level `pr_merge_check` = `off` (kit default) | `on`; a bad
-  value is named and reads as off. `fleet_role_guard.py hook worker` calls `look(word lists, cwd)` after its own checks, for a
-  `gh` or `git push` command that could merge. Off: no output, and nothing but `roles.toml` is read. Off by a bad value (or a
+  value is named and reads as off. `fleet_role_guard.py hook worker` calls `look(command, cwd)` after its own checks;
+  lib/fleet_shell_read.py turns the text into commands with their real arguments. Off: no output, and nothing but `roles.toml` is read. Off by a bad value (or a
   `roles.toml` that can't be read): a PR lane's command runs and the hook prints `{"systemMessage": "fleet: pr_merge_check is
   off: roles.toml line N: ..."}`. On: a PR lane (a shared lane, or `own_goal(lane)` false; when that is None, one that owns
   an open GitHub row) gets a deny that starts `built-in: pr_merge_check is on` unless `grant_facts(KEY)` is `active`, for:
   `gh pr merge` (not `--disable-auto` or `--help`); `gh api` with a write to `pulls/N/merge`, a merge, auto-merge or merge
   queue mutation (its `PR_...` id is looked up); a write to `git/refs/heads/BASE` or `merges`; a `git push` that writes BASE.
-  BASE comes from one `gh pr list -R REPO` (6 s), run only when the branch is not one of the lane's own and not all of its PRs
+  The check gives up after about 8 s, inside Claude's 10 s for the hook, and refuses.
+  BASE comes from one `gh pr list -R REPO` (at most 6 s), run only when the branch is not one of the lane's own and not all of its PRs
   in that repo have a grant. With several PRs onto one base, the PR landed is the one whose branch is pushed or whose
   `headSha` is in the pushed commit; when none is, every one of them needs a grant. A PR or branch the text does not say, an
   unreadable registry or grant, a failed lookup or an error in the check is a deny that says so. Python that runs `gh`

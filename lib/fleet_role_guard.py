@@ -417,9 +417,7 @@ def decide(role, tool, command=None, tool_input=None, cwd=None, notes=None):
                 return hit
         if role == "worker":
             import fleet_pr_merge_check
-            # gh reads {owner} and :owner alike, but word_lists splits at a brace
-            plain = re.sub(r"\{(owner|repo|branch)\}", r":\1", command or "")
-            why, note = fleet_pr_merge_check.look(word_lists(plain), cwd)
+            why, note = fleet_pr_merge_check.look(command or "", cwd)
             if note and notes is not None:
                 notes.append(note)
             return why
