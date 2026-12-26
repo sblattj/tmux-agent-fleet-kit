@@ -776,8 +776,31 @@ def lane_status(lane):
 
 def owner_lane(ev):
     """The live worker lane that owns this PR by its own work, else None: the lane that opened it (ledger_owner, issue
-    #277), else the one live lane whose own goal names it (goal_owner, issue #817)."""
-    return ledger_owner(ev) or goal_owner(ev)
+    #277), else the one live lane whose own goal names it (goal_owner, issue #817). Nobody, when the PR was handed back
+    to its shared lane and that still holds: only ROUTE moves it then."""
+    return None if handed_back(ev) else ledger_owner(ev) or goal_owner(ev)
+
+
+def handed_back(ev):
+    """Is a `return` of this PR in force (PR lanes on only). One that is over is dropped from the row here."""
+    try:
+        key = (ev.get("key") or "").casefold()
+        cur = next((e for k, e in _read()["loops"].items() if k.casefold() == key), None)
+        if not isinstance(cur, dict) or "returned" not in cur or not _lanes().checks_on():
+            return False
+        if _lanes().returned(cur):
+            return True
+        _lanes().forget_return(key)
+        return False
+    except Exception:  # noqa: BLE001  never fail the sweep on it
+        return False
+
+
+def claimants(key, url):
+    """The lanes that owner_lane could give this PR to: its live opener and every live lane whose own goal names it."""
+    ev = {"key": key, "url": url}
+    opener = ledger_owner(ev)
+    return ([opener] if opener else []) + goal_namers(ev)
 
 
 def goal_lanes():
@@ -789,16 +812,13 @@ def goal_lanes():
         return set()
 
 
-def goal_owner(ev):
-    """Issue #817: the one live worker lane whose own goal file names this PR (owner/repo#N or its URL, in the goal
-    statement or `parent`), else None. A goal with a prLoop or prLanes marker is a loop's and never counts, nor a bare
-    #N. Two lanes that name it: no owner. A registry row another live or parked loop lane holds keeps that owner.
-    Read-only, and it never raises: any trouble means not owned."""
+def goal_namers(ev):
+    """The live worker lanes whose own goal file names this PR, as goal_owner reads them. It never raises."""
     try:
         import fleet_items
         key = (ev.get("key") or "").casefold()
         if not key:
-            return None
+            return []
         want = {key} | {r for r in fleet_items.refs(ev.get("url") or "") if not r.startswith("#")}
         found = []
         for name, e in sorted(_roster().items()):
@@ -813,6 +833,19 @@ def goal_owner(ev):
             refs = fleet_items.refs(fleet_items.goal_statement(goal)) + fleet_items.refs(parent)
             if any(r in want for r in refs if not r.startswith("#")):
                 found.append(name)
+        return found
+    except Exception:  # noqa: BLE001  the sweep must never fail on a goal file
+        return []
+
+
+def goal_owner(ev):
+    """Issue #817: the one live worker lane whose own goal file names this PR (owner/repo#N or its URL, in the goal
+    statement or `parent`), else None. A goal with a prLoop or prLanes marker is a loop's and never counts, nor a bare
+    #N. Two lanes that name it: no owner. A registry row another live or parked loop lane holds keeps that owner.
+    Read-only, and it never raises: any trouble means not owned."""
+    try:
+        key = (ev.get("key") or "").casefold()
+        found = goal_namers(ev)
         if len(found) != 1:
             return None
         lane = found[0]

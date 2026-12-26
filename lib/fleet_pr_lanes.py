@@ -18,7 +18,7 @@ not started. Locks at the flip: decisions store, grant receipts, registry. Nothi
   fleet pr-lanes check KEY            exit 0 when the caller owns KEY, 3 when not
   fleet pr-lanes dedicate KEY --why TEXT [--worktree DIR]   move one PR to its own lane
   fleet pr-lanes dedicate KEY --lane NAME [--why TEXT]     ROUTE: name a live worker lane (its own goal) the owner
-  fleet pr-lanes return KEY [--worktree DIR]                move it back to the shared lane
+  fleet pr-lanes return KEY [--worktree DIR]                move it back to the shared lane, where it stays
   fleet pr-lanes note KEY --text-file F | settle KEY QN | posted KEY --kind K --head SHA --url URL
   fleet pr-lanes sync                 finish interrupted moves; no model calls
 
@@ -229,6 +229,9 @@ def fault(key, row):
     past = row.get("pastLanes", {})
     if not isinstance(past, dict) or not all(is_name(n) and is_text(at) for n, at in past.items()):
         return "pastLanes is not an object of lanes and times"
+    back = row.get("returned", [])
+    if not isinstance(back, list) or not all(is_name(n) for n in back):
+        return "returned is not a list of lanes"
     for field in ("calls", "settled"):
         v = row.get(field, [])
         if not isinstance(v, list) or not all(is_text(c) for c in v):
@@ -460,6 +463,28 @@ def gone(lane):
     """Was this lane forgotten: a roster that can be read doesn't list it. A parked lane is still there."""
     names = on_roster()
     return names is not None and lane not in names
+
+
+def returned(row):
+    """Was this PR handed back to its shared lane, and is that still in force: nothing automatic moves it then. It ends
+    when ROUTE (or `dedicate`) moves the PR, or when none of the lanes it was handed back from is on the roster."""
+    back = row.get("returned") if isinstance(row, dict) else None
+    return isinstance(back, list) and any(not gone(n) for n in back if is_name(n))
+
+
+def keep_returned(key, row, old):
+    """Record a return: the lane it left and every lane that would take it straight back."""
+    back = ([old] if old and old not in SHARED.values() else []) + loops().claimants(key, plain_url(row))
+    row["returned"] = list(dict.fromkeys(back))
+
+
+def forget_return(key):
+    """A return whose lanes all left the roster is over, so a later lane under one of those names starts fresh."""
+    def f(doc):
+        k, row = find(doc["loops"], key)
+        if k is not None and "returned" in row and not returned(row):
+            del row["returned"]
+    edit(f)
 
 
 def lane_entry(name):
@@ -915,14 +940,19 @@ def still_on(to):
         raise Held("pr-lanes was turned off meanwhile, so nothing goes to %s; run the sweep again" % to)
 
 
-def begin(key, to, why, expect, code=None, check=None, live=False):
+def begin(key, to, why, expect, code=None, check=None, live=False, back=False):
     """Write 1. Returns the registry key. An unfinished handoff to the same lane is continued. LIVE: TO is a running
-    lane with a goal of its own (issue #817): nothing is written for it or launched, and it gets no loop goal."""
+    lane with a goal of its own (issue #817): nothing is written for it or launched, and it gets no loop goal. BACK: a
+    `return`, which lasts (returned())."""
     def f(doc):
         k, row = sound(doc, key)
         h = row.get("handoff")
         if h:
             if h["to"] == to:
+                if back and h["step"] == "begun":  # a `return` that finishes a move already under way lasts too
+                    h["back"] = True
+                elif back:
+                    keep_returned(k, row, h.get("from"))
                 return k
             raise Refused("%s already has an unfinished handoff %s to %s" % (k, h["id"], h["to"]))
         if row["lane"] != expect:
@@ -938,6 +968,8 @@ def begin(key, to, why, expect, code=None, check=None, live=False):
                           "at": now_iso(), "by": caller()[0] or "operator", "why": why, "tries": 0}
         if live:
             row["handoff"]["live"] = True
+        if back:
+            row["handoff"]["back"] = True
         if code:
             row["code"] = code
         row.setdefault("lanesSince", (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
@@ -1036,6 +1068,10 @@ def flip(key, hid, launched):
             past.pop(to, None)
             row.update(lane=to, pastLanes=past, updated=at)
             row.pop("seenFingerprint", None)  # the new owner has not looked yet
+            if h.get("back"):
+                keep_returned(k, row, old)
+            else:
+                row.pop("returned", None)
             if to == L.DESK or h.get("live"):
                 row.pop("goal", None)  # a live lane's goal file is its own: nothing here reads or rewrites it
             else:
@@ -1160,8 +1196,8 @@ def failed_launch(key, h, why):
     raise Held(why)
 
 
-def move(key, to, why, expect, code=None, check=None, live=False, **launch):
-    return finish(begin(key, to, why, expect, code, check, live), **launch)
+def move(key, to, why, expect, code=None, check=None, live=False, back=False, **launch):
+    return finish(begin(key, to, why, expect, code, check, live, back), **launch)
 
 
 def adopt_for_goal(key, lane):
@@ -1175,6 +1211,8 @@ def adopt_for_goal(key, lane):
         return None
     if row.get("handoff"):
         return finish(k)
+    if returned(row):  # handed back since the caller decided on LANE
+        return None
     holder, entry = row["lane"], lane_entry(row["lane"])
     status = (entry.get("status") or "live") if entry else None
     if not (holder in SHARED.values() or holder == loops().DESK or status is None
@@ -1234,6 +1272,8 @@ def register(entry, launched):
         past.pop(entry["lane"], None)
         row.update(pastLanes=past, updated=at)
         row.setdefault("lanesSince", at)
+        if entry["lane"] not in SHARED.values():
+            row.pop("returned", None)
         for old in ("seenFingerprint", "closedAt"):
             row.pop(old, None)
         row["handoff"] = {"id": "prh-" + uuid.uuid4().hex[:20], "from": None, "to": entry["lane"], "step": "moved",
@@ -1393,7 +1433,7 @@ def facts(key, row, calls, prs):
              for p in row.get("posts") or []]
     return {"key": key, "as": row["as"], "lane": row["lane"], "state": row.get("state"),
             "reasons": [r.get("code") for r in row.get("reasons") or [] if isinstance(r, dict)],
-            "handoff": row.get("handoff"), "code": row.get("code"), "notes": row.get("notes") or [],
+            "handoff": row.get("handoff"), "returned": row["returned"] if returned(row) else [], "code": row.get("code"), "notes": row.get("notes") or [],
             "calls": pending_calls(key, row, calls, prs), "grant": g["state"], "unsettled": g["unsettled"],
             "verdicts": g["verdicts"] + [p for p in posts if p["kind"] in ("review", "approve")], "posts": posts}
 
@@ -1405,6 +1445,9 @@ def lines(f):
     if h:
         out.append("  handoff %s: %s -> %s, step %s%s" % (h["id"], h.get("from") or "new", h["to"], h["step"],
                                                         ", held: " + json.dumps(h["hold"]) if h.get("hold") else ""))
+    if f["returned"]:
+        out.append("  returned to the shared lane: while %s is on the roster no live lane gets it; `dedicate` moves it" % (
+            " or ".join(f["returned"])))
     if f["code"]:
         c = f["code"]
         out.append("  code: branch=%s remote=%s unpushed=%s uncommitted=%s; the earlier owner's worktree is %s (don't work "
@@ -1735,6 +1778,8 @@ def cmd_off(_a):
     def close(doc):  # in one step under the lock, so that no PR gets in between the last look and the end
         left = [label(k) for k, r in sorted(doc["loops"].all().items()) if isinstance(r, dict) and waits(r)]
         if not left and not code:
+            for r in doc["loops"].values():
+                r.pop("returned", None)
             write_setting(lambda ps: ps.pop("lanes", None))
             for x in ("lanesUsed", "lanesSession"):
                 doc.pop(x, None)
@@ -1858,7 +1903,7 @@ def cmd_return(a):
                 k, code["worktree"], code["unpushed"], code["uncommitted"]))
         if not is_boss() and heavy(row):
             raise Refused("%s still has %s on record; run pr-loop update after the fix" % (k, " and ".join(heavy(row))))
-    print("OK %s is with %s" % (k, move(k, to, "return", old, code, check)))
+    print("OK %s is with %s" % (k, move(k, to, "return", old, code, check, back=True)))
 
 
 def owner_edit(key, fn):
@@ -1928,6 +1973,9 @@ def cmd_sync(_a):
     rows = registry()["loops"]
     tell_aside(rows)
     print_aside(rows)
+    for k, r in sorted(rows.items()):
+        if "returned" in r and not returned(r):
+            forget_return(k)
     return each([k for k, r in sorted(rows.items()) if r.get("handoff")], finish)
 
 

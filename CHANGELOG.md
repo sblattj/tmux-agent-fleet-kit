@@ -18,6 +18,7 @@
 - `test/test_fleet_restart.sh` no longer runs into the 900 s limit on a busy macOS runner (fixes #1095). It was not stuck: since v1.0.46 each group of a restore waits up to 30 seconds for the computer's load to drop, and the test restores many times. Tests that call `no_host_tick` now set `FLEET_RESUME_LOAD_WAIT=0`; the wait keeps its own test. The kit itself is unchanged.
   - The test prints each step with its time, and stops a stuck step early with its name and the test's own panes, processes and logs (`test/step_watch.sh`).
   - A test that starts itself again outside a lane (`test/fleet_as.py`) passes its output on as it comes, so a stopped one no longer leaves an empty log.
+- A PR handed back to its shared PR lane (`fleet pr-lanes return`) now stays there (fixes #1105). The next sweep or `find-new` gave it straight back to the live lane whose goal names it, or that opened it. It stays until it is moved with `dedicate`, the lane it left and every lane that claimed it then are off the roster, or PR lanes are turned off; a PR with a failing required check or a needs-work review can still get a lane of its own. `status` and `brief` say when a return is in force.
 
 ## v1.0.48 (2026-12-25)
 
