@@ -323,7 +323,7 @@ fleet restart --all [--wait 15m] [--batch 4] [--cut NAME[,NAME]] [--dry-run] | -
                               FLEET_RESTART_LATE (60 s: a program that starts later than this under a CLI other than
                               Claude counts as its background command). FLEET_SEND_RECORD_ONLY=1, set by the desk runner for
                               one `fleet_mesh.py send`: the message goes into the inbox and wakes nobody. Test:
-                              test/test_fleet_restart_all.sh
+                              test/test_fleet_restart_all.sh, test/test_fleet_restart_all_route.sh
 fleet start [--dir D] [desks up options]   the first start for a person (bin/fleet-start, issue #917): desks in ~/fleet
                               (made and trusted by the kit; a named D is not), Claude opened once by hand until
                               `claude auth status` passes and settings.json has skipDangerousModePermissionPrompt, then

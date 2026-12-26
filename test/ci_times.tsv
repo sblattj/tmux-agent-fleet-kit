@@ -107,7 +107,8 @@ test_fleet_pause.py	20.0
 test_fleet_pause.sh	150.0
 test_fleet_restart.sh	240.0
 test_fleet_restart_all.py	2.0
-test_fleet_restart_all.sh	330.0
+test_fleet_restart_all.sh	176.5
+test_fleet_restart_all_route.sh	153.5
 test_fleet_restart_overnight.sh	150.0
 test_fresh_handoff_account_change.sh	20.0
 test_installs_rerun_newline.sh	3.0
