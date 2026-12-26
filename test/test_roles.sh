@@ -229,6 +229,10 @@ for f in roles/auth.md roles/auth.codex.toml; do
   t "$f: a mismatch session is never used (#714)" has "$(cat "$ROOT/$f")" "\`signed in as the wrong account\` means it logged wrong-account and told the lane; never use that session"
   t "$f: ok-unverified is said plainly (#714)" has "$(cat "$ROOT/$f")" "\`ok-unverified\` means no expected account is configured: say so plainly"
 done
+# a question of AUTH that needs the human's answer has a number to answer (#1123)
+for f in roles/auth.md roles/auth.codex.toml; do
+  t "$f: a question for the human is a decision_open, never a plain message (#1123)" has "$(cat "$ROOT/$f")" "A question that needs the human's answer is always a \`decision_open\` to DECIDE, never a plain message"
+done
 # a task call's middle option is shown by what it does: hold keeps one note and runs nothing
 for f in roles/decide.md roles/decide.codex.toml skills/running-the-decisions-desk/SKILL.md; do
   t "$f: shows the hold option by what it does" has "$(cat "$ROOT/$f")" "hold: only a note is kept, nothing runs"
