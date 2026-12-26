@@ -38,7 +38,7 @@ def config_dir():
 def setting():
     """(value, error): error when roles.toml can't say, so a mistyped "off" is never taken for on."""
     s, path, err = fleet_roles.load(warn=False)
-    if err and (err.startswith("can't read") or "lean_probe" in err):
+    if err and (err.startswith("can't read") or "key lean_probe:" in err):
         return None, "%s: %s" % (path, err)
     return s.get("lean_probe", fleet_roles.KIT_TOP["lean_probe"]), None
 
