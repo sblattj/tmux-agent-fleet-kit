@@ -4369,9 +4369,9 @@ case $sub in
   install) # fleet install <claude|codex|opencode|kiro|agy> [installer flags]: run that CLI's installer
     c=${1:-}
     case $c in claude|codex|opencode|kiro|agy) ;; *) die "usage: fleet install claude|codex|opencode|kiro|agy [--dry-run] [--no-desks] ..." ;; esac
-    shift; exec env -u FC_RUN_ID bash "$ROOT/install/$c.sh" "$@" ;;  # a run id of its own (#542)
-  uninstall) exec env -u FC_RUN_ID bash "$ROOT/install/rules.sh" uninstall "$@" ;;  # take the rules layer out (AGENTS.fleet.md, issue #55)
-  rules) exec env -u FC_RUN_ID bash "$ROOT/install/rules.sh" "$@" ;;  # refresh|uninstall|path|scope
+    shift; exec bash "$ROOT/install/$c.sh" "$@" ;;
+  uninstall) exec bash "$ROOT/install/rules.sh" uninstall "$@" ;;  # take the rules layer out (AGENTS.fleet.md, issue #55)
+  rules) exec bash "$ROOT/install/rules.sh" "$@" ;;  # refresh|uninstall|path|scope
   version|--version)
     v=$(git -C "$ROOT" describe --tags --match 'v[0-9]*' 2>/dev/null || true)
     [ -n "$v" ] || { [ -f "$ROOT/VERSION" ] && v=v$(tr -d ' \n' < "$ROOT/VERSION"); }

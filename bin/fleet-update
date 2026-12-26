@@ -66,7 +66,6 @@ update_main() {
   [ "$dry" = 0 ] || python_prefix="fleet update: real update would refuse: "
   fleet_python_check "$python_prefix" "; nothing changed" || return $?
   STAGE= REFRESH_RC=0
-  unset FC_RUN_ID  # an id left in the environment by an older run would skip this run's copies of your edits (#542)
   T=${FLEET_UPDATE_TIMEOUT:-20}
   REPO=${FLEET_UPDATE_REPO:-sblattj/tmux-agent-fleet-kit}
   PREFIX_BIN=${FLEET_PREFIX:-$HOME/.local}/bin
@@ -236,7 +235,11 @@ print(s.get("path","") if s.get("source")=="directory" else (json.dumps(s) if s 
   bash "$ROOT/install/claude.sh" "${a[@]}" && return 0
   echo "WARN: the claude plugin check failed; rerun: fleet install claude --no-desks" >&2
   [ "$dry" = 0 ] || return 0
-  echo "STILL OLD: claude loads the fleet plugin from $src, not from this kit; fix what the lines above name, then run: fleet install claude --no-desks" >&2
+  local flag= real
+  real=$(python3 -c 'import os,sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "$st")
+  # settings.json from your dotfiles: the installer writes it only with this flag
+  if [ -L "$st" ] || git -C "$real" rev-parse --show-toplevel >/dev/null 2>&1; then flag=" --allow-git-dir"; fi
+  echo "STILL OLD: claude loads the fleet plugin from $src, not from this kit; fix what the lines above name, then run: fleet install claude --no-desks$flag" >&2
   [ "$REFRESH_RC" != 0 ] || REFRESH_RC=4
 }
 

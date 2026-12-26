@@ -24,6 +24,11 @@ oc_plugin() {
     elif [ "$FC_DRY" = 1 ]; then
       fc_say "would run: git -C $dir fetch --depth 1 origin tag $ref && git -C $dir checkout $ref (now $old)"
     else
+      # issue #542: a commit of your own that no branch or tag holds gets a branch before the clone moves
+      if [ -z "$(git -C "$dir" for-each-ref --contains HEAD 2>/dev/null)" ]; then
+        git -C "$dir" branch "fleet-kept-$FC_RUN_ID" || fc_die "could not keep your commit in $dir on a branch"
+        fc_say "kept: your commit in $dir is on the branch fleet-kept-$FC_RUN_ID"
+      fi
       git -C "$dir" fetch --depth 1 origin tag "$ref" && git -C "$dir" -c advice.detachedHead=false checkout --quiet "$ref" \
         || fc_die "could not move $label at $dir from $old to $ref"
       fc_say "updated: $label $old -> $ref"

@@ -87,6 +87,7 @@ roles_one() { # cli
 }
 # the lanes-scope prompt dir is removed only on a move out of lanes scope
 lanes_dir_done() {
+  case " $BEHIND " in *" opencode "*) return 0 ;; esac  # its agents still point at these prompts (issue #542)
   if [ "$OLD_SCOPE" = lanes ] && [ "$FC_RULES_SCOPE" != lanes ] && [ -d "$FC_LANES_DIR" ] && { want opencode || ! oc_agents; }; then fc_rm_dir "$FC_LANES_DIR"; fi
 }
 # issue #625: agy is the one CLI that gets the kit skills as copies (install/agy.sh, fc_copy_skills); the Claude plugin
@@ -133,11 +134,10 @@ opencode_plugins_refresh() {
   [ "$bad" = 0 ] || exit 1
 }
 # issue #542: a CLI removed since its install: say where its kit files are; nothing is deleted
+cli_gone() { . "$FC_REPO/lib/fleet_cli_bin.sh"; ! fleet_cli_bin "$1" >/dev/null; } # cli
 gone_note() { # cli
   local at
-  [ -f "$FC_FLEET_DIR/installed/$1" ] || return 0
-  . "$FC_REPO/lib/fleet_cli_bin.sh"
-  if fleet_cli_bin "$1" >/dev/null; then return 0; fi
+  [ -f "$FC_FLEET_DIR/installed/$1" ] && cli_gone "$1" || return 0
   case $1 in
     claude) at="$CLAUDE_MD (the fleet-rules block) and the fleet plugin entry in settings.json" ;;
     codex) at="$CODEX_HOME_DIR/fleet-*.config.toml, $CODEX_HOME_DIR/rules/fleet-outbox.rules and the fleet block in $CODEX_MD" ;;
@@ -197,7 +197,7 @@ refresh_one() { # cli
 # a refresh can't render them again. Name each CLI that still has some from an older kit; for the others there is nothing
 # left to refresh, so their marker moves on.
 no_layer_behind() {
-  local cli v rc=0
+  local cli v flag rc=0
   v=v$(tr -d ' \n' < "$FC_REPO/VERSION")
   for cli in claude codex opencode kiro agy; do
     want "$cli" || continue
@@ -209,7 +209,9 @@ no_layer_behind() {
       agy) some "$AGY_AGENTS"/fleet-*.md ;;
       *) false ;;
     esac; then
-      printf 'STILL OLD: %s has role files from an older kit, and without the rules layer they are not refreshed; to bring both back up to date, run: fleet install %s --no-desks\n' "$cli" "$cli" >&2
+      if cli_gone "$cli"; then gone_note "$cli"; continue; fi  # nothing to bring up to date until it is back
+      flag=; if [ "$cli" = agy ] && [ -n "$(fc_git_root "$AGY_SKILLS")" ]; then flag=" --allow-git-dir"; fi
+      printf 'STILL OLD: %s has role files from an older kit, and without the rules layer they are not refreshed; to bring both back up to date, run: fleet install %s --no-desks%s\n' "$cli" "$cli" "$flag" >&2
       rc=4
     else fc_mark_installed "$cli"; fi
   done
@@ -232,7 +234,8 @@ fc_rm_dir() {
   # issue #542: a prompt you had edited, or the copy of one, is never deleted
   local f mine=0 bdir
   for f in "$1"/*; do
-    [ -f "$f" ] || continue
+    [ -e "$f" ] || continue
+    [ -f "$f" ] || { mine=1; continue; }  # a folder of your own
     case $f in
       *.fleet-bak.*) mine=1 ;;
       *) [ "$(fc_known "$f")" = "$(fc_sum "$f")" ] || mine=1 ;;

@@ -531,7 +531,7 @@ test_unittest_hidden_methods.py	2.0
 test_unlisted_sender.py	2.2
 test_unregistered_desk.py	25.0
 test_update.sh	11.8
-test_update_every_cli.sh	200.0
+test_update_every_cli.sh	260.0
 test_update_keeps_names.sh	2.0
 test_update_migration.sh	49.3
 test_update_migration_preview.sh	83.1

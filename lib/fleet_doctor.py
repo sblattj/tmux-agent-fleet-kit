@@ -339,8 +339,11 @@ def check_cli_files():
                 have = (f.read().split() or [""])[0]
         except OSError:
             continue
-        if kit and version_tuple(have) and version_tuple(have) < kit:
-            out.append(item("cli-files", "%s files" % cli, path, "stale", "fleet install %s --no-desks" % cli,
+        if kit and version_tuple(have) and version_tuple(have) < kit and cli_bin(cli):  # a removed CLI needs nothing
+            fix = "fleet install %s --no-desks" % cli
+            if cli == "agy" and git_root(os.path.join(agy_config(), "skills")):
+                fix += " --allow-git-dir"  # the installer refuses a git repo without it (issue #81)
+            out.append(item("cli-files", "%s files" % cli, path, "stale", fix,
                             "last written by %s; this kit is v%s" % (have, kit_version())))
     return out
 
@@ -1389,13 +1392,17 @@ def check_desk_layout():
 
 
 def codex_bin():
-    """The codex binary a lane would run (lib/fleet_cli_bin.sh order): FLEET_CODEX_BIN, PATH, ~/.codex/bin, ~/.local/bin."""
+    return cli_bin("codex")
+
+
+def cli_bin(cli):
+    """The binary a lane of cli would run (lib/fleet_cli_bin.sh order): FLEET_<CLI>_BIN, PATH, ~/.<cli>/bin, ~/.local/bin."""
     import shutil
-    name = os.environ.get("FLEET_CODEX_BIN") or "codex"
+    name = os.environ.get("FLEET_%s_BIN" % cli.upper()) or ("kiro-cli" if cli == "kiro" else cli)
     hit = shutil.which(name)
     if hit or "/" in name:
         return hit
-    for d in (os.path.join(home(), ".codex", "bin"), os.path.join(home(), ".local", "bin")):
+    for d in (os.path.join(home(), "." + cli, "bin"), os.path.join(home(), ".local", "bin")):
         f = os.path.join(d, name)
         if os.path.isfile(f) and os.access(f, os.X_OK):
             return f

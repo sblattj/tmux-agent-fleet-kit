@@ -10,10 +10,12 @@ FC_DESKS=1  # --no-desks (or FLEET_NO_DESKS=1) skips the closing `fleet desks up
 [ "${FLEET_NO_DESKS:-0}" != 1 ] || FC_DESKS=0
 FC_HUMAN="" FC_DESK="" FC_ORCH=""  # set, with the saved rules scope, by fc_load_names (fc_require_python calls it), before any write
 FC_TMP=""
-# one id per install run (a child installer inherits it): every backup this run makes carries it, so each file is
-# backed up once, before its first edit, even when the run crosses a second boundary, and two runs in the same second
-# never share a backup name (the pid tells them apart).
-if [ -z "${FC_RUN_ID:-}" ]; then FC_RUN_ID=$(date +%Y%m%d%H%M%S)-$$; export FC_RUN_ID; fi
+# one id per install run: every backup this run makes carries it, so each file is backed up once, before its first edit,
+# even when the run crosses a second boundary, and two runs in the same second never share a backup name (the pid tells
+# them apart). Never taken from the environment nor exported (issue #542): a tmux server can hand an older run's id to
+# every lane, and a run that reuses it finds that run's copies there and makes none of its own.
+unset FC_RUN_ID
+FC_RUN_ID=$(date +%Y%m%d%H%M%S)-$$
 FC_LINK=0       # --link: symlink kit skill dirs instead of copying them (issue #81)
 FC_ALLOW_GIT=0  # --allow-git-dir: write into a dir inside a git work tree anyway (issues #81, #80)
 FC_GITIGNORE=0  # --gitignore: append the kit's paths to that repo's .gitignore (implies --allow-git-dir)
@@ -95,14 +97,17 @@ fc_known() { # key: the checksum the kit last wrote, empty when it has none
 }
 fc_remember() { # key sum (an empty sum takes the key off the list)
   local list=$FC_FLEET_DIR/installed/.files stage
+  [ "$FC_NO_BAK" != 1 ] || return 0  # a home the kit generates (kiro-lane-home.sh): no copies there, so none to name
   [ "$FC_DRY" != 1 ] && [ "$(fc_known "$1")" != "$2" ] || return 0
   mkdir -p "$FC_FLEET_DIR/installed" && stage=$(mktemp "$list.XXXXXX") || return 0
   { [ ! -f "$list" ] || K=$1 awk -F '\t' '$2 != ENVIRON["K"]' "$list"; [ -z "$2" ] || printf '%s\t%s\n' "$2" "$1"; } > "$stage" && mv -f "$stage" "$list"
 }
 fc_replaced() { # key, the sum it had, what to call it, where its copy is
-  local known; known=$(fc_known "$1")
+  local known
+  [ "$FC_NO_BAK" != 1 ] || return 0
+  known=$(fc_known "$1")
   if [ -z "$known" ]; then mkdir -p "$FC_FLEET_DIR/installed"; printf '%s\n' "$4" >> "$FC_FLEET_DIR/installed/.replaced.$FC_RUN_ID"
-  elif [ "$known" != "$2" ]; then fc_warn "you had changed $3; the kit's version replaced it, and your text is in $4"; fi
+  elif [ "$known" != "$2" ]; then fc_warn "you had changed $3 (or an older kit rewrote it); the kit's version replaced it, and your text is in $4"; fi
 }
 fc_unknown_note() {
   local list all=""
@@ -114,7 +119,7 @@ fc_unknown_note() {
   done
   [ -n "$all" ] || return 0
   all=$(printf '%s' "$all" | LC_ALL=C sort -u)
-  fc_say "note: $(printf '%s\n' "$all" | grep -c .) kit file(s) replaced; any change of your own in them is in these copies:"
+  fc_say "note: $(printf '%s\n' "$all" | grep -c .) kit file(s) replaced or removed; any change of your own in them is in these copies:"
   printf '%s\n' "$all" | sed 's/^/  /'
 }
 
@@ -394,6 +399,15 @@ fc_claude_unimport() {
 fc_rm() {
   [ -e "$1" ] || [ -L "$1" ] || return 0
   if [ "$FC_DRY" = 1 ]; then fc_say "would remove: $2 ($1)"; return 0; fi
+  if [ -f "$1" ] && fc_owned "$1"; then  # issue #542: an edit of yours is never deleted without a copy
+    local known; known=$(fc_known "$1")
+    if [ "$known" != "$(fc_sum "$1")" ]; then
+      cp -p "$1" "$1.fleet-bak.$FC_RUN_ID" || fc_die "could not copy $1; nothing removed"
+      if [ -n "$known" ]; then fc_warn "you had changed $1 (or an older kit rewrote it); it is removed, and your text is in $1.fleet-bak.$FC_RUN_ID"
+      else fc_replaced "$1" "" "$1" "$1.fleet-bak.$FC_RUN_ID"; fi
+    fi
+    fc_remember "$1" ""
+  fi
   rm -f "$1"; fc_say "removed: $2 ($1)"
 }
 
@@ -961,6 +975,5 @@ fc_desks_up() { # cli
     return 0
   fi
   fc_say "running: $fb desks up --cli $cli"
-  # not FC_RUN_ID: a tmux server started here would hand it to every lane, and a later run would reuse this run's copies
-  env -u FC_RUN_ID "$fb" desks up --cli "$cli" || fc_die "fleet desks up failed (install itself is done); rerun it by hand: fleet desks up --cli $cli, or install with --no-desks"
+  "$fb" desks up --cli "$cli" || fc_die "fleet desks up failed (install itself is done); rerun it by hand: fleet desks up --cli $cli, or install with --no-desks"
 }

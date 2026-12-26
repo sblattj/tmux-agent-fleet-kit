@@ -25,12 +25,12 @@ has() { if grep -qE -- "$2" "$3"; then pass "$1"; else fail "$1 (no '$2' in: $(t
 hasnt() { if grep -qE -- "$2" "$3"; then fail "$1 ($(grep -E -- "$2" "$3" | head -2))"; else pass "$1"; fi; }
 command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required for this test"; exit 1; }
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 FLEET_AGY_BIN=$tmp/no-agy FLEET_NO_DESKS=1 FLEET_CDP_INSTALL=0
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 FLEET_NO_DESKS=1 FLEET_CDP_INSTALL=0
 M=decoy542
 
 # Every CLI is a stub that only logs its call.
 mkdir -p "$tmp/bin"
-for c in claude codex opencode kiro-cli; do
+for c in claude codex opencode kiro-cli agy; do
   printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$c" "$tmp/calls.log" > "$tmp/bin/$c"; chmod +x "$tmp/bin/$c"
 done
 export PATH="$tmp/bin:$PATH"
@@ -71,7 +71,8 @@ new_home() {
   P=$H/.local/share/opencode-goal-pro-max-complete-plugin
   git clone -q "$plug" "$P"
 }
-inst() { HOME=$H FLEET_PREFIX=$H/.local bash "$K/install/$1.sh" --no-desks "${@:2}" > "$tmp/install.log" 2>&1 \
+# (install/agy.sh runs without agy: the stub can't do its `mcp add`)
+inst() { FLEET_AGY_BIN=$tmp/no-agy HOME=$H FLEET_PREFIX=$H/.local bash "$K/install/$1.sh" --no-desks "${@:2}" > "$tmp/install.log" 2>&1 \
   || { fail "install $1 ($(tail -1 "$tmp/install.log"))"; }; }
 fleet() { HOME=$H FLEET_PREFIX=$H/.local "$K/bin/fleet" "$@"; }
 update() { fleet update --to "v$B" > "$tmp/update.log" 2>&1; rc=$?; }
@@ -164,6 +165,17 @@ update
 eq "own plugin commit: exits 0" "$rc" 0
 eq "own plugin commit: left alone" "$(git -C "$P" rev-parse HEAD)" "$at"
 
+# 5b. changed files in the clone: named; once committed, the named command moves the clone and keeps the commit on a branch
+all ownfile; OC=$H/.config/opencode/opencode.json
+older_opencode; echo mine > "$P/mine.js"
+update
+eq "own plugin file: update exits 4" "$rc" 4
+git -C "$P" add -A; git -C "$P" commit -qm mine; at=$(git -C "$P" rev-parse HEAD)
+fleet install opencode --no-desks > "$tmp/install.log" 2>&1; eq "own plugin file: the named command works" "$?" 0
+eq "own plugin file: the clone is at the pin" "$(git -C "$P" describe --tags)" "$PIN"
+b=$(git -C "$P" for-each-ref --contains "$at" --format='%(refname:short)' refs/heads)
+has "own plugin file: the commit is on a branch, and it is named" "^kept: your commit .* ${b:-NO BRANCH}\$" "$tmp/install.log"
+
 # 6. OpenCode was removed since: nothing is downloaded for it
 all removed; OC=$H/.config/opencode/opencode.json
 older_opencode
@@ -183,7 +195,7 @@ eq "claude only: update exits 0" "$rc" 0
 eq "claude only: no CLI is run" "$(cat "$tmp/calls.log")" ""
 for d in .codex .kiro .gemini .config/opencode; do eq "claude only: no $d written" "$([ -e "$H/$d" ] && echo written || echo none)" none; done
 eq "claude only: no plugin fetched" "$(git -C "$P" describe --tags)" v0.0.1
-eq "claude only: one marker, moved" "$(ls "$H/.config/fleet/installed" | grep -v '^\.' | tr '\n' ' ')$(marker claude)" "claude v$B"
+eq "claude only: one marker, moved, and the kit's own list" "$(ls -A "$H/.config/fleet/installed" | LC_ALL=C sort | tr '\n' ' ')$(marker claude)" ".files claude v$B"
 hasnt "claude only: no other CLI is mentioned" 'codex|opencode|kiro|agy' "$tmp/update.log"
 
 # 8. agy's config is in a git repo: named with the command that works, and only while there is something to write
@@ -192,7 +204,7 @@ inst agy --allow-git-dir
 update
 eq "git repo: update exits 4" "$rc" 4
 has "git repo: names the flag too" '^STILL OLD: agy.*fleet install agy --no-desks --allow-git-dir$' "$tmp/update.log"
-fleet install agy --no-desks --allow-git-dir > "$tmp/install.log" 2>&1; eq "git repo: the named command works" "$?" 0
+FLEET_AGY_BIN=$tmp/no-agy fleet install agy --no-desks --allow-git-dir > "$tmp/install.log" 2>&1; eq "git repo: the named command works" "$?" 0
 update
 eq "git repo: with nothing to write, an update exits 0" "$rc" 0
 hasnt "git repo: and names nothing" 'STILL OLD' "$tmp/update.log"
@@ -210,10 +222,26 @@ L=$H/.config/fleet/lanes/decide.md
 printf '\n%s\n' "$E" >> "$L"
 update
 eq "lanes: update exits 0" "$rc" 0
-has "lanes: names the prompt" '^WARN: you had changed .*lanes/decide.md; .* is in ' "$tmp/update.log"
+has "lanes: names the prompt" '^WARN: you had changed .*lanes/decide.md .*; .* is in ' "$tmp/update.log"
 fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
 eq "lanes: the prompts are gone after the move to global" "$([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" gone
 eq "lanes: the edit is still kept" "$(grep -rlq "$E" "$H" && echo kept || echo lost)" kept
+
+# 10b. the same move when OpenCode can't be refreshed: its agents still point at the prompts, so those stay
+all lanesbroken; OC=$H/.config/opencode/opencode.json
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+{ echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
+eq "lanes, broken: the prompts OpenCode points at stay" "$([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" there
+
+# 10c. a move to lanes scope takes Kiro's and Antigravity's rule files out: an edited one is kept as a copy and named
+all lanesrules
+for f in "$H/.kiro/steering/AGENTS.fleet.md" "$H/.gemini/config/rules/fleet-rules.md"; do printf '\n%s\n' "$E" >> "$f"; done
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+for f in "$H/.kiro/steering/AGENTS.fleet.md" "$H/.gemini/config/rules/fleet-rules.md"; do
+  c=$(sed -n "s#^WARN: you had changed $f .* is in ##p" "$tmp/scope.log")
+  eq "to lanes: ${f##*/} is gone, its copy named and whole" "$([ ! -e "$f" ] && grep -c "$E" "${c:-/nonexistent}" 2>/dev/null)" 1
+done
 
 # 11. after `fleet uninstall` the role files stay and can't be refreshed: named; Claude has nothing left, so it is not
 all unlayered; mkdir -p "$H/.claude"; inst claude
@@ -224,6 +252,23 @@ for c in codex opencode kiro agy; do has "uninstalled: names $c" "^STILL OLD: $c
 hasnt "uninstalled: not Claude" '^STILL OLD: claude' "$tmp/update.log"
 eq "uninstalled: doctor has nothing on Claude's files" "$(doc claude)" none
 eq "uninstalled: the rules are not put back" "$([ -e "$H/.config/fleet/AGENTS.fleet.md" ] && echo back || echo out)" out
+
+# 11b. the same with agy's config in a git repo, and with a CLI that was removed too
+new_home unlayeredgit; mkdir -p "$H/.gemini"; git -C "$H/.gemini" init -q
+inst agy --allow-git-dir; inst codex
+fleet uninstall > "$tmp/uninstall.log" 2>&1
+export FLEET_CODEX_BIN=$tmp/no-codex
+update
+eq "uninstalled, git repo: update exits 4" "$rc" 4
+has "uninstalled, git repo: names the flag too" '^STILL OLD: agy.*fleet install agy --no-desks --allow-git-dir$' "$tmp/update.log"
+eq "uninstalled, git repo: doctor names it too" "$(doc agy)" "stale fleet install agy --no-desks --allow-git-dir"
+hasnt "uninstalled, removed: codex is not asked for" '^STILL OLD: codex' "$tmp/update.log"
+has "uninstalled, removed: a note says so" '^note: the codex command was not found' "$tmp/update.log"
+eq "uninstalled, removed: doctor asks nothing for it" "$(doc codex)" none
+FLEET_AGY_BIN=$tmp/no-agy fleet install agy --no-desks --allow-git-dir > "$tmp/install.log" 2>&1; eq "uninstalled, git repo: the named command works" "$?" 0
+update
+eq "uninstalled, git repo: then an update exits 0" "$rc" 0
+unset FLEET_CODEX_BIN
 
 # 12. the Claude plugin's marketplace is gone and can't be put back
 new_home plugin; mkdir -p "$H/.claude"; inst claude
@@ -239,14 +284,20 @@ echo '[{"id": "fleet@fleet-kit", "enabled": true, "readFromFolder": null}]'
 EOF
 PATH=$tmp/failbin:$PATH update
 eq "plugin: it can't be re-pointed: update exits 4" "$rc" 4
-has "plugin: names it again" '^STILL OLD: claude.*fleet install claude --no-desks' "$tmp/update.log"
+has "plugin: names it again" '^STILL OLD: claude.*fleet install claude --no-desks$' "$tmp/update.log"
+mv "$H/.claude/settings.json" "$H/my-settings.json"; ln -s "$H/my-settings.json" "$H/.claude/settings.json"
+PATH=$tmp/failbin:$PATH update
+has "plugin: settings.json is a symlink: names the flag too" '^STILL OLD: claude.*fleet install claude --no-desks --allow-git-dir$' "$tmp/update.log"
 
 # 13. a run id left in the environment (a tmux server can hand one to every lane) never reuses the older run's copies
 all runid; S=$H/.gemini/config/skills/running-the-decisions-desk/SKILL.md; C=$H/.codex/fleet-decide.config.toml
 export FC_RUN_ID=left-over
-for e in edit-one edit-two; do
+for e in edit-one edit-two edit-three edit-four; do
   printf '\n# %s\n' "$e" | tee -a "$S" >> "$C"
-  fleet rules refresh > "$tmp/$e.log" 2>&1
+  case $e in
+    edit-one|edit-two) fleet rules refresh > "$tmp/$e.log" 2>&1 ;;
+    *) for c in codex agy; do inst "$c"; cat "$tmp/install.log"; done > "$tmp/$e.log" ;;  # the installer script by itself
+  esac
   while IFS= read -r c; do grep -rq "$e" "$c" 2>/dev/null || fail "run id: $c does not hold $e"; done < <(sed -n 's/^WARN: you had changed .* is in //p' "$tmp/$e.log")
   eq "run id: $e, both files named" "$(grep -c 'you had changed' "$tmp/$e.log")" 2
 done
@@ -255,6 +306,24 @@ unset FC_RUN_ID
 # 14. a file that was already right is remembered too, so a later edit of it is named
 rm "$H/.config/fleet/installed/.files"; fleet rules refresh > "$tmp/again.log" 2>&1
 eq "an unchanged Kiro agent is on the list" "$(grep -c 'agents/fleet-decide.json$' "$H/.config/fleet/installed/.files")" 1
+
+# 15. a Kiro lane's own generated home keeps no copies, so none is named
+L=$H/.local/state/fleet/acp/kiro/w1
+lane_home() { HOME=$H FLEET_PREFIX=$H/.local bash "$K/install/kiro-lane-home.sh" "$L" decide > "$tmp/lane.log" 2>&1 || fail "lane home ($(tail -1 "$tmp/lane.log"))"; }
+lane_home
+jq '.description = "mine"' "$L/agents/fleet-decide.json" > "$tmp/x.json" && cat "$tmp/x.json" > "$L/agents/fleet-decide.json"
+lane_home
+hasnt "lane home: no copy is named" 'is in ' "$tmp/lane.log"
+eq "lane home: nothing on the kit's list" "$(cat "$H"/.config/fleet/installed/.files "$H"/.config/fleet/installed/.replaced.* 2>/dev/null | grep -c "$L")" 0
+
+# 16. a step that fails in the middle of one CLI counts (bash ignores set -e in some forms of the call)
+if [ "$(id -u)" != 0 ]; then
+  all midway; chmod 500 "$H/.kiro/agents"
+  update; chmod 700 "$H/.kiro/agents"
+  eq "midway: update exits 4" "$rc" 4
+  has "midway: names kiro" '^STILL OLD: kiro' "$tmp/update.log"
+  eq "midway: kiro's marker stays old" "$(marker kiro)" "v$A"
+fi
 
 fleet rules refresh --help > "$tmp/help.log" 2>&1
 hasnt "the help shows no code" '^set -eu' "$tmp/help.log"
