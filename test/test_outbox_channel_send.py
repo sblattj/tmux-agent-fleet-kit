@@ -354,6 +354,12 @@ class ChannelSend(LivingBase):
                 self.add("d", "Hi\n", *extra, thread=None, chat=where, rc=1)
         self.assertFalse((self.odir / "ledger.json").exists() and "d" in self.ledger())
 
+    def test_a_reply_to_for_a_chat_is_told_to_leave_it_out(self):
+        """#1123: the refusal named only the channel options."""
+        out = self.add("d", "Hi\n", "--reply-to", "abc", rc=1)
+        self.assertIn("A chat needs none of these: leave --reply-to out", out)
+        self.add("d", "Hi\n")
+
     def test_a_channel_draft_can_not_move_to_a_chat(self):
         self.put()
         self.add("d", "Hi\n", thread="19:0a1b@thread.v2", chat=WHERE, rc=1)
