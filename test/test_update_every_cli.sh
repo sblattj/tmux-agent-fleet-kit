@@ -131,6 +131,7 @@ cp "$OC" "$tmp/oc.before"
 update
 eq "broken: update exits 4" "$rc" 4
 has "broken: names opencode and its command" '^STILL OLD: opencode.*fleet install opencode --no-desks' "$tmp/update.log"
+has "broken: names the file and the line" 'opencode.json is not plain JSON.* line [0-9]+' "$tmp/update.log"
 hasnt "broken: only opencode is named" '^STILL OLD: (codex|kiro|agy|claude)' "$tmp/update.log"
 has "broken: the last word is not a plain success" "^updated: v$A -> v$B .*but .*STILL OLD" "$tmp/update.log"
 eq "broken: the file is left as it was" "$(cmp "$OC" "$tmp/oc.before" && echo same)" same

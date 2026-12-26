@@ -142,11 +142,12 @@ gone_note() { # cli
 # Everything one CLI has from the kit, in one go. It runs in a subshell of its own (refresh_every), so a problem with one
 # CLI never keeps the next one old.
 refresh_one() { # cli
-  local cli=$1 mark
+  local cli=$1 mark err
   if [ "$cli" = opencode ] && [ -f "$OC/opencode.json" ] && grep -q '"fleet-' "$OC/opencode.json"; then
     # without this check oc_agents says "no fleet agents" and OpenCode would be skipped without a word
     fc_need jq
-    jq -e . "$OC/opencode.json" >/dev/null 2>&1 || fc_die "$OC/opencode.json is not plain JSON (comments?), so the kit can't edit it; make it plain JSON"
+    err=$(jq . "$OC/opencode.json" 2>&1 >/dev/null) \
+      || fc_die "$OC/opencode.json is not plain JSON, so the kit can't edit it: take out the comment or trailing comma (${err#jq: })"
   fi
   if [ "$FC_RULES_SCOPE" = lanes ]; then
     # issue #94: no home config keeps a copy; each fleet lane gets the rules with its role prompt

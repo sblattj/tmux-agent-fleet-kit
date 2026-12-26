@@ -107,7 +107,7 @@ fc_replaced() { # key, the sum it had, what to call it, where its copy is
 fc_unknown_note() {
   local list=$FC_FLEET_DIR/installed/.replaced.$FC_RUN_ID
   [ -s "$list" ] || return 0
-  fc_say "note: $(LC_ALL=C sort -u "$list" | grep -c .) kit files were replaced; any change of your own in them is in these copies:"
+  fc_say "note: $(LC_ALL=C sort -u "$list" | grep -c .) kit file(s) replaced; any change of your own in them is in these copies:"
   LC_ALL=C sort -u "$list" | sed 's/^/  /'
   rm -f "$list"
 }
