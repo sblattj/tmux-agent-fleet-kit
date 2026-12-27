@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -324,6 +325,7 @@ class Text(Lean):
                     'cli = {desks = "claude", lean_probe = "off"}\n',
                     'export lean_probe="off"\n', 'cost_cap = 80 lean_probe = "off"\n', '[cli] lean_probe = "off"\n',
                     'lean_probe = "on"\nexport lean_probe = "off"\n', 'fleet_lean_probe = "off"\n', "no_lean_probe = true\n",
+                    'LEAN_PROBE = "off"\n', 'LAEN_PROBE = "off"\n', "cost_source = 'a', lean_probe = 'off'\n",
                     'info_pane_tint = "#18202e", lean_probe = "off"\n', 'roles = { "lean_probe" : "off" }\n'):  # an "off" in the wrong place or spelling
             self.write("config/roles.toml", bad)
             p = self.plan()
@@ -332,7 +334,7 @@ class Text(Lean):
         for text in ('[cli]\nnope = "lean_probe"\n', "lean_problem = 1\n", '[model]\nlean-probe-3 = "opus"\n',
                      "lean_porbe = 'off'\n", 'lean = "off"\n', '[lean]\nprobe = "off"\n', 'lean_pr\nobe = "off"\n',
                      "cost_tag = 'a', lean_probe = 'off'\n", '"lean\\u005fprobe" = "off"\n', "turn lean_probe off\n",
-                     "lena_pr\n#obe = 'off'\n", "le\n#an_probe = 'off'\n", 'lean_probe = "\\u006fn"\n', 'lean_probe = "on"\nlean_probe = "on"\n'):  # in doubt: full
+                     "l\n#eean_probe = 'off'\n", "lena_pr\n#obe = 'off'\n", "le\n#an_probe = 'off'\n", 'lean_probe = "\\u006fn"\n', 'lean_probe = "on"\nlean_probe = "on"\n'):  # in doubt: full
             self.write("config/roles.toml", text)
             p = self.plan()
             self.assertEqual((p["lean"], p["why"].startswith("warn: ")), (False, True), text)
@@ -341,11 +343,26 @@ class Text(Lean):
                            ('[mcp_deny]\nworker = ["lean-probe"]\n', True), ('[model]\nprobe = "opus"\n', True),
                            ("[model]\nprobe = \n", True), ("no_such_key = 1\n", True), ("nonsense\n[nope]\nx = 1\n", True),
                            ('nonsense\n# lean_probe = "off"\n', True), ("nonsense\n# the probe\n", True),
+                           ('[models]\nprobe = "opus"\n', True), ('[model\nprobe = "opus"\n', True),
+                           ('[model.claude]\nprobe = "opus"\n', True), ("[model]\nworker = sonnet\nprobe = opus\n", True),
+                           ('cleanup = "on"\n', True), ("dollars = boolean\n", True),
+                           ("cost_source = /home/lean/spend\n", True), ("\ufeff# lean probes: see the docs\n", True),
                            ("  lean_probe='on'\t# yes\n", True), ("\n", True),
                            (off + "no_such_key = 1\n", False)):  # control: another key's mistake is not ours
             self.write("config/roles.toml", text)
             p = self.plan()
             self.assertEqual((p["lean"], p.get("why", "").startswith("warn: ")), (lean, False), text)
+
+    def test_a_long_file_of_mistakes_is_quick(self):
+        self.write("config/roles.toml", "".join("no_such_%d = 1\n" % i for i in range(2000)) + "# a comment\n" * 2000)
+        t = time.monotonic()
+        self.assertTrue(self.plan()["lean"])
+        self.assertLess(time.monotonic() - t, 30)  # with every line before it compared again: minutes
+
+    def test_a_link_to_nothing_is_the_full_start(self):
+        os.symlink(self.p("gone.toml"), self.p("config", "roles.toml"))
+        p = self.plan()
+        self.assertEqual((p["lean"], p["why"].startswith("warn: ")), (False, True), p)
 
     def test_every_other_setting_leaves_it_alone(self):
         """Each known key with a value that can't be read, or misspelled by one letter, still starts lean."""
@@ -371,8 +388,9 @@ class Text(Lean):
                             a + c + c + b, a + c.swapcase() + b)[how]
                 before, after = rnd.choice((("", ""), ("cost_cap = 80\n", ""), ('cost_tag = "x"\n', "\n[cli]\n"),
                                             ("[cli]\n", ""), ('lean_probe = "on"\n', ""), ("cost_cap = 80 ", ""),
+                                            ("[models]\n", ""), ("worker = sonnet\n", "\n# yes\nprobe = opus"),
                                             ('cost_tag = "a", ', ""), ("cli = { ", " }")))
-                if line.lstrip().startswith("#") or re.search(r"""(?m)^\s*lean_probe\s*=\s*(["'])on\1\s*(#.*)?$""", line):
+                if re.search(r"""(?m)\A[\s\ufeff]*#|^[\s\ufeff]*#\s*lean_probe|^\s*lean_probe\s*=\s*(["'])on\1\s*(#.*)?$""", line):
                     continue
                 done += 1
                 self.write("config/roles.toml", before + line + after + "\n")

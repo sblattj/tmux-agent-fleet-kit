@@ -33,25 +33,32 @@ KEY = "leanprobe"  # lean_probe without what is not a letter
 SETS = re.compile(r"""[ \t]*lean_probe[ \t]*=[ \t]*(["'])(on|off)\1[ \t]*(#.*)?""")
 STRING = r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[\w.+-]+)"""
 HEADER = re.compile(r"\s*\[[\w. -]+\]\s*(?:#.*)?")
-PLAIN = re.compile(r"\s*(?:%s|\[\s*(?:%s\s*,?\s*)*\])\s*(?:#.*)?" % (STRING, STRING))  # one value, or one list of them
+PLAIN = re.compile(r"\s*(?:%s|\[\s*(?:%s\s*(?:,\s*|(?=\])))*\])\s*(?:#.*)?" % (STRING, STRING))  # one value, or one list of them
 
 
 def resembles(text):
-    """Could TEXT be a damaged lean_probe?"""
-    return distance(text) <= 3
+    """Could TEXT be a damaged lean_probe? Also a key or a table whose name starts with "lean"."""
+    return distance(text) <= 3 or bool(re.search(r"(?i)(?<![^\W\d_])lean", text.split("=", 1)[0]))
 
 
 def distance(text):
-    """How many letters TEXT's nearest piece is away from lean_probe: lost, added, changed or swapped. 0 with "lean"."""
-    text = "".join(c for c in text.lower() if c.isalpha())
-    rows = [[0] * (len(text) + 1)]  # rows[i][j]: the edits that turn i letters of the name into a piece ending at j
+    """How many letters the nearest piece of TEXT that starts a word is away from lean_probe: lost, added, changed or
+    swapped."""
+    letters, start = "", []  # start[j]: letter j starts a word
+    for i, c in enumerate(text.lower()):
+        if c.isalpha():
+            letters += c
+            start.append(i == 0 or not text[i - 1].isalpha())
+    text, rows = letters, [[0]]  # rows[i][j]: the edits that turn i letters of the name into a piece ending at j
+    for j in range(1, len(text) + 1):
+        rows[0].append(0 if j < len(text) and start[j] else rows[0][-1] + 1)
     for i, k in enumerate(KEY, 1):
         rows.append([i])
         for j, c in enumerate(text, 1):
             rows[i].append(min([rows[i - 1][j] + 1, rows[i][j - 1] + 1, rows[i - 1][j - 1] + (k != c)] + [
                 rows[i - 2 - a][j - 2 - b] + 1 + a + b for a in range(3) for b in range(3 - a)  # swapped, a or b between
                 if i > 1 + a and j > 1 + b and k == text[j - 2 - b] and c == KEY[i - 2 - a]]))
-    return 0 if "lean" in text else min(rows[-1])
+    return min(rows[-1])
 
 
 def config_dir():
@@ -69,6 +76,8 @@ def setting():
         with open(path) as f:
             text = f.read()
     except FileNotFoundError:
+        if os.path.islink(path):
+            return None, "can't read %s (it links to a file that isn't there)" % path
         return fleet_roles.KIT_TOP["lean_probe"], None
     except (OSError, ValueError) as e:
         return None, "can't read %s (%s)" % (path, getattr(e, "strerror", None) or "not text")
@@ -79,8 +88,9 @@ def setting():
     said, odd, left = [], [], []
 
     def look():  # the lines in a row that nobody took, as one text: a stray line break can split the name
-        if resembles(" ".join(line for _, line in left)):
-            odd.extend(n for n, _ in left)
+        hit = [n for n, line in left if resembles(line)]
+        if hit or distance("\n".join(line for _, line in left)) <= 3:
+            odd.extend(hit or [n for n, _ in left])
         left.clear()
     for n, line in enumerate(text.splitlines(), 1):
         table, k = took.get(n, (None, None))
@@ -90,8 +100,10 @@ def setting():
             look()
             if (table != "top" or k not in fleet_roles.TOP) and resembles(k):
                 odd.append(n)
-        elif line.lstrip().startswith("#"):  # a comment, unless a stray break put the end of the name there
-            if left and distance(" ".join(x for _, x in left) + line) < distance(line):
+        elif line.replace("\ufeff", "").lstrip().startswith("#"):
+            # a comment, unless a stray break put the end of the name there: at most 3 breaks, so 3 lines back
+            own = distance(line)  # 0: the whole name is in the comment, so it is one
+            if left and own and distance("\n".join([x for _, x in left[-3:]] + [line])) <= min(3, own):
                 left.append((n, line))
         elif n not in bad and HEADER.fullmatch(line):
             look()
