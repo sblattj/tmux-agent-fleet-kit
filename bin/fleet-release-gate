@@ -136,7 +136,12 @@ def load_record(sha):
 
 
 def passed(legs, leg):
-    return (legs.get(leg) or {}).get("verdict") == "PASS"
+    got = legs.get(leg) or {}
+    if leg == "github":  # worth nothing without the run it stands for
+        p = got.get("proof")
+        if not (isinstance(p, dict) and isinstance(p.get("run"), int) and isinstance(p.get("attempt"), int)):
+            return False
+    return got.get("verdict") == "PASS"
 
 
 def linux_proof(legs):
@@ -170,16 +175,21 @@ def proof_text(legs):
     """' (Linux proof: ...)' for the GATE line, or "" when GitHub's result was never asked for."""
     if not legs.get("github"):
         return ""
-    p = (legs.get("github") or {}).get("proof") or {}
-    names = {"github": f"GitHub run {p.get('run')} attempt {p.get('attempt')}", "vm": "VM leg"}
+    names = {"vm": "VM leg"}
+    if passed(legs, "github"):
+        names["github"] = "GitHub run {run} attempt {attempt}".format(**legs["github"]["proof"])
     return " (Linux proof: " + (" and ".join(names[n] for n in linux_proof(legs).split("+") if n in names) or "none") + ")"
 
 
 def vm_failed_after_tag(rec):
-    """The loud line for a tagged commit whose VM leg failed, or ""."""
+    """The loud line for a commit whose VM leg failed after it was tagged, or may have been: GitHub allowed it. Else ""."""
     tag = rec.get("tag")
-    if not tag or not rec["legs"].get("linux") or passed(rec["legs"], "linux"):
+    if not rec["legs"].get("linux") or passed(rec["legs"], "linux"):
         return ""
+    if not tag:
+        return (f"!!! VM LEG FAILED {rec['sha']}, GitHub's Linux run passed: do not tag it. If it is tagged already, do not "
+                "install it on the fleet's own machines, and leave the tag and release as they are"
+                if passed(rec["legs"], "github") else "")
     return (f"!!! VM LEG FAILED AFTER THE TAG {tag} {rec['sha']}: do not install {tag} on the fleet's own machines. The tag and "
             f"release stay as they are. A fault of the run: `fleet release-gate after-tag {tag}` again. A real fault: "
             "a new patch release")
@@ -518,15 +528,19 @@ def cmd_run(a, tag=None):
             if stop:
                 r.stopped = True
             else:
-                r.start(len(runs))
+                r.start(max(1, sum(l != "github" for l in legs)))  # the github leg takes no share of the test jobs
         done = {}
         lock_print = threading.Lock()
 
         def finish(r):
+            nonlocal took
             r.wait()
             res = r.result()
-            done[r.leg] = res
             with lock_print:
+                done[r.leg] = res
+                if took and all(l in done for l in legs if l != "github"):  # only GitHub is waited for: no test runs here
+                    took = False
+                    lib.free_slot(lib.state_dir(), holder=f"release-gate:{sha[:12]}", pid=os.getpid())
                 if "STILL BUSY: " in res["reason"]:
                     print("release-gate: " + res["reason"], flush=True)
                 if res["flaky"]:
@@ -568,7 +582,7 @@ def cmd_run(a, tag=None):
 
 def cmd_after_tag(a):
     repo = repo_root(a.repo)
-    if not git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{a.tag}", check=False):
+    if not git(repo, "show-ref", "--verify", f"refs/tags/{a.tag}", check=False):  # an exact name, not v1~1
         refuse(f"{a.tag!r} is not a tag in {repo}")
     a.commit, a.legs = resolve(repo, f"refs/tags/{a.tag}"), "linux"
     return cmd_run(a, a.tag)

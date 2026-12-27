@@ -88,8 +88,22 @@ def decide_jobs(answer, sha):
             raise Refused(f"{label} is {j['conclusion'] if j['status'] == 'completed' else j['status']}")
 
 
+def secs(name, default):
+    """The seconds in FLEET_RELEASE_GATE_GITHUB_<name>, or default when unset."""
+    text = os.environ.get(f"FLEET_RELEASE_GATE_GITHUB_{name}")
+    if not text:
+        return default
+    try:
+        n = float(text)
+    except ValueError:
+        n = -1
+    if not 0 <= n < 1e6:
+        raise Refused(f"FLEET_RELEASE_GATE_GITHUB_{name} is not a number of seconds: {text!r}")
+    return n
+
+
 def ask(path):
-    limit = float(os.environ.get("FLEET_RELEASE_GATE_GITHUB_CALL") or 60)
+    limit = secs("CALL", 60)
     env = {k: v for k, v in os.environ.items() if k != "GH_HOST"}
     try:
         p = subprocess.run(["gh", "api", path], capture_output=True, text=True, errors="replace", timeout=limit,
@@ -107,12 +121,15 @@ def ask(path):
 def look(repo, sha):
     """-> {run, attempt, url}, or Refused."""
     base = f"repos/{repo}/actions"
+    listing = f"{base}/workflows/{os.path.basename(WORKFLOW)}/runs?event=workflow_dispatch&head_sha={sha}&per_page=100"
     try:
-        run = pick_run(ask(f"{base}/workflows/{os.path.basename(WORKFLOW)}/runs?event=workflow_dispatch&head_sha={sha}&per_page=100"), sha)
+        run = pick_run(ask(listing), sha)
         decide_run(run, repo, sha)
         rid, attempt = int(run["id"]), int(run["run_attempt"])
         decide_jobs(ask(f"{base}/runs/{rid}/attempts/{attempt}/jobs?per_page=100"), sha)
-        now = ask(f"{base}/runs/{rid}")  # the jobs were read after the list: is that attempt still the newest?
+        now = pick_run(ask(listing), sha)  # the jobs were read after the list: is that run, that attempt, still the newest?
+        if now["id"] != rid:
+            raise Refused(f"run {now['id']} was started while run {rid} was read", "going")
         if now["run_attempt"] != attempt or now["status"] != "completed":
             raise Refused(f"run {rid} was started again while it was read", "going")
         return {"run": rid, "attempt": attempt, "url": str(run["html_url"])}
@@ -124,8 +141,7 @@ def wait(repo, sha, say):
     """look() until there is a verdict. A run still going is waited for until the gate's --timeout ends this leg; a run
     that is not listed, or a GitHub that does not answer, for SETTLE seconds in a row.
     FLEET_RELEASE_GATE_GITHUB_WAIT caps every wait (0: one look)."""
-    cap = os.environ.get("FLEET_RELEASE_GATE_GITHUB_WAIT", "")
-    poll = float(os.environ.get("FLEET_RELEASE_GATE_GITHUB_POLL") or 30)
+    cap, poll = secs("WAIT", None), secs("POLL", 30)
     start = since = time.monotonic()
     said = None
     while True:
@@ -135,7 +151,7 @@ def wait(repo, sha, say):
             now = time.monotonic()
             if e.kind == "going":
                 since = now
-            if e.kind == "no" or (cap and now - start >= float(cap)) or now - since >= SETTLE:
+            if e.kind == "no" or (cap is not None and now - start >= cap) or now - since >= SETTLE:
                 raise
             if str(e) != said:
                 said = str(e)

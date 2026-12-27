@@ -19,7 +19,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -33,7 +36,7 @@ mode_var=STUB_MODE_%(leg)s
 if [ "${!mode_var:-pass}" = pass ]; then echo "GATE-LEG %(leg)s PASS $1 1s"; else echo "GATE-LEG %(leg)s FAIL $1 1s"; exit 1; fi
 """
 
-# answers `gh api PATH` from $GH_FAKE: {"mode", "runs": [...], "jobs": {"ID/ATTEMPT": [...]}, "again": {"ID": run}}
+# answers `gh api PATH` from $GH_FAKE: {"mode", "runs": [...], "jobs": {"ID/ATTEMPT": [...]}, "again": [runs listed once the jobs were read]}
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, re, sys, time
 with open(os.environ["GH_FAKE"] + ".calls", "a") as f:
@@ -52,14 +55,14 @@ if mode == "list":
     print("[]"); sys.exit(0)
 path = [a for a in sys.argv[1:] if a.startswith("repos/")][0]
 if "/actions/workflows/" in path:
+    if "again" in fake and "/attempts/" in open(os.environ["GH_FAKE"] + ".calls").read():
+        fake["runs"] = fake["again"]
     print(json.dumps({"total_count": fake.get("total", len(fake["runs"])), "workflow_runs": fake["runs"]})); sys.exit(0)
 m = re.search(r"/actions/runs/(\\d+)/attempts/(\\d+)/jobs", path)
 if m:
     jobs = fake["jobs"][m[1] + "/" + m[2]]
     print(json.dumps({"total_count": fake.get("jobs_total", len(jobs)), "jobs": jobs})); sys.exit(0)
-m = re.search(r"/actions/runs/(\\d+)$", path)
-again = fake.get("again", {}).get(m[1])
-print(json.dumps(again or [r for r in fake["runs"] if str(r["id"]) == m[1]][0]))
+sys.exit("gh: Not Found (HTTP 404)")
 """
 
 
@@ -114,9 +117,11 @@ class Base(unittest.TestCase):
         return subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True, text=True).stdout.strip()
 
     def answer(self, **fake):
-        self.fake = fake
-        with open(self.fake_file, "w") as f:
+        if os.path.exists(self.fake_file + ".calls"):
+            os.unlink(self.fake_file + ".calls")
+        with open(self.fake_file + ".tmp", "w") as f:
             json.dump(fake, f)
+        os.replace(self.fake_file + ".tmp", self.fake_file)  # a gate may be reading it
 
     def gate(self, *args, timeout=120, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "STUB_", "TAFK_GATE_", "GH_"))}
@@ -158,6 +163,33 @@ class Accept(Base):
         self.assertNotIn("SLOT", p.stdout)
         self.assertEqual(self.record()["overall"], "FAIL")
         self.assertEqual(self.gate("status", self.sha).returncode, 1)
+
+    def test_waiting_for_github_alone_holds_no_slot_and_halves_no_share(self):
+        self.commit("another commit")
+        other = self.git("rev-parse", "HEAD")
+        self.script(self.stubs["mac"], (STUB % {"leg": "mac"}).replace(
+            "echo ran", 'echo "$FLEET_TEST_SLOT_JOBS" >> "$STUB_OUT/jobs"\necho ran', 1))
+        self.answer(runs=[green_run(self.sha, status="queued", conclusion=None)], jobs={"7001/1": green_jobs(self.sha)})
+        got = []
+        first = threading.Thread(target=lambda: got.append(self.gate(
+            "run", "--commit", self.sha, "--legs", "mac,github", FLEET_TEST_SLOTS="1",
+            FLEET_RELEASE_GATE_GITHUB_WAIT="90", FLEET_RELEASE_GATE_GITHUB_POLL="0.1")))
+        first.start()
+        self.addCleanup(first.join)
+        end = time.monotonic() + 60
+        while time.monotonic() < end and not self.ran("mac"):
+            time.sleep(0.05)
+        self.assertTrue(self.ran("mac"))
+        p = self.gate("run", "--commit", other, "--legs", "mac", "--timeout", "40", FLEET_TEST_SLOTS="1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)  # the box's only slot is free
+        self.assertTrue(first.is_alive(), "the first gate ended early, so this proved nothing")
+        self.answer(runs=[green_run(self.sha)], jobs={"7001/1": green_jobs(self.sha)})
+        first.join(60)
+        self.assertEqual(got[0].returncode, 0, got[0].stdout + got[0].stderr)
+        with open(os.path.join(self.out, "jobs")) as f:
+            shares = f.read().split()
+        self.assertEqual(len(shares), 2)
+        self.assertEqual(shares[0], shares[1])
 
     def test_a_failed_mac_leg_still_blocks(self):
         self.assertEqual(self.gate("run", "--legs", "mac,github", STUB_MODE_mac="fail").returncode, 1)
@@ -262,12 +294,15 @@ class Refuse(Base):
 
     def test_an_older_green_result_never_stands_in_for_a_newer_red_one(self):
         self.refused("run 7002 attempt 1 ended failure",
-                     runs=[green_run(self.sha), green_run(self.sha, rid=7002, conclusion="failure")])
+                     runs=[green_run(self.sha, rid=7002, conclusion="failure"), green_run(self.sha)])
         self.refused("run 7001 attempt 2 ended failure", runs=[green_run(self.sha, attempt=2, conclusion="failure")],
                      jobs={"7001/1": green_jobs(self.sha), "7001/2": green_jobs(self.sha, attempt=2)})
 
     def test_a_run_started_again_while_it_is_read(self):
-        self.refused("started again", again={"7001": green_run(self.sha, attempt=2, status="queued", conclusion=None)})
+        self.refused("run 7001 was started again", again=[green_run(self.sha, attempt=2)])
+        self.refused("run 7001 was started again", again=[green_run(self.sha, status="queued", conclusion=None)])
+        self.refused("run 7002 was started while run 7001 was read",
+                     again=[green_run(self.sha), green_run(self.sha, rid=7002, conclusion="failure")])
 
     def test_github_down_or_unreadable(self):
         self.refused("GitHub can't be read: error connecting to api.github.com", mode="down")
@@ -284,13 +319,41 @@ class Refuse(Base):
         self.assertEqual(p.returncode, 1)
         self.assertIn("GitHub can't be read: no answer in 1 s", self.record()["legs"]["github"]["reason"])
 
-    def test_no_gh_and_no_github_origin(self):
+    def test_a_setting_that_is_no_number_says_so(self):
+        self.answer(mode="down")
+        for name in ("WAIT", "POLL", "CALL"):
+            with self.subTest(name):
+                self.gate("run", "--legs", "github", **{f"FLEET_RELEASE_GATE_GITHUB_{name}": "x"})
+                self.assertIn(f"FLEET_RELEASE_GATE_GITHUB_{name} is not a number of seconds",
+                              self.record()["legs"]["github"]["reason"])
+
+    def test_a_record_that_names_no_run_is_no_proof(self):
+        self.assertEqual(self.gate("run", "--legs", "mac,github").returncode, 0)
+        path = os.path.join(self.state, "release-gate", f"{self.sha}.json")
+        for proof in (None, "x", {}, {"run": 7001}):
+            with self.subTest(proof=proof):
+                rec = self.record()
+                rec["legs"]["github"]["proof"] = proof
+                with open(path, "w") as f:
+                    json.dump(rec, f)
+                s = self.gate("status", self.sha)
+                self.assertEqual((s.returncode, s.stderr), (1, ""))
+                self.assertRegex(s.stdout, rf"(?m)^GATE FAIL {self.sha} ")
+
+    def test_a_missing_gh(self):
+        import fleet_gate_github as g
+        with mock.patch.dict(os.environ, PATH=self.out):  # a folder without any gh
+            with self.assertRaisesRegex(g.Refused, "GitHub can't be read: gh does not start") as c:
+                g.ask("x")
+        self.assertEqual(c.exception.kind, "unread")
+
+    def test_no_github_origin(self):
         self.git("remote", "set-url", "origin", "https://git.example.invalid/acme/kit.git")
         self.refused("origin is not a github.com repository")
 
     def test_the_gate_time_limit_says_what_it_waited_for(self):
         self.answer(runs=[green_run(self.sha, status="queued", conclusion=None)], jobs={})
-        p = self.gate("run", "--legs", "github", "--timeout", "3", FLEET_RELEASE_GATE_GITHUB_WAIT="",
+        p = self.gate("run", "--legs", "github", "--timeout", "15", FLEET_RELEASE_GATE_GITHUB_WAIT="",
                       FLEET_RELEASE_GATE_GITHUB_POLL="0.1")
         self.assertEqual(p.returncode, 1)
         self.assertRegex(self.record()["legs"]["github"]["reason"], "timed out.*still queued")
@@ -354,9 +417,15 @@ class VmLeg(Base):
         s = self.gate("status", self.sha)
         self.assertEqual(s.returncode, 1, s.stdout)
         self.assertNotIn("AFTER THE TAG", s.stdout)
+        self.assertRegex(s.stdout, rf"(?m)^!!! VM LEG FAILED {self.sha}, GitHub's Linux run passed: do not tag it")
+
+    def test_after_tag_takes_a_lightweight_tag(self):
+        self.git("tag", "light", self.sha)
+        self.assertEqual(self.gate("after-tag", "light").returncode, 0)
+        self.assertEqual(self.record()["tag"], "light")
 
     def test_after_tag_wants_a_tag(self):
-        for name in ("v9.9.9", "main", self.sha):
+        for name in ("v9.9.9", "main", self.sha, "v9.0.0~0"):
             p = self.gate("after-tag", name)
             self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
             self.assertIn("is not a tag", p.stderr)
@@ -372,6 +441,33 @@ class Shape(unittest.TestCase):
         self.assertIn(f"--expect Linux={g.LINUX_PARTS} ", text)
         self.assertIn(f"name: {g.CHECK_JOB}\n", text)
         self.assertIn("name: suite (${{ matrix.os }}, ${{ matrix.part }})", text)
+
+    def test_a_run_still_going_outlasts_the_wait_for_a_missing_one(self):
+        import fleet_gate_github as g
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_RELEASE_GATE_GITHUB_")}
+        clock, looks = [0.0], []
+
+        def look(kinds):
+            def answer(repo, sha):
+                looks.append(sha)
+                if len(looks) > len(kinds):
+                    return {"run": 1}
+                raise g.Refused("not yet", kinds[len(looks) - 1])
+            return answer
+
+        def sleep(secs):
+            clock[0] += secs
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(g, "time") as t:
+            t.monotonic, t.sleep = (lambda: clock[0]), sleep
+            hour = ["going"] * 120  # polled every 30 s
+            for kinds, comes in ((hour, True), (hour + ["unread"] * 5, True), (["absent"] * 120, False), (hour + ["unread"] * 40, False)):
+                looks.clear()
+                with self.subTest(kinds=(len(kinds), kinds[-1])), mock.patch.object(g, "look", look(kinds)):
+                    if comes:
+                        self.assertEqual(g.wait(REPO, "s", lambda _: None), {"run": 1})
+                    else:
+                        self.assertRaises(g.Refused, g.wait, REPO, "s", lambda _: None)
 
     def test_readme_order(self):
         with open(os.path.join(ROOT, "README.md")) as f:
