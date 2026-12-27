@@ -47,6 +47,7 @@ import fleet_tools_other_clis as other_clis  # noqa: E402
 
 MARK = asks.MARK
 TRIES = 3
+LEFT_OUT = "its last start left it out"
 HTTP_WAIT = 20  # seconds an OpenCode server gets to connect its MCP servers after a start
 
 
@@ -60,11 +61,10 @@ def _die(point):
         os.kill(os.getpid(), signal.SIGKILL)
 
 
-def new_mark(names, ids, why, by, now, lane_id=None):
-    """now: True, or the names ROUTE said --now for."""
-    now = list(names) if now is True else [n for n in names if n in (now or [])]
-    return {"laneId": lane_id, "id": uuid.uuid4().hex[:12], "step": "waiting", "names": list(names), "ids": list(ids), "why": why, "by": by,
-            "now": bool(now), "nowFor": now, "tries": 0, "at": launch._now()}
+def new_mark(names, ids, why, by, now, lane_id=None, yes=None):
+    """now: the words ROUTE said --now for. yes: for each name, the words of ROUTE's yes it stands on."""
+    return asks._settle({"laneId": lane_id, "id": uuid.uuid4().hex[:12], "step": "waiting", "names": list(names), "ids": list(ids), "why": why, "by": by,
+            "yes": yes or {}, "nowFor": list(now or []), "tries": 0, "at": launch._now()})
 
 
 # ---- the row -----------------------------------------------------------------------------------------------------
@@ -496,8 +496,7 @@ def _give_back(lane, box, why, step, names, final=False):
     def edit(row, tools, m):
         gone, more = [[n for n in m["names"] if (n in names) == b] for b in (True, False)]
         _undo(row, tools, gone)
-        # an ask can also be answered by a wider name than its own
-        more_ids = [a["id"] for a in tools["asks"] if a["id"] in m["ids"] and more and a["name"] not in gone
+        more_ids = [a["id"] for a in tools["asks"] if a["id"] in m["ids"] and more and not asks._needs(tools, a, gone)
                     and asks._waits(box, row, tools, a["name"])]
         gone_ids = [i for i in m["ids"] if i not in more_ids]
         _open_again(tools, gone_ids)
@@ -513,7 +512,7 @@ def _look(lane, box):
     m, tools, began = _mark(row), asks._tools(lane, row), _start_of(row)
     bad = {}
     for n in m["names"]:
-        why = "its last start left it out" if n in tools["out"] or asks._waits(box, row, tools, n) else _held(lane, row, n)
+        why = LEFT_OUT if n in tools["out"] or asks._waits(box, row, tools, n) else _held(lane, row, n)
         if why:
             bad[n] = why
     snap = m.get("snap") or m["names"]
@@ -527,17 +526,19 @@ def _look(lane, box):
         mine = [a for a in tools["asks"] if a["id"] in m["ids"]]
         waited = [a["id"] for a in mine if asks._waits(box, row, tools, a["name"])]
         _undo(row, tools, gone)
-        for a in mine:  # an ask can also be answered by a wider name than its own
-            n = a["name"]
-            kind = "gone" if n in gone else "more" if n in more else "seen" if n in seen or a["id"] not in waited \
-                else "more" if more and asks._waits(box, row, tools, n) else "gone"
+        tools["out"] += [n for n in gone if n not in tools["out"]]
+        lost = asks._lost(tools, mine, more)  # `all` also needs what it had before this add
+        for a in mine:
+            of = [a["id"] in lost, asks._needs(tools, a, more), asks._needs(tools, a, seen)]
+            kind = "gone" if of[0] else "more" if of[1] else "seen" if of[2] or a["id"] not in waited \
+                else "more" if more and asks._waits(box, row, tools, a["name"]) else "gone"
             ids[kind].append(a["id"])
             if kind == "seen":
                 a["state"] = asks.APPROVED
-        tools["out"] += [n for n in gone if n not in tools["out"]]
         _open_again(tools, ids["gone"])
-        m.update(step="telling", names=seen, ids=ids["seen"], missing=gone, missingIds=ids["gone"], more=more, moreIds=ids["more"],
-                 moreWhy=m.get("why") if more else "", failed="; ".join(dict.fromkeys(bad[n] for n in gone)), tries=0, seen=began)
+        gone = list(dict.fromkeys(gone + sum(lost.values(), [])))
+        m.update(step="telling", names=seen, ids=ids["seen"], missing=gone, missingIds=ids["gone"], more=more, moreIds=ids["more"], tries=0,
+                 moreWhy=m.get("why") if more else "", failed="; ".join(dict.fromkeys(bad.get(n) or LEFT_OUT for n in gone)), seen=began)
         row["launchPending"] = False
     _edit(lane, edit)
 
@@ -548,23 +549,24 @@ def _look_again(lane, box):
     m, tools, began = _mark(row), asks._tools(lane, row), _start_of(row)
     bad = {}
     for n in m["names"]:
-        why = "its last start left it out" if n in tools["out"] or asks._waits(box, row, tools, n) else _held(lane, row, n)
+        why = LEFT_OUT if n in tools["out"] or asks._waits(box, row, tools, n) else _held(lane, row, n)
         if why:
             bad[n] = why
 
     def edit(row, tools, m):
         gone = [n for n in m["names"] if n in bad]
         m["names"] = [n for n in m["names"] if n not in bad]
-        lost = gone + tools["out"] + ["all"] * ("all" not in m["names"])  # `all` is not given with one of its tools gone
-        ids = [a["id"] for a in tools["asks"] if a["id"] in m["ids"] and gone and (a["name"] in lost or not m["names"])]
+        _undo(row, tools, gone)
+        tools["out"] += [n for n in gone if n not in tools["out"]]
+        lost = asks._lost(tools, [a for a in tools["asks"] if a["id"] in m["ids"]], m.get("more") or [])
+        ids = [i for i in m["ids"] if i in lost or gone and not m["names"]]
+        gone = list(dict.fromkeys(gone + sum(lost.values(), [])))
         for a in tools["asks"]:
             if a["id"] in ids:
                 a["state"] = asks.COMING
         _open_again(tools, ids)
-        _undo(row, tools, gone)
-        tools["out"] += [n for n in gone if n not in tools["out"]]
         m.update(ids=[i for i in m["ids"] if i not in ids], missing=(m.get("missing") or []) + gone, missingIds=(m.get("missingIds") or []) + ids,
-                 failed="; ".join(dict.fromkeys([x for x in [m.get("failed")] if x] + [bad[n] for n in gone])), seen=began, live=False,
+                 failed="; ".join(dict.fromkeys([x for x in [m.get("failed")] if x] + [bad.get(n) or LEFT_OUT for n in gone])), seen=began, live=False,
                  looks=(m.get("looks") or 0) + bool(gone))  # said once more, though the first text was sent already
     _edit(lane, edit)
 
@@ -622,10 +624,10 @@ def _tell(lane):
 
     def edit(row, tools, m):
         more, ids, why, now = m.get("more") or [], m.get("moreIds") or [], m.get("moreWhy") or "", m.get("nowFor") or []
-        by, by_all = m.get("by") or "route:", m.get("byAll") or []
+        by, yes = m.get("by") or "route:", m.get("yes")
         m.clear()
         if more:
-            m.update(new_mark(more, ids, why, by, now, row.get("laneId")), byAll=by_all)
+            m.update(new_mark(more, ids, why, by, now, row.get("laneId"), yes))
     _edit(lane, edit)
     return down
 

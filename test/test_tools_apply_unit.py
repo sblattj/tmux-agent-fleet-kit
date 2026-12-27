@@ -563,6 +563,98 @@ class Lanes(Case):
         asks.deny("T1", "no")
         self.assertEqual((self.get()["toolsPending"]["names"], self.get()["toolsPending"]["now"]), (["web"], False))
 
+    def test_denied_one_by_one_leaves_nothing_on_its_way(self):
+        for order in (("T1", "T2"), ("T2", "T1")):
+            with self.subTest(order):
+                self.unanswered("all", "tool:Workflow")
+                asks.add("A", "all", "")
+                for i in order:
+                    asks.deny(i, "no")
+                r = self.get()
+                self.assertEqual((r["tools"]["adds"], r["keepTools"], r["toolsPending"]), ([], "", None))
+        self.unanswered("all", "tool:Workflow")
+        asks.add("A", "all", "")
+        asks.deny("T2", "no")
+        r = self.get()
+        self.assertEqual((self.states()["T1"], r["toolsPending"]["names"]), ("open", ["tool:ScheduleWakeup"]))
+        r["toolsPending"]["step"] = "opening"  # too late for the rest
+        self.put(A=r)
+        with self.assertRaisesRegex(asks.Refused, "can't be denied any more"):
+            asks.deny("T1", "no")
+
+    def test_now_goes_with_the_yes_it_was_said_with(self):
+        for given, denied, now in (("all", "T1", False), ("all", "T2", True), ("all,tool:Workflow", "T1", True)):
+            with self.subTest(given=given, denied=denied):
+                self.unanswered("all", "tool:Workflow")
+                asks.add("A", given, "", True)
+                self.assertTrue(self.get()["toolsPending"]["now"])
+                asks.deny(denied, "no")
+                self.assertEqual(self.get()["toolsPending"]["now"], now)
+
+    def test_now_is_not_handed_to_what_waits_for_the_next_reopen(self):
+        r = self.row("telling", names=("web",), ids=(), adds=("web", "agents"))
+        r["tools"]["out"] = ["agents"]
+        r["toolsPending"].update(more=["agents"], moreIds=[], nowFor=["web"], now=True, seen=ap._start_of(r))
+        self.up["A"] = True
+        self.put(A=r)
+        ap._tell("A")
+        m = self.get()["toolsPending"]
+        self.assertEqual((m["names"], m["now"], m["nowFor"]), (["agents"], False, []))
+
+    def test_all_is_open_again_when_the_first_look_misses_one_of_its_tools(self):
+        self.unanswered("all")
+        asks.add("A", "all", "")
+        r = self.get()
+        r["tools"]["out"], r["resumedAt"] = [], "2026-02-01T00:00:00Z"
+        r["toolsPending"].update(step="opening", start=["2026-01-01T00:00:00Z", None], snap=r["toolsPending"]["names"])
+        self.put(A=r)
+        with mock.patch.object(ap, "_script", lambda lane: "claude --disallowed-tools=Workflow x"):
+            ap.run("A")
+        self.assertEqual((self.states(), self.get()["tools"]["adds"]), ({"T1": "open"}, ["tool:ScheduleWakeup"]))
+        self.assertIn("(T1)", self.to("ROUTE")[0])
+        self.assertNotIn("T1", self.to("A")[0])
+
+    def test_all_is_open_again_when_a_start_lost_what_an_earlier_add_gave(self):
+        for step in ("opening", "telling"):
+            with self.subTest(step):
+                self.told.clear()
+                tools = self.unanswered("all")
+                r = self.get()
+                r["tools"].update(out=tools[:1], adds=tools[1:])
+                r["keepTools"] = "ScheduleWakeup"
+                self.put(A=r)
+                asks.add("A", "all", "")
+                r = self.get()
+                self.assertEqual(r["toolsPending"]["names"], tools[:1])
+                r["tools"]["out"], r["resumedAt"] = tools[1:], "2026-02-01T00:00:00Z"
+                r["toolsPending"].update(step=step, start=["2026-01-01T00:00:00Z", None], seen=["2026-01-01T00:00:00Z", None], snap=tools[:1])
+                self.put(A=r)
+                with mock.patch.object(ap, "_script", lambda lane: ""):
+                    ap.run("A")
+                self.assertEqual((self.states(), self.get()["toolsPending"]), ({"T1": "open"}, None))
+                self.assertIn("Not added: tool:ScheduleWakeup for A (T1).", self.to("ROUTE")[0])
+                self.assertNotIn("T1", self.to("A")[0])
+
+    def test_what_only_all_brought_goes_with_it_after_another_add_too(self):
+        tools = self.unanswered("tool:ScheduleWakeup", "all")
+        asks.add("A", "all", "")
+        asks.deny("T1", "no")
+        asks.add("A", tools[1], "")  # with it the ask for `all` is answered again
+        self.assertEqual(self.states()["T2"], "coming")
+        asks.deny("T2", "no")
+        self.assertEqual(self.get()["tools"]["adds"], tools[1:])
+
+    def test_another_add_is_no_yes_to_what_went_back_beside_all(self):
+        for given, state, names in (("tool:ReportFindings", "open", ["tool:ReportFindings"]), ("all", "coming", ["tool:Workflow"]),
+                                    ("all,tool:ReportFindings", "coming", ["tool:ReportFindings", "tool:Workflow"])):
+            with self.subTest(given):
+                r = self.row(names=("tool:Workflow",), ids=("T1",), adds=("all",))
+                r["tools"]["out"], r["toolsPending"] = ["tool:Workflow", "tool:ReportFindings"], None
+                r["tools"]["asks"][0]["state"] = "open"
+                self.put(A=r)
+                asks.add("A", given, "")
+                self.assertEqual((self.states()["T1"], sorted(self.get()["toolsPending"]["names"])), (state, names))
+
     def test_a_yes_said_after_the_wider_one_outlasts_its_deny(self):
         self.wider()
         asks.add("A", "agents", "")
