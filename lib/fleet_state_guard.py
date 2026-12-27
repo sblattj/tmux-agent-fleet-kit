@@ -119,6 +119,16 @@ def _parents(path):
         path = up
 
 
+def _marker_home(folder):
+    """The home of the installer that wrote the marker, or None."""
+    try:
+        with open(os.path.join(folder, MARKER), encoding="utf-8") as f:
+            home = json.load(f).get("home")
+        return home if isinstance(home, str) and os.path.isabs(home) else None
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None
+
+
 def _marker_roots(folder):
     """The roots a marker lists, or None without a marker. A damaged one still marks the folder; it lists nothing."""
     path = os.path.join(folder, MARKER)
@@ -181,21 +191,27 @@ def _plugin_copy(root, homes):
 
 
 def _prefix_root(homes):
-    """The kit root the `fleet` link under FLEET_PREFIX points to, or None. A git worktree there is still a work copy."""
-    prefix = os.environ.get("FLEET_PREFIX")
+    """The kit root the `fleet` link under FLEET_PREFIX points to, or None."""
+    try:
+        prefix = os.path.abspath(os.environ["FLEET_PREFIX"]) if os.environ.get("FLEET_PREFIX") else None
+    except OSError:  # a relative one, in a folder that is gone
+        prefix = None
     # A prefix in a temp folder is a test's, unless the login home is made up too
-    if not prefix or not os.path.isabs(prefix) or (_temp(prefix) and not all(_temp(h) for h in homes)):
+    if not prefix or (_temp(prefix) and not all(_temp(h) for h in homes)):
         return None
-    root = _linked_root(None, prefix)
-    return None if root and linked_worktree(root) else root
+    return _linked_root(None, prefix)
 
 
 def _known(found):
     """The installed roots for a real folder: what its login home's `fleet` link points to, and what its marker lists."""
     _folder, home, marked = found
     homes = [home] if home else login_homes()
-    linked = [_linked_root(h) for h in homes] + [_prefix_root(homes)]
-    return [r for r in linked if r] + marked
+    known = [r for r in map(_linked_root, homes) if r] + marked
+    prefix = _prefix_root(homes)
+    # A git worktree there is still a work copy, unless it is the only install
+    if prefix and not (linked_worktree(prefix) and any(map(_on_disk, known))):
+        known.append(prefix)
+    return known
 
 
 def _on_disk(root):
@@ -468,12 +484,16 @@ def _temp(path):
     return any(_same(up, p) for up in _parents(os.path.realpath(path)) for p in places)
 
 
-def _write_marker(folder, roots):
+def _write_marker(folder, roots, home=None):
     path, tmp = os.path.join(folder, MARKER), None
+    body = {"note": "The fleet's real records. Only these copies of the kit use them.", "roots": roots}
+    home = home or _marker_home(folder)
+    if home:
+        body["home"] = home
     try:
         fd, tmp = tempfile.mkstemp(dir=folder, prefix=MARKER + ".")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"note": "The fleet's real records. Only these copies of the kit use them.", "roots": roots}, f, indent=1)
+            json.dump(body, f, indent=1)
             f.write("\n")
         os.replace(tmp, path)
         return True
@@ -491,6 +511,9 @@ def mark(folder, root=None):
         return False
     if any(_same(folder, default_state(h)) for h in login_homes()):
         return False
+    found = real_folder(folder)
+    if found and not _same(found[0], folder):  # a folder inside the records; the marker is up there
+        return False
     roots = _marker_roots(folder)
     if root in (roots or []) or (roots is None and _temp(folder)):
         return False
@@ -502,16 +525,19 @@ def check_home(home, root=None, every=False):
     another kit is installed in that login home, whatever state folder it was given. every: from no work copy at all."""
     root = os.path.realpath(root or ROOT)
     worktree = linked_worktree(root)
-    # An install with its own state folder is named in the marker there
-    own = [] if worktree else _marker_roots(os.path.realpath(env_state())) or []
+    state = os.path.realpath(env_state())
     for h in login_homes():
+        # An install with its own state folder is named in the marker there. One a test home's installer wrote says nothing
+        # about this home.
+        wrote = None if worktree else _marker_home(state)
+        own = _marker_roots(state) or [] if wrote and _same(os.path.realpath(wrote), os.path.realpath(h)) else []
         found = (default_state(h), h, (_marker_roots(default_state(h)) or []) + own)
         if (home and _same(os.path.realpath(home), os.path.realpath(h)) and (every or worktree)
                 and verdict(root, found) == WORK_COPY and _others(found)):
             _say(home_refusal(root, h))
             return False
-    others = [r for r in (_prefix_root([h]) for h in login_homes()) if r] if worktree else []
-    if any(map(_on_disk, others)):  # that `fleet` link is another install's, whatever HOME says
+    others = [_prefix_root([h]) for h in login_homes()] if worktree else []
+    if any(r and _on_disk(r) and not linked_worktree(r) for r in others):  # that `fleet` link is another install's, whatever HOME says
         _say(home_refusal(root, os.environ["FLEET_PREFIX"], True))
         return False
     return True
@@ -529,8 +555,9 @@ def adopt(folder, root=None, dry=False):
     folder = os.path.realpath(folder)
     if dry or _staging(root):
         return True
-    if os.path.isdir(folder) and (found or not _temp(folder)) and _marker_roots(folder) != [root]:
-        _write_marker(folder, [root])
+    home = os.path.realpath(os.environ.get("HOME") or os.path.expanduser("~"))
+    if os.path.isdir(folder) and (found or not _temp(folder)) and (_marker_roots(folder), _marker_home(folder)) != ([root], home):
+        _write_marker(folder, [root], home)
     return True
 
 
@@ -546,7 +573,8 @@ def updated(folder, root=None):
     linked = [r for r in map(_linked_root, login_homes()) if r]
     if not _staging(root) and os.path.isdir(folder) and (found or not _temp(folder)) \
             and not any(_same(root, os.path.realpath(r)) for r in linked + roots):
-        _write_marker(folder, [r for r in roots if os.path.isdir(r)] + [root])
+        home = _marker_home(folder) or os.path.realpath(os.environ.get("HOME") or os.path.expanduser("~"))
+        _write_marker(folder, [r for r in roots if os.path.isdir(r)] + [root], home)
     return True
 
 

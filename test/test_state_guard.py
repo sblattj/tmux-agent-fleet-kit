@@ -558,18 +558,32 @@ class Installed(Base):
         self.assertIn("unset FLEET_PREFIX", p.stderr)
         named = ["bash", "@/install/codex.sh", "--no-desks", "--prefix", prefix]
         self.refused(self.run_in(self.work, named, **dict(test, FLEET_PREFIX=None)), "the same with --prefix")
+        named[-1] = os.path.basename(prefix)
+        self.refused(self.run_in(self.work, named, cwd=self.tmp, **dict(test, FLEET_PREFIX=None)), "a relative --prefix")
         self.assertEqual(os.path.realpath(prefix + "/bin/fleet"), self.installed + "/bin/fleet")
         os.unlink(prefix + "/bin/fleet")
         os.symlink(self.work + "/bin/fleet", prefix + "/bin/fleet")
         self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], FLEET_PREFIX=prefix), "a worktree the prefix link names")
 
+    def test_a_worktree_that_is_the_only_install_keeps_working_under_its_prefix(self):
+        home, prefix = tempfile.mkdtemp(dir=self.tmp), tempfile.mkdtemp(dir=self.tmp)
+        os.makedirs(prefix + "/bin")
+        os.makedirs(home + "/.local/state/fleet")
+        os.symlink(self.work + "/bin/fleet", prefix + "/bin/fleet")
+        own = dict(HOME=home, FLEET_LOGIN_HOME=home, FLEET_PREFIX=prefix)
+        self.allowed(self.run_in(self.work, ["@/bin/fleet", "ls"], **own), "it")
+        self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], **dict(own, FLEET_PREFIX=None)), "without the prefix")
+
     def test_an_install_with_its_own_records_folder_can_be_uninstalled(self):
         root, prefix = copy_kit(os.path.join(self.tmp, "own-records")), tempfile.mkdtemp(dir=self.tmp)
         folder = tempfile.mkdtemp(dir=self.home)
         with open(folder + "/.fleet-install.json", "w") as f:
-            json.dump({"roots": [root]}, f)
+            json.dump({"roots": [root], "home": self.home}, f)
         self.allowed(self.run_in(root, ["bash", "@/install/rules.sh", "uninstall"], FLEET_STATE=folder, FLEET_PREFIX=prefix), "it")
         self.allowed(self.run_in(root, ["bash", "@/install/rules.sh", "uninstall"], FLEET_STATE=folder), "without the prefix")
+        with open(folder + "/.fleet-install.json", "w") as f:
+            json.dump({"roots": [root], "home": self.tmp + "/test-home"}, f)
+        self.refused(self.run_in(root, ["bash", "@/install/rules.sh", "uninstall"], FLEET_STATE=folder), "a test home's install")
         with open(folder + "/.fleet-install.json", "w") as f:
             json.dump({"roots": [self.work]}, f)
         self.refused(self.run_in(self.work, ["bash", "@/install/rules.sh", "uninstall"], FLEET_STATE=folder), "a worktree")
@@ -663,6 +677,14 @@ class Unit(Base):
         p = self.run_in(self.installed, ["python3", "-c", "import sys; sys.path.insert(0, sys.argv[1])\n" + body, "@/lib"],
                         FLEET_PREFIX=self.home + "/opt")
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "True"), p.stderr)
+
+    def test_a_folder_inside_the_records_gets_no_marker(self):
+        """A marker in a lane's folder would shut a second install on the same records out of that lane."""
+        lane = os.path.join(self.state, "kiro", "lane")
+        os.makedirs(lane)
+        with mock.patch.object(self.g, "_temp", return_value=False):
+            self.assertFalse(self.g.mark(lane, self.installed))
+        self.assertEqual(os.listdir(lane), [])
 
     def test_an_installed_kit_gets_no_hook(self):
         for homes, wants in (([self.home], 0), ([self.home, self.tmp], 1)):
