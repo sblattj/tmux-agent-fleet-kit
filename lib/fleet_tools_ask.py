@@ -533,18 +533,41 @@ def _only_by_all(tools, names):
 
 
 def _record(row):
-    """The row's record of an add. None when its step, its names or its ids can't be read, since nothing could go on with it.
-    Another damaged part of it reads as if it weren't there, so that a lane closed for its add still comes back."""
-    m = row.get(MARK)
-    words = lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)
-    if not (isinstance(m, dict) and m.get("step") in STEPS and words(m.get("names")) and words(m.get("ids"))):
+    """The row's record of an add, or None when there is none to go on with. A damaged part of it is written anew from the row:
+    an add that is still left out is on its way, and so is an ask that is `coming`. So a lane that was closed for its add
+    comes back, and a yes or a no to another ask loses nothing."""
+    m, tools = row.get(MARK), row.get("tools")
+    if not isinstance(m, dict):
         return None
-    m = dict(m, **{k: [] for k in ("more", "moreIds", "missing", "missingIds", "sent", "nowFor") if m.get(k) and not words(m[k])})
+    m, tools = dict(m), tools if isinstance(tools, dict) and not launch.damaged(tools) else {}
+    words = lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)
+    bad = [k for k in ("names", "ids") if not words(m.get(k))]
+    bad += [k for k in ("more", "moreIds", "missing", "missingIds", "sent", "nowFor") if m.get(k) and not words(m[k])]
+    bad += ["more"] if m.get("moreIds") and not m.get("more") else []  # an ask for the next reopen, and no name
+    for k in bad:
+        m[k] = [x for x in m[k] if isinstance(x, str)] if isinstance(m.get(k), list) else []
+    if m.get("step") not in STEPS:  # nobody knows how far it was: from the start, with all of it
+        m.update(step="waiting", names=m["names"] + (m.get("more") or []), ids=m["ids"] + (m.get("moreIds") or []), more=[], moreIds=[])
+        bad += ["names", "ids"]
+    adds, out = tools.get("adds") or [], tools.get("out")
+    left = [n for n in adds if out is None or words(out) and n in out]
+    # what one reopen brings is in `names` until that is over, and what was added since is in `more`
+    for k, other in (("names", "more"), ("more", "names")):
+        if k in bad and m["step"] not in (("back", "telling") if k == "names" else ("waiting",)):
+            m[k] = m[k] + [n for n in left if n not in m[k] + (m.get(other) or [])]
+    if "names" in bad and m["step"] == "waiting" and not m["names"]:
+        return None
+    asks = [a for a in tools.get("asks") or [] if _good_ask(a) and a["state"] == COMING] if tools else []
+    for k, ids in (("names", "ids"), ("more", "moreIds")):
+        carried = [i for x in ("ids", "moreIds", "missingIds") for i in m.get(x) or []]
+        lost = [a["id"] for a in asks if a["id"] not in carried and _needs(tools, a, m.get(k) or [])]
+        if lost:
+            m[ids] = (m.get(ids) or []) + lost
     if type(m.get("tries")) is not int:
         m["tries"] = 0
     names = (m["names"] if m["step"] not in ("back", "telling") else []) + (m.get("more") or [])  # those _settle keeps a yes for
-    if not (isinstance(m.get("yes"), dict) and all(words(m["yes"].get(n)) for n in names)):
-        m["yes"] = {n: ["all"] for n in _only_by_all(row.get("tools"), names)}
+    yes = {n: v for n, v in m["yes"].items() if words(v)} if isinstance(m.get("yes"), dict) else {}
+    m["yes"] = {**yes, **{n: ["all"] for n in _only_by_all(tools, [n for n in names if n not in yes])}}
     return m
 
 

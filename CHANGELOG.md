@@ -17,6 +17,7 @@
   - ROUTE is reminded of an unanswered ask every 10 minutes, and DECIDE hears of it once after the third time. An approved tool that isn't there after 30 minutes is said again every 30, with what holds it up, and so is a roles.toml that keeps lanes from starting.
   - ROUTE hears once when a lane, or a subagent of it, calls a tool it was started without and has not asked for.
   - `fleet tick`, `fleet cleanup` and `fleet night` never park a lane that waits for a tool.
+  - An approved tool isn't lost any more when its record in the roster is damaged or gone. The kit reads a damaged part from the rest of the row, and `fleet tools add LANE NAME --now` brings back an ask whose record is gone, says that the tool is there already, or opens the ask again.
   - `fleet move` refuses to take a lane that was given the browser to a CLI that can't give it, before anything is closed.
 - `[mcp_deny]` now also holds for Codex and OpenCode workers (refs #1135). **This changes existing setups:** a server you listed there for `worker` or `default` is off in every such lane from its next start, with or without a tool answer. A list that names none of the lane's servers changes nothing, and desks start as before.
 - A mistake in roles.toml that could hide a `[mcp_deny]` entry now stops worker and probe starts, instead of starting them without the block (refs #1135). ROUTE and DECIDE get one message with the line to mend. Desks start as before, and other mistakes in the file change nothing.

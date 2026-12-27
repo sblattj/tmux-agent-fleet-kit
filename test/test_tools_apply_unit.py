@@ -512,7 +512,7 @@ class Lanes(Case):
         """The reminder of such an add tells ROUTE to say it again, so that has to mend it."""
         lost = {"none": None, "no ids": {"ids": None}, "no names": {"names": None}, "no step": {"step": None},
                 "no such step": {"step": "bogus"}, "a string": {"names": "web"}, "no word": {"names": [{}]},
-                "--now said before": {"ids": None, "nowFor": ["web"], "yes": {"web": ["web"]}}}
+                "--now said before": {"ids": None, "now": True, "nowFor": ["web"], "yes": {"web": ["web"]}}}
         part = {"more is a string": {"more": "web"}, "yes is a string": {"yes": "x"}, "yes holds one": {"yes": {"web": "web"}},
                 "nowFor is a string": {"nowFor": "x"}, "no tries": {"tries": None}}
         for what, change in dict(lost, **part).items():
@@ -521,10 +521,42 @@ class Lanes(Case):
                 r["toolsPending"] = change and dict(r["toolsPending"], **change)
                 self.up["A"] = True
                 self.put(A=r)
-                asks.add("A", "web", "", now=True)
-                m = self.get()["toolsPending"]
+                try:
+                    asks.add("A", "web", "", now=True)
+                    m = self.get()["toolsPending"]
+                except asks.Nothing:  # all of it can be read from the rest of the row, --now too
+                    self.assertEqual(what, "--now said before")
+                    m = ap._mark(self.get())
                 self.assertEqual((m["step"], m["names"], m["ids"], m["now"], m["tries"]), ("waiting", ["web"], ["T7"], True, 0))
                 self.assertEqual((self.states(), m == ap._mark(self.get())), ({"T7": "coming"}, True))
+
+    def test_the_run_reads_a_damaged_part_from_the_rest_of_the_row(self):
+        """Closed for its add, the lane comes back with it, also after a no to another ask in between."""
+        for step in ("closing", "opening", "back", "telling"):
+            for key in ("names", "ids", "more", "moreIds"):
+                for bad in (None, 5, "x", [5], [{}], {"web": 5}):
+                    for deny in (False, True):
+                        with self.subTest([step, key, bad, deny]):
+                            self.up["A"], self.opened[:] = False, []
+                            later = {"names": [], "ids": [], "more": ["web"], "moreIds": ["T7"]} if step in ("back", "telling") else {}
+                            r = self.row(step=step, closed=True, snap=["web"])
+                            r["toolsPending"].update(later)
+                            r["tools"]["asks"].append({"id": "T8", "name": "skills", "state": "open", "why": "w", "by": "A"})
+                            r["toolsPending"][key] = bad
+                            self.put(A=r)
+                            if deny:
+                                asks.deny("T8", "no")
+
+                            def reopen(lane, fd, no_proof):
+                                now = self.get()
+                                now["resumedAt"], now["tools"]["out"] = "2026-02-01T00:00:0%dZ" % len(self.opened), ["agents", "skills"]
+                                self.put(A=now)
+                                return self.reopen(lane, fd, no_proof)
+                            with mock.patch.object(ap, "_script", lambda lane: ""), mock.patch.object(ap, "_reopen", reopen), \
+                                    mock.patch.object(ap, "_wanted", lambda *a: True):
+                                ap.run("A")
+                            self.assertEqual((self.up["A"], self.states(), self.get()["toolsPending"]),
+                                             (True, {"T7": "approved", "T8": "denied" if deny else "open"}, None))
 
     def test_a_lane_closed_for_its_add_comes_back_with_a_part_of_the_record_damaged(self):
         for change in ({"more": "web"}, {"moreIds": 5}, {"yes": "x"}, {"nowFor": "x"}, {"tries": None}):
@@ -544,7 +576,7 @@ class Lanes(Case):
                 self.assertEqual((self.opened, self.states(), self.get()["toolsPending"]), (["A"], {"T7": "approved"}, None))
 
     def test_an_add_whose_record_is_lost_is_over_once_its_tool_is_there(self):
-        for change in (None, {"ids": None}):
+        for change in (None, {"names": None, "step": "waiting"}):
             with self.subTest(change):
                 r = self.row()
                 r["tools"]["out"], r["toolsPending"] = ["agents"], change and dict(r["toolsPending"], **change)
