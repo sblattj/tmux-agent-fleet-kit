@@ -325,7 +325,7 @@ class OpenCode(Case):
 class Lanes(Case):
     def test_a_lane_that_does_not_start_holds_nobody_up(self):
         self.starts, self.up["B"] = False, True
-        self.put(A=self.row("telling"), B=self.row())
+        self.put(A=self.row("telling", seen=["2026-01-01T00:00:00Z", None]), B=self.row())
         with mock.patch.object(ap, "closeable", lambda *a: (None, True)):
             for _ in range(8):  # three tries, and the turn that tells it
                 ap.tick()
@@ -747,6 +747,29 @@ class Lanes(Case):
                 self.assertIn("Added: web.", self.to("A")[0])
                 m = self.get()["toolsPending"]
                 self.assertEqual((m["step"], m["names"], self.get()["tools"]["adds"]), ("waiting", ["agents"], ["web", "agents"]))
+
+    def test_a_lane_that_is_down_is_not_told_added_for_what_its_last_start_left_out(self):
+        for cli, again in (("claude", False), ("opencode", False), ("claude", True)):
+            with self.subTest(cli=cli, again=again):
+                self.told.clear()
+                r = self.again(["web", "agents"], ("web",), ("T7",), ("web",))
+                self.up["A"] = self.starts = False
+                r.update(cli=cli, status="parked")
+                r["tools"]["asks"][0]["state"] = "approved"
+                r["toolsPending"]["closed"] = True
+                self.put(A=r)
+                if again:
+                    asks.add("A", "web", "")
+                with mock.patch.object(ap, "_script", lambda lane: ""), mock.patch.object(ap, "_wanted", lambda *a: False):
+                    for _ in range(5):
+                        ap.run("A")
+                self.assertNotIn("has web now", str(self.told))
+                self.assertEqual(self.to("A"), [])
+                self.assertEqual(self.states(), {"T7": "coming" if again else "open"})
+                for desk in ("ROUTE", "DECIDE"):
+                    self.assertEqual(len(self.to(desk)), 1, self.told)
+                    self.assertIn("NOT RUNNING", self.to(desk)[0])
+                    self.assertEqual("Not added: web" in self.to(desk)[0], not again)
 
     def test_an_opening_that_was_cut_off_once_is_one_try(self):
         self.put(A=self.row(status="parked"))

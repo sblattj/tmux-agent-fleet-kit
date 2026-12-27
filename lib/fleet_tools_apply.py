@@ -564,13 +564,14 @@ def _look(lane, box):
     _edit(lane, edit)
 
 
-def _look_again(lane, box):
+def _look_again(lane, box, up=True):
     """What was seen belongs to a start that is over: look at this one before the lane is told. What it lacks goes back."""
     row = _row(lane)
     m, tools, began = _mark(row), asks._tools(lane, row), _start_of(row)
     bad = {}
     for n in m["names"]:
-        why = LEFT_OUT if n in tools["out"] or asks._waits(box, row, tools, n) else _held(lane, row, n)
+        why = LEFT_OUT if n in tools["out"] or asks._waits(box, row, tools, n) else \
+            _held(lane, row, n) if up or row.get("cli") != "opencode" else None  # no server to ask when it is down
         if why:
             bad[n] = why
 
@@ -632,6 +633,9 @@ def _tell(lane):
             _tell_desks(lane, m, "%s has %s now, but it went down before it heard and doesn't start, %d tries. It is NOT RUNNING: look at "
                         "`fleet reopen %s`. The message waits in its inbox." % (lane, asks._s(m["names"]), TRIES, lane), "down")
         asks._log("added", lane, ids=m["ids"], names=m["names"])
+    if down and not m["names"] and not m.get("missing"):  # all of it waits for the next reopen
+        _tell_desks(lane, m, "%s went down and doesn't start, %d tries. It is NOT RUNNING: look at `fleet reopen %s`. Its next start "
+                    "brings %s." % (lane, TRIES, lane, asks._s(m.get("more") or [])), "down")
     if m.get("missing"):
         what = "%s for %s%s" % (asks._s(m["missing"]), lane, " (%s)" % ", ".join(m["missingIds"]) if m.get("missingIds") else "")
         text = "Not added: %s. Why: %s. %s%s" % (
@@ -716,6 +720,8 @@ def _run(lane, fd, no_proof):
             # it went down before it heard; a message can't open it while this run has its lock
             if not up and not m.get("down") and (m["names"] or m.get("closed")):
                 if m["tries"] >= TRIES:
+                    if m["names"] and m.get("seen") != _start_of(row):
+                        _look_again(lane, box, up=False)
                     _set(lane, final=True, down=True)
                     continue
                 _set(lane, tries=m["tries"] + 1)
