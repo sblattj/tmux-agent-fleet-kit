@@ -5,13 +5,15 @@ GitHub is a fake `gh` on PATH that answers from a JSON file; no case reaches the
 Every refusal is the accepted answer with one thing changed, and is checked by its own reason, so it is red without
 that one check. Cases: the accepted answer; pull request, push and nightly runs, another sha (run or job), another repo, a fork,
 another workflow, a run or part still going, cancelled, skipped, failed, missing, twice, a part of another split, no
-"suite complete", an older green run or attempt behind a newer red one, a run that was started again meanwhile;
+"suite complete", an older green run or attempt behind a newer red one, an older run started again and red, a run that was started again meanwhile;
 GitHub down, signed out, hanging, or answering something unreadable; the VM leg alone still allows the tag then; the
 record keeps both Linux results apart; after-tag runs the VM leg for the tagged commit, a failure there is loud in
 status, and no ref ever changes.
 Run: python3 -m unittest test/test_release_gate_github.py
 """
 import copy
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -21,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -70,7 +73,7 @@ def green_run(sha, rid=7001, attempt=1, **over):
     r = {"id": rid, "run_number": rid - 7000, "event": "workflow_dispatch", "head_sha": sha, "head_branch": "release/v9",
          "status": "completed", "conclusion": "success", "run_attempt": attempt, "path": ".github/workflows/tests.yml",
          "html_url": f"https://github.com/{REPO}/actions/runs/{rid}", "repository": {"full_name": REPO},
-         "head_repository": {"full_name": REPO}}
+         "head_repository": {"full_name": REPO}, "run_started_at": f"2026-01-01T{rid - 7000:02}:{attempt:02}:00Z"}
     r.update(over)
     return r
 
@@ -298,6 +301,18 @@ class Refuse(Base):
         self.refused("run 7001 attempt 2 ended failure", runs=[green_run(self.sha, attempt=2, conclusion="failure")],
                      jobs={"7001/1": green_jobs(self.sha), "7001/2": green_jobs(self.sha, attempt=2)})
 
+    def test_an_older_run_started_again_after_the_newest_one_counts_too(self):
+        late = {"attempt": 2, "run_started_at": "2026-01-01T09:00:00Z"}
+        both = lambda **over: [green_run(self.sha, rid=7002), green_run(self.sha, **{**late, **over})]
+        jobs = {"7002/1": green_jobs(self.sha, rid=7002)}
+        self.refused("run 7001 attempt 2, started after run 7002, ended failure", runs=both(conclusion="failure"), jobs=jobs)
+        self.refused("run 7001 attempt 2, started after run 7002, is still queued", runs=both(status="queued", conclusion=None),
+                     jobs=jobs)
+        for runs in (both(), [green_run(self.sha, rid=7002), green_run(self.sha, conclusion="failure")]):  # green, or red before
+            self.answer(runs=runs, jobs=jobs)
+            self.assertEqual(self.gate("run", "--legs", "github").returncode, 0)
+            self.assertEqual(self.record()["legs"]["github"]["proof"]["run"], 7002)
+
     def test_a_run_started_again_while_it_is_read(self):
         self.refused("run 7001 was started again", again=[green_run(self.sha, attempt=2)])
         self.refused("run 7001 was started again", again=[green_run(self.sha, status="queued", conclusion=None)])
@@ -347,6 +362,38 @@ class Refuse(Base):
                 g.ask("x")
         self.assertEqual(c.exception.kind, "unread")
 
+    def test_gh_is_asked_about_github_com_without_colours(self):
+        import fleet_gate_github as g
+        self.script(os.path.join(self.tmp, "bin", "gh"), "#!/usr/bin/env python3\nimport json, os\nprint(json.dumps(dict(os.environ)))\n")
+        with mock.patch.dict(os.environ, PATH=self.path, GH_HOST="git.example.invalid", GH_FORCE_TTY="1", CLICOLOR_FORCE="1", KEPT="1"):
+            got = g.ask("x")
+        self.assertEqual({k for k in ("GH_HOST", "GH_FORCE_TTY", "CLICOLOR_FORCE", "KEPT") if k in got}, {"KEPT"})
+
+    def test_a_pass_that_names_no_run_is_a_fail(self):
+        loader = importlib.machinery.SourceFileLoader("release_gate_under_test", GATE)
+        gate = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(gate)
+        log = os.path.join(self.tmp, "github.log")
+        for proof, verdict in (("", "FAIL"), ('github: PROOF {"attempt": 1, "run": 7001, "url": "u"}\n', "PASS")):
+            with open(log, "w") as f:
+                f.write(f"{proof}GATE-LEG github PASS {self.sha} 1s\n")
+            leg = types.SimpleNamespace(leg="github", sha=self.sha, rc=0, log=log, timed_out=False, stopped=False, error=None,
+                                        t0=0, t1=1, started="", ended="")
+            got = gate.Leg.result(leg)
+            self.assertEqual((got["verdict"], got["reason"]), (verdict, "" if proof else "the leg named no GitHub run"))
+
+    def test_origin_forms(self):
+        import fleet_gate_github as g
+        for url in ("https://github.com/acme/kit", "https://github.com/acme/kit.git", "https://me@github.com/acme/kit.git/",
+                    "git@github.com:acme/kit.git", "github.com:acme/kit", "ssh://git@github.com/acme/kit.git",
+                    "ssh://git@github.com:22/acme/kit.git", "ssh://git@ssh.github.com:443/acme/kit.git"):
+            with self.subTest(url):
+                self.assertEqual(g.slug(url), REPO)
+        for url in ("", None, "/srv/kit.git", "https://github.com.example.invalid/acme/kit", "https://git.example.invalid/github.com/acme/kit",
+                    "git@example.invalid:github.com/acme/kit", "https://github.com/acme"):
+            with self.subTest(url):
+                self.assertRaises(g.Refused, g.slug, url)
+
     def test_no_github_origin(self):
         self.git("remote", "set-url", "origin", "https://git.example.invalid/acme/kit.git")
         self.refused("origin is not a github.com repository")
@@ -380,6 +427,17 @@ class VmLeg(Base):
         self.assertRegex(s.stdout, rf"(?m)^GATE PASS {self.sha} .*Linux proof: VM leg")
         self.assertEqual(self.gate("status", self.sha, "--install").returncode, 0)
         self.assertEqual(self.record()["linux_proof"], "vm")
+
+    def test_the_exit_code_of_a_whole_gate_is_its_gate_line(self):
+        self.answer(mode="down")
+        p = self.gate("run", "--commit", self.sha, "--legs", "mac,linux,github")
+        self.assertRegex(p.stdout, rf"(?m)^GATE PASS {self.sha} .*Linux proof: VM leg")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertEqual(self.gate("run", "--commit", self.sha, "--legs", "linux", STUB_MODE_linux="fail").returncode, 1)
+        self.answer(runs=[green_run(self.sha)], jobs={"7001/1": green_jobs(self.sha)})
+        p = self.gate("run", "--commit", self.sha, "--legs", "mac,github")  # both pass, the VM's failure stays
+        self.assertRegex(p.stdout, rf"(?m)^GATE FAIL {self.sha} ")
+        self.assertEqual(p.returncode, 1, p.stdout)
 
     def test_the_default_run_never_asks_github(self):
         self.answer(mode="down")

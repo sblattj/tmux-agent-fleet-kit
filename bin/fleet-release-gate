@@ -45,7 +45,8 @@ run   gates one exact commit (default HEAD) of the kit checkout DIR (default: th
       that keeps coming back flaky shows up there.
       A run of some legs keeps the other legs' earlier results for the same SHA, so a failed leg can be run again
       alone. overall is PASS, and the tag allowed, only when mac is PASS and so is linux (the VM) or, with no linux result
-      yet, github. A failed linux leg is never outvoted by GitHub. Exit 0 when every leg it ran passed, else 1.
+      yet, github. A failed linux leg is never outvoted by GitHub. Exit: with the mac leg and
+      another one, 0 on GATE PASS, else 1; with fewer legs, 0 when every leg it ran passed, else 1 (status is the check).
 after-tag runs the linux leg (the VM) for the commit TAG points at and records it: the run that a tag allowed on
       GitHub's result still owes. A failure is printed as `!!! VM LEG FAILED AFTER THE TAG ...` here and in status. It never
       makes, moves or deletes a tag.
@@ -567,6 +568,8 @@ def cmd_run(a, tag=None):
         if vm_failed_after_tag(rec):
             print(vm_failed_after_tag(rec), flush=True)
         print(f"GATE {rec['overall']} {sha} {record_path(sha)}{tail}{proof_text(merged)}{flaky_tail(merged)}", flush=True)
+        if "mac" in legs and len(legs) > 1:  # a whole gate: the exit code says what the GATE line says
+            return 0 if rec["overall"] == "PASS" else 1
         return 0 if all(done[l]["verdict"] == "PASS" for l in legs) else 1
     finally:
         for s, h in old.items():
