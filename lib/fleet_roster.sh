@@ -47,7 +47,6 @@ roster_write() { # jq-args...: one locked rewrite, in a (sub)shell of its own: i
   # Everything started under the lock is short and waited for, and keeps the lock open: if this shell is killed, the
   # lock lasts until its last command is done. TERM, INT, HUP and QUIT wait for the unlock.
   local t stop= why=
-  true >&2 || exec 2>/dev/null  # started with no stderr at all: roster_first needs one
   exec 7>&1
   trap 'stop=143' TERM; trap 'stop=130' INT; trap 'stop=129' HUP; trap 'stop=131' QUIT
   if ! roster_lock; then
@@ -69,6 +68,11 @@ roster_write() { # jq-args...: one locked rewrite, in a (sub)shell of its own: i
 
 roster_update() { # jq-args... (filter last): rewrite the roster with jq under the lock; dies on failure
   local why
+  # A command started with one of its three streams closed gets it on /dev/null: else the pipe below takes that number,
+  # what we start inherits it, and nobody can tell any more that this command was killed. (3 is only borrowed.)
+  true >&2 || exec 2>/dev/null
+  { true 3<&0; } 2>/dev/null || exec 0</dev/null
+  { true 3>&1; } 2>/dev/null || exec 1>/dev/null
   why=$(roster_write "$@") || die "${why:-could not update $ROSTER}"
 }
 

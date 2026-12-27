@@ -96,11 +96,13 @@ class Case(unittest.TestCase):
         keep.update({k: str(v) for k, v in more.items()})
         return keep
 
-    def start(self, lang, row, kit="new", **env):
+    def start(self, lang, row, kit="new", closed="", **env):
         if kit != "new":
             env.setdefault("FLEET_ROSTER_LOCK", "mkdir")  # what an older kit does on a Mac
         lib = str(self.libs[kit])
         cmd = ["bash", "-c", BASH, "_", lib, row, '{"n": 1}'] if lang == "bash" else [sys.executable, "-B", "-c", HOLD_PY, lib, row, '{"n": 1}']
+        if closed:  # e.g. "<&- 2>&-": a command started without these streams
+            cmd = ["bash", "-c", 'exec "$@" ' + closed, "_"] + cmd
         p = subprocess.Popen(cmd, env=self.env(**env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, start_new_session=True)
         self.procs.append(p)
@@ -178,7 +180,10 @@ class OneHolder(Case):
         child = int((self.t / "hold-gone").read_text())
         for pid in [int(x) for x in subprocess.run(["pgrep", "-g", str(p.pid)], capture_output=True, text=True).stdout.split()]:
             if pid != child:
-                os.kill(pid, signal.SIGKILL)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:  # the shim's sleep had just ended
+                    pass
         self.busy(self.write("python", "early", FLEET_ROSTER_LOCK_TIMEOUT=1))
         go()
         self.ok(self.write("python", "later"))
@@ -269,11 +274,34 @@ except KeyboardInterrupt: print("stopped", sorted(real(signal.SIG_BLOCK, [])))
         self.assertEqual(got.stdout, "stopped []\n", got.stderr)
         self.assertFalse(os.path.lexists(self.fence))
 
-    def test_bash_writes_with_no_open_streams(self):
-        p = subprocess.run(["bash", "-c", 'exec bash -c "$0" "$@" <&- >&- 2>&-', BASH, "_", str(self.libs["new"]), "closed", '{"n": 1}'],
-                           env=self.env(), timeout=60)
-        self.assertEqual(p.returncode, 0)
-        self.assertIn("closed", self.rows())
+    def test_bash_command_started_with_closed_streams(self):
+        """The shell gives a new pipe the lowest free number. That must not break a write, or hide that a command was killed."""
+        for n in range(1, 8):
+            closed = " ".join(c for i, c in enumerate(("<&-", ">&-", "2>&-")) if n >> i & 1)
+            with self.subTest(closed, what="writes"):
+                self.ok(self.write("bash", "plain-%d" % n, closed=closed))
+                self.assertIn("plain-%d" % n, self.rows())
+            with self.subTest(closed, what="killed while it waits: writes nothing later"):
+                p, go = self.holder("python", "first-%d" % n)
+                late = self.start("bash", "late-%d" % n, closed=closed)
+                time.sleep(0.5)  # as above
+                self.assertIsNone(late.poll(), "control: it waits")
+                late.kill()
+                late.wait(10)
+                time.sleep(0.5)  # the helper looks for its command several times a second
+                go()
+                self.assertEqual(p.wait(30), 0)
+                wait_for(lambda: not self.alive(late.pid), 30)
+                self.assertNotIn("late-%d" % n, self.rows())
+            with self.subTest(closed, what="its write killed during a slow jq: it ends at once"):
+                p, go = self.holder("bash", "slow-%d" % n, closed=closed)
+                try:
+                    jq = (self.t / ("hold-slow-%d" % n)).read_text().strip()
+                    os.kill(int(subprocess.run(["ps", "-o", "ppid=", "-p", jq], capture_output=True, text=True).stdout), signal.SIGKILL)
+                    self.assertNotEqual(p.wait(5), 0)
+                finally:
+                    go()
+                    self.ok(self.write("python", "next-%d" % n))
 
     def test_ctrl_c_while_it_waits_prints_no_traceback(self):
         p, go = self.holder("python", "h")
