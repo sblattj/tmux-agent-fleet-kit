@@ -6055,7 +6055,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   the last start didn't leave out, an open ask and an approved one say so and send nothing.
 - `fleet tools add LANE NAME[,NAME] [--why TEXT]` and `fleet tools deny ID --why TEXT`: ROUTE, or the human in their own
   shell (3). Every other role and a lane without `FLEET_ROLE` are refused there; the role files refuse the two verbs too,
-  as an accident guard. Not sure means add. `add` answers every open ask it covers, and works without one.
+  as an accident guard (not on Codex, whose rules hold for every role at once). Not sure means add. `add` answers every open ask it covers, and works without one.
 - `fleet tools [LANE]`: the answer at launch, what was approved, what is left out, the asks. Without a lane, outside one:
   every open ask.
 - **An add is an answer, not a tool.** A CLI reads its tools when it starts, so the tool comes with the lane's next reopen.

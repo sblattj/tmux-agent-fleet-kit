@@ -1282,18 +1282,23 @@ publish_lane_launch() {
          browseStopped:false, startFromGoal:null, goalState:null, goalStoppedAt:null, goalSnapshot:false,
          goalSnapshotRetry:null, goalLaunchAt:$goalLaunchAt}
   ' <<< "$payload")
-  if [ -n "$toolsrec" ] && [ "$toolssrc" = row ]; then
-    # Lean tools, part 5: this record was read when the start began. An ask or an add saved since (fleet tools) stays, and an
-    # add this start didn't know of goes into `out`: it comes with the next one.
+  if [ "$toolssrc" = row ] || [ "$toolssrc" = old ]; then
+    # Lean tools, part 5: an ask or an add (fleet tools) can be saved at any moment of a start, and it stays. An add this
+    # start didn't have goes into `out`: it comes with the next one. A lane without an answer had what its keepTools says,
+    # which its reopen reads before the record, so it is measured by that.
     roster_update --arg n "$lane" --argjson p "$payload" '
+      def names: if type == "array" then map(select(type == "string")) else [] end;
       .[$n] as $old | .[$n] = (($old // {}) + $p)
-      | if ($old.tools | type) == "object" then
-          (($old.tools.adds // []) - ($p.tools.adds // [])) as $new
-          | .[$n].tools += {adds: ($old.tools.adds // []), asks: ($old.tools.asks // []),
-                            out: (($p.tools.out // []) + ($new - ($p.tools.out // [])))}
-          | if $p.tools.answer == "unanswered" and $new != [] then
-              .[$n].keepTools = (([($p.keepTools // "") | split(",")[] | select(. != "")] + ($new | map(ltrimstr("tool:")))) | join(","))
-            else . end
+      | ($p.keepTools | if type == "string" then split(",") | map(select(. != "")) else [] end) as $kept
+      | if ($old.tools | type) != "object" then .
+        elif ($p.tools // $old.tools).answer == "unanswered" then
+          (($old.tools.adds | names) - ($kept | map("tool:" + .))) as $new
+          | if $p.tools then .[$n].tools += {adds: ($old.tools.adds // []), asks: ($old.tools.asks // [])} else . end
+          | (.[$n].tools.out | names) as $out | .[$n].tools.out = $out + ($new - $out)
+          | if $new != [] then .[$n].keepTools = ($kept + ($new | map(ltrimstr("tool:"))) | join(",")) else . end
+        elif $p.tools then
+          (($old.tools.adds | names) - ($p.tools.adds | names)) as $new | ($p.tools.out | names) as $out
+          | .[$n].tools += {adds: ($old.tools.adds // []), asks: ($old.tools.asks // []), out: ($out + ($new - $out))}
         else . end'
   else
     roster_merge "$lane" "$payload"

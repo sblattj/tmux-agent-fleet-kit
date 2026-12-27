@@ -69,10 +69,14 @@ def _tools(name, row):
     return dict(rec, adds=list(rec.get("adds") or []), asks=[dict(a) for a in asks or []], out=list(out or []))
 
 
+def _csv(value):
+    return launch._csv(value) if isinstance(value, str) else []
+
+
 def _blocked(row):
     """The launcher's own block in a Claude lane without an answer."""
-    kept = launch._csv(row.get("keepTools"))
-    return ["tool:" + t for t in launch._csv(row.get("blockedTools")) if t in launch.BLOCK and t not in kept] \
+    kept = _csv(row.get("keepTools"))
+    return ["tool:" + t for t in _csv(row.get("blockedTools")) if t in launch.BLOCK and t not in kept] \
         if row.get("cli") in (None, "claude") else []
 
 
@@ -114,7 +118,7 @@ def _load():
 
 def _next_id(roster):
     """Under the roster lock. The counter is written before the row, so a crash in between skips a number and never
-    gives one twice. A counter that is gone or damaged starts above every id in the roster and the log."""
+    gives one twice. A counter that is gone, damaged or beyond any id starts above every id in the roster and the log."""
     path = os.path.join(launch.state_dir(), "tools-asks.seq")
     seen = [0]
     for row in roster.values():
@@ -125,7 +129,10 @@ def _next_id(roster):
             seen += [int(m.group(1))] if m else []
     try:
         with open(path, encoding="utf-8") as f:
-            seen.append(int(f.read()))
+            n = int(f.read())
+        if not 0 <= n < 10 ** 8:
+            raise ValueError(n)
+        seen.append(n)
     except (OSError, ValueError):
         try:
             with open(os.path.join(launch.state_dir(), "tools-log.jsonl"), encoding="utf-8", errors="replace") as f:
@@ -193,7 +200,7 @@ class Box:
         self.name, self.cli, self.unread = name, row.get("cli") or "claude", []
         self.full = "%s starts with everything" % self.cli if self.cli in ("kiro", "agy") else \
             "OpenCode 2 starts with everything" if row.get("opencodeApi") == "v2" else ""
-        env, cwd = _lane_env(name), row.get("dir") or os.getcwd()
+        env, cwd = _lane_env(name), row["dir"] if row.get("dir") and isinstance(row["dir"], str) else os.getcwd()
         try:
             denied = launch._denied(self.cli, fleet_roles.mcp_deny_strict("worker"))
             self.b = launch._box_here(self.cli, cwd, denied, names, env)
@@ -215,6 +222,8 @@ class Box:
         """The names as the row spells them, or Refused with the reason. strict: an add, which also has to work at the
         next start. An ask runs inside the lane, whose own config hides what is left out."""
         for n in names:
+            if not n.isprintable():  # a server's name can come from any project's file, and this one would go into ROUTE's pane
+                raise Refused("%s: a name with control characters or line breaks can't be asked for or added" % ascii(n))
             why = self.known.why_not(n, True) if n else "the name is empty"
             if not why and self.known.elsewhere(n):
                 why = "%s can't give a lane %s" % (self.cli, n)
@@ -266,18 +275,18 @@ def _still_out(box, row, tools, names):
     if box.cli != "claude":
         raise Nothing("nothing to add: %s was started without an answer, so with everything" % box.name)
     out = _blocked(row)
-    if "Artifact" not in launch._csv(row.get("keepTools")) and fleet_artifact_tool.lane() == "off":
+    if "Artifact" not in _csv(row.get("keepTools")) and fleet_artifact_tool.lane() == "off":
         out.append("tool:Artifact")
     if "all" in names:
         names = names + [n for n in out if n != "tool:Artifact"]
     return [n for n in dict.fromkeys(names) if n in out and n not in tools["adds"]]
 
 
-def _waits(box, tools, name):
+def _waits(box, row, tools, name):
     """Approved, and no start has put it in yet: a name in both adds and out (see _add), or one that such a name brings."""
     waiting = [n for n in tools["adds"] if n in tools["out"]]
     if tools["answer"] == launch.UNANSWERED:
-        return name in waiting
+        return name in waiting or name == "all" and bool(waiting) and not _blocked(row)
     return bool(waiting) and not box.covers(fleet_tools._split(tools["answer"]) + [
         n for n in tools["adds"] if n not in waiting], name) and box.covers(waiting, name)
 
@@ -288,7 +297,7 @@ def _add(row, tools, names):
     tools["adds"] += [n for n in names if n not in tools["adds"]]
     tools["out"] += [n for n in names if n not in tools["out"]]
     if tools["answer"] == launch.UNANSWERED:  # what its reopen goes by
-        row["keepTools"] = ",".join(dict.fromkeys(launch._csv(row.get("keepTools")) + [n[len("tool:"):] for n in names]))
+        row["keepTools"] = ",".join(dict.fromkeys(_csv(row.get("keepTools")) + [n[len("tool:"):] for n in names]))
 
 
 # ---- the text ----------------------------------------------------------------------------------------------------
@@ -322,7 +331,7 @@ def asked_text(ask, before):
 def wait_line(row, what):
     if not row.get("goalFile"):
         return "end your turn"
-    return 'run `fleet-goal wait %s --on ROUTE --reason "tools %s"`' % (row["goalFile"], what)
+    return 'run `fleet-goal wait %s --on ROUTE --reason "tools %s"`' % (shlex.quote(str(row["goalFile"])), what)
 
 
 def _tail(row, what):
@@ -381,7 +390,7 @@ def ask(name, why):
             if a["state"] == OPEN:
                 raise Nothing("asked already, %s: ROUTE has not answered yet" % a["id"])
         if not _still_out(box, row, tools, [one]):
-            if _waits(box, tools, one):
+            if _waits(box, row, tools, one):
                 raise Nothing("%s is approved already. It comes when this session is closed and opened again: when nothing "
                               "else is left, %s" % (launch._shown(one), wait_line(row, "reopen")))
             raise Nothing("%s: your last start didn't leave it out. If it doesn't work, tell ROUTE what you see (peer_send)"
@@ -437,12 +446,13 @@ def add(lane, given, why):
         done = []
         for a in tools["asks"]:
             if a["state"] == OPEN and (a["name"] in good or tools["answer"] != launch.UNANSWERED and box.covers(have, a["name"])
-                                       or a["name"] in tools["adds"]):
+                                       or a["name"] in tools["adds"]
+                                       or a["name"] == "all" and tools["answer"] == launch.UNANSWERED and not _blocked(row)):
                 a.update(state=APPROVED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
                 done.append(a["id"])
         if new or done:
             return new or good, done, row
-        wait = [n for n in good if _waits(box, tools, n)]
+        wait = [n for n in good if _waits(box, row, tools, n)]
         raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
             "%s is approved for %s already, and comes with its next reopen" % (_s(wait), lane) if wait else
             "the last start of %s didn't leave out %s" % (lane, _s(good))))

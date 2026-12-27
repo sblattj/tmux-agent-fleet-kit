@@ -210,7 +210,7 @@ def _live_lanes(table):
     for name, e in (roster.items() if isinstance(roster, dict) else ()):
         if not isinstance(e, dict) or e.get("status") in GONE:
             continue
-        who = (e.get("name") or name, (e.get("role") or "").lower())
+        who = (e.get("name") or name, str(e.get("role") or "").lower())
         pid = e.get("pid")
         if isinstance(pid, int) and pid > 1 and pid in table:
             by_pid[pid] = who
