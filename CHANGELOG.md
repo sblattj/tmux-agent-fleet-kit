@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- The first piece of our own Mac app, Fleet Hands (refs #935). It is meant to be the one program that sees the screen and clicks for a desktop lane, after asking you. This part only shows its two permissions and has one test button for TextEdit; no lane can use it yet, and the kit neither builds nor installs it for you. `hands/build.sh` builds and signs it with Apple's Command Line Tools.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added
