@@ -325,7 +325,10 @@ class Text(Lean):
                     'cli = {desks = "claude", lean_probe = "off"}\n',
                     'export lean_probe="off"\n', 'cost_cap = 80 lean_probe = "off"\n', '[cli] lean_probe = "off"\n',
                     'lean_probe = "on"\nexport lean_probe = "off"\n', 'fleet_lean_probe = "off"\n', "no_lean_probe = true\n",
-                    'LEAN_PROBE = "off"\n', 'LAEN_PROBE = "off"\n', "cost_source = 'a', lean_probe = 'off'\n",
+                    'LEAN_PROBE = "off"\n', 'LAEN_PROBE = "off"\n', 'probeLean = "off"\n', 'enableLea\nProbe = "off"\n',
+                    'probelean = "off"\n', "disableLeanProbe = true\n", 'probe = { lean = "off" }\n',
+                    'cost_cap = 80 lean = "off"\n', 'exportlean_probe = "off"\n', "l\n#ean_p\nrobe = 'off'\n",
+                    "cost_source = 'a', lean_probe = 'off'\n",
                     'info_pane_tint = "#18202e", lean_probe = "off"\n', 'roles = { "lean_probe" : "off" }\n'):  # an "off" in the wrong place or spelling
             self.write("config/roles.toml", bad)
             p = self.plan()
@@ -345,7 +348,7 @@ class Text(Lean):
                            ('nonsense\n# lean_probe = "off"\n', True), ("nonsense\n# the probe\n", True),
                            ('[models]\nprobe = "opus"\n', True), ('[model\nprobe = "opus"\n', True),
                            ('[model.claude]\nprobe = "opus"\n', True), ("[model]\nworker = sonnet\nprobe = opus\n", True),
-                           ('cleanup = "on"\n', True), ("dollars = boolean\n", True),
+                           ("nonsense\n# clean probe notes\n", True), ('cleanup = "on"\n', True), ("dollars = boolean\n", True),
                            ("cost_source = /home/lean/spend\n", True), ("\ufeff# lean probes: see the docs\n", True),
                            ("  lean_probe='on'\t# yes\n", True), ("\n", True),
                            (off + "no_such_key = 1\n", False)):  # control: another key's mistake is not ours

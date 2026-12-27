@@ -98,10 +98,15 @@ has "plugin mesh denied: a note names why" "$out" "keeps the launcher fleet MCP 
 rm -f "$US" "$XDG_CONFIG_HOME/fleet/mcp.json"
 mkdir -p "$FLEET_STATE/decide"
 for p in P1 A3; do printf '{"id":"%s","lane":"%s","status":"queued","target":"ACME/widgets"}\n' "$p" "$p" >> "$FLEET_STATE/decide/probes.jsonl"; done
+calls() { cat "$T/tmux.calls" 2>/dev/null; }
+eq "no tmux call from any launch above" "$(calls | wc -l | tr -d ' ')" 0
 out=$(dry --cli claude --role probe P1 prompt "$T/prompt.txt")
 eq "probe: unchanged, its own fleet and fleet-probe" "$(servers "$out")" '["fleet","fleet-probe"]'
 has "probe: --strict-mcp-config" "$out" "--strict-mcp-config"
 hasnt "probe: no plugin" "$out" "--plugin-dir"
+# it reads the lane's environment, for the home files it leaves out (issue #1130)
+eq "probe: no tmux call but reads of the environment" "$(calls | grep -cvE '^-uL [^ ]+ show-environment -g$')" 0
+rm -f "$T/tmux.calls"
 
 # ---- (3) ACP: the host's mcpServers carry no fleet mesh next to plugin-dir
 acpcfg() { printf '%s\n' "$1" | sed -n '/^## acp config/,$p' | sed '1d' | python3 -c 'import json,sys; d=json.JSONDecoder(); s=sys.stdin.read(); print(json.dumps(d.raw_decode(s.lstrip())[0]))'; }
@@ -115,9 +120,7 @@ rm -f "$US"
 cfg=$(acpcfg "$(dry --cli claude --transport acp --role probe A3 prompt "$T/prompt.txt")")
 eq "acp probe: unchanged, its own fleet mesh" "$(jq '[.mcpServers[] | tostring | select(test("fleet_mesh.py"))] | length' <<< "$cfg")" 1
 
-# a probe's launch reads the lane's environment, for the home files it leaves out (issue #1130); nothing else
-eq "no tmux call from any launch above, but a probe's reads of the environment" \
-  "$(cat "$T/tmux.calls" 2>/dev/null | grep -cvE '^-uL [^ ]+ show-environment -g$')" 0
+eq "no tmux call from any launch since" "$(calls | wc -l | tr -d ' ')" 0
 
 # ---- (4) doctor: launch records that load the mesh twice
 mkdir -p "$FLEET_STATE/launch" "$FLEET_STATE/acp"

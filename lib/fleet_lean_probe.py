@@ -37,18 +37,19 @@ PLAIN = re.compile(r"\s*(?:%s|\[\s*(?:%s\s*(?:,\s*|(?=\])))*\])\s*(?:#.*)?" % (S
 
 
 def resembles(text):
-    """Could TEXT be a damaged lean_probe? Also a key or a table whose name starts with "lean"."""
-    return distance(text) <= 3 or bool(re.search(r"(?i)(?<![^\W\d_])lean", text.split("=", 1)[0]))
+    """Could TEXT, a line or a key, be a damaged lean_probe? Also anything called lean, but not clean."""
+    return distance(text, "anywhere") <= 3 or bool(re.search(r"(?i)(?<!c)lean", text.rsplit("=", 1)[0]))
 
 
-def distance(text):
-    """How many letters the nearest piece of TEXT that starts a word is away from lean_probe: lost, added, changed or
-    swapped."""
+def distance(text, starts="word", within=None):
+    """How many letters TEXT's nearest piece is away from lean_probe: lost, added, changed or swapped. A piece starts
+    with a word, or anywhere; with WITHIN, in that many first characters."""
     letters, start = "", []  # start[j]: letter j starts a word
-    for i, c in enumerate(text.lower()):
+    for i, c in enumerate(text):
         if c.isalpha():
-            letters += c
-            start.append(i == 0 or not text[i - 1].isalpha())
+            letters += c.lower()
+            word = i == 0 or not text[i - 1].isalpha() or (c.isupper() and text[i - 1].islower())
+            start.append((word or starts == "anywhere") and i < (within or len(text)))
     text, rows = letters, [[0]]  # rows[i][j]: the edits that turn i letters of the name into a piece ending at j
     for j in range(1, len(text) + 1):
         rows[0].append(0 if j < len(text) and start[j] else rows[0][-1] + 1)
@@ -92,7 +93,8 @@ def setting():
         if hit or distance("\n".join(line for _, line in left)) <= 3:
             odd.extend(hit or [n for n, _ in left])
         left.clear()
-    for n, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    for n, line in enumerate(lines, 1):
         table, k = took.get(n, (None, None))
         if (table, k) == ("top", "lean_probe") and SETS.fullmatch(line):
             said.append(SETS.fullmatch(line).group(2))
@@ -102,8 +104,9 @@ def setting():
                 odd.append(n)
         elif line.replace("\ufeff", "").lstrip().startswith("#"):
             # a comment, unless a stray break put the end of the name there: at most 3 breaks, so 3 lines back
-            own = distance(line)  # 0: the whole name is in the comment, so it is one
-            if left and own and distance("\n".join([x for _, x in left[-3:]] + [line])) <= min(3, own):
+            before = "\n".join(x for _, x in left[-3:])
+            after = [line] + [x for x in lines[n:n + 1] if n + 1 not in took]  # the break can be on both sides
+            if left and any(distance("\n".join([before] + after[:i]), within=len(before)) <= 3 for i in (1, 2)):
                 left.append((n, line))
         elif n not in bad and HEADER.fullmatch(line):
             look()
