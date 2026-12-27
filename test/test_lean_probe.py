@@ -391,10 +391,11 @@ class Text(Lean):
                 self.assertEqual(L.setting(), (v, None))
                 self.assertEqual(self.plan()["lean"], v == "on")
         seed = int(os.environ.get("FLEET_LEAN_PROBE_SEED") or random.randrange(10 ** 9))
+        rounds = int(os.environ.get("FLEET_LEAN_PROBE_ROUNDS") or 3000)  # read here: the box below drops it
         rnd, done, chars = random.Random(seed), 0, "abelnoprf_-=\"' .#[]{},;:0\n\t\\\u0435\u2028\ufeff"
         with mock.patch.dict(os.environ, self.env, clear=True):
             controls()
-            for _ in range(int(os.environ.get("FLEET_LEAN_PROBE_ROUNDS") or 3000)):
+            for _ in range(rounds):
                 line = rnd.choice(('lean_probe = "off"', 'lean_probe="off"  # full starts', "lean_probe = 'off'"))
                 for _ in range(rnd.randint(1, 3)):
                     at, how = rnd.randrange(len(line)), rnd.randrange(6)
@@ -411,8 +412,8 @@ class Text(Lean):
                 self.write("config/roles.toml", before + line + after + "\n")
                 self.assertNotEqual(L.setting()[0], "on", "seed %d: %r" % (seed, before + line + after))
             controls()
-        print("damaged lines tried: %d" % done, file=sys.stderr)
-        self.assertGreater(done, 100)
+        print("damaged lines tried: %d of %d" % (done, rounds), file=sys.stderr)
+        self.assertGreater(done, rounds * 0.9)
 
 
 class OpenCode(Lean):
