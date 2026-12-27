@@ -115,6 +115,105 @@ pr = dict(fields(key), state=cfg.get("extra", {}).get(key, {}).get("state", mode
 print(json.dumps({"data": {"repository": {"pullRequest": pr}, "viewer": {"login": "fixture-author"}}}))
 '''
 
+# For scaled_once: the poller's threads run for real, but time.monotonic() and time.sleep() are a clock that stands still
+# while any of them works and goes to the next wake-up once all of them wait. A gh call takes READ seconds of it, however
+# long the fake gh really needs; SPANS gets [start, end] of each call.
+OWN_CLOCK = r'''
+import atexit, json, subprocess, threading, time
+cond, now, busy, sleeping, spans = threading.Condition(), [1000.0], [0], [], []
+
+def idle():  # with cond held: one thread stops working
+    busy[0] -= 1
+    if not busy[0] and sleeping:
+        now[0] = max(now[0], min(sleeping))
+        while sleeping and min(sleeping) <= now[0]:
+            sleeping.remove(min(sleeping))
+            busy[0] += 1  # counted here, before it runs again, so the clock cannot move past it
+        cond.notify_all()
+
+class Clock:
+    def __getattr__(self, name):
+        return getattr(time, name)
+    def monotonic(self):
+        return now[0]
+    def sleep(self, secs):
+        with cond:
+            wake = now[0] + max(secs, 1e-6)
+            sleeping.append(wake)
+            idle()
+            cond.wait_for(lambda: now[0] >= wake)
+
+class Turn:  # the lock around the pause: whoever waits for it is not working
+    held, queue = False, []
+    def __enter__(self):
+        with cond:
+            if self.held:
+                me = object()
+                self.queue.append(me)
+                idle()
+                cond.wait_for(lambda: me not in self.queue)
+            self.held = True
+    def __exit__(self, *_exc):
+        with cond:
+            if self.queue:
+                self.queue.pop(0)
+                busy[0] += 1
+                cond.notify_all()
+            else:
+                self.held = False
+
+class Thread(threading.Thread):
+    def start(self):
+        with cond:
+            busy[0] += 1
+        super().start()
+    def run(self):
+        try:
+            super().run()
+        finally:
+            with cond:
+                self.over = True
+                if getattr(self, "joined", False):
+                    busy[0] += 1  # for the thread that waits in join()
+                idle()
+                cond.notify_all()
+    def join(self, timeout=None):
+        with cond:
+            if not getattr(self, "over", False):
+                self.joined = True
+                idle()
+                cond.wait_for(lambda: getattr(self, "over", False))
+
+class Threads:
+    def __getattr__(self, name):
+        return Thread if name == "Thread" else getattr(threading, name)
+
+class Processes:
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+    def run(self, argv, timeout=None, **kw):
+        if argv[:2] != ["gh", "api"]:
+            return subprocess.run(argv, timeout=60, **kw)
+        begun = clock.monotonic()
+        clock.sleep(min(READ, timeout))
+        with cond:
+            spans.append([begun, now[0]])
+        if timeout < READ:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.run(argv, timeout=60, **kw)
+
+clock = Clock()
+p.time = h.time = clock
+p.threading = Threads()
+h._gap_lock = Turn()
+h.subprocess = Processes()
+
+@atexit.register
+def save():
+    with open(SPANS, "w") as f:
+        json.dump(sorted(spans), f)
+'''
+
 FAKE_REOPEN = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -2723,29 +2822,23 @@ os.replace = kill_before_checkpoint
         self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "degraded")
 
     def test_120_prs_of_one_host_are_read_in_one_run(self):
-        # A tenth of the real times: 120 s for a host becomes 12, a read of 1.1 s 0.11, and the pause between two starts
-        # shrinks with them. No FLEET_PR_SWEEP_GAP_SEC here, so the pauses are the shipped ones.
-        self.one_host(*range(1, 121))
-        self.put("api-mode", {})
-        self.env.pop("FLEET_PR_SWEEP_GAP_SEC")
-        gh = (self.state / "gh").read_text().replace("#!/usr/bin/env python3", "#!%s -SE" % sys.executable)
-        (self.state / "gh").write_text(gh.replace("import json, os, re, sys\n", "import atexit, json, os, re, sys, time\nT = time.time()\n")
-                                       .replace('assert args[:2] == ["api", "graphql"], args\n', '''assert args[:2] == ["api", "graphql"], args
-def span():
-    time.sleep(max(0, 0.11 - (time.time() - T)))
-    with (s / "spans").open("a") as log:
-        log.write(json.dumps([T, time.time()]) + "\\n")
-atexit.register(span)
-'''))
-        proc, report = self.scaled_once("p.HOST_BUDGET = 12; p.PASS_BUDGET = 15; h.GAP_SEC /= 10\n"
-                                        "p.READ_GAP = getattr(p, 'READ_GAP', 0) / 10")
-        spans = [json.loads(row) for row in self.lines("spans")]
-        most = max(sum(a <= at < b for a, b in spans) for at, _end in spans)
-        print("120 PRs: %d read, %d requests, at most %d at once, %.1f s, exit %d" % (
-            report["checked"], len(spans), most, max(b for _a, b in spans) - min(a for a, _b in spans), proc.returncode),
-            file=sys.stderr)
-        self.assertEqual((proc.returncode, report["checked"], report["errors"], len(spans)), (0, 120, 0, 126), proc.stderr[-600:])
-        self.assertLessEqual(most, 4)
+        """The shipped limits and pauses, on a clock that moves only while every reader waits (OWN_CLOCK), so a slow
+        machine changes nothing. A read of 1.1 s is held up by the pause between two starts, one of 3 s by READERS."""
+        for secs, at_once in ((1.1, 2), (3.0, 4)):
+            with self.subTest(read=secs):
+                keys = self.one_host(*range(1, 121))
+                self.put("api-mode", {})
+                shutil.rmtree(self.state / "pr-poller", ignore_errors=True)  # nothing read before, so all are read in full
+                self.env.pop("FLEET_PR_SWEEP_GAP_SEC", None)
+                spans_file = self.state / "spans"
+                proc, report = self.scaled_once("READ, SPANS = %r, %r\n%s" % (secs, str(spans_file), OWN_CLOCK))
+                spans = json.loads(spans_file.read_text())
+                most = max(sum(a <= at < b for a, b in spans) for at, _end in spans)
+                print("%d PRs at %.1f s a read: %d read, %d requests, at most %d at once, %.0f s of the poller's own time" % (
+                    len(keys), secs, report["checked"], len(spans), most, max(b for _a, b in spans) - spans[0][0]), file=sys.stderr)
+                self.assertEqual((proc.returncode, report["checked"], report["late"], report["errors"], len(spans)),
+                                 (0, 120, 0, 0, 126), proc.stderr[-600:])
+                self.assertEqual(most, at_once)
 
     def points(self):
         """What the logged requests cost on GitHub: 2 points for a full read, 1 for a change check of up to 20 PRs."""
