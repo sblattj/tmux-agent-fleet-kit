@@ -220,13 +220,27 @@ def _artifact_out(name, row):
     return ["tool:Artifact"] if off and row.get("cli") in (None, "claude") else []
 
 
+def _full(row):
+    """A CLI that leaves nothing out, whatever the answer."""
+    return "%s starts with everything" % row["cli"] if row.get("cli") in ("kiro", "agy") else \
+        "OpenCode 2 starts with everything" if row.get("opencodeApi") == "v2" else ""
+
+
+def _waiting(tools):
+    """Approved, and the last start didn't give it: a name of the answer or an add that is in `out`."""
+    return [n for n in dict.fromkeys(_answered(tools) + tools["adds"]) if n in tools["out"]]
+
+
+def _answered(tools):
+    return [] if tools["answer"] == launch.UNANSWERED else [_plain(n) for n in fleet_tools._split(tools["answer"])]
+
+
 class Box:
     """What the lane's CLI has on this box, and what may be given of it."""
 
     def __init__(self, name, row, names):
         self.name, self.cli, self.unread = name, row.get("cli") or "claude", []
-        self.full = "%s starts with everything" % self.cli if self.cli in ("kiro", "agy") else \
-            "OpenCode 2 starts with everything" if row.get("opencodeApi") == "v2" else ""
+        self.full = _full(row)
         env, cwd = _lane_env(name), row["dir"] if row.get("dir") and isinstance(row["dir"], str) else os.getcwd()
         try:
             denied = launch._denied(self.cli, fleet_roles.mcp_deny_strict("worker"))
@@ -245,19 +259,16 @@ class Box:
         have = [_plain(n) for n in have]
         return self.known.order(have + [name]) == self.known.order(have)
 
-    def missing(self, name):
-        """Why this lane can't have it at all, or None."""
-        return ("the name is empty" if not name else self.known.why_not(name, True)
-                or (self.known.elsewhere(name) and "%s can't give a lane %s" % (self.cli, name)) or None)
-
     def check(self, names, strict):
         """The names as the row spells them, or Refused with the reason. strict: an add, which also has to work at the
         next start. An ask runs inside the lane, whose own config hides what is left out."""
         for n in names:
             if not n.isprintable():  # a server's name can come from any project's file, and this one would go into ROUTE's pane
                 raise Refused("%s: a name with control characters or line breaks can't be asked for or added" % ascii(n))
-            why = self.missing(n)
-            if not why and strict:
+            why = self.known.why_not(n, True) if n else "the name is empty"
+            if not why and self.known.elsewhere(n):
+                why = "%s can't give a lane %s" % (self.cli, n)
+            elif not why and strict:
                 why = self._off(_plain(n))
                 if why:
                     raise Refused(why)
@@ -320,19 +331,19 @@ def _still_out(box, row, tools, names):
 
 
 def _waits(box, row, tools, name):
-    """Approved, and no start has put it in yet: a name in both adds and out (see _add), or one that such a name brings."""
-    waiting = [n for n in tools["adds"] if n in tools["out"]]
+    """Is it one of _waiting, or does such a name bring it?"""
+    waiting = _waiting(tools)
     if tools["answer"] == launch.UNANSWERED:
         return name in waiting or name == "all" and bool(waiting) and not _blocked(row)
-    return bool(waiting) and not box.covers(fleet_tools._split(tools["answer"]) + [
-        n for n in tools["adds"] if n not in waiting], name) and box.covers(waiting, name)
+    return bool(waiting) and not box.covers([n for n in _answered(tools) + tools["adds"] if n not in waiting], name) \
+        and box.covers(waiting, name)
 
 
-def _add(row, tools, names):
+def _add(row, tools, names, has=False):
     """Put them in the row. A name the last start knew nothing of goes into `out` too: `out` is worked out anew at every
-    start, so a name in both adds and out is one that waits for a reopen."""
+    start, so a name in both adds and out is one that waits for a reopen. has: the lane has it already, only not for good."""
     tools["adds"] += [n for n in names if n not in tools["adds"]]
-    tools["out"] += [n for n in names if n not in tools["out"]]
+    tools["out"] += [n for n in names if n not in tools["out"] and not has]
     if tools["answer"] == launch.UNANSWERED:  # what its reopen goes by
         row["keepTools"] = ",".join(dict.fromkeys(_csv(row.get("keepTools")) + [n[len("tool:"):] for n in names]))
 
@@ -382,8 +393,11 @@ def _who(kind):
     return "" if kind == "route" else " by the human"
 
 
-def approved_text(ids, names, why, row, kind):
+def approved_text(ids, names, why, row, kind, later=True):
     what = " and ".join(ids) or _s(names)
+    if not later:
+        return "%s approved%s: %s.%s Your last start didn't leave it out, so there is no reopen to wait for: go on. %s" % (
+            what, _who(kind), _s(names), " Why: %s." % why.rstrip(".") if why else "", _tail(row, what))
     # It must hold for a lane that runs (no tool before a reopen) and for a parked one, which this message opens again.
     return "%s approved%s%s.%s A tool only comes when a session is closed and opened again. `fleet tools` tells you: as long " \
         "as it says \"comes with the next reopen\" you don't have it. Then go on with the rest, and when nothing is left, " \
@@ -487,26 +501,30 @@ def add(lane, given, why):
                                        or a["name"] == "all" and tools["answer"] == launch.UNANSWERED and not _blocked(row)):
                 a.update(state=APPROVED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
                 done.append(a["id"])
+                if a["name"] == "tool:Artifact" and a["name"] not in tools["adds"]:
+                    _add(row, tools, [a["name"]], has=True)  # a setting gave it since the ask; the yes outlasts that setting
         if new or done:
-            return new or good, done, row
+            return new or good, done, row, any(_waits(box, row, tools, n) for n in new or good)
         wait = [n for n in good if _waits(box, row, tools, n)]
         raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
             "%s is approved for %s already, and comes with its next reopen" % (_s(wait), lane) if wait else
             "%s gets %s at its first start here anyway" % (lane, _s(good)) if _unstarted(row) else
             "the last start of %s didn't leave out %s" % (lane, _s(good))))
 
-    new, ids, row = _change(lane, look, edit)
+    new, ids, row, later = _change(lane, look, edit)
     _log("add", lane, ids=ids, names=new, why=why, by="%s:%s" % (kind, name))
     opened, done = "", "Approved for %s: %s%s. " % (lane, _s(new), " (%s)" % ", ".join(ids) if ids else "")
     if row.get("status") == "parked" or fleet_mesh.stopped(row, lane):
         done += "It isn't running."
         opened = " This message opened it again. What that start left out: fleet tools %s." % lane
+    elif not later:
+        done += "Its last start didn't leave it out, so it has it."
     else:
         done += "%s doesn't have it yet: it comes with its next reopen. Once it waits: fleet park %s, then fleet reopen %s." % (
             lane, lane, lane)
     if "browser" in new:
         done += " From then on it can't move to a CLI without cdp-toolkit."
-    return _tell_lane(lane, approved_text(ids, new, why, row, kind), done, opened)
+    return _tell_lane(lane, approved_text(ids, new, why, row, kind, later), done, opened)
 
 
 def deny(which, why):
@@ -546,17 +564,6 @@ def _find(which):
     raise Refused("\n".join(["no lane in the roster has an ask %s. A lane that was forgotten took its asks along" % which] + bad))
 
 
-def _gone(lane, row, adds):
-    """{name: why} of the adds this box or this CLI doesn't have: a server that was taken out since, a lane that moved."""
-    if not adds:
-        return {}
-    try:
-        box = Box(lane, row, adds)
-    except Refused:  # a [mcp_deny] that can't be read: the next start says so
-        return {}
-    return {} if box.full else {n: why for n, why in ((n, box.missing(n)) for n in adds) if why}
-
-
 def show(lane):
     roster = _load()
     if lane is None:
@@ -572,17 +579,26 @@ def show(lane):
     print("%s (%s)" % (lane, cli))
     print("given at launch: %s" % ("no answer, so everything but what is left out" if tools["answer"] == launch.UNANSWERED
                                    else _s(fleet_tools._split(tools["answer"]))))
-    gone = _gone(lane, row, tools["adds"])
-    waiting = [n for n in tools["adds"] if n in tools["out"] and n not in gone]
-    since = [n for n in tools["adds"] if n not in waiting and n not in gone]
-    order = fleet_tools._Names("worker", cli, [], [], {}).order
+    names, full = fleet_tools._Names("worker", cli, [], [], {}), _full(row)
+    order, waiting = names.order, _waiting(tools)
+    since = [n for n in tools["adds"] if n not in waiting]
     left = [n for n in tools["out"] if not waiting or order(waiting + [n]) != order(waiting)]
+    never = {n: "%s can't give it" % cli for n in waiting + since if names.elsewhere(n)}
+    if "tool:Artifact" in waiting and not never and _artifact_env(lane):
+        never["tool:Artifact"] = "the lane's own --env %s switches it off" % fleet_artifact_tool.ENV
+    waiting, since = [[n for n in x if n not in never] for x in (waiting, since)]
+    if full:
+        since, waiting, never = [], [], {}
+        if tools["adds"]:
+            print("approved: %s" % _s(tools["adds"]))
+        left = ["nothing, %s it has" % full]
     if since:
         print("approved, and the last start didn't leave it out: %s" % _s(since))
     if waiting:
-        print("approved, comes with the next reopen: %s" % _s(waiting))
-    for n, why in gone.items():
-        print("approved, but a reopen doesn't bring it: %s (%s)" % (launch._shown(n), one_line(why)))
+        print("approved, comes with the next reopen: %s%s" % (_s(waiting), " (a server only if this box can give it then)" if any(
+            n == "browser" or n.startswith("mcp:") for n in waiting) else ""))
+    for n, why in never.items():
+        print("approved, but %s: %s" % (why, launch._shown(n)))
     print("left out: %s" % ("known once it has started here" if _unstarted(row) else _s(left) or "nothing"))
     for a in tools["asks"]:
         print("asked: %s %s, %s%s" % (a["id"], launch._shown(a["name"]), a["state"],

@@ -356,7 +356,8 @@ again() { # LANE label TOOLS-JSON: start LANE twice from a row with these tools
 again "${C}b" "a Codex lane with an add from its time on Claude" \
   '{"answer":"unanswered","out":["tool:Workflow"],"by":null,"at":null,"adds":["tool:Workflow"],"asks":[]}'
 eq "nothing is left out there" '[] ["tool:Workflow"] ""' "$(row "${C}b" .tools.out) $(row "${C}b" .tools.adds) $(row "${C}b" .keepTools)"
-hasnt "and nothing is promised" "$("$FLEET" tools "${C}b" 2>&1)" "next reopen"
+OUT=$("$FLEET" tools "${C}b" 2>&1); hasnt "and nothing is promised" "$OUT" "next reopen"; hasnt "nor said to be there" "$OUT" "didn't leave it out"
+has "but why it isn't there" "$OUT" "approved, but codex can't give it: tool:Workflow"
 again "$N" "an add --keep-tools has no name for" '{"answer":"unanswered","out":[],"by":null,"at":null,"adds":["web"],"asks":[]}'
 eq "it stays, and is not taken for a kept tool" '["web"] ""' "$(row "$N" .tools.adds) $(row "$N" .keepTools)"
 for bad in '{"answer":"unanswered","out":"web","adds":"web","asks":[]}' '{"answer":"unanswered","adds":[7,"tool:Workflow"]}' \
@@ -380,18 +381,32 @@ for v in 0 1; do  # the same for a lane with an answer
 done
 hasnt "--env 0 gives it: not listed" "$("$FLEET" tools "${N}v0" | grep '^left out')" "tool:Artifact"
 hasnt "nor in the lane's own line" "$(tail -1 "$FLEET_STATE/launch/${N}v0.role.md")" "Artifact"
-has "--env 1 takes it away: listed" "$("$FLEET" tools "${N}v1" | grep '^left out')" "tool:Artifact"
+has "--env 1 takes it away: listed" "$("$FLEET" tools "${N}v1")" "approved, but the lane's own --env CLAUDE_CODE_DISABLE_ARTIFACT switches it off: tool:Artifact"
+hasnt "and no reopen is promised" "$("$FLEET" tools "${N}v1")" "comes with the next reopen"
 has "and in the lane's own line" "$(tail -1 "$FLEET_STATE/launch/${N}v1.role.md")" "Artifact"
 # an add that is gone at the next start: that start didn't give it, and no text says so
 cp "$FLEET_CLAUDE_JSON" "$T/claude.json.all"
 in_ ROUTE "fleet tools add ${N}v0 mcp:usersrv"; eq "a server is added" 0 "$RC"
 jq 'del(.mcpServers.usersrv)' "$T/claude.json.all" > "$FLEET_CLAUDE_JSON"
 OUT=$("$FLEET" park "${N}v0" --no-compact --force 2>&1); OUT=$("$FLEET" reopen "${N}v0" --no-proof 2>&1); eq "it starts without that server" 0 "$?"
-OUT=$("$FLEET" tools "${N}v0"); has "the list says it can't come" "$OUT" "approved, but a reopen doesn't bring it: mcp:usersrv ('mcp:usersrv': no MCP server 'usersrv' on this box)"
-has "and that it is left out" "$(grep '^left out' <<< "$OUT")" "mcp:usersrv"; hasnt "not that it was given" "$OUT" "the last start didn't leave it out"
+OUT=$("$FLEET" tools "${N}v0"); has "the list says it wasn't given" "$OUT" "comes with the next reopen: mcp:usersrv (a server only if this box can give it then)"
+hasnt "not that it was given" "$OUT" "the last start didn't leave it out"
 cp "$T/claude.json.all" "$FLEET_CLAUDE_JSON"
 OUT=$("$FLEET" tools "${N}v0"); has "the server is back: it comes with the next reopen" "$OUT" "comes with the next reopen: mcp:usersrv"
 hasnt "and still wasn't given" "$OUT" "the last start didn't leave it out"
+# the same on Codex, for a server that is switched off, from an add and from the answer
+cp "$CODEX_HOME/config.toml" "$T/codex.toml.all"; printf '[mcp_servers.cdp-toolkit]\ncommand = "x"\n' >> "$CODEX_HOME/config.toml"
+start --cli codex --tools base "${C}s" prompt "$T/p.txt"; eq "a Codex lane" 0 "$RC"
+start --cli codex --tools base,mcp:usersrv "${C}t" prompt "$T/p.txt"; eq "a Codex lane with the server in its answer" 0 "$RC"
+in_ ROUTE "fleet tools add ${C}s mcp:usersrv,browser"; eq "a server and the browser are added" 0 "$RC" || printf '%s\n' "$OUT"
+printf '[mcp_servers.usersrv]\ncommand = "x"\nenabled = false\n' > "$CODEX_HOME/config.toml"
+for n in "${C}s" "${C}t"; do
+  OUT=$("$FLEET" park "$n" --no-compact --force 2>&1); edit --arg n "$n" '.[$n].session_id = "0198a1b2-0000-7000-8000-00000000000" + ($n[-1:] | if . == "s" then "2" else "3" end)'
+  OUT=$("$FLEET" reopen "$n" --no-proof 2>&1); eq "$n starts without them" 0 "$?" || printf '%s\n' "$OUT"
+  OUT=$("$FLEET" tools "$n"); has "$n: the list says they wait" "$OUT" "comes with the next reopen: mcp:usersrv"; hasnt "$n: not that it has them" "$OUT" "didn't leave it out"
+done
+has "the browser too" "$("$FLEET" tools "${C}s")" "comes with the next reopen: mcp:usersrv, browser"
+cp "$T/codex.toml.all" "$CODEX_HOME/config.toml"
 start --cli kiro --tools base "$K" prompt "$T/p.txt"; eq "a Kiro lane" 0 "$RC"
 in_ ROUTE "fleet tools add $K web"; eq "it has everything: nothing to add" 0 "$RC"; has "says so" "$OUT" "nothing to add"
 python3 -u - "$KIT/lib" > "$T/unit.out" 2>&1 <<'E'
@@ -482,7 +497,19 @@ run("imported add again", "add", "L", "tool:Artifact")
 run("imported then", "L")
 put(tools={"answer": ["base"], "out": ["web"], "by": None, "at": None, "adds": [], "asks": []})
 run("artifact on", "ask", "tool:Artifact", "--why", "x")
-put(cli="codex", tools={"answer": ["base"], "out": [], "by": None, "at": None, "adds": ["tool:Workflow"], "asks": []})
+put(tools={"answer": ["base"], "out": ["tool:Artifact"], "by": None, "at": None, "adds": [], "asks": []})
+run("open ask", "ask", "tool:Artifact", "--why", "x")
+now = json.load(open(R))["L"]["tools"]
+put(tools=dict(now, out=[]))
+run("yes to what it has", "add", "L", "tool:Artifact")
+now = json.load(open(R))["L"]["tools"]
+print("== it stays")
+print("saved", json.dumps(now["adds"]), json.dumps(now["out"]), now["asks"][0]["state"])
+put(tools={"answer": ["base", "mcp:usersrv"], "out": ["mcp:usersrv"], "by": None, "at": None, "adds": [], "asks": []})
+run("answer waits", "L")
+put(cli="kiro", tools={"answer": ["base"], "out": [], "by": None, "at": None, "adds": ["tool:Workflow", "mcp:gone"], "asks": []})
+run("on kiro", "L")
+put(cli="codex", tools={"answer": ["base"], "out": ["tool:Workflow"], "by": None, "at": None, "adds": ["tool:Workflow"], "asks": []})
 run("moved to codex", "L")
 put(cli="claude", tools={"answer": "unanswered", "out": None, "by": None, "at": None, "adds": ["tool:Artifact"], "asks": []})
 print("== imported out")
@@ -523,7 +550,13 @@ has "imported: an add is taken" "$(part "imported add")" "Approved for L: tool:A
 has "and waits" "$(part "imported add again")" "comes with its next reopen"
 has "and is listed so" "$(part "imported then")" "comes with the next reopen: tool:Artifact"
 has "a start that gave Artifact by the box's setting: nothing to ask" "$(part "artifact on")" "didn't leave it out"
-has "an add its new CLI can't give says so" "$(part "moved to codex")" "a reopen doesn't bring it: tool:Workflow (codex can't give a lane tool:Workflow)"
+has "an add its new CLI can't give says so" "$(part "moved to codex")" "approved, but codex can't give it: tool:Workflow"
+has "a CLI that leaves nothing out: no claim about an add" "$(part "on kiro")" "left out: nothing, kiro starts with everything it has"
+hasnt "and none about its last start" "$(part "on kiro")" "didn't leave it out"
+has "an answer's name the start couldn't give waits" "$(part "answer waits")" "comes with the next reopen: mcp:usersrv"
+hasnt "and isn't said to be there" "$(part "answer waits")" "didn't leave it out"
+has "an ask still open when a setting gives Artifact: a yes sends nobody to a reopen" "$(part "yes to what it has")" "didn't leave it out, so it has it"
+eq "and stays" "$(part "it stays" | tail -1)" 'saved ["tool:Artifact"] [] approved'
 has "still no start here" "$(part "imported out")" "out None"
 has "an add from before the export waits too" "$(part "imported, answered")" "comes with the next reopen: web"
 has "no last start is made up" "$(part "imported, has it")" "at its first start here anyway"

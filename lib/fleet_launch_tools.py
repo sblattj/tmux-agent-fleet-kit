@@ -604,7 +604,7 @@ def make(o):
     applied = o.cli in APPLIED
     if not applied and r["lean"] and r["names"][0] != "all":
         out["notes"].append("the answer is recorded; %s lanes still start with everything" % o.cli)
-    left = list(dict.fromkeys(r["out"] + r["dropped"])) if applied else []
+    left = list(r["out"]) if applied else []
     out["record"] = dict(rec, answer=a["answer"] if saved else r["answer"], out=left)
     attached = _csv(o.mcp_attached)
     direct = _direct_only(o.cli, o.dir, lane_env, b) if any(n.startswith("mcp:") for n in r["names"]) else []
@@ -640,6 +640,7 @@ def make(o):
         left = [n for n in left if n != "tool:Artifact"]
     elif own is not None and "tool:Artifact" not in left:
         left.append("tool:Artifact")
+    left = _with_missing(left, r["dropped"])
     out["record"]["out"] = left
     out.update(deny=got["deny"], servers_off=off, env=env, kept=",".join(kept),
                blocked=",".join(t for t in BLOCK if t in got["deny"]), line=line(left))
@@ -673,6 +674,12 @@ def _denied_here(b, o, denied):
             or _is_browser(n) and fleet_roles.norm_server(BROWSER) in no]
 
 
+def _with_missing(left, missing):
+    """What a start records as left out: also what was asked for and not given. `fleet tools` goes by this alone: a name of
+    the answer or an add that isn't in it is one the lane has."""
+    return list(dict.fromkeys(left + missing))
+
+
 def _other_cut(o, r, b, off, blocked, left, out):
     """The set of a Codex or OpenCode lane, and what is really out there."""
     have = list(dict.fromkeys(list(b.servers) + _csv(o.mcp_attached)))
@@ -680,12 +687,16 @@ def _other_cut(o, r, b, off, blocked, left, out):
     if not any(_is_browser(n) for n in have) and "browser" in left:
         left.remove("browser")  # there is none to miss
     left = [n for n in left if b.servers.get(n[4:] if n.startswith("mcp:") else "", {"on": True})["on"]]
+    missing = list(r["dropped"])
     for n in r["names"]:
         if n.startswith("mcp:") and not b.servers.get(n[4:], {"on": True})["on"]:
             out["notes"].append("%s is switched off in %s's own config, so the lane doesn't get it" % (n, o.cli))
+            missing.append(n)
+        elif n == "browser" and not any(_is_browser(x) and b.servers.get(x, {"on": True})["on"] for x in have):
+            missing.append(n)
     got = r["set"]
     if o.cli == "opencode" and o.gen == "v2":
-        got, off, left = None, [], []
+        got, off, left, missing = None, [], [], []
         if lean:
             out["notes"].append("OpenCode 2 starts with everything, whatever the answer%s" % (
                 "" if blocked else ": nothing is left out"))
@@ -696,8 +707,9 @@ def _other_cut(o, r, b, off, blocked, left, out):
             out["notes"].append("skills: the list follows your own OPENCODE_DISABLE_* settings")
         elif skills:
             out["notes"].append("skills: names only; add `skills` for the descriptions")
+    left = _with_missing(left, missing)
     out["record"]["out"] = left
-    out["line"] = line(left)
+    out["line"] = line([n for n in left if n not in fleet_tools.CLAUDE_ONLY and n != "desktop"])  # nothing to ask for here
     cut = out["cut"] = other_clis.cut(o.cli, b, off, blocked, _csv(o.mcp_attached), got, out["line"], skills)
     back = [n for n in off if n in b.managed] + b.back(cut["config"]) if o.cli == "codex" \
         else [n for n in cut["off"] if n in b.managed] + b.back(cut["deny"])

@@ -405,9 +405,9 @@ def resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=Non
     notes = _uniq(notes)
     r = {"answer": first, "names": every, "out": [], "lean": True, "notes": notes, "servers": {}, "servers_off": [],
          "blocked": [], "guard": [], "dropped": []}
-    for n in _split(adds):  # the adds this start can't give, the browser's server under its one name
+    for n in _split(answer) + _split(adds):  # what was asked for and can't be given, the browser's server under its one name
         n = "browser" if role == "worker" and n == "mcp:" + BROWSER else n
-        if n and n not in more + r["dropped"]:
+        if n and n not in first + more + r["dropped"]:
             r["dropped"].append(n)
 
     def have(name):
