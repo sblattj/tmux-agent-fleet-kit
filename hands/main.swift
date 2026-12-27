@@ -1,5 +1,5 @@
 // Fleet Hands: the one small app of ours that may hold Screen Recording and Accessibility (issue #935, part A1).
-// It takes no option, environment variable or settings file. Its test button runs only when it is pressed.
+// Our code reads no option, environment variable or settings file (AppKit itself reads a few, none of them a rule). Its test button runs only when it is pressed.
 import AppKit
 
 // said first, before anything opens: a test waits for it, by then every library is loaded

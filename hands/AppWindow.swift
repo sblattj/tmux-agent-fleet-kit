@@ -28,6 +28,7 @@ import ApplicationServices
             MainActor.assumeIsolated { self?.readSwitches() }
         }
         window.makeKeyAndOrderFront(nil)
+        FileHandle.standardOutput.write(Data("window open\n".utf8))  // for the test that starts the app
     }
 
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {

@@ -33,7 +33,15 @@ mode=${1:-}
 number=1
 commit="none, a test build"
 work=""  # set below; `tool` is not used before
-cleanup() { if [ -n "$work" ]; then /bin/rm -rf "${work:?}"; fi; }
+old="" new="" aside=""  # set when the app is placed
+cleanup() {
+    if [ -n "$aside" ] && [ -d "$aside" ]; then  # stopped half way: the old app goes back, unless the new one is in
+        if [ -e "$old" ]; then /bin/rm -rf "${aside:?}"
+        else /bin/mv "$aside" "$old" || printf 'build.sh: the old app is still at %s\n' "$aside" >&2; fi
+    fi
+    if [ -n "$new" ] && [ -d "$new" ]; then /bin/rm -rf "${new:?}"; fi
+    if [ -n "$work" ]; then /bin/rm -rf "${work:?}"; fi
+}
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 work=$(/usr/bin/mktemp -d /tmp/fleet-hands-build.XXXXXX) || die "can't make a temp folder"
@@ -49,6 +57,9 @@ install)
     [ "$head" = "$sha" ] || die "this checkout is at $head, not at the commit you gave"
     dirty=$(tool git -C "$here" status --porcelain --ignored --untracked-files=all -- . 2>/dev/null) || die "git can't read this checkout"
     [ -z "$dirty" ] || die "hands/ holds changes that are not committed; nothing was built"
+    # git status can be told to overlook a file, so this script's own text is compared too
+    [ "$(tool git hash-object "$here/build.sh")" = "$(tool git -C "$here/.." rev-parse "$sha:hands/build.sh" 2>/dev/null)" ] \
+        || die "build.sh holds changes that are not committed; nothing was built"
     # two lists come back (all, and the trusted ones), so the same certificate can show twice
     ids=$(tool security find-identity -p codesigning 2>/dev/null | /usr/bin/awk -v n="\"$CERT\"" 'index($0, n) {print $2}' | /usr/bin/sort -u)
     [ -n "$ids" ] || die "no certificate named \"$CERT\" in your keychain; make it first (step 1 of the page)"
@@ -86,7 +97,7 @@ fi
 app="$work/$APP"
 /bin/mkdir -p "$app/Contents/MacOS" || die "can't write to $work"
 printf '// written by build.sh\nlet buildCommit = "%s"\nlet buildNumber = %s\n' "$commit" "$number" > "$work/BuildInfo.swift"
-cat > "$app/Contents/Info.plist" <<PLIST
+/bin/cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -124,14 +135,10 @@ after=$(requirement "$app")
 [ -d "$dest" ] || /bin/mkdir "$dest" || die "can't make $dest"
 aside="$dest/.fleet-hands-old.$$"
 new="$dest/.fleet-hands-new.$$"
-/bin/cp -R "$app" "$new" || { /bin/rm -rf "${new:?}"; die "can't write to $dest; nothing was installed"; }
-if [ -d "$old" ]; then /bin/mv "$old" "$aside" || { /bin/rm -rf "${new:?}"; die "can't move the old app; it is unchanged"; }; fi
-if ! /bin/mv "$new" "$old"; then
-    if [ -d "$aside" ]; then /bin/mv "$aside" "$old"; fi
-    /bin/rm -rf "${new:?}"
-    die "can't place the new app; the old one is back"
-fi
-if [ -d "$aside" ]; then /bin/rm -rf "${aside:?}"; fi
+/bin/cp -R "$app" "$new" || die "can't write to $dest; nothing was installed"
+if [ -d "$old" ]; then /bin/mv "$old" "$aside" || die "can't move the old app; it is unchanged"; fi
+/bin/mv "$new" "$old" || die "can't place the new app; putting the old one back"
+/bin/rm -rf "${aside:?}"
 
 say "ready: $old (build $number)"
 say "signature rule: $after"

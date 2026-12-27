@@ -9,7 +9,8 @@
            it loads once that check is off too.
   button   the test button's steps against a made-up Mac (hands/checks/button_checks.swift, its own program).
   install  the refusals of `build.sh install`: wrong commit, changed files, no certificate. HOME is a scratch folder, so
-           macOS sees no login keychain and nothing can land in the real ~/Applications.
+           macOS sees no login keychain and nothing can land in the real ~/Applications. An install that succeeds needs
+           the certificate, so no test runs one; the placing step it shares with `adhoc` is tested in build.
 
 The app is started here, straight from the terminal, and stopped as soon as it says it runs. macOS then charges it to
 the terminal, whose permissions it may borrow, so nothing here presses its button, sends a click or key, or takes a
@@ -133,6 +134,10 @@ class Built(Mac):
         self.assertTrue(libs)
         self.assertEqual([x for x in libs if not x.strip().startswith(("/usr/lib/", "/System/Library/"))], [])
 
+    def test_1_window_opens(self):
+        """Past its first line the app gets as far as its window, and doesn't end by itself."""
+        self.assertIsNone(self.started(self.app, until="window open").poll())
+
     def test_1_controls(self):
         """The two readings above can tell: a copy without the runtime, and one with an entitlement."""
         self.assertNotIn("runtime", self.flags(self.copy("no-runtime")))
@@ -152,8 +157,8 @@ class Built(Mac):
         self.assertFalse(self.loads(self.copy("env-only", "-o", "runtime", "--entitlements", env_only)),
                          "library validation let a foreign library in")
 
-    def started(self, app, **more):
-        """Start the app straight from its file; returns it once its first line of code ran."""
+    def started(self, app, until="Fleet Hands runs", **more):
+        """Start the app straight from its file; returns it once it printed `until` (default: its first line of code)."""
         out = os.path.join(self.tmp, "app.out")
         with open(out, "wb") as f:
             p = subprocess.Popen([os.path.join(app, "Contents/MacOS/Fleet Hands")], stdout=f, stderr=f,
@@ -161,7 +166,7 @@ class Built(Mac):
         self.addCleanup(self.stop, p)
         end = time.time() + WAIT
         text = ""
-        while "Fleet Hands runs" not in text:  # libraries load before that line
+        while until not in text:  # libraries load before the first line
             self.assertIsNone(p.poll(), "the app ended before it said it runs: " + text)
             self.assertLess(time.time(), end, "the app didn't say it runs: " + text)
             time.sleep(0.02)
@@ -199,6 +204,27 @@ class Built(Mac):
         self.assertIn("same signature rule as the app it replaced: NO", said)  # a throwaway signature is new each time
         self.assertIn("runtime", self.flags(app))
         self.assertEqual(os.listdir(out), [APP])
+
+    def test_stopped_half_way_puts_the_old_app_back(self):
+        """A copy of the script that gets Ctrl-C's signal between moving the old app aside and placing the new one."""
+        out = os.path.join(self.tmp, "stopped")
+        os.mkdir(out)
+        app = os.path.join(out, APP)
+        shutil.copytree(self.app, app, symlinks=True)
+        before = self.signature(app)
+        hands = os.path.join(self.tmp, "hands-stopped")
+        shutil.copytree(os.path.join(ROOT, "hands"), hands)
+        with open(BUILD) as f:
+            text = f.read()
+        place = '/bin/mv "$new" "$old" ||'
+        self.assertEqual(text.count(place), 1)
+        with open(os.path.join(hands, "build.sh"), "w") as f:
+            f.write(text.replace(place, "[ ! -e \"$old\" ] && echo half way; kill -INT $$\n" + place))
+        r = run("/bin/bash", os.path.join(hands, "build.sh"), "adhoc", out, env=self.env)
+        self.assertEqual(r.returncode, 130, r.stderr)
+        self.assertIn("half way", r.stdout)
+        self.assertEqual(os.listdir(out), [APP])
+        self.assertEqual(self.signature(app), before)
 
     def test_adhoc_only_under_tmp(self):
         outside = os.path.join(ROOT, "hands")
@@ -267,6 +293,13 @@ class Install(Mac):
         self.git("checkout", "-q", "--", "hands")
         open(os.path.join(self.repo, "hands/extra.swift"), "w").close()
         self.refused("not committed", "install", self.sha)
+
+    def test_changed_script_git_was_told_to_overlook(self):
+        self.git("update-index", "--skip-worktree", "hands/build.sh")
+        with open(os.path.join(self.repo, "hands/build.sh"), "a") as f:
+            f.write("# changed\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.refused("build.sh holds changes", "install", self.sha)
 
     def test_build_number(self):
         for bad in ("0", "x", "2;ls", "1000"):

@@ -11,6 +11,9 @@ import Foundation
     var role = "AXTextArea", isTextEdit = true
     var resetsHardware = false, resetsSession = true
     var humanAt: Double?       // the human touches the mouse at this time
+    var onlyHardware = false, onlySession = false  // that touch shows on one clock only
+    var switchesAwayAtLook: Int?  // the human goes to another app while macOS answers this look at the element
+    var looks = 0, letterWentElsewhere = false
     var at = CGPoint(x: 5, y: 5)
     var dropsLetter = false
     // what happened
@@ -32,11 +35,16 @@ import Foundation
     }
     func element(at point: CGPoint) throws -> Element {
         if !did.contains("name") { did.append("name") }
+        looks += 1
+        if looks == switchesAwayAtLook { front = false }
         guard access || nameLeaks else { throw Failed(why: "may not ask") }
         return Element(isTextEdit: isTextEdit, role: role, describedAs: "text", window: "Untitled", characters: characters)
     }
     func idle() -> Idle {
-        if let h = humanAt, now >= h { lastHardware = max(lastHardware, h); lastSession = max(lastSession, h) }
+        if let h = humanAt, now >= h {
+            if !onlySession { lastHardware = max(lastHardware, h) }
+            if !onlyHardware { lastSession = max(lastSession, h) }
+        }
         return Idle(hardware: now - lastHardware, session: now - lastSession)
     }
     func pointer() -> CGPoint { at }
@@ -50,6 +58,7 @@ import Foundation
     }
     func typeLetterX() throws {
         did.append("letter")
+        if !front { letterWentElsewhere = true }
         if access && !dropsLetter { characters += 1; sent() }
     }
     func sleep(_ seconds: Double) async { now += seconds }
@@ -115,6 +124,9 @@ import Foundation
             ("a button in the middle", { $0.role = "AXButton" }),
             ("another app's text area", { $0.isTextEdit = false }),
             ("the human moved in the countdown", { $0.humanAt = 3 }),
+            ("moved, seen by the hardware clock only", { $0.humanAt = 3; $0.onlyHardware = true }),
+            ("moved, seen by the session clock only", { $0.humanAt = 3; $0.onlySession = true }),
+            ("a document with text in it", { $0.characters = 5000 }),
         ]
         for (name, change) in quiet {
             (mac, lines, line) = await press(change)
@@ -127,8 +139,14 @@ import Foundation
         // between click and letter
         (mac, lines, line) = await press { $0.coveredAfterClick = true }
         check("covered after the click: no letter", !mac.did.contains("letter") && line("Letter")?.outcome == .notTried, lines)
-        (mac, lines, line) = await press { $0.humanAt = 7 }
+        (mac, lines, line) = await press { $0.humanAt = 7.5 }
         check("human moved after the click: no letter", mac.did.contains("click") && !mac.did.contains("letter"), lines)
+
+        // the human goes to another app while macOS is still answering, at whichever look
+        for n in 1...6 {
+            (mac, lines, line) = await press { $0.switchesAwayAtLook = n }
+            check("switched away at look \(n): no letter elsewhere", !mac.letterWentElsewhere, lines)
+        }
 
         (mac, lines, line) = await press { $0.dropsLetter = true }
         check("letter lost", line("Letter")?.outcome == .failed, lines)

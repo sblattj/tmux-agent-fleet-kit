@@ -62,7 +62,7 @@ struct Line: Equatable {
 }
 
 let countdownSeconds = 5
-let handsOff = 4.0      // the click needs this much quiet: nobody touched anything since the countdown began
+let handsOff = 5.0      // the click needs this much quiet: hands off for the length of the countdown
 let settle = 2.0        // wait between click and letter, so the letter's idle time starts from a known value
 let letterQuiet = 1.5   // quiet needed before the letter: the click itself may have set the clock back
 
@@ -120,15 +120,20 @@ private func idleText(_ before: Idle, _ after: Idle) -> String {
     do { add("Picture", .worked, "\(try await mac.picture(of: target)), shown below. It must show TextEdit only") }
     catch { add("Picture", .failed, why(error)) }
 
-    /// Why no click or key may go out now, or nil. Looked at again right before each of the two.
+    /// Why no click or key may go out now, or nil. Asked right before each of the two, with nothing slow after it:
+    /// naming the element can take seconds, so it comes first, and who is in front and the idle time come last.
     func blocked(quiet: Double) -> String? {
+        if access {  // with the switch off macOS won't say what is there, and the click should go nowhere
+            guard let e = try? mac.element(at: point) else { return "macOS didn't say what is in the middle of the window" }
+            guard e.isTextEdit, e.role == "AXTextArea" else {
+                return "the middle of the window is not TextEdit's text area but \(e.role)"
+            }
+            guard e.characters == 0 else {
+                return "the document is not empty. Use a new one, or delete its text"
+            }
+        }
         guard mac.isInFront(target, at: point) else {
             return "TextEdit is not in front, or something covers the middle of its window (a macOS question, maybe)"
-        }
-        if access {  // with the switch off macOS won't say what is there, and the click should go nowhere
-            guard let e = try? mac.element(at: point), e.isTextEdit, e.role == "AXTextArea" else {
-                return "the middle of the window is not a TextEdit text area"
-            }
         }
         let idle = mac.idle()
         if min(idle.hardware, idle.session) < quiet {
@@ -161,7 +166,7 @@ private func idleText(_ before: Idle, _ after: Idle) -> String {
     if near(pointerBefore, point) {
         add("Click", .sent, "the pointer was already there, so I can't tell if it arrived. " + clickIdle)
     } else if near(pointerAfter, point) {
-        add("Click", .worked, "the pointer jumped to the middle of the window. " + clickIdle)
+        add("Click", .worked, "the pointer jumped to the middle of the window (that doesn't show that TextEdit took the click). " + clickIdle)
     } else {
         add("Click", .failed, "sent, but the pointer did not move there. " + clickIdle)
     }
@@ -171,7 +176,6 @@ private func idleText(_ before: Idle, _ after: Idle) -> String {
         add("Letter", .notTried, reason)
         return finish()
     }
-    let charsBefore = (try? mac.element(at: point))?.characters
     let beforeLetter = mac.idle()
     do { try mac.typeLetterX() } catch {
         add("Letter", .failed, why(error))
@@ -179,8 +183,8 @@ private func idleText(_ before: Idle, _ after: Idle) -> String {
     }
     await mac.sleep(0.3)
     let letterIdle = idleText(beforeLetter, mac.idle())
-    if let a = charsBefore, let b = (try? mac.element(at: point))?.characters {
-        add("Letter", b == a + 1 ? .worked : .failed, "the document went from \(a) to \(b) characters. " + letterIdle)
+    if access, let n = (try? mac.element(at: point))?.characters {  // it was empty, or blocked() had stopped us
+        add("Letter", n == 1 ? .worked : .failed, "the document went from 0 to \(n) characters. " + letterIdle)
     } else {
         add("Letter", .sent, "look at the document: is there an x? " + letterIdle)
     }

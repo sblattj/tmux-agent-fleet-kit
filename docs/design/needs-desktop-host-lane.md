@@ -1,6 +1,7 @@
 # `--needs desktop`: a small app of our own that uses the Mac for one lane (issue #935)
 
-Status: spec and build plan only. The app does not exist yet; no certificate was made and no permission changed. Of the
+Status: spec and build plan. Of the app only part A1 is built (`hands/`), and its watched test W1 has not been run; no
+certificate was made and no permission changed. Of the
 earlier design only B1 is on `main` (see "What happens to the code already written"). Rewritten 2026-12-27 after the
 human chose (decisions desk, Q1621 b): "Build our own app that does the clicking itself, and give its tools only to the
 desktop lane". It replaces the Terminal.app design (1a0ea5c0 and before) and the VM plan (branch
