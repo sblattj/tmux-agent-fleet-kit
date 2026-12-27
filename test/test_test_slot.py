@@ -611,9 +611,9 @@ class LoadWidth(unittest.TestCase):
     def test_the_other_leg_is_seen_only_while_it_works_in_its_vm_for_this_commit(self):
         d = self.dir()
         script, orb, sha = os.path.join(d, "release_gate_linux_leg.sh"), os.path.join(d, "orb"), "ab" * 20
-        os.symlink("/bin/sleep", orb)
+        os.symlink(shutil.which("bash"), orb)  # not sleep: on some Linux that is one binary that goes by its name
         with open(script, "w") as f:  # first it waits for a suite lock, then an orb client runs under it
-            f.write(f"touch {d}/waiting\nread -r _\n{orb} 300 & echo $! > {d}/pid\nwait\n")
+            f.write(f"touch {d}/waiting\nread -r _\n{orb} -c 'while :; do sleep 1; done' & echo $! > {d}/pid\nwait\n")
         p = subprocess.Popen(["bash", script, sha, "logs"], stdin=subprocess.PIPE)
         self.addCleanup(p.stdin.close)
         self.addCleanup(lambda: (p.kill(), p.wait()))
@@ -634,7 +634,8 @@ class LoadWidth(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         return d
 
-    # The real script, start to end. Its clock runs 60 times as fast and its load comes from a file the test writes.
+    # The real scripts, start to end, both on a made-up machine with 18 cores (a CI runner has 4, and the slot shares
+    # those out). The clock runs 60 times as fast and the load comes from a file the test writes.
     DRIVER = """
 import os, subprocess, sys, threading, time
 real, path = time.monotonic, sys.argv[1]
@@ -672,7 +673,7 @@ exec(code, main.__dict__)
                    UP=str(root / "up"), LOAD_FILE=str(root / "load"), **extra)
         log = root / "log"
         with log.open("w") as f:
-            p = subprocess.Popen([sys.executable, SLOT, "run", "--", sys.executable, str(root / "driver.py"),
+            p = subprocess.Popen([sys.executable, str(root / "driver.py"), SLOT, "run", "--", sys.executable, str(root / "driver.py"),
                                   str(root / "test" / "run_all.py"), "-o", str(root / "out"), *args],
                                  env=env, stdout=f, stderr=f, start_new_session=True)
 
@@ -724,7 +725,7 @@ exec(code, main.__dict__)
         env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k != "GITHUB_ACTIONS"}
         env.update(FLEET_STATE=str(root / "state"), FLEET_TEST_SLOTS="1", HOME=str(root), XDG_CACHE_HOME=str(root / "cache"),
                    LOAD_FILE=str(root / "load"))
-        r = subprocess.run([sys.executable, SLOT, "run", "--", sys.executable, str(root / "driver.py"),
+        r = subprocess.run([sys.executable, str(root / "driver.py"), SLOT, "run", "--", sys.executable, str(root / "driver.py"),
                             str(root / "test" / "run_all.py"), "-j", "8", "-o", str(root / "out2"), "test_big"], env=env,
                            capture_output=True, text=True, timeout=90)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

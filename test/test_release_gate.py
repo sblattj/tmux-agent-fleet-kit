@@ -401,8 +401,8 @@ class ReleaseGate(unittest.TestCase):
         self.assertEqual(self.leg_line(p.stdout, "mac").group(1), "PASS")
         with open(fake) as f:
             got = json.load(f)
-        jobs = str(min(os.cpu_count() or 1, 16))
-        self.assertEqual(got["argv"][:2], ["-j", jobs])  # FLEET_TEST_SLOTS=1: one slot holds every core (at most 16)
+        jobs = str(min(os.cpu_count() or 1, 8))
+        self.assertEqual(got["argv"][:2], ["-j", jobs])  # one slot holds every core, and the runner takes at most 8 (#611)
         self.assertNotEqual(os.path.realpath(got["cwd"]), os.path.realpath(self.repo))
         p = self.gate("run", "--legs", "mac", FAKE_RUN_ALL_RC="1", **env)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
@@ -448,13 +448,13 @@ class ReleaseGate(unittest.TestCase):
 
     def test_mac_leg_runs_in_a_test_slot_with_its_jobs_share(self):
         """issue #675: the real mac leg runs under fleet test-slot run, so its run_all gets the slot's -j share
-        (cores / N, at most 16) and the slot is free again when the leg ends."""
+        (cores / N, at most 8) and the slot is free again when the leg ends."""
         fake = os.path.join(self.tmp, "run_all.json")
         p = self.gate("run", "--legs", "mac", FAKE_RUN_ALL_OUT=fake, FLEET_RELEASE_GATE_MAC_LEG="", FLEET_TEST_SLOTS="2")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         with open(fake) as f:
             got = json.load(f)
-        self.assertEqual(got["argv"][:2], ["-j", str(max(1, min((os.cpu_count() or 1) // 2, 16)))])
+        self.assertEqual(got["argv"][:2], ["-j", str(max(1, min((os.cpu_count() or 1) // 2, 8)))])
         self.assertRegex(p.stdout, rf"test-slot: SLOT 1/2 holder=release-gate:{self.sha[:12]} jobs=\d+")
         self.assertEqual(os.listdir(os.path.join(self.state, "test-slots")), [".mutex"], "slot freed after the leg")
 

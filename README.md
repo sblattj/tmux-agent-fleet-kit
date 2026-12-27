@@ -3265,7 +3265,7 @@ fleet release-gate run [--commit SHA] [--legs mac,linux] [--repo DIR] [--timeout
 fleet release-gate status SHA [--json]
 ```
 
-- `run` checks the commit (default `HEAD`) out in a clean detached worktree under a temp dir and runs two legs there in parallel. The mac leg is `test/run_all.py -j min(cpu,16)`. The linux leg is `test/release_gate_linux_leg.sh <sha> <logdir>`, which runs the Linux suite for that commit inside an OrbStack machine (never Docker). Each leg prints one line as it ends, then the gate prints the overall line:
+- `run` checks the commit (default `HEAD`) out in a clean detached worktree under a temp dir and runs two legs there in parallel. The mac leg is `test/run_all.py -j <its share of the slot, at most 8>`. The linux leg is `test/release_gate_linux_leg.sh <sha> <logdir>`, which runs the Linux suite for that commit inside an OrbStack machine (never Docker). Each leg prints one line as it ends, then the gate prints the overall line:
 
   ```
   GATE-LEG mac PASS 3f2a...e91c 842s ~/.local/state/fleet/release-gate/logs/3f2a...e91c-20261212T191000/mac.log
