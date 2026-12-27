@@ -709,3 +709,4 @@ test_tools_ask_add.sh	213.0
 test_tools_apply.sh	350.0
 test_tools_apply_unit.py	3.5
 test_tools_carried.sh	415.0
+test_tools_ls_tick.sh	70.0

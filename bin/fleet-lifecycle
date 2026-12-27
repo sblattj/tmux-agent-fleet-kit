@@ -111,13 +111,18 @@
 # a row (roles.toml, 3) with no progress, or whose first OpenCode request is already past the point it compacts at. An
 # OpenCode v1 lane's goal loop is halted; the row gets `stalled`; ROUTE and DECIDE get one line each (issue #975,
 # lib/fleet_compact_loop.py; also from fleet tick --hooks-only, stderr under --json; FLEET_TICK_NO_COMPACT_LOOP=1 skips it).
+# `WARN TOOL-MISSING NAME TOOL: ...` once per such lane and tool it was started without, called all the same, and has not
+# asked for; ROUTE gets the line (issue #1163, lib/fleet_tools_watch.py; the same skip).
+# `TOOLS told ROUTE: ...` when an ask for a tool has had no answer for 10 minutes, an add has been on its way for 30, or
+# roles.toml has kept lanes from starting for 30; again after as long (issue #1163; also from fleet tick --hooks-only).
 # `WARN REPEAT-LOOP NAME: ...` per such lane whose latest calls are the same one with the same result, [compact_loop] repeats
 # times or more in a row (roles.toml, 4) with no file change; ROUTE and DECIDE get one line each, nothing is stopped (#982).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); keep-shell = a claude worker that would be park but has a
 # background command running in its session (Claude status `shell`, issue #390; fleet park refuses it without --force,
-# cleanup skips it); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
+# cleanup skips it); keep-tool-ask / keep-tool-add = a worker that would be park but has asked for a tool nobody
+# answered yet, or has one on its way (issue #1163; cleanup skips it too); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
 # replaced by the four desks): `fleet forget` it; - = nothing. Workers are parked by goal state; route, decide and listen (#230) never are.
 # A watch/learn/auth/browse/outbox/inbox desk is parked (action park, `fleet park NAME`) only when roles.toml sets idle_park for its role
 # (issue #143), it is live and idle that long, and no unread inbox line is under 3600 s old; a message reopens it, and so
@@ -1284,6 +1289,18 @@ def before_idle_compact(name, e, last):
     return last
 
 
+def tools_wait(e):
+    """"ask" while nobody has answered a tool the lane asked for, "add" while one is on its way, else "" (issue #1163)."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or not (e.get("toolsPending") or e.get("tools")):
+        return ""
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    import fleet_tools_watch
+    asks, coming = fleet_tools_watch.waits(e)
+    return "ask" if asks else "add" if coming else ""
+
+
 def facts(name, e, act):
     pane = e.get("pane") or ""
     alive = acp_alive(name) if e.get("transport") == "acp" else pane_is_live(name, e, act)
@@ -1309,7 +1326,7 @@ def facts(name, e, act):
     shell = bool(alive and role == "worker" and e.get("cli") == "claude" and lane_bg_shell(e))
     if alive and desk_idle_park_secs(role):
         shell = desk_command_runs(e, launched)
-    action = "-"
+    action, tools = "-", tools_wait(e)
     if status == "live" and role == "worker":
         if gs == "none":
             action = "orchestrator-decides"
@@ -1320,6 +1337,8 @@ def facts(name, e, act):
                                                 # its goal ended on GOAL WAIT: idle until an answer or a wake (#273)
         if action == "park" and shell:
             action = "keep-shell"               # issue #390: a park would kill the background command
+        if action == "park" and tools:
+            action = "keep-tool-" + tools       # issue #1163: it has asked for a tool, or one is on its way to it
     elif status == "live" and alive and not turn and young == 0 and last and desk_idle_park_secs(role) \
             and NOW - last >= desk_idle_park_secs(role) \
             and not desk_cron_wake_due(name, role, last) and not pane_owner().paneless_adopted(e):
@@ -1332,7 +1351,7 @@ def facts(name, e, act):
         action = "forget"                       # `fleet forget` without --force refuses a live pane
     return {"name": name, "cli": e.get("cli"), "role": role, "tier": e.get("model") or "-", "status": status,
             "pane": pane, "paneAlive": alive, "goalUnread": e.get("session_id") in GOAL_UNREAD, "goalState": gs, "goalStoppedAt": int(since) if gs == "stopped" else 0,
-            "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell,
+            "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell, "toolsWait": tools,
             "turnOpen": bool(turn), "turn": {True: "open", False: "idle", "waiting": "dialog"}.get(turn, "unknown"),  # #1053
             "launchedAt": int(launched), "goalCompletedAt": completed,
             "session_id": e.get("session_id"), "sides": sides_by_parent().get(name, []),
@@ -1759,16 +1778,25 @@ def rearm_tick(args):
 
 
 def tools_tick(args):
-    """Issue #1161: go on with an add of a tool that was cut off, else start the next one whose lane can be closed now
-    (lib/fleet_tools_apply.py tick): one per run, detached. Skipped with FLEET_TICK_READONLY=1; its lines go to stderr
-    under --json. Never fails tick."""
+    """Issue #1163: remind ROUTE of the asks and adds that wait, and of a broken roles.toml (lib/fleet_tools_watch.py
+    remind). Issue #1161: go on with an add of a tool that was cut off, else start the next one whose lane can be closed
+    now (lib/fleet_tools_apply.py tick): one per run, detached. Skipped with FLEET_TICK_READONLY=1; their lines go to
+    stderr under --json. Never fails tick."""
     lib = os.environ.get("FLEET_KIT_LIB")
-    if not lib or os.environ.get("FLEET_TICK_READONLY") == "1" \
-            or not any(isinstance(e, dict) and e.get("toolsPending") for e in load_roster().values()):
+    if not lib or os.environ.get("FLEET_TICK_READONLY") == "1":
         return
+    rows = [e for e in load_roster().values() if isinstance(e, dict)]
+    pending = any(e.get("toolsPending") for e in rows)
+    if pending or any(tools_wait(e) for e in rows) or os.path.lexists(os.path.join(STATE, "roles-broken.json")):
+        tools_run(args, lib, "fleet_tools_watch.py", "remind", 60)
+    if pending:
+        tools_run(args, lib, "fleet_tools_apply.py", "tick", 110)
+
+
+def tools_run(args, lib, script, verb, limit):
     try:
-        p = subprocess.run([sys.executable, os.path.join(lib, "fleet_tools_apply.py"), "tick"], capture_output=True, text=True,
-                           timeout=110, env=dict(os.environ, FLEET_STATE=STATE))
+        p = subprocess.run([sys.executable, os.path.join(lib, script), verb], capture_output=True, text=True,
+                           timeout=limit, env=dict(os.environ, FLEET_STATE=STATE))
     except (OSError, subprocess.SubprocessError) as e:
         print("WARN tools tick: %s" % e, file=sys.stderr)
         return
@@ -1777,6 +1805,13 @@ def tools_tick(args):
     for ln in p.stdout.splitlines():
         if ln.startswith("TOOLS "):
             print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+
+
+def tools_of(e):
+    """What the lane was started without, and each name it ever asked for (issue #1163)."""
+    rec = e.get("tools") if isinstance(e.get("tools"), dict) else {}
+    asks = rec.get("asks") if isinstance(rec.get("asks"), list) else []
+    return {"out": rec.get("out"), "asked": [a.get("name") for a in asks if isinstance(a, dict)]}
 
 
 def compact_loop_tick(args):
@@ -1800,7 +1835,7 @@ def compact_loop_tick(args):
             lanes.append({"name": name, "cli": cli, "session_id": sid, "port": e.get("port"), "dir": e.get("dir"),
                           "opencodeApi": e.get("opencodeApi"), "file": f(sid) if f else None,
                           "since": max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt"))),
-                          "stalled": bool(e.get("stalled"))})
+                          "stalled": bool(e.get("stalled")), "laneId": e.get("laneId"), "tools": tools_of(e)})
         if not lanes:
             return
         p = subprocess.run([sys.executable, os.path.join(lib, "fleet_compact_loop.py"), "tick"], text=True,
@@ -1810,7 +1845,7 @@ def compact_loop_tick(args):
             print("WARN compact-loop tick: %s" % ((p.stderr.strip().splitlines() or ["rc=%d" % p.returncode])[-1]),
                   file=sys.stderr)
         for ln in p.stdout.splitlines():
-            if ln.startswith(("WARN COMPACT-LOOP ", "WARN REPEAT-LOOP ")):
+            if ln.startswith(("WARN COMPACT-LOOP ", "WARN REPEAT-LOOP ", "WARN TOOL-MISSING ")):
                 print(ln, file=sys.stderr if "--json" in args else sys.stdout)
     except Exception as e:  # bookkeeping: never breaks the tick
         print("WARN compact-loop tick: %s" % e, file=sys.stderr)
@@ -1957,7 +1992,7 @@ def cmd_scan(args):
     fs = [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
     quiet = [f for f in fs if f["status"] == "live" and f["role"] == "worker" and f["paneAlive"]
              and f["goalState"] == "none" and f["lastActive"] and NOW - f["lastActive"] > QUIET
-             and not pr_loop_waiting(f["name"]) and not f["bgShell"] and not f["turnOpen"]]
+             and not pr_loop_waiting(f["name"]) and not f["bgShell"] and not f["turnOpen"] and not f["toolsWait"]]
     dead = [{"name": f["name"], "pane": f["pane"]} for f in fs if f["status"] == "live" and not f["paneAlive"]]
     stalled = [f for f in fs if f["action"] == "park-stalled"]
     # (7) a finished worker row: parked or done, pane gone, goal stopped/achieved/none, silent longer than STALE.
@@ -1966,7 +2001,7 @@ def cmd_scan(args):
     for f in fs:
         if f["role"] != "worker" or f["status"] not in ("parked", "done") or f["paneAlive"]:
             continue
-        if f["goalState"] not in ("stopped", "achieved", "none"):
+        if f["goalState"] not in ("stopped", "achieved", "none") or f["toolsWait"]:  # its row holds the ask (#1163)
             continue
         last = max(f["lastActive"], to_epoch(r[f["name"]].get("parkedAt")))
         if last and NOW - last > STALE:

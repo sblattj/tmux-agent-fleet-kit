@@ -77,7 +77,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_TICK_NO_UNREAD | unset | `1`: `fleet tick` skips the unread alarm |
 | FLEET_TICK_NO_APPROVAL | unset | `1`: `fleet tick` and `fleet tick --hooks-only` skip the approval-dialog check (issue #370) |
 | FLEET_TICK_NO_REARM | unset | `1`: `fleet tick` and `fleet tick --hooks-only` start no owed goal re-arm (issue #902) |
-| FLEET_TICK_NO_COMPACT_LOOP | unset | `1`: `fleet tick` and `fleet tick --hooks-only` skip the compaction-loop check (issue #975) |
+| FLEET_TICK_NO_COMPACT_LOOP | unset | `1`: `fleet tick` and `fleet tick --hooks-only` skip the compaction-loop check (issue #975) and the look for calls to a tool the lane was started without (issue #1163) |
 | FLEET_HALT_WAIT | `15` | seconds the compaction-loop check waits for an OpenCode goal to leave `active` after `/goal halt`, before it aborts the turn (issue #975) |
 | FLEET_PARK_REOPENS | unset | `1`, set by `fleet restore`: the park is followed by a reopen, so it leaves DECIDE no `PARKED-UNMET` line (issue #975) |
 | FLEET_GOAL_REARM_OWED_WARN | `7200` | seconds a goal re-arm may stay owed before each tick prints a `WARN goal re-arm` line (issue #902) |
@@ -298,7 +298,8 @@ and `unknown` as alive; closing a pane or typing into it needs `own`. So a launc
 fleet launch [--cli claude|codex|opencode|kiro|agy] [--role R] [--model M] [--dir D] [--split right|left|above|below --of NAME [--size PCT] | --split-right-of NAME] [--dry-run] [--no-proof] [--yes]
              <name> goal <condition.txt> | prompt <text|file> | desk [text|file] | resume <session-id>
 fleet ls                      roster + liveness (pane alive?) + mesh=yes|no, one line per lane; items=N bundle="R" or
-                              items=N BUNDLED-NO-REASON when the goal names 2+ issue/PR refs (issue #152)
+                              items=N BUNDLED-NO-REASON when the goal names 2+ issue/PR refs (issue #152); on a worker
+                              tools=..., ask=ID:NAME AGE and tools-pending=NAMES ("Lean tools", 9)
 fleet attach [NAME]           tmux attach -t $FLEET_TMUX_SESSION; NAME selects that desk or lane's window and pane first (#644)
 fleet layout                  print the tmux window/pane map
 fleet stop <name>             kill that pane (asks nothing; used by tests and retire)
@@ -3540,6 +3541,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   by its text. At `keep-shell` also: `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. A claude
   desk with `idle_park` set is held the same way (`keep-shell`, `bgShell`) while a background command runs; only Monitors
   hold no desk, and `fleet desks off` goes on (issue #1124).
+  A worker that would be `park` but has asked for a tool nobody answered gets ACTION `keep-tool-ask`, and one with an add
+  on its way `keep-tool-add` (issue #1163; `--json` has it as `toolsWait`, `ask`, `add` or empty). `fleet cleanup` parks
+  neither, and does not forget the row of a parked one.
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
   of `type` `page` from a read-only `GET <CDP base>/json/list` (the same base as `fleet browse`, 1.5 s timeout);
   A = pages with a cdp-toolkit origin record `origin-chrome-<targetId>.json` in `$CDP_ARTIFACT_DIR` (default
@@ -6128,3 +6132,34 @@ Parts 4 to 6 below are how a launch uses the first two.
 - Codex keeps its first instructions when a session is resumed, so the message says that their "Left out here" line no longer
   counts for this tool, also after a compaction.
 - `FLEET_TOOLS_APPLY_SPAWN=0` only logs a start; `FLEET_TOOLS_APPLY_DIE=POINT` kills a run at that point (both for tests).
+
+**9. Who waits for a tool** (`lib/fleet_tools_watch.py`, issue #1163)
+
+- **`fleet ls`** has a column for each worker lane: `tools=base,agents` (the answer), `tools=base+browser` (and what was added
+  later), `tools=all`, `tools=all(unanswered)` (started without an answer), `tools=all(old)` (from before the kit asked),
+  `tools=?` (a record that can't be read). `(has-all)` after an answer: a Kiro, agy or OpenCode 2 lane, which starts with
+  everything all the same. `ask=T7:browser 12m` is an ask nobody has answered, with its age (several with a comma);
+  `tools-pending=browser` an approved tool that isn't there yet, which `tools=` leaves out until it is.
+- **Reminders**, by `fleet tick` with and without `--hooks-only`, to a ROUTE that runs or finds them later (no desk is reopened for it):
+
+  | What | First | Again | Who |
+  |---|---|---|---|
+  | `TOOL-ASK`: an ask nobody has answered | 10 minutes after it | every 10 minutes | ROUTE; with the third DECIDE gets one line, also when no ROUTE runs or its mailbox can't be written |
+  | `TOOL-ADD`: an approved tool that isn't there | 30 minutes after the yes | every 30 minutes | ROUTE, with what holds it up, looked at then, and the `--now` command |
+  | `ROLES-BROKEN`: no lane starts because of roles.toml | the launcher's own notice | every 30 minutes | ROUTE and DECIDE, with the line to mend and the lanes that wait |
+
+  An ask that is on its way counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
+  `FLEET_TICK_READONLY=1` send none.
+- `$FLEET_STATE/tools-remind.json` (`{KEY: {last, n, decide}}`) says what was sent. It is written before the message, under
+  `tools-remind.lock`, so two ticks at once send one. A time in the future or one that can't be read starts the wait anew,
+  and a file that can't be read counts as empty: one reminder too many at most, and never none for good.
+- **`TOOL-MISSING LANE NAME`** to ROUTE, once for each name of a lane's start: the lane, or a subagent of it, called a tool it was started
+  without and has no ask for it, in any state. It goes by the CLI's own answer to that very call: on Claude an error result
+  whose call has the name of the missing tool (also in the subagents' files), on Codex the same in the main session, on
+  OpenCode 1 a call to its tool `invalid` (also in the child sessions). The same words in a page, a file or a command's output are none of these.
+  What Claude keeps from every subagent (`... is not available inside subagents`) isn't one either. Codex's row has not been seen in a real session. It runs in the compaction-loop step, for the lanes that step
+  looks at, also with `[compact_loop]` switched off, and reads only what is new.
+- **Never parked** while an ask is open or an add on its way: `keep-tool-ask`, `keep-tool-add` (`fleet tick`).
+- **`fleet move`** (with `--back` and `--dry-run` too) refuses a lane that was given `browser` or `mcp:cdp-toolkit` by name, also an add still on its way, when a
+  launch on the other CLI could not give it; the check is the launcher's own, as a dry run, and nothing is closed first. An answer of `all` is not
+  refused: it means what that CLI has.

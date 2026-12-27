@@ -12,6 +12,12 @@
   - If the tool isn't there afterwards, or the lane doesn't open with it, the lane runs on the tools it had, the ask is open again and ROUTE hears why.
   - An add that is cut off, by a crash or a restart, is finished by the next `fleet tick` or restore. A paused fleet, a lane with the desktop and a lane without a session refuse an add that needs a reopen.
   - On OpenCode 1 a tool that only a permission held back is given in the running session, without a reopen.
+- You can see which tools each lane has, and a lane that waits for one is no longer forgotten (refs #1163).
+  - `fleet ls` shows `tools=base,agents`, `ask=T7:browser 12m` for an ask nobody has answered and `tools-pending=browser` for a tool that is on its way.
+  - ROUTE is reminded of an unanswered ask every 10 minutes, and DECIDE hears of it once after the third time. An approved tool that isn't there after 30 minutes is said again every 30, with what holds it up, and so is a roles.toml that keeps lanes from starting.
+  - ROUTE hears once when a lane, or a subagent of it, calls a tool it was started without and has not asked for.
+  - `fleet tick` and `fleet cleanup` never park a lane that waits for a tool.
+  - `fleet move` refuses to take a lane that was given the browser to a CLI that can't give it, before anything is closed.
 - `[mcp_deny]` now also holds for Codex and OpenCode workers (refs #1135). **This changes existing setups:** a server you listed there for `worker` or `default` is off in every such lane from its next start, with or without a tool answer. A list that names none of the lane's servers changes nothing, and desks start as before.
 - A mistake in roles.toml that could hide a `[mcp_deny]` entry now stops worker and probe starts, instead of starting them without the block (refs #1135). ROUTE and DECIDE get one message with the line to mend. Desks start as before, and other mistakes in the file change nothing.
 - A lane keeps its tool answer however it starts again (refs #1135): reopen, `--fresh`, a move to another CLI and back, restore, `fleet restart --all`, export and import, and a PR's lane that a sweep or the timer starts.

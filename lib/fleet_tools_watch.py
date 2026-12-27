@@ -1,0 +1,500 @@
+"""Who waits for a tool, shown and said (issue #1163). INTERFACES.md, "Lean tools", 9.
+
+  fleet_tools_watch.py ls       NAME<TAB>tools=... [ask=T7:browser 12m] [tools-pending=browser], for each worker lane
+  fleet_tools_watch.py remind   an ask nobody answered, an add that can't go on, a roles.toml no lane can start with
+
+`fleet ls` runs the first, `fleet tick` and its 2-minute job the second. waits() is also what keeps tick from saying park,
+and missing() looks in a lane's own records for a tool it was started without and called all the same
+(lib/fleet_compact_loop.py runs it, for the lanes it looks at anyway).
+"""
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shlex
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ASK_EVERY, ADD_EVERY, ROLES_EVERY = 600, 1800, 1800
+TELL_DECIDE = 3     # with this reminder about an ask DECIDE hears of it too, once
+LINES = 20          # in one message to ROUTE
+LOOK_FOR = 30       # seconds for finding out what holds the adds up; the rest is said without a reason
+OPEN, COMING = "open", "coming"  # lib/fleet_tools_ask.py
+
+
+# ---- the row: light, since tick asks it for every lane ------------------------------------------------------------
+
+def _worker(row):
+    return row.get("role") in (None, "", "worker")
+
+
+def _asks(row):
+    """The asks as far as they can be read: one damaged field must not hide that a lane waits."""
+    rec = row.get("tools")
+    asks = rec.get("asks") if isinstance(rec, dict) else None
+    return [a for a in asks if isinstance(a, dict)] if isinstance(asks, list) else []
+
+
+def _names(*lists):
+    return list(dict.fromkeys(n for v in lists if isinstance(v, list) for n in v if isinstance(n, str)))
+
+
+def _mark(row):
+    m = row.get("toolsPending")
+    return m if isinstance(m, dict) and isinstance(m.get("step"), str) else None
+
+
+def waits(row):
+    """(the asks nobody answered, the names that are on their way) of a worker's row."""
+    if not _worker(row):
+        return [], []
+    m, asks = _mark(row) or {}, _asks(row)
+    return [a for a in asks if a.get("state") == OPEN], \
+        _names(m.get("names"), m.get("more"), [a.get("name") for a in asks if a.get("state") == COMING])
+
+
+def wants_browser(row):
+    """Was it given the browser by name? `all` doesn't count: it means what the CLI has."""
+    rec = row.get("tools") if isinstance(row.get("tools"), dict) else {}
+    m = _mark(row) or {}
+    given = _names(rec.get("answer"), rec.get("adds"), m.get("names"), m.get("more"))
+    return "browser" in given or "mcp:cdp-toolkit" in given
+
+
+def epoch(v):
+    import calendar
+    try:
+        return float(calendar.timegm(time.strptime(str(v), "%Y-%m-%dT%H:%M:%SZ")))
+    except ValueError:
+        return 0.0
+
+
+def _now():
+    return float(os.environ.get("FLEET_NOW") or time.time())
+
+
+def _age(at, now):
+    s = now - at
+    return "?" if not at or s < 0 else "%dm" % (s // 60) if s < 7200 else "%dh" % (s // 3600) if s < 172800 else "%dd" % (s // 86400)
+
+
+def _word(name):
+    """A server's name can come from any project's file, and this goes to a terminal and into desks' messages."""
+    name = "".join(c if c.isprintable() else "?" for c in str(name))
+    return name if len(name) <= 100 else name[:100] + "..."
+
+
+def _csv(names):
+    return ",".join(_word(n) for n in names)
+
+
+# ---- fleet ls -----------------------------------------------------------------------------------------------------
+
+def column(row, damaged, now):
+    rec, (asks, coming) = row.get("tools"), waits(row)
+    if rec is None:
+        text = "all(old)"
+    elif damaged(rec) or not isinstance(rec.get("asks") or [], list) or not isinstance(rec.get("out") or [], list):
+        text = "?"
+    else:
+        adds, out = _names(rec.get("adds")), rec.get("out")
+        late = adds if out is None else [n for n in adds if n in out]  # `out` None: it hasn't started here yet
+        coming = _names(coming, late)
+        text = "all(unanswered)" if rec["answer"] == "unanswered" else _csv(rec["answer"])
+        text += "".join("+" + _word(n) for n in adds if n not in late)
+        if (row.get("cli") in ("kiro", "agy") or row.get("opencodeApi") == "v2") and not text.startswith("all"):
+            text += "(has-all)"  # that CLI leaves nothing out, whatever the answer
+    text = "tools=" + text
+    if asks:
+        text += " ask=" + ",".join("%s:%s %s" % (_word(a.get("id")), _word(a.get("name")), _age(epoch(a.get("at")), now)) for a in asks)
+    return text + (" tools-pending=" + _csv(coming) if coming else "")
+
+
+def ls():
+    import fleet_launch_tools as launch
+    seen, now = {}, _now()
+
+    def damaged(rec):  # the same few answers over and over, and each look builds the list of known names
+        key = json.dumps([rec.get("answer"), rec.get("adds")] if isinstance(rec, dict) else None, sort_keys=True)
+        if key not in seen:
+            seen[key] = launch.damaged(rec)
+        return seen[key]
+    for name, row in _roster().items():
+        if isinstance(row, dict) and _worker(row):
+            try:
+                text = column(row, damaged, now)
+            except Exception:  # noqa: BLE001  one lane's damaged record never hides the others
+                text = "tools=?"
+            print("%s\t%s" % (name, text))
+
+
+def _state():
+    import fleet_launch_tools as launch
+    return launch.state_dir()
+
+
+def _json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _roster():
+    import fleet_roster
+    return _json(fleet_roster.roster_path(_state()))
+
+
+# ---- the reminders ------------------------------------------------------------------------------------------------
+
+def due(seen, key, at, every, now):
+    """Is it time for this reminder? `seen` is what was sent, and what this one leaves there is kept. A time that can't be
+    right (damaged, or in the future after a clock went back) starts the wait anew: not a flood, and not silence."""
+    st = seen.get(key)
+    if not (isinstance(st, dict) and all(type(st.get(k)) in (int, float) for k in ("last", "n"))):
+        if 0 < at <= now and now - at < every:
+            seen.pop(key, None)  # its own time says when, nothing to keep yet
+            return False
+        st = seen[key] = {"last": at if 0 < at <= now else now, "n": 0}
+    elif st["last"] > now:
+        st["last"] = now
+    if now - st["last"] < every:
+        return False
+    st.update(last=now, n=st["n"] + 1)
+    return True
+
+
+@contextlib.contextmanager
+def _alone(path):
+    """fleet tick and the 2-minute job can come at the same moment: the second one leaves it to the first."""
+    with open(path, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+        else:
+            yield True
+
+
+def remind():
+    import fleet_pause
+    if os.environ.get("FLEET_TICK_READONLY") == "1" or fleet_pause.on():
+        return
+    state = _state()
+    with _alone(os.path.join(state, "tools-remind.lock")) as mine:
+        if mine:
+            _remind(state, _now())
+
+
+def _remind(state, now):
+    import fleet_mesh as mesh
+    path = os.path.join(state, "tools-remind.json")
+    was = _json(path)
+    seen, keep, lines, late, adds = json.loads(json.dumps(was)), set(), [], [], []
+    for lane, row in sorted(_roster().items()):
+        if not isinstance(row, dict) or row.get("status") in ("done", "archived"):
+            continue
+        who = "%s:%s" % (lane, row.get("laneId") or "")
+        for a in waits(row)[0]:
+            key = "ask:%s:%s" % (who, a.get("id"))
+            keep.add(key)
+            if due(seen, key, epoch(a.get("at")), ASK_EVERY, now):
+                lines.append(ask_line(lane, a, now))
+            if key in seen and seen[key]["n"] >= TELL_DECIDE and not seen[key].get("decide"):
+                late.append((key, lane, a))
+        m = _mark(row) if _worker(row) else None
+        if m:
+            key = "add:%s:%s" % (who, m.get("id"))
+            keep.add(key)
+            if due(seen, key, epoch(m.get("at")), ADD_EVERY, now):
+                adds.append((lane, m))
+    broken = roles_broken(state, seen, keep, now)
+    seen = {k: v for k, v in seen.items() if k in keep}
+
+    def save():
+        tmp = "%s.%d" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(seen, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+
+    def send(to, text, key=None):
+        try:
+            mesh.deliver("fleet", to, text, reopen=False, message_key=key)
+        except Exception as e:  # noqa: BLE001  one desk that can't be told must not keep the other from hearing it
+            mesh.log("tools reminder to %s not written: %s (%s)" % (to, text.replace("\n", " | "), e))
+            return False
+        print("TOOLS told %s: %s" % (to, text.replace("\n", " | ")))
+        return True
+    if seen != was:
+        save()  # before anything is sent: a run that is cut off, or a full disk, can't send the same one every 2 minutes
+
+    def to_route(lines):
+        if len(lines) > LINES:
+            lines[LINES:] = ["and %d more: fleet ls shows them" % (len(lines) - LINES)]
+        if lines:
+            send(mesh.orch_name(), "\n".join(lines))
+    to_route(lines)
+    for key, lane, a in late:
+        # no matter whether ROUTE could be told, or runs at all. The key stays the same, so a lost record repeats nothing
+        if send(mesh.desk_name(), decide_line(lane, a, now), "tool-ask-late-%s" % key):
+            seen[key]["decide"] = True
+            save()
+    for to in (mesh.orch_name(), mesh.desk_name()) if broken else ():
+        send(to, broken[0], broken[1])
+    end = time.time() + LOOK_FOR  # last, since a look at a lane takes a moment and nothing else may wait for it
+    to_route([x for x in (add_line(lane, m, now, time.time() < end) for lane, m in adds) if x])
+
+
+def ask_line(lane, a, now):
+    return "TOOL-ASK %s: %s still waits for your answer on %s (%s). Yes: fleet tools add %s %s. No: fleet tools deny %s --why TEXT" % (
+        _word(a.get("id")), lane, _word(a.get("name")), _age(epoch(a.get("at")), now), shlex.quote(lane),
+        shlex.quote(_word(a.get("name"))), shlex.quote(_word(a.get("id"))))
+
+
+def decide_line(lane, a, now):
+    return "TOOL-ASK %s: ROUTE has not answered %s's ask for %s (%s). For the human, in their own shell, if ROUTE doesn't: " \
+        "fleet tools add %s %s, or fleet tools deny %s --why TEXT" % (
+            _word(a.get("id")), lane, _word(a.get("name")), _age(epoch(a.get("at")), now), shlex.quote(lane),
+            shlex.quote(_word(a.get("name"))), shlex.quote(_word(a.get("id"))))
+
+
+def add_line(lane, m, now, look):
+    """What holds an add up, looked at now, not what its record says. None: nobody waits for it."""
+    names, do = _names(m.get("names"), m.get("more")), "--now closes it once its turn is over: "
+    why = "what holds it up was not looked at" if not look else None
+    if look:
+        import fleet_tools_apply as apply
+        try:
+            row = apply._row(lane)
+            m = apply._mark(row)
+            if not m:
+                return None  # it went through a moment ago, or was dropped
+            if m["step"] != "waiting":
+                why, do = "it was cut off at the step %s, and the next tick goes on with it" % m["step"], "if it stays so: "
+            elif not apply._alive(lane, row):
+                if not apply._wanted(lane, row, m):
+                    return None  # its next start brings it, and the lane isn't waiting for it
+                why = "the lane isn't running, and the next tick opens it"
+            else:
+                why = apply.closeable(lane, row, m)[0] or "nothing any more, so the next tick closes it and opens it again"
+        except (apply.Wait, apply.asks.Refused) as e:
+            why = str(e)
+        except Exception as e:  # noqa: BLE001  the reminder goes out all the same
+            why = "can't tell (%s: %s)" % (type(e).__name__, e)
+    why = _word(" ".join(why.split(": fleet tools add ")[0].splitlines()))
+    return "TOOL-ADD %s: %s is approved and still not there (%s). What holds it up: %s. Next: %sfleet tools add %s %s --now" % (
+        lane, _csv(names).replace(",", ", "), _age(epoch(m.get("at")), now), why, do, shlex.quote(lane), shlex.quote(",".join(names)))
+
+
+def roles_broken(state, seen, keep, now):
+    """(text, message key) when the notice about a roles.toml no lane can start with is due again."""
+    note = os.path.join(state, "roles-broken.json")
+    if not os.path.lexists(note):
+        return None
+    import fleet_launch_tools as launch
+    errors = launch._broken()
+    with launch._lock(note):
+        if not errors:  # mended, and no lane has started since
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(note)
+            return None
+        st = _json(note)
+    since = st.get("since") if type(st.get("since")) in (int, float) else 0
+    lanes = sorted(st["lanes"]) if isinstance(st.get("lanes"), dict) else []
+    key = "roles:%s:%d" % (st.get("what"), since)
+    keep.add(key)
+    if not due(seen, key, since, ROLES_EVERY, now):
+        return None
+    findings = list(dict.fromkeys(x for e in errors.values() for x in str(e).splitlines()))
+    path = next(iter(errors.values())).file
+    return launch.broken_text(path, errors, findings, lanes, _age(since, now)), "%s:%d" % (key, now)
+
+
+# ---- a tool that was left out, called all the same ----------------------------------------------------------------
+
+# What the CLI itself answers. A page or a file can hold the same words, but not in these places: only as the result of a
+# call to the very tool that isn't there, which no other tool's output can be.
+CLAUDE_SAYS = re.compile(r"<tool_use_error>Error: No such tool available: ([A-Za-z0-9_-]+)(?=[.\s<]|\Z)(?!\. \1 is not available inside subagents)")
+OPENCODE_SAYS = re.compile(r"The arguments provided to the tool are invalid: Model tried to call unavailable tool '([^']+)'\. Available tools: ")
+CODEX_SAYS = re.compile(r"unsupported call: (\S+)\Z")
+NEEDLE = {"claude": b"No such tool available", "codex": b"unsupported call: "}
+FIRST, BACK = 8 << 20, 256 << 10  # read of a file at the first look; and again, for the call a new result belongs to
+CODEX_TOOLS = {"agents": ("spawn_agent",)}
+
+
+def group(cli, raw, out):
+    """The name among those left out (`out`) that would have brought the tool RAW, or None."""
+    import fleet_tools
+    known = {"claude": fleet_tools.CLAUDE, "opencode": fleet_tools.OPENCODE, "codex": CODEX_TOOLS}.get(cli, {})
+    for name in out:
+        server = fleet_tools.BROWSER if name == "browser" else name[4:] if name.startswith("mcp:") else None
+        if server:
+            prefix = fleet_tools.opencode_prefix(server)
+            if raw.startswith(prefix) if cli == "opencode" else re.match(r"mcp__(plugin_[A-Za-z0-9-]+_)?%s_" % re.escape(prefix), raw):
+                return name
+        elif raw in known.get(name, ()) or name == "tool:" + raw:
+            return name
+    return None
+
+
+def _new_rows(path, at, needle):
+    """(where the next look starts, the rows to look at): none unless what is new holds the needle."""
+    size = os.path.getsize(path)
+    at = max(0, size - FIRST) if at is None else at if at <= size else 0
+    if at == size:
+        return at, []
+    with open(path, "rb") as f:
+        f.seek(at)
+        new = f.read()
+        end = at + new.rfind(b"\n") + 1
+        if needle not in new[:end - at]:
+            return end, []
+        f.seek(max(0, at - BACK))
+        text = f.read(end - f.tell())
+    rows = []
+    for ln in text.splitlines():
+        try:
+            rows.append(json.loads(ln.decode("utf-8", "replace")))
+        except ValueError:
+            pass
+    return end, [r for r in rows if isinstance(r, dict)]
+
+
+def _text(content):
+    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
+        content = content[0].get("text")
+    return content if isinstance(content, str) else ""
+
+
+def claude_missing(rows, since):
+    calls = {}
+    for r in rows:
+        m = r.get("message") if isinstance(r.get("message"), dict) else {}
+        for b in m.get("content") if isinstance(m.get("content"), list) else []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use" and m.get("role") == "assistant":
+                calls[b.get("id")] = b.get("name")
+            elif b.get("type") == "tool_result" and b.get("is_error") is True and _when(r) >= since:
+                said = CLAUDE_SAYS.match(_text(b.get("content")))
+                if said and said[1] == calls.get(b.get("tool_use_id")):
+                    yield said[1]
+
+
+def codex_missing(rows, since):
+    calls = {}
+    for r in rows:
+        p = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+        if p.get("type") == "function_call":
+            calls[p.get("call_id")] = p.get("name")
+        elif p.get("type") == "function_call_output" and _when(r) >= since:
+            said = CODEX_SAYS.match(_text(p.get("output")))
+            if said and said[1] == calls.get(p.get("call_id")):
+                yield said[1]
+
+
+def opencode_missing(messages, since):
+    """OpenCode puts a call to a tool it doesn't have down as a call to its own tool `invalid`."""
+    for m in messages or []:
+        info = m.get("info") if isinstance(m, dict) else None
+        if not isinstance(info, dict) or info.get("role") != "assistant":
+            continue
+        for p in m.get("parts") or []:
+            s = p.get("state") if isinstance(p, dict) and p.get("type") == "tool" and p.get("tool") == "invalid" else None
+            said = OPENCODE_SAYS.match(s["output"]) if isinstance(s, dict) and isinstance(s.get("output"), str) else None
+            if said and _ms(info) >= since:
+                yield said[1]
+
+
+def _ms(info, key="created"):
+    t = info.get("time") if isinstance(info.get("time"), dict) else {}
+    return t[key] / 1000.0 if type(t.get(key)) in (int, float) else 0.0
+
+
+def _when(row):
+    import fleet_compact_loop
+    return fleet_compact_loop.epoch(row.get("timestamp")) if row.get("timestamp") else 0.0
+
+
+def called(lane, st):
+    """The raw names of the missing tools this lane and its subagents called since the last look. ST keeps where that was."""
+    cli, since = lane["cli"], lane["since"]
+    if cli == "opencode":
+        if lane.get("opencodeApi") == "v2":
+            return
+        import fleet_compact_loop as loop
+        was, sid = st.get("updated"), lane["session_id"]
+        now = st["updated"] = dict(was) if isinstance(was, dict) else {}
+        try:
+            subs = loop.http(lane["port"], "/session/%s/children" % sid) or []
+        except (OSError, ValueError):  # an older server without that list: the lane's own calls still count
+            subs = []
+        for s in [loop.oc_session(lane)] + [s for s in subs if isinstance(s, dict) and isinstance(s.get("id"), str)]:
+            key, stamp = s.get("id") or sid, _ms(s, "updated")
+            if stamp and (stamp == now.get(key) or stamp < since):
+                continue
+            yield from opencode_missing(loop.oc_messages(lane) if key == sid else loop.http(
+                lane["port"], "/session/%s/message" % key, timeout=15), since)
+            now[key] = stamp
+        return
+    path, find = lane.get("file"), {"claude": claude_missing, "codex": codex_missing}.get(cli)
+    if not path or not find:
+        return
+    was = st.get("at") if isinstance(st.get("at"), dict) else {}
+    now = st["at"] = {}
+    for f in [path] + (_subagents(path[:-len(".jsonl")]) if cli == "claude" else []):
+        key = os.path.relpath(f, os.path.dirname(path))
+        try:
+            if key not in was and os.path.getmtime(f) < since:
+                continue  # from before this start, when the lane may have had other tools
+            now[key], rows = _new_rows(f, was.get(key), NEEDLE[cli])
+        except OSError:
+            continue
+        yield from find(rows, since)
+
+
+def _subagents(session):
+    """Their files, also those a workflow started, which lie deeper."""
+    return [os.path.join(b, f) for b, _, files in os.walk(os.path.join(session, "subagents"))
+            for f in files if f.startswith("agent-") and f.endswith(".jsonl")]
+
+
+def missing(lane, st, save):
+    """TOOL-MISSING to ROUTE, once for each name the lane was started without, called, and has not asked for."""
+    tools = lane.get("tools") or {}
+    out, asked = _names(tools.get("out")), _names(tools.get("asked"))
+    if not out:
+        return []
+    mine = st.setdefault("missing", {})
+    found = mine.setdefault("found", {})  # kept until ROUTE has it: the rows are not read again
+    for raw in called(lane, mine):
+        name = group(lane["cli"], raw, out)
+        if name:
+            found.setdefault(name, raw)
+    save()
+    told, lines = mine.setdefault("told", []), []
+    for name, raw in found.items():
+        if name in told or name not in out or name in asked or "all" in asked:
+            continue
+        import fleet_mesh as mesh
+        text = "TOOL-MISSING %s %s: it called %s, which it was started without, and has not asked for it. If the work needs it: " \
+            "fleet tools add %s %s" % (lane["name"], _word(name), _word(raw), shlex.quote(lane["name"]), shlex.quote(name))
+        mesh.deliver("fleet", mesh.orch_name(), text, reopen=False,
+                     message_key="tool-missing-%s-%s-%s" % (lane["name"], lane.get("laneId") or lane["session_id"], name))
+        told.append(name)
+        save()
+        lines.append(text)
+    return lines
+
+
+if __name__ == "__main__":
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    verb = {"ls": ls, "remind": remind}.get(" ".join(sys.argv[1:]))
+    if not verb:
+        sys.exit(__doc__)
+    verb()

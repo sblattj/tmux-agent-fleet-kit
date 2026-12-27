@@ -590,8 +590,11 @@ def tick(lanes):
     import fleet_roles
     limit, again = fleet_roles.compact_loop_limit(), fleet_roles.compact_loop_limit(key="repeats")
     root = os.path.join(m.state_dir(), "compact-loop")
-    if not (limit or again):
+    if not (limit or again):  # both checks are off, and one of the lane's tools (issue #1163) is not
+        lanes = [x for x in lanes if (x.get("tools") or {}).get("out")]
+    if not lanes:
         return
+    import fleet_tools_watch
     os.makedirs(root, exist_ok=True)
     with open(os.path.join(root, ".lock"), "a") as lk:
         try:
@@ -606,6 +609,11 @@ def tick(lanes):
 
             def save():
                 m._atomic_write(path, json.dumps(st) + "\n")
+            try:
+                for line in fleet_tools_watch.missing(lane, st, save):
+                    print("WARN " + line, flush=True)
+            except Exception as e:  # the checks below stand on their own
+                m.log("tools-watch %s: %s: %s" % (lane["name"], type(e).__name__, e))
             try:
                 line = check(lane, st, limit) if limit else None
                 save()

@@ -807,6 +807,13 @@ class _lock:
         self.f.close()
 
 
+def broken_text(path, errors, findings, lanes, age=None):
+    """age: how long it has been so, when it is said again (lib/fleet_tools_watch.py)."""
+    return "ROLES-BROKEN %s%s: no %s starts until it is mended, since a mistake in it could lift an " \
+        "[mcp_deny] block. %s. Waiting: %s. Next: mend that line (fleet roles check), then start or reopen them." % (
+            path, " (still, after %s)" % age if age else "", " or ".join(errors), "; ".join(findings), ", ".join(lanes) or "no lane")
+
+
 def _tell(note, lane, role, path, errors):
     import fleet_mesh
     os.makedirs(state_dir(), exist_ok=True)
@@ -825,9 +832,7 @@ def _tell(note, lane, role, path, errors):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, indent=1)
         os.replace(tmp, note)
-    text = "ROLES-BROKEN %s: no %s starts until it is mended, since a mistake in it could lift an " \
-        "[mcp_deny] block. %s. Waiting: %s. Next: mend that line (fleet roles check), then start or reopen them." % (
-            st["file"], " or ".join(errors), "; ".join(st["findings"]), ", ".join(sorted(st["lanes"])))
+    text = broken_text(st["file"], errors, st["findings"], sorted(st["lanes"]))
     for desk, env in (("ROUTE", "FLEET_ROUTE"), ("DECIDE", "FLEET_DECIDE")):
         try:
             fleet_mesh.deliver("fleet", os.environ.get(env) or desk, text, reopen=False,

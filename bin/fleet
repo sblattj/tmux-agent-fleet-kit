@@ -4047,6 +4047,8 @@ cmd_ls() { # [--alive]
   itags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_items.py" ls 2>/dev/null || true)
   # issue #854: decisions=Q1,Q2, the decision-desk calls that authorized the lane
   local dtags; dtags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_lane_decisions.py" ls 2>/dev/null || true)
+  # issue #1163: tools=..., and what a lane waits for: ask=T7:browser 12m, tools-pending=browser
+  local ttags; ttags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_tools_watch.py" ls 2>/dev/null || true)
   # mesh=yes: the lane has the fleet MCP (peer_inbox); no: it reads $FLEET_STATE/inbox/<name>.jsonl by hand
   meshes=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_mesh.py" mesh 2>/dev/null || true)
   # side runs (issue #17): "<parent>\t  -> S1 ..." per running run, printed under the parent's line
@@ -4055,7 +4057,7 @@ cmd_ls() { # [--alive]
   for n in $(printf '%s\n' "$rows" | awk -F '\037' '$5 == "acp" {print $1}'); do
     if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$n"; then acp_alive="$acp_alive$n"$'\n'; fi
   done
-  [ -z "$rows" ] || printf '%s\n' "$rows" | LS_LANES=$lanes LS_STUCK=$stuck LS_ACP=$acp_alive LS_MESH=$meshes LS_ITAGS=$itags LS_DTAGS=$dtags LS_SIDES=$sides LS_WCLI=$wcli LS_ONLY=$only \
+  [ -z "$rows" ] || printf '%s\n' "$rows" | LS_LANES=$lanes LS_STUCK=$stuck LS_ACP=$acp_alive LS_MESH=$meshes LS_ITAGS=$itags LS_DTAGS=$dtags LS_TTAGS=$ttags LS_SIDES=$sides LS_WCLI=$wcli LS_ONLY=$only \
     awk -F '\037' '
     BEGIN {
       n = split(ENVIRON["LS_LANES"], a, "\n"); for (i = 1; i <= n; i++) live[a[i]] = 1
@@ -4067,6 +4069,8 @@ cmd_ls() { # [--alive]
       for (i = 1; i <= n; i++) { split(a[i], w, "\t"); if (w[1] != "" && !(w[1] in itag)) itag[w[1]] = w[2] }
       n = split(ENVIRON["LS_DTAGS"], a, "\n")
       for (i = 1; i <= n; i++) { split(a[i], w, "\t"); if (w[1] != "" && !(w[1] in dtag)) dtag[w[1]] = w[2] }
+      n = split(ENVIRON["LS_TTAGS"], a, "\n")
+      for (i = 1; i <= n; i++) { split(a[i], w, "\t"); if (w[1] != "" && !(w[1] in ttag)) ttag[w[1]] = w[2] }
       n = split(ENVIRON["LS_SIDES"], a, "\n")  # every match, in order, under its parent
       for (i = 1; i <= n; i++) { split(a[i], w, "\t"); if (w[1] != "") side[w[1]] = side[w[1]] w[2] "\n" }
     }
@@ -4079,6 +4083,7 @@ cmd_ls() { # [--alive]
       m = (name in mesh) ? mesh[name] : ""; if (m == "") m = "?"
       t = (name in itag) ? itag[name] : ""
       if (name in dtag) t = (t != "" ? t " " : "") dtag[name]
+      if (name in ttag) t = (t != "" ? t " " : "") ttag[name]
       d = ""
       if (ENVIRON["LS_WCLI"] != "" && ($7 == "worker" || $7 == "") && $3 != "desk" && $2 != ENVIRON["LS_WCLI"]) {
         d = " cli-default=" ENVIRON["LS_WCLI"] " source=" ($8 != "" ? $8 : "unknown")
