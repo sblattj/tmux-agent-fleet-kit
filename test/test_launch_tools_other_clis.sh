@@ -288,10 +288,11 @@ done <<E
 ---\nname: 2fa\n$B---\n|2fa
 ---\nname:"bar: y"\n$B---\n|foo
 ---\ndescription: d\n\tname: bar\n$B---\n|bar
+---\nx: a: b\nname\302\240: bar\n$B---\n|bar
 E
 rm "$W/.opencode/agent/foo.md"; printf -- "---\n$B---\n" > "$W/.opencode/agent/Up.MD"; oc --tools base "$L" prompt "$P"
 eq "opencode: an agent file named .MD is cut too" deny "$(o .config.agent.Up.permission.webfetch)"; rm "$W/.opencode/agent/Up.MD"
-for n in 'name: bar # a: b\n  # more\nx: a: b' 'name: bar\n  \302\240' '!!map\n  name: bar' '  # mine\n  name: bar'; do
+for n in 'name: bar # a: b\n  # more\nx: a: b' 'name: bar\n  \302\240' '!!map\n  name: bar' '  # mine\n  name: bar' '\tx: y\n name: bar' 'x: a: b\nname: bar:y\357\273\277'; do
   printf -- "---\n$n\n$B---\n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"
   t "opencode: refused, the name goes on or hides: $n" has "$ERR" "write its name on one line"
 done

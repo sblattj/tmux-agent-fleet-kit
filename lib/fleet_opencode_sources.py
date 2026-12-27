@@ -151,7 +151,7 @@ def front(path):
     return out
 
 
-NAME = re.compile(r"""(["']?)name\1[ \t]*:(.*)""")
+NAME = re.compile(r"""(["']?)name\1([\s\ufeff]*):(.*)""")  # any blank: OpenCode's second reading takes them all
 # what else a line of YAML can start with that may turn out to be the key `name`
 HIDDEN = re.compile(r"""\?|\{|<<|&\S|!(?!\[)\S*(?:\s|$)|\*\S+\s*:|\[.*\]\s*:|"[^"]*\\""")
 # lines that end with no quote, bracket or tag open, so a `name:` line below them is a key of its own. Every other line
@@ -183,19 +183,23 @@ def maybe_names(path, name):
     names, sure, plain, first = [], True, True, True
     for n, x in enumerate(lines):
         note = x.lstrip(" \t")[0] == "#"
+        if first and x[0] in " \t" and not note:
+            sure = False
         if x[0] == "\t":
             x = x.lstrip(" \t")  # a tab is no indent in YAML: the key is a top-level one
-        if HIDDEN.match(x) or first and x[0] == " " and not note:
+        if HIDDEN.match(x):
             sure = False
         first = first and note
         k = NAME.match(x)
         if not k:
             plain = plain and (bool(names) or note or PLAIN.fullmatch(x) is not None)
             continue
-        plain = plain and k.group(2)[:1] in ("", " ", "\t")  # no key without a blank, unless OpenCode reads it again
-        got = _scalar(k.group(2))
+        gap, value = k.group(2), k.group(3)
+        # no key without a blank behind the colon or with an odd one before it, unless OpenCode reads it again
+        plain = plain and value[:1] in ("", " ", "\t") and not gap.strip(" \t")
+        got = _scalar(value)
         rest = (lines[i] for i in range(n + 1, len(lines)))
-        below = next((y for y in rest if ":" in k.group(2) or y.lstrip(" \t")[0] != "#"), "-")
+        below = next((y for y in rest if ":" in value or y.lstrip(" \t")[0] != "#"), "-")
         if not got or below[0] in " \t":
             sure = False
         names += got
@@ -213,7 +217,9 @@ def _scalar(v):
     if q:
         return [q.group(1) or q.group(2).replace("''", "'")]
     v = re.sub(r"(?<![ \t])[ \t]+#.*$", "", raw)
-    if any(c.isspace() and c != " " for c in raw) or not v or v[0] in "-?:,[]{}#&*!|>'\"%@`.~+" or re.search(r":( |$)", v):
+    if any(c == "\ufeff" or c.isspace() and c != " " for c in raw):
+        return []
+    if not v or v[0] in "-?:,[]{}#&*!|>'\"%@`.~+" or re.search(r":( |$)", v):
         return []
     if v.lower() in ("null", "true", "false"):
         return []
