@@ -1,408 +1,301 @@
-# `--needs desktop`: computer use on the human's own Mac (issue #935)
+# `--needs desktop`: a small app of our own that uses the Mac for one lane (issue #935)
 
-Status: spec and build plan only. Nothing here is built, installed, granted or turned on. It replaces the disposable
-VM plan (`docs/design/needs-desktop-vm-lane.md` on branch `docs/needs-desktop-vm-lane`, f9f011a2), which stays
-unmerged as the rejected alternative.
+Status: spec and build plan only. The app does not exist yet; no certificate was made and no permission changed. Of the
+earlier design only B1 is on `main` (see "What happens to the code already written"). Rewritten 2026-12-27 after the
+human chose (decisions desk, Q1621 b): "Build our own app that does the clicking itself, and give its tools only to the
+desktop lane". It replaces the Terminal.app design (1a0ea5c0 and before) and the VM plan (branch
+`docs/needs-desktop-vm-lane`).
 
-S-T (simple translation): "computer use" is the model looking at screenshots and sending clicks and keystrokes.
-"TCC" is macOS's privacy gatekeeper (System Settings > Privacy & Security), the list of apps allowed to see the
-screen (Screen Recording) or click and type (Accessibility).
+S-T (simple translation): macOS keeps a list of apps that may see the screen (Screen Recording) and click or type
+(Accessibility). This plan puts one tiny app of ours on that list. The agent asks the app to click; the app asks the
+human, then clicks. The agent itself never gets the permission.
 
-## Why the host, not a VM
+## The rules
 
-The human's words when the VM plan was turned down: most of the work is an agent using the actual Mac, a sandbox
-browser gets caught by bot detection and can't sign in to anything, and the point is to work side by side and watch
-what the agent does, watching more at first and less once trust is built. So the lane runs on the real Mac, in the
-real signed-in apps, and the safety comes from the rules below instead of a VM boundary.
-
-Limit found 2026-12-27: computer use can look at a browser but not click or type in it [D1][D3]. So this lane covers
-signed-in desktop apps. Signed-in websites, which were a large part of the reason above, need the existing browser lane.
-
-## The four rules
-
-1. **One terminal app holds the only grants.** A dedicated terminal app (Terminal.app, below) is the only app with
-   Screen Recording and Accessibility. The human grants both by hand in System Settings; the kit never runs
-   `tccutil`, never writes a TCC database, never opens the grant panes for him. The fleet's usual terminal stays
-   ungranted, so lanes in it cannot use computer use.
-2. **A DECIDE call before every consequential action, at every trust level.** Send, submit, buy or pay, delete,
-   install, change a setting, grant a permission, and any click on an element the gate cannot name. Sign-ins never
-   happen in the desktop lane; they go to AUTH (`fleet auth ask`), and the lane waits.
-3. **One desktop lane at a time.** Computer use already holds one lock per machine [D1]; the kit refuses a second
-   `--needs desktop` launch, under a lock, before it starts anything.
-4. **Yield to the human, and `fleet stop` halts it.** When the human types or moves the mouse, the lane's turn is
-   stopped at once (hidden apps come back) and it does not act again until the input has been quiet for the trust
-   level's quiet time. `fleet stop` ends it from outside, even when its fleet pane is gone.
-
-Trust levels relax how much the human is expected to watch and which harmless actions need a call; they never relax
-rule 2.
-
-**Rule 1 does not hold on the target Mac yet.** The spike's pre-check (2026-12-19, again 2026-12-27) found that the
-fleet's usual terminal already holds both permissions, and the human chose to leave it on for the spike. Until it is
-switched off, lanes in that terminal have the same reach, the Terminal.app switches protect little, and turning
-computer use on allows it in all projects [D1]. The grant guide needs a step for it, and `fleet desktop check` should
-report the usual terminal's state, not only Terminal.app's.
-
-## What exists today (traced at 83cb81cd)
-
-1. `bin/fleet:1141` (cmd_launch) collects `--needs` values into a comma list.
-2. `bin/fleet:1202` (cmd_launch) loops over them; `browser` and `monitor` are accepted and anything else dies at
-   `:1206` (`unknown --needs X (browser, monitor)`).
-3. `bin/fleet:1260` and `:1284`: `monitor` picks Claude for an implicit CLI and refuses an explicit non-Claude one.
-   `desktop` follows the same rule.
-4. `bin/fleet:2141` runs `browser_preflight` for `browser`; `desktop` gets its own preflight.
-5. `bin/fleet:2471` writes `needs` onto the roster row (`roster_merge`).
-6. `lib/fleet_move.py:177` refuses to move a lane with `needs` off Claude; `:229` passes `--needs` again.
-7. Settings come from the role: `bin/fleet:1809` and `:1845` build the lane settings from `roles/<role>.claude.json`.
-   Role files already carry PreToolUse hooks (`roles/route.claude.json`), but behind
-   `[ -z "${FLEET_MESH:-}" ] || exec ...`, which exits 0 with no decision when `FLEET_MESH` is unset. The desktop gate
-   must not copy that guard.
-8. Probe lanes already run with a cut-down tool list: `--tools Read,Grep,Glob,WebFetch --strict-mcp-config
-   --mcp-config <file>` (`bin/fleet:1871`). The desktop lane uses the same mechanism.
-9. Every lane pane lives on one fleet tmux socket (`SOCKET`, `bin/fleet:343`; `tm()`, `:398`).
-10. `cmd_stop` (`bin/fleet:3476`) dies early when the pane is gone, belongs to something else or is unknown, before
-    any side effect; then it kills the pane's process tree (`stop_lane_pane`, `:3451`). `cmd_park`
-    (`bin/fleet-lifecycle:2590`) and `cmd_cleanup` (`bin/fleet-lifecycle:3366`) also end lanes.
-11. The kit's tmux guard is a PATH shim, `lib/pr-shim/tmux`, plus `lib/fleet_role_guard.py`; it refuses kill
-    commands only, and a tmux called by full path is not covered.
-
-Dependency, not part of this build: `cmd_reopen` (`bin/fleet-lifecycle:3098`) re-passes `--keep-tools` but not
-`--needs`. Lane `kit-reopen-keeps-needs-q731` owns that fix. Until it lands, B1 refuses a reopen of a desktop lane.
-
-## Facts this design rests on
-
-Read 2026-12-18 from the Claude Code docs [D1][D2] and checked on the target Mac (macOS 27.2.1, Claude Code 2.1.353):
-
-- Computer use is a built-in MCP server, `computer-use`, off by default, turned on in `/mcp`. It needs macOS 14+, an
-  interactive session (no `-p`), and a Pro, Max or Ultra plan (public beta on Team and Enterprise) [D1].
-- It needs Accessibility and Screen Recording for "your terminal app". On macOS 27.3+ the Accessibility step goes
-  through "System & App Protection Override" and "Override System Protections", "which lets your terminal app control
-  your whole Mac"; on 27.0 to 27.2 the pane is "Device Control and Data Access" [D1]. The target Mac is on 27.2.1.
-- "Only one session at a time can use your computer." The lock is taken at the first action and released when the
-  session exits [D1].
-- Per-app approval: "Allow for this session" or "Deny" [D1].
-- Two modes (docs re-read 2026-12-27) [D1]. **Background**: on macOS 15+ with Claude Code 2.1.340+, "you can keep
-  using your Mac while Claude works in the background". **Full control**: the fallback, and what it asks for when it
-  needs the whole screen; other visible apps are hidden and come back when the turn ends. The terminal window is left
-  out of screenshots. `Esc` in the terminal stops the turn; `Ctrl+C` if it keeps going. So side by side can mean both
-  working at once in background mode, and means taking turns in full control. Yield (rule 4) stays for both. Which
-  mode a desktop lane gets is recorded with spike question 3.
-- Control is capped by app type and can't be changed: browsers and trading platforms are view only, terminals and IDEs
-  click only, most other apps full [D1][D3]. **So a desktop lane can't click or type in a browser through computer use.**
-  Web work in the human's signed-in browser stays with a `--needs browser` lane.
-- PreToolUse hooks fire on MCP tools, matched by a regex such as `mcp__computer-use__.*`; a hook can allow, deny, ask
-  or defer, and exit code 2 blocks the call [D2].
-- **A PreToolUse hook that times out (600 s default) or exits with a code other than 0 or 2 does not block the call,
-  unless the hook sets `"onFailure": "block"`** [D2]. So the gate never waits on a person inside the hook.
-- Tool names found in the 2.1.353 binary: `mcp__computer-use__` + `screenshot`, `zoom`, `left_click`, `type`, `key`,
-  `request_access`, `computer_batch`, `app_click`, `app_type`, `app_key`. The list may be partial, so the gate denies
-  any name it does not know.
-- TCC responsibility: macOS charges a process's grants to its "responsible" app, inherited through fork and exec. On
-  the target Mac, `responsibility_get_pid_responsible_for_pid` on the fleet's tmux server (parent pid 1, daemonized)
-  and on a lane's shell both return the app that started that server. So a tmux server started from Terminal.app
-  charges every process in it to Terminal.app. That includes any shell, script or MCP server the lane could start,
-  which is why the lane gets no shell (below).
-- Human input can be read with no grant: `ioreg -c IOHIDSystem` (`HIDIdleTime`) and
-  `CGEventSourceSecondsSinceLastEventType` both returned the idle time from a lane with no Input Monitoring.
-  Whether the agent's own synthetic clicks reset them is unmeasured (spike question 4).
+1. **Only our app's own compiled code runs under the two permissions.** No shell, script, plugin or `claude` under it.
+   The human grants both by hand; the kit never runs `tccutil` or reads or writes the TCC database.
+2. **The human says yes before every action that changes something.** The first version asks for every click, key and
+   typed text, not only for send, buy and delete. Sign-ins go to AUTH; the app refuses password fields.
+3. **One desktop lane at a time.** The kit refuses a second launch, and the app accepts one session.
+4. **The human's hands win.** Any real mouse or keyboard input stops the app mid-action, and `fleet stop` ends the
+   session.
 
 ## Shape
 
 ```
-fleet tmux server (usual terminal, no grants)        desk tmux server  tmux -L fleet-desk
----------------------------------------------        (started from Terminal.app, holds both grants)
-lane pane: tmux -L fleet-desk attach -t =<lane>  ---> session <lane>: claude, hands only
-   wakes, send-keys  ------------------------------->   tools: Read + fleet MCP + computer-use, nothing else
-                                                        PreToolUse (all tools) -> lib/fleet_desktop_gate.py
-fleet stop / park / cleanup / tick --> desktop teardown (roster-keyed, runs even with no pane)
-fleet_desktop_watch.py: idle poller, dead-man on the fleet pane --> Esc into <lane>, yield flag
-gate --> decision_open path (the gate writes the call, not the model) --> DECIDE --> approval row
+desktop lane (normal fleet pane)            Fleet Hands.app (opened by the human, holds both permissions)
+  claude                                      start window: "Lane X wants to use: TextEdit"  [Start]
+   +- hands client (stdio MCP, Python)  --->  one Unix socket, one live session
+      no permissions, no rules in it          gate -> ask window [Allow] [Not now] [Stop] -> wait for quiet -> act
 ```
 
-- **Dedicated terminal: Terminal.app.** It ships with macOS (`/System/Applications/Utilities/Terminal.app`), so
-  nothing is installed. The fleet's usual terminal is never granted.
-- **Own tmux server.** The fleet's tmux server is charged to the usual terminal, so the desktop lane cannot live in
-  it. The launcher runs `open -a Terminal <kit script>`; the script exports the lane's env (`FLEET_MESH`,
-  `FLEET_STATE`, the lane name) and starts `tmux -L fleet-desk new-session -d -s <lane>` running the lane's launch
-  command. That server, and `claude` in it, are charged to Terminal.app.
-- **The fleet pane is a client.** The lane's pane in the fleet layout runs `tmux -L fleet-desk attach -t =<lane>`, so
-  the human watches it in the fleet window, and wakes and `send-keys` reach the lane through the client. Whether the
-  mesh's pane-state and capture code accepts an attach client in place of `claude` is checked in B2's tests; whether
-  computer use hides the fleet's terminal during a turn is spike question 3 (if it does, the human watches the
-  Terminal.app window instead).
-- **Hands only.** The desktop lane runs with `--tools Read --strict-mcp-config --mcp-config <file>` naming only the
-  fleet MCP server and `computer-use` (the probe mechanism, item 8). No Bash, no Edit or Write, no other MCP server,
-  so nothing in the lane can call `osascript`, `screencapture` or CGEvent outside the gate, and nothing in it can
-  write the gate's files or its own trust level. Shell or file work the task needs goes to a partner worker lane
-  through ROUTE. The gate hook covers every tool (matcher `.*`) and denies anything that is not Read, a fleet tool or
-  a known computer-use tool, as a second wall. Whether `--strict-mcp-config` still allows the built-in
-  `computer-use` server is spike question 2.
-- **Pinned at launch.** Trust level and `desktop.apps` are read from the goal file once, at launch, and written to
-  `$FLEET_STATE/desktop/<lane>/launch.json`. The gate reads only that file. A change needs a relaunch, which goes
-  through ROUTE.
+- **The app**: Swift, one menu bar app, built with `swiftc` and `codesign` (the target Mac has the Command Line Tools
+  and no Xcode). Fixed name, bundle id and path (`~/Applications/Fleet Hands.app`). Working name.
+- **The client**: `lib/fleet_hands_mcp.py`, a plain stdio MCP server that passes calls to the socket. It is a child of
+  the lane's `claude`, so it has no permission of its own from us.
+- **The human opens the app** and quits it when done. The client never starts it. Started from Finder, Spotlight or
+  `open`, an app is its own responsible process; started as a child of a terminal it would be charged to that
+  terminal [S1].
+- The app takes no option, environment variable or settings file that changes a rule. The lists of refused apps are
+  compiled in.
 
-## Residual risk: Terminal.app's grants are per app, not per lane
+**Tools, four**: `screenshot` (the front window of an allowed app, plus the app, window title and focused element),
+`click`, `type`, `key`. Click points are in the coordinates of the last screenshot. `key` takes a short compiled-in list
+(Return, Tab, Esc, arrows, Page Up and Down, Delete, and Cmd with A, C, V, X, Z or S), so no system-wide shortcut such
+as Cmd+Space gets out of the allowed app.
 
-Granting Terminal.app means any process charged to Terminal.app has whole-Mac control. Another lane, or any process
-of the same macOS user, can run `open -a Terminal <script>` (or `osascript` telling Terminal to run a command) and
-get a process charged to Terminal.app, outside every gate. A same-user guard cannot close this: a PATH shim for
-`open` and `osascript` stops a careless call, not a determined one, and a full-path call skips it (as with tmux,
-item 11). The ways to shrink it:
+### Session
 
-- The human turns Terminal.app's two switches on only while a desktop lane runs, and off after. The grant row stays in
-  the list, so turning it back on is two clicks. `fleet desktop check` and the launcher's preflight report whether
-  the switches are on, by asking the lane's `claude`, never by reading the TCC database.
-- The same hole exists through the desk tmux socket (`tmux -L fleet-desk new-window <cmd>`) and through anything the
-  desktop `claude` loads from the user's own files, such as a hook in the user settings: the B2a branch passes no
-  `--setting-sources`, so user settings load. The two shims cover neither; B7 below does what it can. Both close when the switches go
-  off; teardown also ends the desk server.
-- Best-effort shims for `open -a Terminal` and `osascript ... Terminal` in other lanes' PATH, which log and refuse.
-- Same user, same files: a partner worker lane with a shell could also write `approvals/` or `launch.json`. The
-  gate's cross-check against the decisions log (Action gate) raises the bar, but the decisions log is the same
-  user's file too. The shims above, and the switches being off between sessions, are what limit this.
-- A separate macOS user would contain it, but that user would not have the human's signed-in apps, which is the
-  whole reason for a host lane.
+The client connects when the lane first calls a tool. The app shows its start window with the lane name, the app list
+and the calling process id. **The session is that one open connection**: Start binds it, and when it closes the session
+is over. No token, no approval file. While a session is live a second connection is refused; a new one needs a new Start.
+The client's name and app list are claims, which is why the human sees them before Start. During a session the menu bar
+says which lane is watching which apps.
 
-Decided 2026-12-27 (decisions-desk call 1, answer a): the first two. The human flips the switches per session, the kit
-checks and reports their state, and the shims are best effort. The separate user is turned down.
+### Gate, in the app, in this order
 
-## Action gate (rule 2)
+1. No live session, or stopped: refuse.
+2. The target app is not in the session's list: refuse. Always refused, whatever the list says: our own app, System
+   Settings, terminals, password managers, Keychain Access.
+3. A secure text field: refuse and say "sign-ins go to AUTH".
+4. Name the target through Accessibility: app, window, role, title. No name: the window says so and shows a crop of the
+   screen around the point.
+5. `click`, `type`, `key`: show the ask window with the target, the action and the whole text to be typed. It floats and
+   does not take the keyboard. One Allow is one action; unanswered for 60 s is a no. `screenshot` does not ask.
+6. After Allow: wait for 1 s with no human input, bring the target window forward, check that the same element is still
+   there, act. Element changed, or no quiet second within 20 s: refuse, and the lane asks again.
 
-`lib/fleet_desktop_gate.py`, a PreToolUse hook with matcher `.*`, in a settings overlay
-`roles/desktop.need.claude.json` that the launcher merges onto the lane's role settings when `--needs desktop` is set
-(so the worker role's own guards stay). The hook command runs the kit's absolute path, set at launch, with no
-`FLEET_MESH` guard, and sets `"onFailure": "block"`; preflight refuses a Claude Code version that predates
-`onFailure`. Every decision is immediate, in this order:
+One call at a time: a second call during an ask is refused. Ask plus quiet stays under 90 s, because Claude Code moves an
+MCP call that runs past two minutes to the background and keeps working [S4]; a late Allow would then act after the agent
+has moved on. If the lane cancels the call, the client tells the app and the ask closes.
 
-1. Not Read, a fleet MCP tool or a known computer-use tool: deny.
-2. Yield flag on, or the watcher's heartbeat older than 2 s: deny every computer-use tool but `screenshot`.
-3. `request_access`: allow only for an app in the pinned `desktop.apps`; deny any other app, and terminals, Finder
-   and System Settings always.
-4. `screenshot` and `zoom`: allow.
-5. `computer_batch`: unpacked; an inner action it cannot parse or does not know denies the batch; at levels 0 and 1
-   any inner action that changes something denies the batch ("one action per call"); at levels 2 and 3 each inner
-   action is judged by steps 6 and 7 and the batch is allowed only if all of them would be.
-6. Name the target. The gate runs under Terminal.app's grants too (it is a child of the lane's `claude`), so it reads
-   the Accessibility tree: for a click, the element at the point (`AXUIElementCopyElementAtPosition`), for a key or
-   typed text, the focused element; it records the app, role, title and label. An action is **consequential** when:
-   the element's title or label matches the rule-2 word list (Send, Submit, Post, Reply, Buy, Pay, Order, Checkout,
-   Delete, Remove, Trash, Erase, Install, Allow, Grant, Sign in, Log in, Confirm, Save in settings panes, and more in
-   `lib/fleet_desktop_words.txt`); the key is Return, Enter, Cmd+Return, Space on a button, or a Cmd shortcut; the
-   typed text holds a newline; the app is System Settings, a terminal, Finder or a password field; **the gate
-   cannot name the element** (no AX result); or the element is a button, link, menu item, checkbox or toolbar item
-   whose title is empty or not on the short safe list (`lib/fleet_desktop_safe.txt`: Cancel, Close, Back and a few
-   more). So an icon-only Send, a localized label or an unlisted word such as Archive or Transfer still asks.
-7. Look up an approval for this exact action (tool name plus a hash of its input plus the named target) in
-   `$FLEET_STATE/desktop/<lane>/approvals/`. If an unused, unexpired approval exists, claim it with an atomic rename
-   (so one approval allows one call), then allow. If there is none, open or refresh the call and deny. The deny
-   reason tells the model to wait for the fleet's answer line and then retry the same action.
+### Yield
 
-Which actions need a call at each level:
+Before each action, and between typed characters, the app reads
+`CGEventSourceSecondsSinceLastEventType` for the hardware state. Fresh human input stops the action at once and the tool
+answers how far it got ("typed 12 of 40 characters"). No watcher process, heartbeat or Esc. W1 measures whether the
+app's own events count as input there; if they do, the fallback is an event tap that skips events carrying our own mark
+(`kCGEventSourceUserData`), which may need a further permission (not settled from Apple's docs).
 
-| Level | Needs a DECIDE call | Watching expected | Quiet time after human input |
-|---|---|---|---|
-| 0 watched | every action that changes anything | yes, the whole run | 30 s |
-| 1 guided | consequential, plus every typed string and every click outside `desktop.apps` | at the start of each task | 20 s |
-| 2 trusted | consequential | spot checks | 10 s |
-| 3 relaxed | consequential | not required | 5 s |
+### Stop
 
-The gate, not the model, opens the call (through the same code path as the fleet-mesh `decision_open` tool, `lib/fleet_mesh.py`, as the lane): the question names
-the app, the element's role and title, the action, and the typed text in full (the human must see what will be sent),
-with a fresh screenshot the gate takes (`screencapture`, under the same grant) attached. Repeats of the same action
-reuse the open call. When the human's own typed yes is recorded (the answer's `via` is the desk UI, not a lane's or DECIDE's own
-`decision_answer`; `answer_fence`, `lib/fleet_mesh.py:7832`, allows both), the answer path writes the approval file
-the gate looks up (B4). The file carries the call id, and the gate checks that id against the decisions log as a
-human-typed yes for the same action hash before it allows. An
-approval is single-use and expires after 10 minutes.
+`fleet stop` is the stop: it ends the pane's whole process tree (`stop_procs` and `reap_procs`, `lib/fleet_procs.sh`),
+the client dies, the connection closes, and the app drops the open ask and stops typing. No desktop teardown code. Three
+limits:
 
-## Yield (rule 4)
+- The client must watch its stdin while a call is pending and exit when it closes; otherwise it can outlive `claude`.
+- Park is a slow exit, not a stop: it can wait on `/compact` or refuse while something runs in the background.
+- `fleet stop` refuses a lane whose pane is already gone. The client is normally gone by then too.
 
-`lib/fleet_desktop_watch.py` runs beside the lane (started by the launch script, ended by the teardown). Every
-250 ms it reads the HID idle time (no grant needed) and writes a heartbeat.
+The quickest stop is the human's: Stop in the ask window or the menu, or quitting the app.
 
-- Human input: set the yield flag, send `Esc` to the lane's pane on `-L fleet-desk` (this ends the turn, which also
-  stops a `computer_batch` that is part way through, and brings the hidden apps back [D1]), log it, and tell the lane
-  in its inbox.
-- Quiet for the level's quiet time: clear the flag and send the lane "resume" through the mesh.
-- The agent's own input: the gate records a timestamp for each allowed action that changes something (not for
-  screenshots); input in the 300 ms after such an action is the agent's own. Spike question 4 measures whether
-  synthetic events reset the idle counters at all; if they do not, the window goes.
-- Dead-man: if the lane's fleet pane is gone or the fleet tmux server is down, the watcher runs the teardown.
-- A dead watcher is a stale heartbeat, and step 3 of the gate denies.
+### Log
 
-## Kill paths
+The app writes one line per call to `actions.jsonl` in its own Application Support folder: time, lane, tool, target,
+answer, result. Typed text is logged by length only. The socket sits in the same folder, mode 0600.
 
-A desktop teardown, `desktop_teardown <lane>`, keyed on the roster's `needs` and the `fleet-desk` session, not on the
-pane: kill session `=<lane>` on `-L fleet-desk` (named socket), wait for the lane's `claude` pid to exit (bounded,
-then SIGKILL by pid), stop the watcher, release the one-lane lock. The session exit releases the computer-use lock
-[D1]. It runs:
+## Who can use the app, and what stays open
 
-1. First in `cmd_stop`, before the pane-state checks that can die, so `fleet stop` halts a desktop lane whose fleet
-   pane is gone.
-2. In `cmd_park`, before it closes the pane.
-3. In `fleet cleanup` and `fleet tick`, for any `fleet-desk` session with no live roster row.
-4. From the watcher's dead-man.
+What stops others:
 
-The human also has `Esc` or `Ctrl+C` in either window [D1], and turning off Terminal.app's switches stops every
-session for good. A reopen starts a fresh session (the lock and the app approvals are per session).
+- **Another lane**: the client is named only in the desktop lane's own launch MCP file. Not in the plugin, the gateway
+  or the user's config.
+- **Another user on the Mac**: the socket's file mode.
+- **A script or program of the same user**: it can connect when no session is live, but gets a start window and nothing
+  else until the human clicks Start, then an ask per click, key or text.
+- **Loading code into the app**: `open --env` can hand any app an environment variable, so the app is signed with the
+  hardened runtime and no entitlements. That turns on library validation, which should refuse a foreign library. A1
+  tests it. (macOS should also ignore `DYLD_` variables for such an app; the same test covers both.)
 
-## What gets logged
+What stays open, plainly:
 
-`$FLEET_STATE/desktop/<lane>/actions.jsonl`, one row per gate decision: time, tool name, input hash, the named
-target (app, role, title), the inner actions of a batch, decision, reason, trust level, DECIDE call id. Typed text is
-hashed in the log (it may be private); it appears in full only in the DECIDE call the human reads. Plus
-`yields.jsonl` (start, end, quiet time) and `launch.json`. `fleet desktop history [<lane>]` prints per-lane counts:
-actions, calls, yes and no answers, denials, yields, and the share of consequential actions the human said yes to
-unchanged, which is the evidence for raising a level.
+- **Any program that itself holds Accessibility can skip our app or click for the human.** On the target Mac the fleet's
+  usual terminal was found holding both permissions, so every lane started from it already has that reach. Until those
+  are off, this app protects careful lanes from mistakes; it does not contain a bad one. This is choice 2 below.
+- **The signing key.** If `codesign` was given "Always Allow" on the key, any program of the same user can sign a
+  changed app that macOS takes for ours. Choose "Allow" each time instead.
+- **The lane name is a claim.** A program that connects just when the human expects a lane could get the Start click. It
+  then sees screenshots of the allowed apps without asking again; clicks, keys and text still ask.
+- **The socket can be swapped.** A program of the same user could replace it, sit between lane and app, and read or fake
+  screenshots. Clicks, keys and text still ask, in the app's own words.
+- **Something could draw over the ask window.** Drawing a window needs no permission, so a program could hide the real
+  text under its own. Reasoned, not tested.
+- **Same user, same files.** Something could edit the client or the app's source before a build. The client has no
+  rules in it; the source is read in review, and the human builds from a merged commit.
+- The text on screen can mislead the agent. The ask window shows what macOS says the target is, not what the agent says.
 
-## Open question: a small app of our own instead of Terminal.app
+## Use an existing one, or build?
 
-Asked 2026-12-27: could our own app hold the two permissions, so other lanes can't borrow them through Terminal and the
-human doesn't flip switches each time? Answered from docs and read-only checks; nothing was built or granted.
+**Build, and borrow the idea of a small app that holds the permissions behind a socket.** Read only on 2026-12-27; none
+was run. Three things decide it: do the permissions stay with an app of ours, can the ask and the yield sit in that same
+process, and does it build without Xcode?
 
-**Short answer: partly. An app that only wraps the `claude` CLI closes the Terminal route but not borrowing as a whole,
-so the switches should still go off. An app that does the clicking itself, with no CLI under it, is the shape that
-could leave them on, and it replaces Claude Code's built-in computer use.**
+| Project | What it is | Why not |
+|---|---|---|
+| `openclaw/Peekaboo` (MIT, Swift, active, one main author) | closest: a host app holds the permissions, clients connect over a socket, embeddable | checks callers by Apple Team ID, which a self-made certificate does not have (its bypass is documented for debug builds only); about 27 MB of Swift with an agent and a shell tool to trust; its CI uses Xcode; no per-action human yes seen in the docs read |
+| `trycua/cua`, cua-driver (MIT, Rust, very active) | background clicking, made to be embedded; its standard mode is "promptless" and leaves most asking to the host app | the host app still has to be ours, with a large Rust driver under the permissions; we would write the ask, yield and session anyway |
+| `vercel-labs/agent-desktop` (Apache-2.0, Rust, active) | 57 commands over MCP | the permissions go to whatever launches it; no human ask seen in its README |
+| `TheGuyWithoutH/mac-computer-use` (MIT, one Swift file, small) | same kind of tools, builds with the Command Line Tools | same permission problem; useful to read for finding the element at a point and typing Unicode |
+| `mediar-ai/mcp-server-macos-use` | Swift MCP server | no license reported |
 
-| | Terminal.app (today's design) | App 1: wraps `claude` | App 2: does the clicks itself |
-|---|---|---|---|
-| What runs under the grants | tmux, `claude`, its hooks and MCP servers | `claude`, its hooks and MCP servers | the app's own code only |
-| `open -a Terminal`, `osascript` to Terminal | open while the switches are on | closed: Terminal.app has no grant | closed |
-| Desk tmux socket (`tmux -L fleet-desk new-window`) | open while on: any same-user process can start one | closed only if the app holds the terminal itself, no tmux | closed |
-| Swapping what `claude` loads (user settings with a hook, the MCP file, the binary) | open while on | flags close the settings hook; the binary and the files we pass in stay open | does not reach the grants |
-| Another process asking the app to act | not applicable | not applicable | can ask, but meets the app's own limits |
-| Built-in computer use, its app prompts and background mode | kept | kept if Claude Code accepts the app as its host (unverified) | lost, rebuilt by us |
-| Leave the switches on all the time | no | no | possible, if the limits below hold |
+The clicking itself is a small set of Apple calls. The part we need most, ask and yield in the process that holds the
+permissions, is the part none of them showed.
 
-- **Grants reach child processes.** Apple's engineers say a helper tool spawned by an app is charged to the app, and that
-  the rule is undocumented and can change [D4]; the responsible-app check under "Facts" shows the same on this Mac. That is what makes App 1 work, and why App 1 is still borrowable: the
-  grant covers whatever its child runs.
-- **App 2** offers a short list of actions as MCP tools (under its own server name; `computer-use` is reserved) through a small client, so only the desktop lane's config names
-  them. It must enforce the rules inside itself: the allowed apps, one session at a time, yield, and a DECIDE approval
-  for each consequential action. Checking the caller's signature over XPC is possible [D5] but proves which program
-  is calling, not which lane or why. Same-user approval files can also be forged, so the session start needs the human's
-  click in the app's own window. The gate (B3) and watcher (B5) logic would move into the app.
-- **Signing matters.** macOS remembers a grant by the app's code signature. An ad hoc signature is tied to one exact
-  build, so each rebuild loses the grant; a certificate keeps it [D6]. The target Mac has no signing identity today
-  (`security find-identity -v -p codesigning`: 0), so the human would have to create one. It has `swiftc` but no Xcode.
-- **macOS 27.3** moves apps like this from Accessibility to System & App Protection Override [D7], so the grant step
-  changes again after that update.
+## The certificate, and what the human does once
 
-Unverified: whether Claude Code's computer use accepts a custom app as its host; whether a self-signed certificate keeps
-a grant on macOS 27 (one third-party project says so, Apple does not); how often macOS asks again for Screen Recording
-for such an app; whether 27.3 treats a non-notarized app differently (nothing found). The table's borrowing rows are
-reasoned from how the grants attach, not tested.
+Why: macOS ties a permission to the app's signature. An ad hoc build counts as a new app every time [S2]; builds signed
+with the same certificate and bundle id should count as one app.
 
-## Grant guide (the human runs every step)
+1. Keychain Access > Certificate Assistant > Create a Certificate: name `Fleet Hands Signing`, type Self-Signed Root,
+   certificate type Code Signing, Create.
+2. Run the build script. When macOS asks about the key, enter the password and choose **Allow**, not Always Allow.
+3. Open the app and turn on its two switches in System Settings > Privacy & Security: Screen Recording, and
+   Accessibility (called "Device Control and Data Access" on macOS 27.0 to 27.2 [S5]).
 
-`docs/desktop-lane.md` (B6):
+**On a new build**: step 2 only; the switches should stay on. Kit updates that do not touch the app need nothing. A new
+or expired certificate means step 3 again, and the default lifetime may be a year (not checked). macOS may also ask again
+about Screen Recording from time to time, whatever we do.
 
-1. Open Terminal.app once.
-2. System Settings > Privacy & Security > Screen Recording: add Terminal.app.
-3. Accessibility: on 27.0 to 27.2, the "Device Control and Data Access" pane; on 27.3+, "System & App Protection
-   Override", then "Override System Protections", for Terminal.app [D1].
-4. In the desktop lane's first session, enable `computer-use` in `/mcp` (no setting key exists for it [D1]).
-5. Turn both switches off after each desktop session, and on again before the next (call 1, answer a).
+Unverified until W1: that the switches survive a rebuild with a self-made certificate on macOS 27 (one third-party
+project, skhd.zig, says so; two Apple forum threads, 857997 and 721745, could not be read), and that no extra trust step
+is needed for `codesign` to accept it. On macOS 27.3 the Accessibility switch becomes "System & App Protection
+Override" [S3]; nothing found says how it treats an app that is not notarized, so repeat W1 after that update.
 
-## Preflight (`--needs desktop`)
+## Two choices for the human
 
-Under a lock (`$FLEET_STATE/desktop/.lock`, `mkdir`), refuse before starting anything when: the CLI is not Claude;
-another desktop lane is live (roster `needs` has `desktop`, or a `fleet-desk` session exists); the transport is not
-tmux; the goal file has no `desktop.apps`; the launch is a reopen (until `kit-reopen-keeps-needs-q731` lands); the
-Claude Code version predates `onFailure`; or the host is not macOS 14+.
+1. **Where the yes happens.** The goal says a DECIDE call. This spec proposes the app's own window for the first
+   version: the human is sitting there watching, it is less code, and no file can forge it. A DECIDE answer reaches the
+   app through files that any program of the same user can write. The DECIDE route comes later, for runs nobody watches
+   (A6).
+2. **The usual terminal's two permissions.** Off, or every lane in it can still see the screen and click without our
+   app. Known cost: recording a window with `screencapture` from a lane stops working. The calls that put the front app
+   back after browser work (`raise_app`, `lib/fleet_cdp_wake.py`, through System Events) may be affected; not tested.
+   If the answer is "off", a desktop launch refuses while the launching terminal still holds either one. If it is "leave
+   them on", the launch only warns, and "What stays open" holds in full.
 
-## Tests
+## Trust levels
 
-Run in CI, no real mouse and no grants. Each uses its own `mktemp -d`, tmux socket names, `FLEET_STATE` and lane
-names. A fake AX source and a fake idle source come in through env overrides.
+The goal wants watching to relax over time. Only level 0 is built first; the kit refuses a higher `desktop.trust` until
+A7. Send, buy, delete and anything the app cannot name ask at every level.
 
-1. `--needs desktop` is accepted; usage and the `unknown --needs` message list it.
-2. No `--cli`: Claude; an explicit non-Claude CLI is refused.
-3. Each preflight refusal (seven cases), and two launches at once: one wins the lock, one is refused, before any
-   `open` or tmux call (stub `open` logs argv).
-4. Launch runs `open -a Terminal <script>`; the script exports `FLEET_MESH`; the pane runs `tmux -L <desk socket>
-   attach -t =<lane>`; the claude command has `--tools Read --strict-mcp-config` and an MCP file with only fleet and
-   computer-use; the settings carry the desktop overlay and the worker role's own hooks.
-5. Mesh: a wake and a pane capture reach a lane whose pane is an attach client.
-6. Gate, table-driven over levels 0 to 3: Bash, Edit, an unknown MCP tool and an unknown computer-use name deny;
-   `request_access` in and out of `desktop.apps`; screenshot allows; a click on a Send button, Return, Space on a
-   button, a newline in typed text, a click on an element with no AX result each deny with a call opened; a matching
-   approval allows once and a second use denies; two claims at once allow only one; an expired approval denies; a
-   batch with an unknown inner action denies; a batch with a consequential action denies.
-7. Gate: yield flag on and a stale heartbeat each deny all but screenshot; a gate that raises denies (`onFailure`).
-8. Gate: the opened call names the app, element and full typed text and attaches a screenshot (stub
-   `screencapture`); a repeat reuses it; the log row hashes typed text.
-9. DECIDE answer path: a yes writes one approval file; a no writes none.
-10. Watcher: fake idle to 0 sets the flag and sends `Esc` to a stub pane; quiet time clears it; input inside the
-    window after an allowed action is ignored, after a screenshot it is not; pane gone runs the teardown.
-11. Teardown: `fleet stop` with the fleet pane gone still kills the desk session, then the pid; park, cleanup and
-    tick each call it; a hung pid is killed within the bound.
-12. `fleet move` refuses a desktop lane off Claude.
-13. `test/test_privacy.sh`.
+| Level | Asks | Where | Quiet time | Human |
+|---|---|---|---|---|
+| 0 | every action that changes something | app window | 1 s | watches all of it |
+| 1 | consequential actions and all typed text | app window | 20 s | watches the start |
+| 2 | consequential actions | DECIDE | 10 s | looks in now and then |
+| 3 | consequential actions | DECIDE | 5 s | need not watch |
 
-Watched by the human, on the real Mac, after the build call, one at a time: S1 (below); M2, a level 0 run in a
-TextEdit document (every change calls, yield on mouse move, resume); M3, `fleet stop` mid-action (apps restored,
-a second session can take the lock).
+Consequential: send, submit, post, buy, pay, delete, install, allow, confirm; Return, Space on a button and Cmd
+shortcuts; a line break in typed text; any element with no name or one not on a short safe list (Cancel, Close, Back).
+The human raises a level by looking at the log. Quiet time is short at level 0 because each action follows a fresh Allow;
+from level 1 some actions come with no ask, so the app waits longer before it takes the mouse.
 
-## Spike S1 (first, watched, before B3 to B5)
+## Left out of the first version
 
-After the human grants Terminal.app:
+DECIDE approvals and trust levels 1 to 3; word lists; `scroll` (it can move sliders, so it would have to ask; Page Down
+does for now) and a separate "what is frontmost" tool (`screenshot` says it); drag, zoom, batches and app launching;
+clicking in the background while the human works in another app; more than one session; notarization, an installer and
+auto-update; a settings window; a hands-only tool list for the lane (its shell has no permission to borrow, once choice
+2 is "off").
 
-1. Does a `claude` in a `tmux -L fleet-desk` server started by `open -a Terminal` get computer use with only
-   Terminal.app granted? Fallback: `claude` runs straight in a Terminal.app window with no tmux, the fleet pane tails
-   its log, and wakes go through the mesh only (B2 changes; the rest stands).
-2. With `--tools Read --strict-mcp-config` and an MCP file naming the fleet server, is `computer-use` still
-   available? Do PreToolUse hooks fire on its tools in a bypass-mode lane, does deny stop the action, and does
-   `onFailure: block` hold? Fallback: none on the host; the build stops and the human is told.
-3. Which apps does computer use hide when the session's terminal is attached from another terminal app?
-4. Do the agent's own clicks reset `HIDIdleTime`?
-5. Can the gate, as a hook child, read the AX element at a point and take a screenshot? Fallback: every action that
-   changes anything is consequential (level 0 rules at every level).
-6. The real tool list (`/mcp`), and whether the per-app prompt still shows in bypass mode.
-7. Does `Esc` stop a `computer_batch` part way through? Fallback: a batch with any action that changes something is
-   denied at every level, not only at levels 0 and 1.
+Browsers: the old "view only" limit belonged to Claude's built-in computer use and is gone. The app could click in a
+signed-in browser if `desktop.apps` names it. First runs stay out of the browser; most web work stays with the browser
+lane.
+
+## What happens to the code already written
+
+| Part | State | Now |
+|---|---|---|
+| B1 `d5397ba7` (merged in `1278d313`) | on `main` | **Stays**: `--needs desktop`, the launch lock, one lane at a time, `desktop.apps`, the roster field, no reopen, macOS 14+. **Goes** (A5): the minimum Claude version (it was for a hook setting), the look at `tmux -L fleet-desk`, the Terminal.app line in `fleet desktop check`, and the old wording in `bin/fleet`, `bin/fleet-goal`, `bin/fleet-lifecycle` and the README |
+| B2a `5d0b9571` (branch) | not merged | **Do not merge.** The Terminal.app launch, desk tmux server, attach client, settings overlay and hands-only flags go. A5 may reuse parts of its test; its MCP file names only the fleet server, which a normal lane already has |
+| B2b `d87fde3b` (branch) | not merged | **Do not merge.** The teardown and sweep go; ending the lane closes the connection |
+| B3 gate, B5 watcher | not built | Replaced by the gate and yield in the app (A3, A4) |
+| B4 DECIDE answer path | not built | Becomes A6 |
+| B6, B7 | not built | The shims for `open`, `osascript` and tmux, and the settings-source work, go. What is left is a short guide, in A5 |
+| Spike S1 | not run | Dropped. Its questions on the app's own clicks and idle time, and naming an element at a point, move to W1 |
+| Q1305 a (switch Terminal.app on per session, shims) | answered | No longer needed. Terminal.app's two switches can stay off for good |
+
+`main` accepts `--needs desktop` today with nothing behind it. A5 gives it the tools; until then no such lane should be
+launched.
 
 ## Build split
 
-Every sub-lane is complexity 5 or less, has its own tests and refs #935. B1, B2 and B6 can start before the spike
-(B2's tmux shape is confirmed or swapped by spike question 1); B3 to B5 wait for S1. The kit's tmux guard tests
-skip on a developer Mac (CHANGELOG.md:515), so B2b and B6 run their guard and shim tests in CI as well.
+Each part is 5 or less, has its own tests and refs #935. The order is a line: each needs the one before.
 
-| Id | Work | Files | Tests | Complexity | Needs |
-|---|---|---|---|---|---|
-| S1 | Watched spike; writes the seven answers into this doc | this doc | S1 | 3 | human grants, watching |
-| B1 | `--needs desktop` parse, Claude-only rule, preflight with lock, roster field, refuse reopen, `fleet desktop check` | `bin/fleet` (cmd_launch, new `cmd_desktop`), `bin/fleet-lifecycle` (cmd_reopen refusal), `bin/fleet-goal` (`desktop` keys) | 1, 2, 3, 12 | 4 | none |
-| B2a | Launch: `open -a Terminal` script, desk tmux server, client pane, hands-only tool list and MCP file, settings overlay merge | `bin/fleet` (cmd_launch), new `lib/fleet_desktop_launch.sh`, new `roles/desktop.need.claude.json` | 4, 5 | 5 | B1 |
-| B2b | Teardown in stop, park, cleanup, tick | `bin/fleet` (cmd_stop), `bin/fleet-lifecycle` (cmd_park, cmd_cleanup, cmd_tick), `lib/fleet_desktop_launch.sh` | 11 | 4 | B2a |
-| B3 | Gate: tool allow list, `request_access`, batches, AX naming, word list, approvals with atomic claim, call opening, logs | new `lib/fleet_desktop_gate.py`, new `lib/fleet_desktop_words.txt` | 6, 8 | 5 | S1 answers 2, 5, 6 |
-| B4 | DECIDE answer writes the approval file; `fleet desktop history` | `lib/fleet_mesh.py` (answer path), new `lib/fleet_desktop_history.py`, `bin/fleet` (cmd_desktop) | 9 | 4 | B3 |
-| B5 | Watcher: idle poll, heartbeat and yield-flag files, Esc and resume, own-input window, dead-man; gate step 3 | new `lib/fleet_desktop_watch.py`, `lib/fleet_desktop_gate.py` (step 3 only) | 7, 10 | 4 | S1 answer 4, B2b, B3 |
-| B6 | Grant guide, lane brief (hands only, wait on denies, partner lane for shell work), README section; shims that refuse `open -a Terminal` and `osascript` to Terminal in other lanes (call 1, answer a) | new `docs/desktop-lane.md`, `README.md`, `lib/pr-shim/` | 13, shim refusal | 3 | none (call 1 answered: a) |
-| B7 (proposed) | Close the two gaps the shims miss: load no user or project settings in the desktop lane (`--setting-sources`, with the overlay still applied), and have the tmux shim refuse any non-kit command on the `fleet-desk` socket (best effort, a full-path tmux skips it); `fleet desktop check` and the grant guide cover the usual terminal's grants | `lib/fleet_desktop_launch.sh`, `lib/pr-shim/tmux`, `bin/fleet` (cmd_desktop), `docs/desktop-lane.md` | launch argv, shim refusal, check output | 4 | B2a, B6 |
+| Id | Work | Files | Tests | Size |
+|---|---|---|---|---|
+| A1 | The app with no socket: build and signing script, menu bar app, a window that shows both permissions, and one test button aimed at TextEdit (below) | new `hands/*.swift`, `hands/build.sh` | 1, 2 | 3 |
+| **W1** | **First watched test** (below) | results into this doc | | 2 |
+| A2 | Socket, session and start window, `screenshot`, the Python client | `hands/`, new `lib/fleet_hands_mcp.py` | 3, 4 | 4 |
+| A3 | `click`, with the gate, ask window and log | `hands/`, `lib/fleet_hands_mcp.py` | 5 | 5 |
+| A4 | `type`, `key` and the yield | `hands/`, `lib/fleet_hands_mcp.py` | 6 | 4 |
+| **W2** | **Watched run in TextEdit** (below) | results into this doc | | 2 |
+| A5 | Kit side: the desktop lane's MCP file adds the client with its lane and apps; the launch and `fleet desktop check` look at the launching terminal's two permissions (refuse or warn, by choice 2); refuse trust above 0; drop the B1 leftovers; short guide | `bin/fleet`, `bin/fleet-goal`, `bin/fleet-lifecycle`, `test/test_needs_desktop.sh`, new `docs/desktop-lane.md`, `README.md`, `INTERFACES.md` | 7, 8 | 4 |
+| A6 (later) | DECIDE approvals: the client opens the call from the text the app wrote; the app checks the recorded answer for that exact action, once | `hands/`, `lib/fleet_hands_mcp.py`, `lib/fleet_mesh.py` | own | 5 |
+| A7 (later) | Trust levels 1 to 3 and the consequential list | `hands/`, `bin/fleet` | own | 4 |
 
-B3 owns the heartbeat and yield-flag file format (it reads them) and B5 writes them to that format, so B5 follows
-B3. After B1 to B6: M2 and M3 watched, then a release.
+A release follows A5. A6 and A7 wait for some watched use and a go-ahead.
 
-## Rejected alternatives
+### W1, right after A1
 
-- Disposable macOS VM (branch `docs/needs-desktop-vm-lane`, f9f011a2): no real signed-in apps, bot detection blocks
-  sign-ins, and the human cannot work beside it.
-- Granting the fleet's usual terminal: every lane would get whole-Mac control.
-- A gate hook that waits until DECIDE answers: a timed-out PreToolUse hook lets the call through [D2].
-- Trust levels that skip DECIDE for consequential actions: the requirement is a call before every one.
-- Letting the model write the DECIDE call: the human would approve the model's description, not the action.
-- Giving the desktop lane a shell: every process in it holds Terminal.app's grants, outside the gate.
+The test button counts down 5 s with hands off, then, in an open TextEdit document: takes a picture of its window, names
+the element at the window's center, clicks there, types one letter, and prints the idle time before and after the click
+and the letter. The human makes the certificate, builds, opens the app from Finder, then:
 
-## Sources (read 2026-12-18)
+1. **Control first**: with the switches off, press it. No picture, no name, no click, no letter. If something works
+   anyway, the later passes prove nothing: stop and find out why.
+2. Switches on: the picture shows TextEdit only, the element is named, the letter is there.
+3. Did the click or the letter reset the idle time? This picks the yield method.
+4. Change one line, build again: `codesign -d -r -` prints the same requirement for both builds, and the button still
+   works without touching the switches.
 
-- D1 Claude Code docs, computer use: code.claude.com/docs/en/computer-use (no date on page)
-- D2 Claude Code docs, hooks (PreToolUse, matchers, timeouts, exit codes, `onFailure`): code.claude.com/docs/en/hooks
-  (no date on page)
-- D3 Claude Code docs, desktop app, "App permissions": code.claude.com/docs/en/desktop (no date on page; read 2026-12-27)
-- D4 Apple DTS forum post on responsible code: developer.apple.com/forums/thread/756510 (June 2024; read once, a second read
-  to confirm the wording failed)
-- D5 Apple docs, `NSXPCConnection.setCodeSigningRequirement(_:)` (no date on page)
-- D6 Apple TN3127, Inside Code Signing: Requirements (revised 2024-04-02)
-- D7 Apple Support, 148830 (2026-12-14), and Apple developer news, 2026-11-16
-- Local checks on the target Mac: `sw_vers` (27.2.1), `claude --version` (2.1.353), tool names from the binary's
-  strings, `responsibility_get_pid_responsible_for_pid` through ctypes, `ioreg -c IOHIDSystem` and
-  `CGEventSourceSecondsSinceLastEventType`.
+If 4 fails, stop and report: every new build would then need the switches again.
+
+### W2, after A4
+
+The client is run by hand for a TextEdit document: Start; a click, some text and a key, each allowed; one "Not now"; the
+mouse moved during typing (stops, with the right count); a System Settings click (refused); the client killed during
+typing (stops, session over).
+
+### Tests that need no permissions
+
+macOS runners run the Swift ones; elsewhere they skip and say so. The gate takes its element source, idle clock and
+event sender as inputs, and a separate test binary runs it with fakes on a socket in a temp folder. The real app has no
+test mode.
+
+1. The app builds with the Command Line Tools alone; an ad hoc signed copy carries the hardened runtime and no
+   entitlements.
+2. Started with `DYLD_INSERT_LIBRARIES` naming a test library, the app does not load it.
+3. Session: nothing works before Start; a second connection is refused; closing the first ends the session; the next one
+   needs a new Start.
+4. Client against a fake socket (every OS): its tools, app not open, refused, connection lost, a cancel passed on; it
+   exits when its stdin closes, also while a call is pending.
+5. Gate, table-driven: each refusal in the order above; Allow works once; a changed element refuses; no answer is a no;
+   a second call during an ask is refused; a cancelled ask can't be allowed.
+6. Typing: input stops it with the right count; a dropped connection does too; a key not on the list is refused; typed
+   text is never in the log.
+7. Launch: the client is in the desktop lane's MCP file and in no other lane's; trust 1 is refused; a terminal that holds
+   a permission (faked) refuses or warns; the kept B1 refusals still hold.
+8. `fleet stop` and park end the client process; `test/test_privacy.sh`.
+
+## Rejected
+
+- **Terminal.app holds the permissions and runs `claude`** (the earlier design): everything that can start a program in
+  Terminal.app gets them too, and the human has to flip switches for every run.
+- **An app that wraps `claude`**: the permissions reach every child process, so swapping what `claude` loads is enough.
+- **Giving the fleet's usual terminal the permissions**: every lane gets the whole Mac.
+- **A disposable VM**: no signed-in apps, and no working side by side.
+
+## Sources (read by 2026-12-27)
+
+- S1 `trycua/cua`, `EMBEDDING.md` (how macOS picks the responsible app; `open` makes an app its own); Apple DTS forum
+  thread 756510 (June 2024) on helper tools charged to the app that spawned them
+- S2 Apple TN3127, Inside Code Signing: Requirements (revised 2024-04-02)
+- S3 Apple Support 148830 (2026-12-14)
+- S4 Claude Code docs, MCP: code.claude.com/docs/en/mcp (no date on page)
+- S5 Claude Code docs, computer use: code.claude.com/docs/en/computer-use (no date on page)
+- `man open` (`--env`), `man codesign` (`runtime`: library validation), CoreGraphics headers in the macOS SDK
+  (`CGEventTypes.h`, `CGEventSource.h`)
+- The repositories in the table above, and skhd.zig's code signing page, read on GitHub
+- The usual terminal's permissions: the S1 spike lane's pre-checks, 2026-12-19 and 2026-12-27, and again 2026-12-27 from
+  a lane's shell: `AXIsProcessTrusted` and `CGPreflightScreenCaptureAccess` both true (they read, they do not prompt)
