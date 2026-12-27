@@ -764,7 +764,8 @@ class Lanes(Case):
                     for _ in range(5):
                         ap.run("A")
                 self.assertNotIn("has web now", str(self.told))
-                self.assertEqual(self.to("A"), [])
+                self.assertNotIn("Added: ", str(self.to("A")))
+                self.assertEqual(len(self.to("A")), 0 if again else 1)
                 self.assertEqual(self.states(), {"T7": "coming" if again else "open"})
                 for desk in ("ROUTE", "DECIDE"):
                     self.assertEqual(len(self.to(desk)), 1, self.told)
@@ -778,7 +779,7 @@ class Lanes(Case):
                 r = self.again(["web", "agents"], ("web",), ("T7",), ("web",))
                 self.up["A"] = self.starts = False
                 r["tools"]["asks"][0]["state"] = "approved"
-                r["toolsPending"].update(down=True, final=True, tries=3)  # then somebody opened it, and it died again
+                r["toolsPending"].update(down=True, final=True, tries=3, closed=True)  # then somebody opened it, and it died again
                 self.put(A=r)
                 with mock.patch.object(ap, "_script", lambda lane: ""):
                     if kill:
@@ -787,6 +788,7 @@ class Lanes(Case):
                     ap.run("A")
                 self.assertNotIn("has web now", str(self.told))
                 self.assertEqual((self.states(), self.opened), ({"T7": "open"}, []))
+                self.assertIn("didn't come", self.to("A")[-1])  # its inbox may say Added from the run before
                 for desk in ("ROUTE", "DECIDE"):
                     self.assertEqual(len(self.to(desk)), 1, self.told)
                     self.assertIn("NOT RUNNING", self.to(desk)[0])

@@ -648,10 +648,12 @@ def _tell(lane):
             text += " Its session may still allow it."
         more = "again%d" % m["looks"] if m.get("looks") else ""
         _tell_desks(lane, m, text, more + "lost-down" if down else more)  # said before while it ran: this is news
-        if m.get("closed") and not down:  # from the fleet, not from ROUTE: its wait is not answered by this
+        # from the fleet, not from ROUTE: its wait is not answered by this. Down: its inbox may say Added from before that look
+        if m.get("closed") and (not down or m.get("looks")):
             text = "Your session was closed and opened again for %s, but it didn't come: %s. ROUTE knows. Go on without it; a " \
                 "wait for it still stands." % (asks._s(m["missing"]), str(m.get("failed") or "").rstrip("."))
-            _deliver("fleet", lane, text, "tools-add-%s-lane-no%s" % (m["id"], more), reopen=False, record_only=bool(mesh.read_goal_wait(lane)))
+            _deliver("fleet", lane, text, "tools-add-%s-lane-no%s" % (m["id"], more), reopen=False,
+                     record_only=down or bool(mesh.read_goal_wait(lane)))
         asks._log("add-failed", lane, ids=m.get("missingIds"), names=m["missing"], why=m.get("failed"))
     _die("told")
 
