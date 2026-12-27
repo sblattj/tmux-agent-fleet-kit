@@ -374,9 +374,11 @@ class VmLeg(Base):
         self.assertEqual(self.gate("status", self.sha).returncode, 1)
         p = self.gate("run", "--commit", self.sha, "--legs", "linux")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        s = self.gate("status", self.sha, "--install")
+        self.assertEqual(self.record()["legs"]["github"]["verdict"], "FAIL")  # still in the record, and no obstacle
+        s = self.gate("status", self.sha)
         self.assertEqual(s.returncode, 0, s.stdout)
-        self.assertRegex(s.stdout, "Linux proof: VM leg")
+        self.assertRegex(s.stdout, rf"(?m)^GATE PASS {self.sha} .*Linux proof: VM leg")
+        self.assertEqual(self.gate("status", self.sha, "--install").returncode, 0)
         self.assertEqual(self.record()["linux_proof"], "vm")
 
     def test_the_default_run_never_asks_github(self):
