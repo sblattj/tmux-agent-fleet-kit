@@ -394,6 +394,15 @@ hasnt "not that it was given" "$OUT" "the last start didn't leave it out"
 cp "$T/claude.json.all" "$FLEET_CLAUDE_JSON"
 OUT=$("$FLEET" tools "${N}v0"); has "the server is back: it comes with the next reopen" "$OUT" "comes with the next reopen: mcp:usersrv"
 hasnt "and still wasn't given" "$OUT" "the last start didn't leave it out"
+# `all` next to other names: the lane has them, so none is said to be left out
+start --cli claude --tools all,web,mcp:usersrv "${N}all" prompt "$T/p.txt"; eq "all and two names" 0 "$RC"
+eq "neither is recorded as left out" '["tool:Artifact"]' "$(row "${N}all" .tools.out)"
+in_ ROUTE "fleet tools add ${N}v0 web"; in_ ROUTE "fleet tools add ${N}v0 all"; eq "a name, then all" 0 "$RC"
+OUT=$("$FLEET" park "${N}v0" --no-compact --force 2>&1); OUT=$("$FLEET" reopen "${N}v0" --no-proof 2>&1); eq "it starts with everything" 0 "$?"
+eq "nothing added is recorded as left out" '[]' "$(row "${N}v0" .tools.out)"
+hasnt "nothing waits for a reopen" "$("$FLEET" tools "${N}v0")" "comes with the next reopen"
+start --cli codex --tools all,web "${C}all" prompt "$T/p.txt"; eq "all and a name on Codex" 0 "$RC"
+hasnt "web isn't recorded as left out there" "$(row "${C}all" .tools.out)" "web"
 # the same on Codex, for a server that is switched off, from an add and from the answer
 cp "$CODEX_HOME/config.toml" "$T/codex.toml.all"; printf '[mcp_servers.cdp-toolkit]\ncommand = "x"\n' >> "$CODEX_HOME/config.toml"
 start --cli codex --tools base "${C}s" prompt "$T/p.txt"; eq "a Codex lane" 0 "$RC"
@@ -415,12 +424,14 @@ sys.path.insert(0, sys.argv[1])
 import fleet_tools_ask as a
 for row in ({"cli": "opencode"}, {"cli": "claude", "transport": "acp"}, {"cli": "claude"}, {"cli": "codex"}):
     row = dict(row, goalFile="/g.json")
-    for text in (a.approved_text(["T7"], ["web"], "", row, "route"),
+    for text in (a.approved_text(["T7"], ["web"], "", row, "route", ["web"]),
                  a.denied_text({"id": "T7", "name": "web", "answer": "no"}, row, "route")):
         print(int("Go on with /g.json, but not with a step ROUTE still holds." in text), end="")
 print()
-text = a.approved_text(["T7"], ["web"], "", {"cli": "claude"}, "route")
+text = a.approved_text(["T7"], ["web"], "", {"cli": "claude"}, "route", ["web"])
 print("fleet-goal" in text, "end your turn" in text)
+mixed = a.approved_text(["T7"], ["web", "tool:Artifact"], "", {"cli": "claude"}, "route", ["web"])
+print("mixed", "approved: web, tool:Artifact. You have tool:Artifact already. A tool only" in mixed, "already" in text)
 line = a.wait_line({"goalFile": "/my goals/x.json"}, "T1")
 print("fleet-goal wait '/my goals/x.json' --on ROUTE" in line)
 opened = " This message opened it again"
@@ -431,7 +442,8 @@ print(a._tell_lane("L", "the text", "Approved", opened))
 E
 eq "OpenCode and ACP lanes, which nothing arms again, hear to go on with the goal" 11110000 "$(sed -n 1p "$T/unit.out")"
 eq "a lane without a goal ends its turn" "False True" "$(sed -n 2p "$T/unit.out")"
-eq "a goal path with a space is quoted" True "$(sed -n 3p "$T/unit.out")"
+eq "a goal path with a space is quoted" True "$(sed -n 4p "$T/unit.out")"
+eq "a yes to one it has and one it hasn't: the text to the lane says which it has" "mixed True False" "$(sed -n 3p "$T/unit.out")"
 cat > "$T/odd.py" <<'E'
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
@@ -505,6 +517,10 @@ run("yes to what it has", "add", "L", "tool:Artifact")
 now = json.load(open(R))["L"]["tools"]
 print("== it stays")
 print("saved", json.dumps(now["adds"]), json.dumps(now["out"]), now["asks"][0]["state"])
+put(tools=dict(now, out=["web"], adds=[], asks=[dict(now["asks"][0], state="open", answer=None)]))
+run("mixed yes", "add", "L", "tool:Artifact,web")
+put(tools={"answer": ["base"], "out": ["newgroup", "tool:New", "web"], "by": None, "at": None, "adds": ["newgroup", "tool:New", "web"], "asks": []})
+run("newer kit", "L")
 put(tools={"answer": ["base", "mcp:usersrv"], "out": ["mcp:usersrv"], "by": None, "at": None, "adds": [], "asks": []})
 run("answer waits", "L")
 put(cli="kiro", tools={"answer": ["base"], "out": [], "by": None, "at": None, "adds": ["tool:Workflow", "mcp:gone"], "asks": []})
@@ -557,6 +573,10 @@ has "an answer's name the start couldn't give waits" "$(part "answer waits")" "c
 hasnt "and isn't said to be there" "$(part "answer waits")" "didn't leave it out"
 has "an ask still open when a setting gives Artifact: a yes sends nobody to a reopen" "$(part "yes to what it has")" "didn't leave it out, so it has it"
 eq "and stays" "$(part "it stays" | tail -1)" 'saved ["tool:Artifact"] [] approved'
+has "a yes to one it has and one it hasn't names both" "$(part "mixed yes")" "Approved for L: web, tool:Artifact (T"
+has "and which one waits" "$(part "mixed yes")" "doesn't have web yet"
+eq "a name this kit doesn't know isn't promised" "approved, comes with the next reopen: web" "$(part "newer kit" | grep 'comes with')"
+has "it says why not" "$(part "newer kit")" "approved, but unknown name 'newgroup'"
 has "still no start here" "$(part "imported out")" "out None"
 has "an add from before the export waits too" "$(part "imported, answered")" "comes with the next reopen: web"
 has "no last start is made up" "$(part "imported, has it")" "at its first start here anyway"

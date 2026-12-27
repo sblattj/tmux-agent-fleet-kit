@@ -228,6 +228,7 @@ class _Names:
 
     def __init__(self, role, cli, servers, denied, probe_servers):
         self.role, self.cli = role, cli
+        self.asked, self.dropped = [], []  # what read() took, and what it can't give, before `all` swallows a name
         self.deny = {_norm(x) for x in denied}
         own = {_norm(x) for x in OWN_SERVERS}
         self.own = own
@@ -292,12 +293,15 @@ class _Names:
             if not why and self.elsewhere(n):
                 why = "%s can't give a lane %s" % (self.cli, n)
                 elsewhere.append(n)
+            n = "browser" if self.role == "worker" and n == "mcp:" + BROWSER else n  # one name for it
             if why:
                 notes.append("dropped: " + why)
+                self.dropped.append(n)
             else:
-                good.append("browser" if self.role == "worker" and n == "mcp:" + BROWSER else n)  # one name for it
+                good.append(n)
         if elsewhere and not saved:
             raise NotOnThisCli(self.cli, elsewhere)
+        self.asked += good
         return self.order(good)
 
     def order(self, names):
@@ -400,15 +404,10 @@ def resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=Non
         _check_probe_servers(probe_servers)
     names, notes = _Names(role, cli, servers, denied, probe_servers), []
     first = names.read(answer, False, saved, notes)
-    more = names.read(adds, True, saved, notes)
-    every = names.order(first + more)
+    every = names.order(first + names.read(adds, True, saved, notes))
     notes = _uniq(notes)
     r = {"answer": first, "names": every, "out": [], "lean": True, "notes": notes, "servers": {}, "servers_off": [],
-         "blocked": [], "guard": [], "dropped": []}
-    for n in _split(answer) + _split(adds):  # what was asked for and can't be given, the browser's server under its one name
-        n = "browser" if role == "worker" and n == "mcp:" + BROWSER else n
-        if n and n not in first + more + r["dropped"]:
-            r["dropped"].append(n)
+         "blocked": [], "guard": [], "asked": _uniq(names.asked), "dropped": _uniq(names.dropped)}
 
     def have(name):
         return name in every or ("all" in every and name != "tool:Artifact")

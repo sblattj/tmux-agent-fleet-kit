@@ -688,7 +688,7 @@ def _other_cut(o, r, b, off, blocked, left, out):
         left.remove("browser")  # there is none to miss
     left = [n for n in left if b.servers.get(n[4:] if n.startswith("mcp:") else "", {"on": True})["on"]]
     missing = list(r["dropped"])
-    for n in r["names"]:
+    for n in r["asked"]:
         if n.startswith("mcp:") and not b.servers.get(n[4:], {"on": True})["on"]:
             out["notes"].append("%s is switched off in %s's own config, so the lane doesn't get it" % (n, o.cli))
             missing.append(n)

@@ -335,8 +335,8 @@ def _waits(box, row, tools, name):
     waiting = _waiting(tools)
     if tools["answer"] == launch.UNANSWERED:
         return name in waiting or name == "all" and bool(waiting) and not _blocked(row)
-    return bool(waiting) and not box.covers([n for n in _answered(tools) + tools["adds"] if n not in waiting], name) \
-        and box.covers(waiting, name)
+    given = [n for n in _answered(tools) + tools["adds"] if n not in waiting]
+    return name in waiting or bool(waiting) and not box.covers(given, name) and box.covers(waiting, name)
 
 
 def _add(row, tools, names, has=False):
@@ -393,17 +393,19 @@ def _who(kind):
     return "" if kind == "route" else " by the human"
 
 
-def approved_text(ids, names, why, row, kind, later=True):
+def approved_text(ids, names, why, row, kind, later):
+    """later: those of the names that come with a reopen."""
     what = " and ".join(ids) or _s(names)
     if not later:
         return "%s approved%s: %s.%s Your last start didn't leave it out, so there is no reopen to wait for: go on. %s" % (
             what, _who(kind), _s(names), " Why: %s." % why.rstrip(".") if why else "", _tail(row, what))
     # It must hold for a lane that runs (no tool before a reopen) and for a parked one, which this message opens again.
-    return "%s approved%s%s.%s A tool only comes when a session is closed and opened again. `fleet tools` tells you: as long " \
+    have = [n for n in names if n not in later]
+    return "%s approved%s%s.%s%s A tool only comes when a session is closed and opened again. `fleet tools` tells you: as long " \
         "as it says \"comes with the next reopen\" you don't have it. Then go on with the rest, and when nothing is left, " \
         "%s. After that reopen, the \"Left out here\" line from your first start no longer counts for it, even if you still " \
         "read it there. %s" % (what, _who(kind), ": " + _s(names) if ids else "", " Why: %s." % why.rstrip(".") if why else "",
-                               wait_line(row, " ".join(ids) or "reopen"), _tail(row, what))
+                               " You have %s already." % _s(have) if have else "", wait_line(row, " ".join(ids) or "reopen"), _tail(row, what))
 
 
 def denied_text(ask, row, kind):
@@ -494,7 +496,7 @@ def add(lane, given, why):
         new = _still_out(box, row, tools, good)
         _add(row, tools, new)
         have = fleet_tools._split(tools["answer"]) + tools["adds"]
-        done = []
+        done, had = [], []
         for a in tools["asks"]:
             if a["state"] == OPEN and (a["name"] in good or tools["answer"] != launch.UNANSWERED and box.covers(have, a["name"])
                                        or a["name"] in tools["adds"]
@@ -503,8 +505,10 @@ def add(lane, given, why):
                 done.append(a["id"])
                 if a["name"] == "tool:Artifact" and a["name"] not in tools["adds"]:
                     _add(row, tools, [a["name"]], has=True)  # a setting gave it since the ask; the yes outlasts that setting
+                    had.append(a["name"])
         if new or done:
-            return new or good, done, row, any(_waits(box, row, tools, n) for n in new or good)
+            said = new + had or good
+            return said, done, row, [n for n in said if _waits(box, row, tools, n)]
         wait = [n for n in good if _waits(box, row, tools, n)]
         raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
             "%s is approved for %s already, and comes with its next reopen" % (_s(wait), lane) if wait else
@@ -520,8 +524,8 @@ def add(lane, given, why):
     elif not later:
         done += "Its last start didn't leave it out, so it has it."
     else:
-        done += "%s doesn't have it yet: it comes with its next reopen. Once it waits: fleet park %s, then fleet reopen %s." % (
-            lane, lane, lane)
+        done += "%s doesn't have %s yet: it comes with its next reopen. Once it waits: fleet park %s, then fleet reopen %s." % (
+            lane, "it" if len(later) == len(new) else _s(later), lane, lane)
     if "browser" in new:
         done += " From then on it can't move to a CLI without cdp-toolkit."
     return _tell_lane(lane, approved_text(ids, new, why, row, kind, later), done, opened)
@@ -584,7 +588,10 @@ def show(lane):
     since = [n for n in tools["adds"] if n not in waiting]
     left = [n for n in tools["out"] if not waiting or order(waiting + [n]) != order(waiting)]
     never = {n: "%s can't give it" % cli for n in waiting + since if names.elsewhere(n)}
-    if "tool:Artifact" in waiting and not never and _artifact_env(lane):
+    for n in waiting + since:  # one from a newer kit, or one a role file blocks since; the servers aren't looked at here
+        if n not in never and n != "browser" and not n.startswith("mcp:") and names.why_not(n, False):
+            never[n] = names.why_not(n, False)
+    if "tool:Artifact" in waiting and "tool:Artifact" not in never and _artifact_env(lane):
         never["tool:Artifact"] = "the lane's own --env %s switches it off" % fleet_artifact_tool.ENV
     waiting, since = [[n for n in x if n not in never] for x in (waiting, since)]
     if full:
