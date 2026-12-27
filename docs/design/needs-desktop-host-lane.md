@@ -268,7 +268,7 @@ could leave them on, and it replaces Claude Code's built-in computer use.**
 | What runs under the grants | tmux, `claude`, its hooks and MCP servers | `claude`, its hooks and MCP servers | the app's own code only |
 | `open -a Terminal`, `osascript` to Terminal | open while the switches are on | closed: Terminal.app has no grant | closed |
 | Desk tmux socket (`tmux -L fleet-desk new-window`) | open while on: any same-user process can start one | closed only if the app holds the terminal itself, no tmux | closed |
-| Swapping what `claude` loads (user settings with a hook, the MCP file, the binary) | open while on | open | does not reach the grants |
+| Swapping what `claude` loads (user settings with a hook, the MCP file, the binary) | open while on | flags close the settings hook; the binary and the files we pass in stay open | does not reach the grants |
 | Another process asking the app to act | not applicable | not applicable | can ask, but meets the app's own limits |
 | Built-in computer use, its app prompts and background mode | kept | kept if Claude Code accepts the app as its host (unverified) | lost, rebuilt by us |
 | Leave the switches on all the time | no | no | possible, if the limits below hold |
@@ -276,7 +276,7 @@ could leave them on, and it replaces Claude Code's built-in computer use.**
 - **Grants reach child processes.** Apple's engineers say a helper tool spawned by an app is charged to the app, and that
   the rule is undocumented and can change [D4]; the responsible-app check under "Facts" shows the same on this Mac. That is what makes App 1 work, and why App 1 is still borrowable: the
   grant covers whatever its child runs.
-- **App 2** offers a short list of actions as MCP tools through a small client, so only the desktop lane's config names
+- **App 2** offers a short list of actions as MCP tools (under its own server name; `computer-use` is reserved) through a small client, so only the desktop lane's config names
   them. It must enforce the rules inside itself: the allowed apps, one session at a time, yield, and a DECIDE approval
   for each consequential action. Checking the caller's signature over XPC is possible [D5] but proves which program
   is calling, not which lane or why. Same-user approval files can also be forged, so the session start needs the human's
