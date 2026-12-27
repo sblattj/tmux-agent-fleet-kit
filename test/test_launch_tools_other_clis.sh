@@ -361,6 +361,11 @@ t "and says so" has "$ERR" "OpenCode 2 starts with everything"
 cfg "{$SRV,$AG}"; oc --tools base,mcp:docs_two "$L" prompt "$P"
 eq "OpenCode 2: no server is switched off, one with a name like another's too" "0 true []" \
   "$RC $(o '"\(.config.mcp | has("docs") and has("docs_two")) \([.config.mcp[] | select(.enabled == false)] | tojson)"')"
+t "and the note says nothing is left out" has "$ERR" "whatever the answer: nothing is left out"
+deny '"docs"'; oc --tools base,mcp:docs_two "$L" prompt "$P"
+eq "OpenCode 2: only the denied server is off, and the note doesn't say nothing is" "0 false 1 0" \
+  "$RC $(o '"\(.config.mcp.docs.enabled) \([.config.mcp[] | select(.enabled == false)] | length)"') $(grep -c 'nothing is left out' <<<"$ERR")"
+: > "$ROLES"
 export FLEET_OPENCODE_BIN=$V1
 
 # ---- (4) skill names

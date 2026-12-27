@@ -606,7 +606,8 @@ def _other_cut(o, r, b, off, blocked, left, out):
     if o.cli == "opencode" and o.gen == "v2":
         got, off, left = None, [], []
         if lean:
-            out["notes"].append("OpenCode 2 starts with everything, whatever the answer: nothing is left out")
+            out["notes"].append("OpenCode 2 starts with everything, whatever the answer%s" % (
+                "" if blocked else ": nothing is left out"))
     elif o.cli == "opencode" and lean and "skills" not in r["names"] and not o.local_model \
             and got["permission"].get("skill") != "deny":
         skills = b.skills()
