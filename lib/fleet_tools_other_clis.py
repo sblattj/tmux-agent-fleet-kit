@@ -357,10 +357,11 @@ def box(cli, cwd, env, role, gen, given):
 # ---- the cut -----------------------------------------------------------------------------------------------------
 
 def cut(cli, b, off, blocked, attached, got, line, skills=None):
-    """What the launcher passes on. off: servers the answer leaves out, blocked: those the human switched off (both by
-    the names this lane has), attached: the direct ones, got: the resolver's set, None for a lane without an answer.
-    skills: OpenCode.skills()."""
-    got = got or {}
+    """What the launcher passes on. off: servers the answer leaves out, whether the lane has them or not, blocked: those
+    the human switched off (by the names this lane has), attached: the direct ones, got: the resolver's set, None for a
+    lane without an answer. skills: OpenCode.skills()."""
+    got, have = got or {}, list(dict.fromkeys(list(b.servers) + attached))
+    here = [n for n in off if n in have]
     stuck = [n for n in blocked if n in b.managed]
     if stuck:
         raise ToolsError("%s is switched off in roles.toml [mcp_deny], and this Mac's managed %s config switches it "
@@ -371,17 +372,20 @@ def cut(cli, b, off, blocked, attached, got, line, skills=None):
         own = {n: {k: v for k, v in spec.items() if k != "enabled"}
                for n, spec in obj(config.pop("mcp_servers", None)).items() if _norm(n) in _own}
         servers = {}
-        for name in dict.fromkeys(off + blocked):
+        for name in dict.fromkeys(here + blocked):
             kind = "command" if name in attached else b.servers[name]["kind"]
             servers[name] = {kind: OFF[kind], "enabled": False}
         # the fleet's own: over tmux only when Codex has it, since a tool list alone would be a server with no command
         return {"config": config, "off": servers, "own": own, "here": [n for n in own if n in b.servers],
                 "line": line, "text": b.text}
     deny = [k for k, v in obj(got.get("permission")).items() if v == "deny"]
-    # one that is switched off gets no rule. Asked again here, since the resolver knows the browser by one name only
-    stay = [n for n in list(b.servers) + attached if n not in off + blocked]
-    switched = blocked + [n for n in off if n not in blocked and (n in obj(got.get("mcp")) or fleet_tools.opencode_clash(n, stay))]
-    deny += [x for x in (tools_of(n) for n in off if n not in switched) if deny and x not in deny]
+    # The last word on every server's rule: the resolver knows the browser by one name only. One whose rule could take a
+    # tool of a server that stays is switched off instead, and the resolver's own rule for it goes
+    stay = [n for n in have if n not in off + blocked]
+    clash = [n for n in off if n in obj(got.get("mcp")) or fleet_tools.opencode_clash(n, stay)]
+    deny = [k for k in deny if k not in map(tools_of, clash)]
+    switched = blocked + [n for n in here if n in clash and n not in blocked]
+    deny += [x for x in (tools_of(n) for n in here if n not in switched) if deny and x not in deny]
     return {"deny": deny, "agents": b.agents if deny else [], "off": switched, "env": {SKILLS_OFF: "1"} if skills else {},
             "text": "\n\n".join(x for x in (line, skills_text(skills)) if x)}
 

@@ -616,8 +616,7 @@ def _other_cut(o, r, b, off, blocked, left, out):
             out["notes"].append("skills: names only; add `skills` for the descriptions")
     out["record"]["out"] = left
     out["line"] = line(left)
-    cut = out["cut"] = other_clis.cut(o.cli, b, [n for n in off if n in have], blocked, _csv(o.mcp_attached), got,
-                                      out["line"], skills)
+    cut = out["cut"] = other_clis.cut(o.cli, b, off, blocked, _csv(o.mcp_attached), got, out["line"], skills)
     back = [n for n in off if n in b.managed] + b.back(cut["config"]) if o.cli == "codex" \
         else [n for n in cut["off"] if n in b.managed] + b.back(cut["deny"])
     if back:

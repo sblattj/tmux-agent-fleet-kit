@@ -256,6 +256,10 @@ oc --tools base,mcp:cdp_toolkit_two "$L" prompt "$P"
 eq "opencode: the browser under another name goes the same way, and doesn't take the named server's tools" "false $BASE" \
   "$(o .config.mcp.cdp_toolkit.enabled) $(allowed fleet-worker | sed 's/cdp_toolkit_two_ask,//')"
 t "which is there" has ",$(allowed fleet-worker)," ,cdp_toolkit_two_ask,
+cfg '{"mcp":{"cdp":{"type":"local","command":["x"]},"cdp-toolkit":{"type":"local","command":["x"]},"cdp_toolkit":{"type":"local","command":["x"]}},'"$AG}"
+oc --tools base,browser "$L" prompt "$P"
+eq "opencode: a browser that stays under two names keeps its tools" "false bash,cdp-toolkit_ask,cdp_toolkit_ask,edit,fleet_peer_send,read,skill" \
+  "$(o .config.mcp.cdp.enabled) $(allowed fleet-worker)"
 cfg "{$SRV,$AG}"
 oc --tools base "$L" prompt "$P"
 eq "opencode base: what is out" "agents,browser,mcp:dirsrv,mcp:docs,mcp:docs_two,mcp:rolesrv,web" "$(rec | jq -r '.out | sort | join(",")')"
