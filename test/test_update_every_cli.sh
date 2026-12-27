@@ -263,25 +263,31 @@ sed 1d "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
 fleet uninstall > "$tmp/scope.log" 2>&1
 eq "lanes, uninstall again once fixed: it finishes" "$(grep -c 'fleet/lanes' "$OC") $([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" "0 gone"
 
-# 10d. a CLI that a move back to global did not reach gets its rules at the next refresh
+# 10d. the scope changes only once every CLI has moved: until then the same command, run again, finishes the move
 all halfway; OC=$H/.config/opencode/opencode.json
 rules() { echo "$(jq -r '(.instructions // []) | length' "$OC" 2>/dev/null) $(grep -c 'fleet-rules:end' "$H/.codex/AGENTS.md")"; }
+inlanes() { [ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone; }
 eq "halfway: both have the rules (control)" "$(rules)" "1 1"
 fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
 eq "halfway: lanes scope takes them out (control)" "$(rules)" "0 0"
 { echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
-echo '<!-- fleet-rules:begin -->' >> "$H/.codex/AGENTS.md"
 fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
-eq "halfway: exits 4" "$?" 4
+eq "halfway: exits 4, the scope stays lanes" "$? $(fleet rules scope) $(inlanes)" "4 lanes there"
+has "halfway: says so, with the command" '^WARN: the rules scope stays lanes.*fleet rules refresh --rules-scope global$' "$tmp/scope.log"
 sed 1d "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
-grep -v 'fleet-rules:begin' "$H/.codex/AGENTS.md" > "$tmp/x.md"; cat "$tmp/x.md" > "$H/.codex/AGENTS.md"
 update
-eq "halfway: the next update finishes the move" "$rc $(rules) $([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" "0 1 1 gone"
-eq "halfway: and forgets about it" "$([ -e "$H/.config/fleet/installed/.to-global" ] && echo listed || echo clean)" clean
+eq "halfway: an update keeps lanes scope for both" "$rc $(rules) $(inlanes)" "0 0 0 there"
+eq "halfway: the role prompts still carry the rules" "$(grep -c 'Fleet operating rules' "$H/.codex/fleet-decide.config.toml") $(jq -r '.agent["fleet-decide"].prompt' "$OC" | grep -c fleet/lanes)" "1 1"
+fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
+eq "halfway: the same command finishes the move" "$? $(fleet rules scope) $(rules) $(inlanes)" "0 global 1 1 gone"
 fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
 fleet rules refresh --cli codex --rules-scope global > "$tmp/scope.log" 2>&1
+has "halfway, --cli codex: names OpenCode with its command" '^WARN: opencode was left out of this move.*fleet install opencode --no-desks$' "$tmp/scope.log"
+fleet install opencode --no-desks > "$tmp/scope.log" 2>&1
+eq "halfway, --cli codex: that command gives it the rules" "$(rules)" "1 1"
+fleet uninstall --cli opencode > "$tmp/scope.log" 2>&1
 fleet rules refresh > "$tmp/scope.log" 2>&1
-eq "halfway: --cli codex, then a plain refresh does the rest" "$(rules)" "1 1"
+eq "halfway: rules taken out of one CLI stay out" "$(rules)" "0 1"
 
 # 10e. the lanes path spelled another way in opencode.json still counts
 all spelled; OC=$H/.config/opencode/opencode.json
@@ -289,6 +295,15 @@ XDG_CONFIG_HOME=$H/.config/ fleet rules refresh --rules-scope lanes > "$tmp/scop
 eq "spelled: opencode.json has the other spelling (control)" "$(grep -q 'config//fleet/lanes' "$OC" && echo yes || echo no)" yes
 fleet rules refresh --cli codex --rules-scope global > "$tmp/scope.log" 2>&1
 eq "spelled: the prompts stay" "$([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" there
+
+sed 's#config//fleet/lanes#config\\/fleet\\/lanes#g' "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+sed 's#/fleet/lanes/#\\/fleet\\/lanes\\/#g' "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+eq "spelled: escaped slashes, the same path (control)" "$(grep -c 'fleet/lanes' "$OC") $(jq -r '.agent["fleet-decide"].prompt' "$OC" | grep -c fleet/lanes)" "0 1"
+fleet rules refresh --cli codex --rules-scope global > "$tmp/scope.log" 2>&1
+eq "spelled: with escaped slashes the prompts stay too" "$([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" there
+fleet rules refresh > "$tmp/scope.log" 2>&1; fleet uninstall > "$tmp/scope.log" 2>&1
+eq "spelled: an uninstall takes the unused prompts out" "$([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" gone
 
 # 10f. an opencode.json that can't be read is not "no OpenCode here"
 if [ "$(id -u)" != 0 ]; then
@@ -298,6 +313,10 @@ if [ "$(id -u)" != 0 ]; then
   has "unreadable: names OpenCode" '^STILL OLD: opencode .*fleet install opencode --no-desks$' "$tmp/update.log"
   chmod 600 "$OC"; update
   eq "readable again: an update brings it up to date" "$rc $(marker opencode)" "0 v$B"
+  printf 'v0.0.1 2026-01-01T00:00:00Z\n' > "$H/.config/fleet/installed/opencode"
+  mv "$OC" "$OC.away"; ln -s "$H/nowhere.json" "$OC"
+  fleet rules refresh > "$tmp/scope.log" 2>&1
+  eq "a link to nowhere: exits 4, the marker stays old" "$? $(marker opencode)" "4 v0.0.1"
 fi
 
 # 10g. linked agy skills: the command keeps them linked

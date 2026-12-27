@@ -60,6 +60,8 @@ KIRO_AGENTS=${KIRO_HOME:-$HOME/.kiro}/agents
 AGY_AGENTS=${FLEET_AGY_HOME:-$HOME/.gemini}/config/agents
 AGY_SKILLS=${FLEET_AGY_HOME:-$HOME/.gemini}/config/skills
 some() { local f; for f in "$@"; do [ -e "$f" ] && return 0; done; return 1; }
+# opencode.json is there, also when it can't be reached (a link to nowhere, a closed folder)
+oc_there() { [ -f "$OC/opencode.json" ] || [ -L "$OC/opencode.json" ] || { [ -d "$OC" ] && [ ! -x "$OC" ]; }; }
 oc_agents() { [ -f "$OC/opencode.json" ] && jq -e '(.agent // {}) | keys | any(startswith("fleet-"))' "$OC/opencode.json" >/dev/null 2>&1; }
 
 # the same for a file jq can't read: a kit agent's name as a key (not just any "fleet-..." of your own)
@@ -88,45 +90,26 @@ roles_one() { # cli
 }
 # true when a {file:} in opencode.json is in the lanes dir, however the path is spelled, and when the file can't be read
 oc_points_at_lanes() {
-  [ -f "$OC/opencode.json" ] || return 1
+  oc_there || return 1
   python3 -B -I -c 'import os, re, sys
 conf, lanes = sys.argv[1], os.path.realpath(sys.argv[2])
 try:
-    with open(conf, encoding="utf-8", errors="surrogateescape") as f: text = f.read()
+    with open(conf, encoding="utf-8", errors="surrogateescape") as f: text = f.read().replace("\\/", "/")
 except OSError: sys.exit(0)
 for p in re.findall(r"\{file:([^}]+)\}", text):
-    if os.path.realpath(os.path.join(os.path.dirname(conf), os.path.expanduser(p))).startswith(lanes + os.sep): sys.exit(0)
+    d = os.path.realpath(os.path.join(os.path.dirname(conf), os.path.expanduser(p)))
+    while d != os.path.dirname(d):  # samefile: a Mac disk takes any letter case
+        d = os.path.dirname(d)
+        if d == lanes or (os.path.isdir(d) and os.path.isdir(lanes) and os.path.samefile(d, lanes)): sys.exit(0)
 sys.exit(1)' "$OC/opencode.json" "$FC_LANES_DIR"
-}
-# issue #542: the scope is saved for all CLIs at once. A CLI that a move back to global did not reach (it could not be
-# refreshed, or --cli left it out) is on this list, and a later refresh finishes the move for it.
-SCOPE_LEFT=$FC_FLEET_DIR/installed/.to-global
-LEFT=$(cat "$SCOPE_LEFT" 2>/dev/null || true)
-scope_left() { printf '%s\n' "$LEFT" | grep -qx "$1"; } # cli
-scope_left_save() {
-  local cli now=""
-  [ "$FC_DRY" = 0 ] || return 0
-  if [ "$FC_RULES_SCOPE" != lanes ]; then
-    for cli in claude codex opencode kiro agy; do
-      [ "$OLD_SCOPE" = lanes ] || scope_left "$cli" || continue
-      case " $BEHIND " in
-        *" $cli "*) ;;
-        *) if want "$cli" || [ ! -f "$FC_FLEET_DIR/installed/$cli" ]; then continue; fi ;;
-      esac
-      now="$now$cli
-"
-    done
-  fi
-  if [ -z "$now" ]; then rm -f "$SCOPE_LEFT"; return 0; fi
-  mkdir -p "$FC_FLEET_DIR/installed" && printf '%s' "$now" > "$SCOPE_LEFT" || fc_warn "could not write $SCOPE_LEFT"
 }
 # the lanes-scope prompt dir is removed only on a move out of lanes scope, and never while opencode.json still points into it (issue
 # #542: the file could not be edited, or --cli left OpenCode out): OpenCode refuses a config with a missing {file:}
 lanes_dir_done() {
-  { [ "$OLD_SCOPE" = lanes ] || scope_left opencode; } && [ "$FC_RULES_SCOPE" != lanes ] && [ -d "$FC_LANES_DIR" ] || return 0
+  [ "$OLD_SCOPE" = lanes ] && [ "$FC_RULES_SCOPE" != lanes ] && [ -d "$FC_LANES_DIR" ] || return 0
   if oc_points_at_lanes; then
     if [ "$FC_DRY" != 1 ] || ! want opencode || ! oc_agents; then  # a dry run has not re-pointed the agents
-      fc_warn "kept: lanes-scope prompts ($FC_LANES_DIR); $OC/opencode.json still points at them; if the kit can't edit that file, fix it and run this again"; return 0
+      fc_warn "kept: lanes-scope prompts ($FC_LANES_DIR); $OC/opencode.json still points at them. Delete that folder yourself once it no longer does"; return 0
     fi
   fi
   fc_rm_dir "$FC_LANES_DIR"
@@ -204,10 +187,10 @@ gone_note() { # cli
 # CLI never keeps the next one old.
 refresh_one() { # cli
   local cli=$1 mark err NO_MARK=
-  if [ "$cli" = opencode ] && [ -f "$OC/opencode.json" ] && oc_agents_text; then
+  if [ "$cli" = opencode ] && oc_there && oc_agents_text; then
     # without this check oc_agents says "no fleet agents" and OpenCode would be skipped without a word
     fc_need jq
-    [ -r "$OC/opencode.json" ] || fc_die "$OC/opencode.json can't be read; make it readable for you"
+    [ -r "$OC/opencode.json" ] || fc_die "$OC/opencode.json can't be read; make it readable for you, or fix the link"
     err=$(jq . "$OC/opencode.json" 2>&1 >/dev/null) \
       || fc_die "$OC/opencode.json is not plain JSON, so the kit can't edit it: take out the comment or trailing comma (${err#jq: })"
   fi
@@ -220,7 +203,7 @@ refresh_one() { # cli
       kiro) fc_rm "$KIRO_STEER" "fleet rules (Kiro steering; rules scope lanes)" ;;
       agy) fc_rm "$AGY_RULE" "fleet rules (agy global rule; rules scope lanes)" ;;
     esac
-  elif [ "$OLD_SCOPE" = lanes ] || scope_left "$cli"; then  # back to global: put back what refresh can
+  elif [ "$OLD_SCOPE" = lanes ]; then  # back to global: put back what refresh can
     case $cli in
       claude) fc_claude_import "$CLAUDE_MD" ;;
       codex) if some "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_upsert_rules "$CODEX_MD"; fi ;;
@@ -257,7 +240,7 @@ no_layer_behind() {
     [ -f "$FC_FLEET_DIR/installed/$cli" ] && [ "$(cut -d' ' -f1 "$FC_FLEET_DIR/installed/$cli")" != "$v" ] || continue
     if case $cli in
       codex) some "$CODEX_HOME_DIR"/fleet-*.config.toml ;;
-      opencode) oc_agents || { [ -f "$OC/opencode.json" ] && oc_agents_text; } ;;
+      opencode) oc_agents || { oc_there && oc_agents_text; } ;;
       kiro) some "$KIRO_AGENTS"/fleet-*.json ;;
       agy) some "$AGY_AGENTS"/fleet-*.md ;;
       *) false ;;
@@ -296,7 +279,7 @@ fc_rm_dir() {
   done
   if [ "$mine" = 1 ]; then
     bdir=$(fc_state_dir)/install-backups/$FC_RUN_ID
-    mkdir -p "$bdir" && mv "$1" "$bdir/lanes" || fc_die "could not move $1 to $bdir/lanes"
+    mkdir -p "$bdir" && mv "$1" "$bdir/lanes" || { fc_warn "kept: lanes-scope prompts ($1): could not move them to $bdir/lanes. Nothing uses them now; delete that folder yourself"; return 0; }
     fc_say "removed: lanes-scope prompts ($1; kept in $bdir/lanes)"; return 0
   fi
   rm -rf "${1:?}"; fc_say "removed: lanes-scope prompts ($1)"
@@ -374,8 +357,20 @@ case $cmd in
     [ -z "$NEW_SCOPE" ] || FC_RULES_SCOPE=$NEW_SCOPE
     fc_write_fleet_md
     refresh_every
-    lanes_dir_done
-    scope_left_save
+    if [ "$OLD_SCOPE" = lanes ] && [ "$FC_RULES_SCOPE" != lanes ]; then
+      if [ -n "$BEHIND" ]; then
+        # issue #542: the scope is one setting for every CLI, so it only changes once each of them has moved; else the
+        # next refresh would think the move was done, and the CLI that missed it would have the rules nowhere
+        FC_RULES_SCOPE=lanes; fc_write_fleet_md
+        fc_warn "the rules scope stays lanes, because not every CLI could move. Fix what is named here, then run again: fleet rules refresh --rules-scope global"
+      else
+        lanes_dir_done
+        for cli in claude codex opencode kiro agy; do
+          if want "$cli" || [ ! -f "$FC_FLEET_DIR/installed/$cli" ] || cli_gone "$cli"; then continue; fi
+          fc_warn "$cli was left out of this move (--cli); to give it the global rules, run: fleet install $cli --no-desks$(install_flags "$cli")"
+        done
+      fi
+    fi
     fc_unknown_note
     if [ -n "$BEHIND" ]; then
       for cli in $BEHIND; do
@@ -396,8 +391,9 @@ case $cmd in
     if want opencode; then
       fc_remove_block "$OC/AGENTS.md"
       fc_opencode_unlist "$OC/opencode.json"
-      if [ -f "$OC/opencode.json" ] && command -v jq >/dev/null && ! jq . "$OC/opencode.json" >/dev/null 2>&1 && oc_agents_text; then
-        fc_warn "$OC/opencode.json can't be read or is not plain JSON, so the kit can't edit it: fix it and run fleet uninstall again, or take $FC_FLEET_MD out of its instructions by hand"
+      if oc_there && ! jq . "$OC/opencode.json" >/dev/null 2>&1 && oc_agents_text; then
+        command -v jq >/dev/null || fc_warn "jq is not installed, and the kit needs it to edit opencode.json"
+        fc_warn "$OC/opencode.json still names the fleet rules (no jq, not readable, or not plain JSON): fix that and run fleet uninstall again, or take $FC_FLEET_MD out of its instructions by hand"
       fi
     fi
     if want kiro; then fc_rm "$KIRO_STEER" "fleet rules (Kiro steering)"; fi
@@ -405,11 +401,11 @@ case $cmd in
     if [ "$OLD_SCOPE" = lanes ]; then  # issue #94: role prompts lose the rules they carried in lanes scope
       FC_RULES_SCOPE=global
       for cli in codex opencode kiro agy; do if want "$cli"; then roles_one "$cli"; fi; done
-    elif want opencode && oc_points_at_lanes; then  # an uninstall before this one could not edit opencode.json (issue #542)
-      OLD_SCOPE=lanes; roles_one opencode
+    elif want opencode && [ -d "$FC_LANES_DIR" ]; then  # left by an uninstall that could not edit opencode.json (issue #542)
+      OLD_SCOPE=lanes
+      if oc_points_at_lanes; then roles_one opencode; fi
     fi
     lanes_dir_done
-    if [ "$FC_DRY" = 0 ] && [ "$CLIS" = claude,codex,opencode,kiro,agy ]; then rm -f "$SCOPE_LEFT"; fi
     if [ "$CLIS" = claude,codex,opencode,kiro,agy ]; then
       fc_rm "$FC_FLEET_MD" "AGENTS.fleet.md"
       fc_rm "$FLEET_CONFIG_DIR/rules.env" "fleet rules placeholder values"
