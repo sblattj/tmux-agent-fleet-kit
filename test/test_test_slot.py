@@ -479,10 +479,11 @@ class Mac:
     real one does (one-minute decay). `other(t)` is other lanes' work, `leg(t)` the gate's Linux leg, in runnable
     threads; each of the run's own tests adds `per_test(t)`."""
 
-    def __init__(self, run_all, start, other=lambda t: 0, leg=lambda t: 0, per_test=lambda t: 1.6, workers=0, jobs=8):
+    def __init__(self, run_all, start, other=lambda t: 0, leg=lambda t: 0, per_test=lambda t: 1.6, workers=0, jobs=8,
+                 cores=18):
         self.t, self.value, self.running, self.said = 0.0, float(start), 0, []
         self.other, self.leg, self.per_test, self.run_all = other, leg, per_test, run_all
-        self.width = run_all.Width(jobs, cores=18, load=lambda: self.value, clock=lambda: self.t, leg_workers=workers,
+        self.width = run_all.Width(jobs, cores=cores, load=lambda: self.value, clock=lambda: self.t, leg_workers=workers,
                                    leg_up=lambda: self.leg(self.t) > 0)
 
     def sleep(self, secs):
@@ -530,6 +531,14 @@ class LoadWidth(unittest.TestCase):
         self.assertEqual(len(mac.said), 2, mac.said)  # that it waits, and how that ended
         quiet = Mac(self.run_all, start=6)
         self.assertEqual((quiet.wait(), quiet.said), (0, []), "a quiet Mac starts at once and says nothing")
+
+    def test_a_small_mac_at_rest_never_waits(self):
+        for cores, idle in ((8, 0.3), (8, 2.5), (10, 3.0), (12, 3.5)):
+            with self.subTest(cores=cores, idle=idle):
+                mac = Mac(self.run_all, start=idle, other=lambda t: idle, cores=cores)
+                self.assertEqual((mac.wait(), mac.said), (0, []))
+        busy = Mac(self.run_all, start=9, other=lambda t: 9 if t < 200 else 0, cores=8)
+        self.assertTrue(200 < busy.wait() < 400, "control: a busy one still waits")
 
     def test_a_mac_that_stays_busy_starts_at_four_after_ten_minutes_and_goes_back_to_eight(self):
         mac = Mac(self.run_all, start=30, other=lambda t: 30 if t < 1500 else 0)
@@ -599,13 +608,21 @@ class LoadWidth(unittest.TestCase):
             os.environ["GITHUB_ACTIONS"] = "true"
             self.assertIsNone(make(8))
 
-    def test_the_other_leg_is_seen_only_while_its_script_runs_for_this_commit(self):
-        script, sha = os.path.join(self.dir(), "release_gate_linux_leg.sh"), "ab" * 20
-        with open(script, "w") as f:
-            f.write("read -r _\n")
+    def test_the_other_leg_is_seen_only_while_it_works_in_its_vm_for_this_commit(self):
+        d = self.dir()
+        script, orb, sha = os.path.join(d, "release_gate_linux_leg.sh"), os.path.join(d, "orb"), "ab" * 20
+        os.symlink("/bin/sleep", orb)
+        with open(script, "w") as f:  # first it waits for a suite lock, then an orb client runs under it
+            f.write(f"touch {d}/waiting\nread -r _\n{orb} 300 & echo $! > {d}/pid\nwait\n")
         p = subprocess.Popen(["bash", script, sha, "logs"], stdin=subprocess.PIPE)
         self.addCleanup(p.stdin.close)
         self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.assertTrue(wait_for(lambda: os.path.exists(f"{d}/waiting")))
+        self.assertFalse(self.run_all.linux_leg_up(sha), "a leg that waits for its lock makes no load")
+        p.stdin.write(b"go\n")
+        p.stdin.flush()
+        self.addCleanup(lambda: os.path.exists(f"{d}/pid") and subprocess.run(["kill", Path(f"{d}/pid").read_text().strip()],
+                                                                              stderr=subprocess.DEVNULL))
         self.assertTrue(wait_for(lambda: self.run_all.linux_leg_up(sha)))
         self.assertFalse(self.run_all.linux_leg_up("cd" * 20))
         p.kill()

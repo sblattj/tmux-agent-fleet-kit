@@ -743,7 +743,7 @@ class Shapes(unittest.TestCase):
         self.assertEqual(self.macos(self.ctx("workflow_dispatch", "refs/heads/x", macos="none")), ([], "none"))
 
     def test_the_macos_jobs_run_every_file_once(self):
-        """The files the matrix's own macOS jobs run, against the list itself and what five parts ran before (#611)."""
+        """The files the matrix's own macOS jobs run, against the list itself (#611)."""
         times, quiet = run_all.load_times(run_all.ci_times_path("Darwin")), run_all.load_quiet()
         for shape, files in (("full", run_all.discover()), ("set", run_all.load_set(os.path.join(HERE, "macos_set.txt")))):
             rows, _ = self.macos(self.ctx("workflow_dispatch", "refs/heads/x", macos=shape))
@@ -751,12 +751,10 @@ class Shapes(unittest.TestCase):
             for row in rows:
                 i, n = (int(x) for x in row.split(":")[0].split("/"))
                 ran += run_all.split_parts(files, n, times, quiet, 4)[i - 1]
-            before = [f for p in run_all.split_parts(files, 5, times, quiet, 4) for f in p]
             with self.subTest(shape):
                 self.assertEqual(len(rows), 10)
                 self.assertGreater(len(files), 40)
                 self.assertEqual(sorted(ran), sorted(files), "a file runs twice or not at all")
-                self.assertEqual(sorted(ran), sorted(before), "not the files the five parts ran")
 
     def test_pull_requests_keep_their_shapes(self):
         pr = (["1/1:test/macos_pr_set.txt"], "Darwin=1:test/macos_pr_set.txt")

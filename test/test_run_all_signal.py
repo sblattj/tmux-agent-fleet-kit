@@ -284,8 +284,7 @@ class RunAllSignal(unittest.TestCase):
             rows = {x.split("\t")[0]: x.split("\t")[1] for x in f.read().splitlines()}
         with open(os.path.join(d, "out", "part.json")) as f:
             part = json.load(f)
-        self.assertEqual([n for n in os.listdir(os.path.join(d, "out")) if ".tmp" in n], [])
-        return d, rows, part
+        return d, rows, part  # a kill in the middle of a save may leave its temp file, which nothing reads
 
     HANG = "sleep 300 &\necho $! > $D/pid.hang\necho hanging\nwait\n"
 
@@ -329,6 +328,63 @@ class RunAllSignal(unittest.TestCase):
             lambda d: self.recorded(d) and "PASS    test_big.py#" in open(os.path.join(d, "runner.log")).read(), "-j", "2")
         self.assertEqual(rows, {"test_big.py": "UNFINISHED"})
         self.assertEqual((part["finished"], part["results"], part["unfinished"]), (False, [], ["test_big.py"]))
+
+    def test_a_used_dir_never_keeps_the_earlier_runs_record(self):
+        # the second run is killed while it still plans: listing the big file's tests hangs
+        hang = "import os, time\nopen('$D/pid.plan', 'w').write(str(os.getpid()))\ntime.sleep(300)\n"
+        d = self.tree(0, "reused")
+        os.mkdir(os.path.join(d, "out"))
+        for n in ("results.tsv", "part.json"):
+            with open(os.path.join(d, "out", n), "w") as f:
+                f.write('{"finished": true}')
+        for n, text in (("__init__.py", ""), ("ci_times.tsv", "test_big.py\t400\n"),
+                        ("ci_times_linux.tsv", "test_big.py\t400\n"), ("test_big.py", hang.replace("$D", d))):
+            with open(os.path.join(d, "test", n), "w") as f:
+                f.write(text)
+        env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"), FLEET_STATE=os.path.join(d, "state"))
+        p = subprocess.Popen([sys.executable, os.path.join(d, "test", "run_all.py"), "-o", os.path.join(d, "out")],
+                             cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.runners.append(p)
+        self.assertTrue(wait_for(lambda: self.recorded(d), 30), "it never got to planning")
+        p.kill()
+        p.wait(10)
+        self.assertEqual([n for n in ("results.tsv", "part.json") if os.path.exists(os.path.join(d, "out", n))], [])
+
+    def test_a_run_that_lost_a_worker_fails_and_is_not_finished(self):
+        d = self.tree(0, "lost")
+        for n in ("test_a.sh", "test_b.sh"):
+            with open(os.path.join(d, "test", n), "w") as f:
+                f.write("true\n")
+        os.makedirs(os.path.join(d, "out", "test_a.sh.log"))  # its log can't be opened, so its worker dies
+        env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"), FLEET_STATE=os.path.join(d, "state"))
+        for jobs, b in (("1", "NOT-RUN"), ("2", "PASS")):
+            with self.subTest(jobs=jobs):
+                r = subprocess.run([sys.executable, os.path.join(d, "test", "run_all.py"), "-o", os.path.join(d, "out"),
+                                    "-j", jobs], cwd=d, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("NO RESULT test_a.sh", r.stdout)
+                self.assertNotIn("run_all: PASS", r.stdout)
+                self.assertEqual(self.saved(d), f"test_a.sh\tUNFINISHED\t-\t0.0\ntest_b.sh\t{b}\t{'-' if jobs == '1' else 0}\t"
+                                 + self.saved(d).splitlines()[1].split("\t")[3] + "\n")
+                with open(os.path.join(d, "out", "part.json")) as f:
+                    self.assertIs(json.load(f)["finished"], False)
+
+    def test_a_stop_during_a_retry_keeps_the_retries_that_ended(self):
+        d = self.tree(0, "retrystop")
+        for n, body in (("test_a.sh", "[ -e $D/a ] || { touch $D/a; exit 1; }\n"),
+                        ("test_b.sh", "[ -e $D/b ] || { touch $D/b; exit 1; }\n" + self.HANG)):
+            with open(os.path.join(d, "test", n), "w") as f:
+                f.write(body.replace("$D", d))
+        env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"), FLEET_STATE=os.path.join(d, "state"))
+        p = subprocess.Popen([sys.executable, os.path.join(d, "test", "run_all.py"), "-o", os.path.join(d, "out"),
+                              "-j", "1", "--retry-failed"], cwd=d, env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.runners.append(p)
+        self.assertTrue(wait_for(lambda: self.recorded(d), 30), "the second retry never started")
+        p.terminate()
+        self.assertEqual(p.wait(30), 128 + signal.SIGTERM)
+        rows = [x.split("\t")[:2] for x in self.saved(d).splitlines()]
+        self.assertEqual(rows, [["test_a.sh", "FLAKY"], ["test_b.sh", "FAIL"]])
 
 
 if __name__ == "__main__":

@@ -63,6 +63,7 @@ whatever happens (issue #251).
 """
 import argparse
 import collections
+import contextlib
 import json
 import math
 import re
@@ -484,6 +485,7 @@ def run_one(unit, outdir, timeout, base_env, suffix=""):
     with LIVE_LOCK:
         if STOPPING:
             return None
+        out = open(log, "wb")  # first: when this fails, no dir is left behind
         tmp = tempfile.mkdtemp(prefix=f"tafk-{os.path.splitext(name)[0]}.")
         # issue #673: a private TMUX_TMPDIR too, so a bare tmux in a test (a login shell's tmux ahead of the guard,
         # `env -u TMUX`, a tmux by full path) finds an empty dir, never the default socket the fleet may run on. Short
@@ -491,7 +493,6 @@ def run_one(unit, outdir, timeout, base_env, suffix=""):
         # TMPDIR too, so reap_tmp(tmp) reaches them; a test that wants another dir sets its own.
         ttmp = tempfile.mkdtemp(prefix="tafk-tm.", dir="/tmp")
         env = dict(base_env, TMPDIR=tmp + "/", TMUX_TMPDIR=ttmp)
-        out = open(log, "wb")
         p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                              start_new_session=True)
         entry = (p, tmp, label, t0, log)
@@ -537,16 +538,20 @@ def load_cap(jobs, cores, load):
 
 
 def linux_leg_up(commit):
-    """Is the release gate's Linux leg running for this commit on this machine?"""
+    """Is the release gate's Linux leg for this commit at work in its VM, so with an orb client right under its script?
+    A leg that still waits for a suite lock makes no load, so it excuses none."""
     try:
-        out = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, timeout=5).stdout
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
+    legs, orbs = set(), set()  # pids of the leg's script, its subshells included; parents of the orb clients
     for line in out.decode(errors="replace").splitlines():
         w = line.split()
-        if len(w) > 2 and w[0].endswith("bash") and w[1].endswith("release_gate_linux_leg.sh") and w[2] == commit:
-            return True
-    return False
+        if len(w) > 4 and w[2].endswith("bash") and w[3].endswith("release_gate_linux_leg.sh") and w[4] == commit:
+            legs.add(w[0])
+        elif len(w) > 2 and os.path.basename(w[2]) == "orb":
+            orbs.add(w[1])
+    return bool(legs & orbs)
 
 
 class Width:
@@ -563,7 +568,7 @@ class Width:
         self.running, self.leg = 0, 0  # now: this run's tests, the other leg's workers
         self.mine, self.legs = 0.0, 0.0  # each averaged the way the load average is
         self.at, self.leg_at = clock(), None
-        self.why = "no load reading"  # the numbers behind the last answer
+        self.why, self.other = "no load reading", 0.0  # the numbers behind the last answer
         self.lock, self.looking = threading.Lock(), threading.Lock()
 
     def _step(self):
@@ -604,23 +609,28 @@ class Width:
         with self.lock:
             self._step()
             mine, leg = LOAD_PER_TEST * self.mine, LOAD_PER_TEST * self.legs
-            other = max(0.0, load - mine - leg)
+            other = self.other = max(0.0, load - mine - leg)
             self.why = (f"load {load:.1f}, own tests {mine:.1f}, " + (f"Linux leg {leg:.1f}, " if self.leg_workers else "")
                         + f"other work {other:.1f}")
             return load_cap(self.ceiling, self.cores, other)
 
+    def quiet(self, room):
+        """Room for the full width, or other work on at most a third of the cores: on a Mac with 8 or 10 cores even
+        an idle load leaves less than the full width, so waiting for that would never end."""
+        return room >= self.ceiling or self.other <= self.cores / 3
+
 
 def wait_quiet(width, say, sleep=time.sleep, clock=time.monotonic):
-    """Before the first test: wait until there is room for the full width, at most QUIET_SECS."""
+    """Before the first test: wait until the Mac is quiet, at most QUIET_SECS."""
     t0, room = clock(), width.allowed()
-    if room >= width.ceiling:
+    if width.quiet(room):
         return
     say(f"run_all: waiting for a quiet Mac before the first test, at most {QUIET_SECS / 60:g} min "
         f"({width.why}; room for {room} of {width.ceiling} at once)")
-    while room < width.ceiling and clock() - t0 < QUIET_SECS:
+    while not width.quiet(room) and clock() - t0 < QUIET_SECS:
         sleep(0.25)
         room = width.allowed()
-    say(f"run_all: {'quiet' if room >= width.ceiling else 'still busy'} after {clock() - t0:.0f}s "
+    say(f"run_all: {'quiet' if width.quiet(room) else 'still busy'} after {clock() - t0:.0f}s "
         f"({width.why}), starting with {room} at once")
 
 
@@ -702,6 +712,9 @@ def main():
         width = load_width(jobs, commit_id())
     outdir = a.o or tempfile.mkdtemp(prefix="tafk-tests.")
     os.makedirs(outdir, exist_ok=True)
+    for old in ("results.tsv", "part.json", "flaky.txt"):  # an earlier run's, in a DIR used again
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(outdir, old))
     commit = commit_id()
     test_times = load_times(ci_test_times_path())
     times = dict(committed, **load_times())  # this machine's own last run wins; a fresh one still starts slowest first
@@ -748,13 +761,19 @@ def main():
     def write_whole(name, text):
         """Replace DIR/name in one step: a reader, or a kill at any moment, finds the old file or the new one."""
         fd, tmp = tempfile.mkstemp(prefix=f".{name}.tmp", dir=outdir)
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        os.replace(tmp, os.path.join(outdir, name))
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            os.replace(tmp, os.path.join(outdir, name))
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
     def save(rows, retries, finished):
-        """Write results.tsv and part.json. finished=False (after every file, and in a stopped run) also lists the
-        files that were running and those that never ran; check_parts.py never counts such a record as passed (#611)."""
+        """Write results.tsv and part.json. It always lists the files that were running and those that never ran.
+        finished=False (after every file, and in a stopped run), or any such file: the record isn't a finished run's,
+        and check_parts.py never counts it as passed (#611). -> (files with a result, flaky ones, files without)."""
         files, flaky = judge(rows, retries)
         ended = {n: f for n, f in files.items() if f["status"] != "UNFINISHED"}
         begun = [n for n in names if n not in ended and (n in files or n in taken)]
@@ -765,7 +784,7 @@ def main():
         write_whole("results.tsv", "".join(f"{n}\t{s}\t{rc}\t{secs:.1f}\n" for n, (s, rc, secs) in sorted(out.items())))
         write_whole("part.json", json.dumps({
             "system": platform.system(), "part": part, "parts": parts, "commit": commit,
-            "finished": finished, "unfinished": sorted(begun), "not_run": sorted(never),
+            "finished": finished and not (begun or never), "unfinished": sorted(begun), "not_run": sorted(never),
             "discovered": found, "assigned": names,
             "units": [{"file": label.split("#")[0], "shard": label.split("#")[1] if "#" in label else None,
                        "status": s, "secs": round(secs, 1)} for label, s, rc, secs, log, tests in sorted(rows)],
@@ -774,7 +793,7 @@ def main():
             "flaky": flaky,
             "retries": [{"file": n, "status": r[1], "secs": round(r[3], 1)} for n, r in sorted(retries.items())]},
             indent=1 if finished else None))
-        return ended, flaky
+        return ended, flaky, begun + never
 
     def save_so_far():
         """After every start and end of a file, from its worker. Never over a stopped run's own, last save."""
@@ -794,7 +813,7 @@ def main():
         retries = retries or {}
         got = save_lock.acquire(timeout=3)  # bounded: a signal can land while this thread holds it (#251)
         try:
-            files, flaky = save(rows, retries, stopped_by is None)
+            files, flaky, missing = save(rows, retries, stopped_by is None)
         finally:
             if got:
                 save_lock.release()
@@ -823,9 +842,12 @@ def main():
         if stopped_by is not None:
             verdict = f"STOPPED by signal {stopped_by}:"
         else:
-            verdict = "PASS" if not (nfail or nto) else "FAIL"
+            verdict = "PASS" if not (nfail or nto or missing) else "FAIL"
+            for n in missing:  # a worker that died, say on a full disk, takes its file with it
+                print(f"NO RESULT {n}: it never ran, or its worker died")
         print(f"run_all: {verdict} {len(files) - nfail - nto - nstop}/{len(files)} files passed, {nfail} failed, "
               f"{nto} timed out" + (f", {len(flaky)} flaky" if flaky else "")
+              + (f", {len(missing)} without a result" if missing and stopped_by is None else "")
               + (f", {nstop} stopped, {not_started} not started" if stopped_by is not None else "")
               + f", wall {wall:.1f}s, results {os.path.join(outdir, 'results.tsv')}", flush=True)
         if stopped_by is not None:
@@ -865,7 +887,7 @@ def main():
             now = time.monotonic()
             rows += [(label, "STOPPED", p.returncode if p.returncode is not None else -sig, now - started, log, {})
                      for p, _, label, started, log in running if label not in done]
-            code = report(rows, stopped_by=sig, not_started=len(units) - started[0])
+            code = report(rows, stopped_by=sig, not_started=len(units) - started[0], retries=dict(retries))
         except BaseException as e:  # never let a failed summary skip the exit
             try:
                 os.write(2, f"run_all: stop path failed: {e!r}\n".encode())
@@ -914,6 +936,7 @@ def main():
     for s in STOP_SIGNALS:
         signal.signal(s, on_signal)
 
+    save_so_far()  # every file as NOT-RUN: a kill during the wait below leaves a record too
     if width and not (a.part or a.set or a.names):  # a few named files never wait
         wait_quiet(width, lambda x: print(x, flush=True))
     for ph in phases:  # each phase ends (its workers joined) before the next one starts
