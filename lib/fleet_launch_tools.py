@@ -515,8 +515,8 @@ def make(o):
     if o.cli == "opencode" and b and b.unnamed:
         why = ("can't tell what OpenCode calls the agent in %s, so what is left out can't be taken from it: write its name on "
                "one line, as name: my-agent" % ", ".join(b.unnamed))
-        if not a["saved"] and "all" not in a["answer"]:
-            raise ToolsError(why + "; or start with --tools all")
+        if not a["saved"]:  # `all` too: the tools that ask a human stay out for every answer
+            raise ToolsError(why)
         out["notes"].append(why)
     rec = a["record"] or dict(fresh, by=_caller(), at=_now())
     r = fleet_tools.resolve(o.role, o.cli, a["answer"], adds=rec.get("adds") or [], servers=box, denied=deny,

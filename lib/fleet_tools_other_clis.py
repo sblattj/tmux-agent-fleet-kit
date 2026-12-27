@@ -105,13 +105,15 @@ class Codex:
         for doc in managed:
             _over(self.over, doc)
         self.managed = [n for n, s in obj(self.over.get("mcp_servers")).items() if obj(s).get("enabled") is True]
+        own = set(self.servers)
         for key, conf in plugins.items():  # a folder in the cache with no entry here is a leftover
             name, _, shop = key.rpartition("@")
             root = _version(os.path.join(home, "plugins", "cache", shop, name)) if name and shop else None
             if conf.get("enabled") is False or not root:
                 continue
             for s, spec in _plugin(root).items():
-                if s not in self.servers:
+                if s not in own and not self.servers.get(s, {}).get("on"):  # of two plugins with it, the one that has it on
+                    self.servers.pop(s, None)
                     self.add({s: dict(obj(spec), **{k: v for k, v in obj(obj(conf.get("mcp_servers")).get(s)).items()
                                                     if k == "enabled"})})
 
@@ -159,7 +161,8 @@ class Codex:
 # Codex 0.177.4's own rules, from its source: core-plugin-common/src/installed.rs (the version),
 # utils/plugins/src/plugin_namespace.rs (the manifest), core-plugins/src/loader.rs (the servers). It starts without the
 # servers of a plugin whose files are broken, so a broken file here is no reason to refuse a launch.
-SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?")
+SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+                    r"(?:-((?!(?:[^+]*\.)?0\d+(?:[.+]|$))[0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?")
 
 
 def _version(folder):
@@ -171,7 +174,7 @@ def _version(folder):
         return None
 
     def parts(text, none):
-        return (none,) + tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in text.split(".")) if text else (1 - none,)
+        return (none,) + tuple((0, int(x), "0" * len(x)) if x.isdigit() else (1, 0, x) for x in text.split(".")) if text else (1 - none,)
 
     def order(a, b):
         x, y = SEMVER.fullmatch(a), SEMVER.fullmatch(b)
@@ -191,19 +194,19 @@ def _plugin(root):
         except (OSError, ValueError, RecursionError):
             return None
     if str(obj(load("plugin.json")).get("$schema")).startswith("https://agent-plugins.org/schemas/"):
-        doc = load("mcp.json")
-    else:
-        first = next((p for p in (os.path.join(d, "plugin.json") for d in (".codex-plugin", ".claude-plugin", ".cursor-plugin"))
-                      if os.path.lexists(os.path.join(root, p))), None)
-        manifest = load(first) if first else None
-        if not isinstance(manifest, dict):
-            return {}
-        doc = manifest.get("mcpServers")
-        if not isinstance(doc, dict):
-            named = isinstance(doc, str) and re.match(r"\./[^/]", doc) and ".." not in doc.split("/")
-            doc = load(doc if named else ".mcp.json")
+        return obj(obj(load("mcp.json")).get("mcpServers"))
+    first = next((p for p in (os.path.join(d, "plugin.json") for d in (".codex-plugin", ".claude-plugin", ".cursor-plugin"))
+                  if os.path.lexists(os.path.join(root, p))), None)
+    manifest = load(first) if first else None
+    if not isinstance(manifest, dict):
+        return {}
+    doc = manifest.get("mcpServers")
+    if not isinstance(doc, dict):
+        named = isinstance(doc, str) and re.match(r"\./[^/]", doc) and ".." not in doc.split("/")
+        doc = load(doc if named else ".mcp.json")
     doc = obj(doc)
-    return obj(doc.get("mcpServers", doc))
+    inner = doc.pop("mcpServers", None)
+    return inner if isinstance(inner, dict) else doc
 
 
 class OpenCode:

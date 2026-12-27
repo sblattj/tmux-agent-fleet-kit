@@ -6010,9 +6010,11 @@ Parts 4 and 5 below are how a launch uses the first two.
 - `fleet acp handoff` writes `launch/NAME.tools.md` for the TUI it starts, since the script it runs comes from a dry run.
 - **A Codex plugin's servers** are read by Codex's own rules: only the version folder it uses (`local`, or the newest), only the
   first manifest (an Agent Plugins `plugin.json`, then `.codex-plugin`, `.claude-plugin`, `.cursor-plugin`), then the servers it
-  names. A broken plugin file refuses nothing, since Codex starts without that plugin's servers.
+  names. A broken plugin file refuses nothing, since Codex starts without that plugin's servers. The line may name
+  a server of a plugin Codex finds invalid.
 - A config that can't be read refuses a start that would need it: an answer other than `all`, or any denied server.
-- An OpenCode agent file whose `name` is written in a way the kit can't read for sure (on the next line, with escapes, empty)
-  refuses a first launch with an answer other than `all` and names the file. With `all`, and at a later start, it is a note.
+- An OpenCode agent file with rules of its own (`permission`, `tools`) whose `name` is written in a way the kit can't read for
+  sure (on the next line, with escapes, no closing `---`) refuses a first launch with an answer, `all` too, and names the
+  file: its rules could bring back a tool that asks a human. At a later start it is a note.
 - Not seen: servers and agents that an OpenCode plugin or an organization's remote config adds while it runs, and a managed
   config Codex fetches from an organization's cloud account.

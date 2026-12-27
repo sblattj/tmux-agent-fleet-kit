@@ -152,22 +152,46 @@ def front(path):
 
 
 def plain_name(path):
-    """False when front() may miss the name OpenCode 1 reads in a markdown agent: YAML has more ways to write one."""
-    m = re.match(r"\s*---[ \t]*\r?\n([\s\S]*?)\r?\n---", _text(path) or "")
-    lines = [x for x in (m.group(1).splitlines() if m else ()) if x.strip() and not x.lstrip().startswith("#")]
-    if lines and not re.match(r"[A-Za-z_][\w-]*\s*:", lines[0]):
-        return False  # indented, {...}, or a quoted first key
+    """False when front() may miss the name OpenCode 1 reads in a markdown agent (YAML has more ways to write one) and the
+    file may have rules of its own, which only a rule for that very name goes over."""
+    text = (_text(path) or "").lstrip("\ufeff")
+    if not re.search(r"permission|tools|\\[uxU]", text) or not re.match(r"\s*---(?!-)", text):
+        return True
+    m = re.match(r"\s*---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---", text)
+    if not m:
+        return False  # no closing ---, or another language: OpenCode reads both
+    lines = [x for x in (m.group(1) or "").splitlines() if x.strip() and not x.lstrip().startswith("#")]
+    if lines and lines[0][0] in " \t":
+        return False
     for i, x in enumerate(lines):
-        if re.match(r"""["'?{&*!<]""", x):
+        if re.match(r"""[?{\[&*!]|<<|"[^"]*\\""", x):
             return False  # a key that could spell `name` in another way
-        if re.match(r"name\s*:", x):
-            v = re.sub(r"\s+#.*$", "", x.split(":", 1)[1]).strip()
-            more = i + 1 < len(lines) and lines[i + 1][:1] in " \t"
-            plain = re.fullmatch(r"[A-Za-z_][\w ./-]*", v) and v.lower() not in (
-                "null", "true", "false", "yes", "no", "on", "off", "y", "n")
-            if more or not plain and not re.fullmatch(r""""[^"\\]+"|'[^']+'""", v):
+        k = re.match(r"""(["']?)([^"':]+)\1\s*:(?:\s+(.*))?$""", x)
+        if not k:
+            continue
+        v = k.group(3) or ""
+        if k.group(2).strip() == "name":
+            if i + 1 < len(lines) and lines[i + 1][0] in " \t" or not _plain(v):
                 return False
+        elif v[:1] and v[0] in "\"'{[" and not re.match(
+                r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|\{.*\}|\[.*\])\s*(#.*)?$""", v):
+            if any(re.match(r"""["']?name["']?\s*:""", y) for y in lines[i + 1:]):
+                return False  # that line may still be a part of this value
     return True
+
+
+def _plain(v):
+    """A YAML value on one line that is surely the text front() reads."""
+    v = re.sub(r" +#.*$", "", v.strip(" "))
+    if any(c.isspace() and c != " " for c in v):
+        return False
+    if re.fullmatch(r""""[^"\\]+"|'[^']+'""", v):
+        return True
+    if not v or v[0] in "-?:,[]{}#&*!|>'\"%@`.~+" or re.search(r":( |$)", v):
+        return False
+    if v.lower() in ("null", "true", "false", "yes", "no", "on", "off", "y", "n"):
+        return False
+    return not re.fullmatch(r"\d[\d_.,:eExXoObBa-fA-FTZ+ -]*", v) or bool(re.fullmatch(r"[1-9]\d{0,14}", v))
 
 
 def agent_names(name, head, gen=""):

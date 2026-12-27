@@ -149,14 +149,18 @@ echo '{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","n
 echo '{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"plug-ap":{"type":"stdio","command":"x"}}}' > "$C/ap/1.0/mcp.json"
 echo '{"name":"two","mcpServers":{"plug-first":{"command":"x"}}}' > "$C/two/1.0/.codex-plugin/plugin.json"; echo '{ broken' > "$C/two/1.0/.claude-plugin/plugin.json"
 echo '{"name":"old","mcpServers":{"plug-new":{"command":"x"}}}' > "$C/old/0.10.0/.codex-plugin/plugin.json"
+mkdir -p "$C/flat/1.0.0+2/.codex-plugin" "$C/flat/1.0.0+02/.codex-plugin"; echo '{"name":"flat"}' | tee "$C/flat/1.0.0+2/.codex-plugin/plugin.json" > "$C/flat/1.0.0+02/.codex-plugin/plugin.json"
+echo '{"mcpServers":null,"plug-flat":{"command":"x"}}' > "$C/flat/1.0.0+02/.mcp.json"
+mkdir -p "$C/twin/1.0/.codex-plugin"; echo '{"name":"twin","mcpServers":{"plug-first":{"command":"x"}}}' > "$C/twin/1.0/.codex-plugin/plugin.json"
+printf '[plugins."twin@shop"]\nenabled = true\n[plugins."twin@shop".mcp_servers.plug-first]\nenabled = false\n' >> "$CODEX_HOME/config.toml"
 echo '{"name":"old","mcpServers":{"plug-gone":{"command":"x"}}}' > "$C/old/0.9.0/.codex-plugin/plugin.json"
-for p in cl cu ap two old; do printf '[plugins."%s@shop"]\nenabled = true\n' "$p"; done >> "$CODEX_HOME/config.toml"
+for p in cl cu ap two old flat; do printf '[plugins."%s@shop"]\nenabled = true\n' "$p"; done >> "$CODEX_HOME/config.toml"
 PL='.config.mcp_servers["plug-cl"].enabled, .config.mcp_servers["plug-cu"].enabled, .config.mcp_servers["plug-ap"].enabled'
 EV=codex; cx() { run --cli codex "$@"; CX=$(printf '%s' "$OUT" | "$PY" "$HERE/lean_cli_eval.py" $EV "$T/empty" "$W" none); }  # the launch's own options only
 cx --tools base "$L" prompt "$P"
 eq "codex: servers named in a Claude, Cursor or Agent Plugins kind of plugin are off" "0 false false false" "$RC $(off_ "$PL")"
 t "codex: and named" has ",$(outs)," ",mcp:plug-cl,"
-eq "codex: a plugin's first manifest and its newest version count, the others don't" "plug-ap plug-cl plug-cu plug-first plug-new" "$(outs | tr , '\n' | sed -n 's/^mcp:\(plug-\)/\1/p' | grep -v '^plug-on$' | sort | paste -sd' ' -)"
+eq "codex: a plugin's first manifest and its newest version count, the others don't" "plug-ap plug-cl plug-cu plug-first plug-flat plug-new" "$(outs | tr , '\n' | sed -n 's/^mcp:\(plug-\)/\1/p' | grep -v '^plug-on$' | sort | paste -sd' ' -)"
 deny '"plug-cl", "plugin:cu:plug-cu", "plug-ap"'; cx "$L" prompt "$P"
 eq "codex: denied, without an answer too, also as Claude spells a plugin's server" "0 false false false" "$RC $(off_ "$PL")"
 : > "$ROLES"
@@ -164,7 +168,7 @@ W0=$W; W=$T/top/sub/repo; touch "$T/top/.top"; printf '[mcp_servers.upper]\ncomm
 cx --tools base "$L" prompt "$P"; t "codex: a folder above the checkout is not the project's" hasnt ",$(outs)," ,mcp:upper,
 printf 'project_root_markers = [".top"]\n%s\n' "$(cat "$CODEX_HOME/config.toml")" > "$T/cfg"; mv "$T/cfg" "$CODEX_HOME/config.toml"
 cx --tools base "$L" prompt "$P"; eq "codex: unless the person's own marker says so" false "$(q .config.mcp_servers.upper.enabled)"
-W=$W0; rm -rf "${C:?}/cl" "${C:?}/cu" "${C:?}/left" "${C:?}/ap" "${C:?}/two" "${C:?}/old"; cp "$T/cx.toml" "$CODEX_HOME/config.toml"
+W=$W0; rm -rf "${C:?}/cl" "${C:?}/cu" "${C:?}/left" "${C:?}/ap" "${C:?}/two" "${C:?}/old" "${C:?}/flat" "${C:?}/twin"; cp "$T/cx.toml" "$CODEX_HOME/config.toml"
 cx() { run --cli codex "$@"; CX=$(printf '%s' "$OUT" | "$PY" "$HERE/lean_cli_eval.py" codex "$CODEX_HOME" "$W" fleet-worker); }
 mkdir -p "$T/etc"; printf '[mcp_servers.docs]\nenabled = true\n' > "$T/etc/managed_config.toml"
 eq "codex: a managed config that switches a denied server on refuses the start" "refused: Codex" "$("$PY" - "$KIT" "$T/etc" "$W" <<'E'
@@ -259,7 +263,17 @@ for n in '>-\n  bar' '\n  bar' '"b\\u0061r"' '~'; do
   oc --tools base "$L" prompt "$P"; t "opencode: a name it can't be sure of refuses the start and names the file: $n" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "agent/foo.md.*write its name on one line"' _ "$RC" "$ERR"
 done
 oc "$L" prompt "$P"; eq "opencode: not one without an answer" 0 "$RC"
-oc --tools all "$L" prompt "$P"; t "opencode: nor all, which says so" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "agent/foo.md"' _ "$RC" "$ERR"
+oc --tools all "$L" prompt "$P"; t "opencode: all is refused too, the tools that ask a human stay out" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "agent/foo.md"' _ "$RC" "$ERR"
+B='mode: subagent\npermission:\n  webfetch: allow\n'
+for n in "---\nname: bar\n$B" "---yaml\nname: bar\n$B---\n" "---\ndescription: \"like\nname: this\"\n$B---\n" "---\nname: bar\302\240\n$B---\n"; do
+  printf -- "$n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"; t "opencode: nor can front matter like this: $(printf %q "$n")" has "$ERR" "write its name on one line"
+done
+for n in 3d-artist 'Docs & Tests' "Bob's helper" 'Reviewer (fast)' c++-expert 123 '"a: b"'; do
+  printf -- "---\n\"name\": $n\n$B---\n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"
+  eq "opencode: a common name is read: $n" "0 deny" "$RC $(o ".config.agent[\"$(printf %s "$n" | tr -d '"')\"].permission.webfetch")"
+done
+printf -- '---\nname: >-\n  bar\ndescription: |\n  x\n<example>\nmode: subagent\n---\n' > "$W/.opencode/agent/foo.md"
+oc --tools base "$L" prompt "$P"; eq "opencode: a file with no rules of its own refuses nothing" 0 "$RC"
 printf -- '---\ndescription: >-\n  name: not this\nmode: subagent\n---\nHi\n' > "$W/.opencode/agent/foo.md"
 oc --tools base "$L" prompt "$P"; eq "opencode: nor one with no name of its own" "0 deny" "$RC $(o .config.agent.foo.permission.webfetch)"
 rm -rf "${W:?}/.opencode"
