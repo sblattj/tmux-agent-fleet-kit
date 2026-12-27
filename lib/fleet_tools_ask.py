@@ -601,14 +601,17 @@ def add(lane, given, why, now=False):
         def words(n):  # what this yes says for it: --now and a later deny go by that, not by what it brings
             by_name = n in good or n in mine or n in before and n not in old
             return [n] * by_name + ["all"] * ("all" in good and n != "all" and tools["answer"] == launch.UNANSWERED) or old.get(n) or [n]
-        if not (new or done or any(set(words(n)) - set(old.get(n) or []) or now and
+        # an `all` that stands already waits for nothing, but --now said with it is for what it brings and is on its way
+        brought = [n for n in old if now and n not in wait and _waits(box, row, tools, n) and box.covers(good, n)
+                   and not set(old[n]) & set(mark.get("nowFor") or [])]
+        if not (new or done or brought or any(set(words(n)) - set(old.get(n) or []) or now and
                                    set(words(n)) & set(good) - set(mark.get("nowFor") or []) for n in wait)):
             raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
                 "%s is %s, for %s" % (_s(wait), ON_ITS_WAY, lane) if wait else
                 "%s gets %s at its first start here anyway" % (lane, _s(good)) if _unstarted(row) else
                 "the last start of %s didn't leave out %s" % (lane, _s(good))))
         # what it has already stays out of the mark, else a reopen that fails would take it away
-        said = list(dict.fromkeys(new + had + wait + single([a["name"] for a in done if _waits(box, row, tools, a["name"])]))) or good
+        said = list(dict.fromkeys(new + had + wait + brought + single([a["name"] for a in done if _waits(box, row, tools, a["name"])]))) or good
         ids = [a["id"] for a in done]
         yes, now_for = {n: list(dict.fromkeys((old.get(n) or []) + words(n))) for n in said}, good if now else []
         if now and not any(set(good) & set(ws) for ws in yes.values()):

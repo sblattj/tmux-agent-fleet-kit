@@ -577,9 +577,16 @@ def _look_again(lane, box):
     def edit(row, tools, m):
         gone = [n for n in m["names"] if n in bad]
         m["names"] = [n for n in m["names"] if n not in bad]
-        _undo(row, tools, gone)
         tools["out"] += [n for n in gone if n not in tools["out"]]
-        lost = asks._lost(tools, [a for a in tools["asks"] if a["id"] in m["ids"]], m.get("more") or [])
+        more, mine = m.get("more") or [], [a for a in tools["asks"] if a["id"] in m["ids"]]
+        lost = asks._lost(tools, mine, more)
+        again = [a for a in mine if a["id"] not in lost and asks._needs(tools, a, [n for n in gone if n in more])]
+        for a in again:  # ROUTE said yes to it once more since: the next reopen brings it, so it didn't fail
+            a["state"] = asks.COMING
+        m["ids"] = [i for i in m["ids"] if i not in [a["id"] for a in again]]
+        m["moreIds"] = list(dict.fromkeys((m.get("moreIds") or []) + [a["id"] for a in again]))
+        gone = [n for n in gone if n not in more]
+        _undo(row, tools, gone)
         ids = [i for i in m["ids"] if i in lost or gone and not m["names"]]
         gone = list(dict.fromkeys(gone + sum(lost.values(), [])))
         for a in tools["asks"]:

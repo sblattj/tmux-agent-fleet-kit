@@ -638,7 +638,34 @@ class Lanes(Case):
                     asks.add("A", "all", "", now)
                     m = self.get()["toolsPending"]
                     self.assertIn("web", m["names"] + (m.get("more") or []))
-                    self.assertEqual((self.states(), m["now"], m["nowFor"]), ({"T1": "coming"}, now, ["web"] if now else []))
+                    said = (["agents"] if step == "waiting" else []) + ["web"]  # both are on their way, and `all` brings both
+                    self.assertEqual((self.states(), m["now"], m["nowFor"]), ({"T1": "coming"}, now, said if now else []))
+
+    def test_now_said_with_a_standing_all_counts_for_what_is_on_its_way(self):
+        for step in ("waiting", "telling"):
+            with self.subTest(step):
+                r = self.row(step, names=("web",), ids=("T1",), adds=("all", "web"))
+                if step == "telling":
+                    r["toolsPending"].update(names=["agents"], ids=[], more=["web"], moreIds=["T1"])
+                r["tools"]["out"] = ["web"]
+                self.put(A=r)
+                asks.add("A", "all", "", True)
+                m = self.get()["toolsPending"]
+                self.assertEqual((m["now"], m["nowFor"], self.states()), (True, ["web"], {"T1": "coming"}))
+                with self.assertRaises(asks.Nothing):
+                    asks.add("A", "all", "", True)
+
+    def test_a_second_yes_outlasts_the_look_at_a_start_that_lost_the_tool(self):
+        r = self.row("telling", names=("web",), ids=("T1",), adds=("web",), nowFor=["web"], now=True)
+        r["toolsPending"].update(more=["web"], moreIds=[], seen=["2025-01-01T00:00:00Z", None])
+        r["tools"]["out"] = ["web"]
+        r["tools"]["asks"][0]["state"] = "approved"
+        self.up["A"] = True
+        self.put(A=r)
+        ap._look_again("A", asks.Box("A", self.get(), ["web"]))
+        t, m = self.get()["tools"], self.get()["toolsPending"]
+        self.assertEqual((t["adds"], self.states(), m["names"], m["ids"]), (["web"], {"T1": "coming"}, [], []))
+        self.assertEqual((m["more"], m["moreIds"], m["now"], m.get("missing") or []), (["web"], ["T1"], True, []))
 
     def test_a_command_that_begins_during_the_look_holds_the_close(self):
         r, looks = self.row(), []
