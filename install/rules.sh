@@ -160,13 +160,15 @@ opencode_plugins_refresh() {
 # what agy's install command needs here: it writes into a git repo only with a flag (issue #81), and keeps linked skills
 # linked only with one
 install_flags() { # cli
-  local d n
+  local d n linked=
   [ "$1" = agy ] || return 0
   if [ -n "$(fc_git_root "$AGY_SKILLS")" ]; then printf ' --allow-git-dir'; fi
   for d in "$FC_REPO"/skills/*/; do
     n=$(basename "$d")
-    if [ -L "$AGY_SKILLS/$n" ] && [ "$AGY_SKILLS/$n" -ef "$d" ]; then printf ' --link'; return 0; fi
+    if [ -L "$AGY_SKILLS/$n" ]; then if [ "$AGY_SKILLS/$n" -ef "$d" ]; then linked=1; fi
+    elif [ -e "$AGY_SKILLS/$n" ]; then return 0; fi  # copies among them: --link would replace those
   done
+  if [ -n "$linked" ]; then printf ' --link'; fi
 }
 # issue #542: a CLI removed since its install: say where its kit files are; nothing is deleted
 cli_gone() { . "$FC_REPO/lib/fleet_cli_bin.sh"; ! fleet_cli_bin "$1" >/dev/null; } # cli
@@ -194,23 +196,31 @@ role_files() { # cli
     *) false ;;
   esac
 }
-# a folder of this CLI that is there but can't be used: a link to nowhere (a disk that is away), or closed to you
+# a folder or file of this CLI that is there but can't be read: a link to nowhere (a disk that is away), or closed to you.
+# Every place a refresh writes to is here: one it can't see looks like "nothing installed there", and would be skipped
+# without a word.
 cli_away() { # cli
-  local d dirs
+  local d at=() rules=() data=${XDG_DATA_HOME:-$HOME/.local/share}
   case $1 in
-    codex) dirs=("$CODEX_HOME_DIR") ;;
-    opencode) dirs=("$OC") ;;
-    kiro) dirs=("${KIRO_AGENTS%/agents}" "$KIRO_AGENTS") ;;
-    agy) dirs=("${AGY_AGENTS%/config/agents}" "${AGY_AGENTS%/agents}" "$AGY_AGENTS") ;;
+    codex) at=("$CODEX_HOME_DIR" "$CODEX_HOME_DIR/rules" "$CODEX_HOME_DIR/rules/fleet-outbox.rules" "$CODEX_HOME_DIR"/fleet-*.config.toml)
+      rules=("$CODEX_MD") ;;
+    opencode) at=("$OC")
+      if oc_agents; then at+=("$data" "$data/opencode-goal-pro-max-complete-plugin" "$data/opencode-compact-at-token-limit"); fi ;;
+    kiro) at=("${KIRO_AGENTS%/agents}" "$KIRO_AGENTS" "$KIRO_AGENTS"/fleet-*.json)
+      rules=("${KIRO_STEER%/*}" "$KIRO_STEER") ;;
+    agy) at=("${AGY_AGENTS%/config/agents}" "${AGY_AGENTS%/agents}" "$AGY_AGENTS" "$AGY_AGENTS"/fleet-*.md "$AGY_SKILLS")
+      rules=("${AGY_RULE%/*}" "$AGY_RULE") ;;
     *) return 1 ;;
   esac
-  for d in "${dirs[@]}"; do
+  # the rules copy counts only where there is one: not after an uninstall, and not when the scope is and stays lanes
+  if [ -f "$FC_FLEET_MD" ] && [ "$FC_RULES_SCOPE $OLD_SCOPE" != "lanes lanes" ]; then at+=(${rules[@]+"${rules[@]}"}); fi
+  for d in "${at[@]}"; do
     if [ -L "$d" ] && [ ! -e "$d" ]; then printf '%s\n' "$d"; return 0; fi
-    if [ -d "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then printf '%s\n' "$d"; return 0; fi
+    if [ -e "$d" ] && { [ ! -r "$d" ] || { [ -d "$d" ] && [ ! -x "$d" ]; }; }; then printf '%s\n' "$d"; return 0; fi
   done
   return 1
 }
-not_found_warn() { # cli
+not_found_text() { # cli
   local at var
   case $1 in
     codex) at=$CODEX_HOME_DIR var=CODEX_HOME ;;
@@ -218,7 +228,7 @@ not_found_warn() { # cli
     kiro) at=${KIRO_HOME:-$HOME/.kiro} var=KIRO_HOME ;;
     agy) at=${FLEET_AGY_HOME:-$HOME/.gemini} var=FLEET_AGY_HOME ;;
   esac
-  fc_warn "no role files for $1 in $at, so none were refreshed. If they are in another folder, set $var to it and run: fleet rules refresh. To put them in $at, run: fleet install $1 --no-desks$(install_flags "$1")"
+  printf '%s\n' "no role files for $1 in $at, so nothing there was refreshed. If they are in another folder, set $var to it for this and every later update. If $1 should have none, delete $FC_FLEET_DIR/installed/$1"
 }
 
 # Everything one CLI has from the kit, in one go. It runs in a subshell of its own (refresh_every), so a problem with one
@@ -237,7 +247,7 @@ refresh_one() { # cli
       || fc_die "$OC/opencode.json is not plain JSON, so the kit can't edit it: take out the comment or trailing comma (${err#jq: })"
   fi
   if [ -f "$FC_FLEET_DIR/installed/$cli" ] && ! cli_gone "$cli" && away=$(cli_away "$cli"); then
-    fc_die "$away can't be opened (a link to nowhere, or closed to you), so nothing for $cli was refreshed: bring that folder back or make it readable"
+    fc_die "$away can't be opened (a link to nowhere, or closed to you), so not everything for $cli can be refreshed: bring it back or make it readable"
   fi
   if [ "$FC_RULES_SCOPE" = lanes ]; then
     # issue #94: no home config keeps a copy; each fleet lane gets the rules with its role prompt
@@ -274,7 +284,7 @@ refresh_one() { # cli
   mark=$FC_FLEET_DIR/installed/$cli
   if [ "$FC_DRY" = 0 ] && [ -z "$NO_MARK" ] && [ -f "$mark" ] && [ "$(cut -d' ' -f1 "$mark")" != "v$(tr -d ' \n' < "$FC_REPO/VERSION")" ]; then
     if [ "$cli" = claude ] || role_files "$cli"; then fc_mark_installed "$cli"
-    elif ! cli_gone "$cli"; then not_found_warn "$cli"; fi
+    elif ! cli_gone "$cli"; then fc_die "$(not_found_text "$cli")"; fi
   fi
 }
 # issue #542: after `fleet uninstall` the role files and skills stay, but the names they carry are gone with rules.env, so
@@ -287,7 +297,7 @@ no_layer_behind() {
     want "$cli" || continue
     [ -f "$FC_FLEET_DIR/installed/$cli" ] && [ "$(cut -d' ' -f1 "$FC_FLEET_DIR/installed/$cli")" != "$v" ] || continue
     if ! cli_gone "$cli" && away=$(cli_away "$cli"); then
-      printf 'STILL OLD: %s: %s can not be opened; bring that folder back or make it readable, then run: fleet install %s --no-desks%s\n' "$cli" "$away" "$cli" "$(install_flags "$cli")" >&2
+      printf 'STILL OLD: %s: %s can not be opened; bring it back or make it readable, then run: fleet install %s --no-desks%s\n' "$cli" "$away" "$cli" "$(install_flags "$cli")" >&2
       rc=4; continue
     fi
     if role_files "$cli"; then
@@ -295,7 +305,7 @@ no_layer_behind() {
       printf 'STILL OLD: %s has role files from an older kit, and without the rules layer they are not refreshed; to bring both back up to date, run: fleet install %s --no-desks%s\n' "$cli" "$cli" "$(install_flags "$cli")" >&2
       rc=4
     elif [ "$cli" = claude ]; then fc_mark_installed claude
-    elif ! cli_gone "$cli"; then not_found_warn "$cli"; fi
+    elif ! cli_gone "$cli"; then fc_warn "$(not_found_text "$cli")"; fi
   done
   return $rc
 }

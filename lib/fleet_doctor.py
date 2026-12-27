@@ -344,12 +344,29 @@ def check_cli_files():
             if cli == "agy" and git_root(os.path.join(agy_config(), "skills")):
                 fix += " --allow-git-dir"  # the installer refuses a git repo without it (issue #81)
             skills = os.path.join(agy_config(), "skills")
-            if cli == "agy" and any(os.path.islink(os.path.join(skills, n)) and os.path.realpath(os.path.join(skills, n)) ==
-                                    os.path.realpath(os.path.join(KIT_SKILLS, n)) for n in os.listdir(KIT_SKILLS)):
-                fix += " --link"  # without it linked skills turn into copies
+            have_skills = [n for n in os.listdir(KIT_SKILLS) if os.path.lexists(os.path.join(skills, n))]
+            linked = [n for n in have_skills if os.path.islink(os.path.join(skills, n))]
+            if cli == "agy" and linked == have_skills and any(
+                    os.path.realpath(os.path.join(skills, n)) == os.path.realpath(os.path.join(KIT_SKILLS, n)) for n in linked):
+                fix += " --link"  # without it linked skills turn into copies; with copies among them it replaces those
             out.append(item("cli-files", "%s files" % cli, path, "stale", fix,
-                            "last written by %s; this kit is v%s" % (have, kit_version())))
+                            "last written by %s; this kit is v%s%s" % (have, kit_version(), role_files_elsewhere(cli))))
     return out
+
+
+def role_files_elsewhere(cli):
+    """A hint for a CLI with a marker but no role files where the kit looks: the fix would install a second set there."""
+    var, default, pattern = {
+        "codex": ("CODEX_HOME", ".codex", "fleet-*.config.toml"),
+        "kiro": ("KIRO_HOME", ".kiro", "agents/fleet-*.json"),
+        "agy": ("FLEET_AGY_HOME", ".gemini", "config/agents/fleet-*.md"),
+    }.get(cli, (None, None, None))
+    if not var:
+        return ""
+    root = os.environ.get(var) or os.path.join(home(), default)
+    if glob.glob(os.path.join(glob.escape(root), pattern)):
+        return ""
+    return "; no role files in %s: if they are in another folder, set %s to it first" % (root, var)
 
 
 def version_tuple(v):

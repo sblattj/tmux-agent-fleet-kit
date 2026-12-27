@@ -323,8 +323,10 @@ fi
 new_home elsewhere
 CODEX_HOME=$H/other inst codex
 update
-eq "elsewhere: the marker stays old" "$(marker codex)" "v$A"
-has "elsewhere: says so, with both ways out" '^WARN: no role files for codex in .*set CODEX_HOME to it.*fleet install codex --no-desks$' "$tmp/update.log"
+eq "elsewhere: update exits 4, the marker stays old" "$rc $(marker codex)" "4 v$A"
+has "elsewhere: says to set CODEX_HOME, and how to drop it" '^FAIL no role files for codex in .*set CODEX_HOME to it.*delete .*/installed/codex$' "$tmp/update.log"
+has "elsewhere: names codex with its command" '^STILL OLD: codex .*fleet install codex --no-desks$' "$tmp/update.log"
+has "elsewhere: doctor's line has the variable too" 'no role files in .*set CODEX_HOME to it first' <(fleet doctor install 2>/dev/null)
 eq "elsewhere: doctor says it too" "$(doc codex)" "stale fleet install codex --no-desks"
 CODEX_HOME=$H/other fleet rules refresh > "$tmp/scope.log" 2>&1
 eq "elsewhere: with CODEX_HOME set, a refresh updates them" "$? $(marker codex) $(state "$H/other/rules/fleet-outbox.rules")" "0 v$B fresh"
@@ -335,7 +337,7 @@ for d in codex kiro gemini; do mv "$H/.$d" "$H/disk-$d"; ln -s "$H/nowhere/$d" "
 update
 eq "away: update exits 4, the markers stay old" "$rc $(marker codex) $(marker kiro) $(marker agy)" "4 v$A v$A v$A"
 for c in codex kiro agy; do has "away: names $c with its command" "^STILL OLD: $c .*fleet install $c --no-desks" "$tmp/update.log"; done
-has "away: says to bring the folder back" "\\.codex can't be opened.*bring that folder back" "$tmp/update.log"
+has "away: says to bring the folder back" "\\.codex can't be opened.*bring it back" "$tmp/update.log"
 for d in codex kiro gemini; do rm "$H/.$d"; mv "$H/disk-$d" "$H/.$d"; done
 if [ "$(id -u)" != 0 ]; then
   chmod 000 "$H/.codex"; fleet rules refresh > "$tmp/scope.log" 2>&1
@@ -348,8 +350,40 @@ eq "folder back: the named command brings it up to date" "$? $(marker codex) $(s
 # 10k. the rules block alone, without the role files, is not "up to date"
 new_home blockonly; inst codex
 rm "$H"/.codex/fleet-*.config.toml; update
-eq "block only: the marker stays old" "$(marker codex)" "v$A"
-has "block only: named" '^WARN: no role files for codex in ' "$tmp/update.log"
+eq "block only: update exits 4, the marker stays old" "$rc $(marker codex)" "4 v$A"
+has "block only: named" '^FAIL no role files for codex in ' "$tmp/update.log"
+rm "$H/.config/fleet/installed/codex"; fleet rules refresh > "$tmp/scope.log" 2>&1
+eq "block only: without the marker nothing is left to say" "$? $(grep -c 'STILL OLD\|no role files' "$tmp/scope.log")" "0 0"
+
+# 10l. one place inside a CLI's folder that can't be opened (the rest can) is not "nothing installed there"
+all inside; P=$H/.local/share/opencode-goal-pro-max-complete-plugin
+inside() { # CLI PATH: on a link to nowhere, then closed; then back
+  printf 'v0.0.1 2026-01-01T00:00:00Z\n' > "$H/.config/fleet/installed/$1"
+  mv "$2" "$2.disk"; ln -s "$H/nowhere/x" "$2"
+  fleet rules refresh > "$tmp/scope.log" 2>&1
+  eq "inside, ${2#"$H/"} to nowhere: exits 4, $1 stays old" "$? $(marker "$1")" "4 v0.0.1"
+  has "inside, ${2#"$H/"}: named" "^FAIL ${2//./\\.} can't be opened" "$tmp/scope.log"
+  rm "$2"; mv "$2.disk" "$2"
+  if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$2"; fleet rules refresh > "$tmp/scope.log" 2>&1
+    eq "inside, ${2#"$H/"} closed: exits 4, $1 stays old" "$? $(marker "$1")" "4 v0.0.1"
+    chmod 700 "$2"
+  fi
+  fleet rules refresh > "$tmp/scope.log" 2>&1
+  eq "inside, ${2#"$H/"} back: a refresh is enough" "$? $(marker "$1")" "0 v$(cat "$K/VERSION")"
+}
+[ -d "$P" ] || mkdir -p "$P"
+inside codex "$H/.codex/AGENTS.md"
+inside codex "$H/.codex/rules"
+inside kiro "$H/.kiro/steering"
+inside agy "$H/.gemini/config/skills"
+inside agy "$H/.gemini/config/rules"
+inside opencode "$P"
+# in lanes scope no home config has a rules copy, so a rules place that is away is no reason to stop
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+mv "$H/.codex/AGENTS.md" "$H/md.disk" 2>/dev/null; ln -s "$H/nowhere/x" "$H/.codex/AGENTS.md"
+fleet rules refresh > "$tmp/scope.log" 2>&1
+eq "inside, lanes scope: AGENTS.md to nowhere doesn't matter" "$?" 0
 
 # 10i. a removed OpenCode whose opencode.json can't be edited: a note, and the other CLIs still move
 all goneoc; OC=$H/.config/opencode/opencode.json
@@ -370,6 +404,12 @@ printf 'v0.0.1 2026-01-01T00:00:00Z\n' > "$H/.config/fleet/installed/agy"
 eq "linked: doctor's command keeps the links" "$(doc agy)" "stale fleet install agy --no-desks --link"
 fleet uninstall > "$tmp/uninstall.log" 2>&1; update
 has "linked: so does the update's" '^STILL OLD: agy .*fleet install agy --no-desks --link$' "$tmp/update.log"
+# a copy among the links: --link would replace it, so neither command has it
+n=$(ls "$H/.gemini/config/skills" | sed -n 1p); s=$H/.gemini/config/skills/$n
+rm "$s"; cp -R "$K/skills/$n" "$s"
+eq "linked, one copy: doctor's command leaves the copy" "$(doc agy)" "stale fleet install agy --no-desks"
+fleet rules refresh > "$tmp/scope.log" 2>&1
+has "linked, one copy: so does the refresh's" '^STILL OLD: agy .*fleet install agy --no-desks$' "$tmp/scope.log"
 all globalbroken; OC=$H/.config/opencode/opencode.json
 { echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
 fleet uninstall > "$tmp/scope.log" 2>&1
