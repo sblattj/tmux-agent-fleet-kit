@@ -223,7 +223,8 @@ fleet_bootstrap() {
   local root_script=$state/bootstrap-root.sh
   [ "$dry" = 0 ] || echo "==> dry run: every step is printed, nothing is written"
 
-  if [ -d "$state" ] && [ -f "$kit/lib/fleet_state_guard.sh" ]; then  # this kit may use the real records from here on
+  # This kit may use the real records from here on. A git worktree is asked before there are any, for the home's sake.
+  if [ -f "$kit/lib/fleet_state_guard.sh" ] && { [ -d "$state" ] || [ -f "$kit/.git" ]; }; then
     . "$kit/lib/fleet_state_guard.sh"; fleet_state_adopt "$kit" "$state" "$dry"
   fi
 

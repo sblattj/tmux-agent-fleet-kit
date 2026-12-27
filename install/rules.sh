@@ -150,7 +150,7 @@ case $cmd in
   refresh)
     fleet_python_check "FAIL " || exit $?
     fc_guard_inherited  # issue #615: before the migration check and any write
-    if [ "${FLEET_UPDATE_MIGRATION_HANDLED:-0}" = 1 ]; then fc_adopt_state  # fleet update: the copy it updated is the installed one
+    if [ "${FLEET_UPDATE_MIGRATION_HANDLED:-0}" = 1 ]; then fc_updated_state
     else . "$FC_REPO/lib/fleet_state_guard.sh"; fleet_state_guard "$FC_REPO" "$(fc_state_dir)"; fc_own_home home; fi
     refresh_migration
     # issue #540: an updater older than this one does not pass FLEET_RULES_KEEP_SAVED. From v0.74 on every updater marks

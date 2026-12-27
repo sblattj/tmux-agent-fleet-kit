@@ -44,7 +44,7 @@ class TestFleetSend(unittest.TestCase):
                 root = Path(directory)
                 (root / "message text.txt").write_bytes(payload)
                 env = {key: value for key, value in os.environ.items() if not key.startswith(("FLEET_", "TMUX"))}
-                env.update(HOME=directory, FLEET_STATE=directory, FLEET_NAME="sender")
+                env.update(HOME=directory, FLEET_STATE=directory, TMUX_TMPDIR=directory, FLEET_NAME="sender")
                 result = subprocess.run(
                     [str(FLEET), "send", "receiver", *args], cwd=root, env=env, input=stdin,
                     capture_output=True, timeout=10,
@@ -63,7 +63,7 @@ class TestFleetSend(unittest.TestCase):
 
     def send(self, directory, extra, script=None):
         env = {key: value for key, value in os.environ.items() if not key.startswith(("FLEET_", "TMUX"))}
-        env.update(HOME=directory, FLEET_STATE=directory, **extra)
+        env.update(HOME=directory, FLEET_STATE=directory, TMUX_TMPDIR=directory, **extra)
         result = subprocess.run([str(FLEET), "send", "receiver", "hi"], env=env, capture_output=True, text=True,
                                 timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)

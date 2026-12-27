@@ -128,6 +128,7 @@ class GrantCLI(unittest.TestCase):
         self.body = self.root / "body"
         self.body.write_text("Please add an assertion for the empty response.")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "GH_"))}
+        self.env["TMUX_TMPDIR"] = str(self.root)  # its own tmux folder, never the live fleet's
         self.env.update(PATH=f"{self.root}:{os.environ['PATH']}", FLEET_STATE=str(self.state),
                         GH_HOST="elsewhere.invalid", FIXTURE=str(self.fixture), REQUESTS=str(self.requests), READY=str(self.ready),
                         RELEASE=str(self.release))

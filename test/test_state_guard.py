@@ -18,11 +18,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from no_host_tick import no_host_tick  # noqa: E402
-from own_tmux import guard_own_tmux, reap_dead_owners, unguard_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 ROOT = os.path.realpath(os.environ.get("FLEET_TEST_ROOT") or os.path.dirname(HERE))
 CANARY = "canary-only-the-installed-kit-reads"
 NOT_INSTALLED, UNSURE = "is not the installed one", "can't tell whether this copy"
@@ -298,8 +299,10 @@ class LiveTmux(Base):
         return subprocess.run(["tmux", "-L", "fleet"] + list(args), env=dict(env, TMUX_TMPDIR=self.sock), capture_output=True, text=True, timeout=20)
 
     def stop(self):
-        self.tmux("kill-server")
-        unguard_own_tmux("fleet")
+        self.assertTrue(os.path.isdir(self.sock))  # without its folder tmux would go to /tmp, where the live one is
+        with mock.patch.dict(os.environ, TMUX_TMPDIR=self.sock):
+            os.environ.pop("TMUX", None)
+            kill_own_tmux("fleet")
 
     def panes(self):
         return self.tmux("list-panes", "-a", "-F", "#{session_name} #{pane_id} #{pane_start_command}").stdout
@@ -320,6 +323,7 @@ class LiveTmux(Base):
                 ("the scheduler", ["python3", "@/lib/fleet_schedule.py", "ensure"], {}),
                 ("the scheduler, the name given", ["python3", "@/lib/fleet_schedule.py", "ensure"], dict(FLEET_TMUX_SOCKET="fleet")),
                 ("the restart script", ["bash", "@/lib/fleet_tmux_socket_move.sh", "--restart", "--dry-run"], dict(FLEET_TMUX_SOCKET="fleet")),
+                ("the move off tmux's default server", ["bash", "@/lib/fleet_tmux_socket_move.sh", "--yes"], {}),
                 ("a message's wake", py("import fleet_mesh; fleet_mesh._run(fleet_mesh._tmux_argv('list-panes', '-a'))"), {}),
                 ("-S", py("import fleet_rows, subprocess; subprocess.run(['tmux', '-S', %r, 'kill-server'])" % self.live), {}),
                 ("-uL", py("import fleet_rows, subprocess; subprocess.run(['env', '-u', 'TMUX', 'tmux', '-uL', 'fleet', 'kill-server'])"), {}),
@@ -533,10 +537,62 @@ class Installed(Base):
         self.assertIn("run its installer once", p.stderr)
         self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], FLEET_PREFIX=prefix), "a worktree with that prefix set")
         # what fleet update runs marks the copy it updated, so nobody has to set the prefix afterwards
-        p = self.run_in(root, ["bash", "@/install/rules.sh", "refresh"], FLEET_UPDATE_MIGRATION_HANDLED="1")
-        self.allowed(p, "the refresh in an update")
+        update = dict(FLEET_UPDATE_MIGRATION_HANDLED="1")
+        refresh = ["bash", "@/install/rules.sh", "refresh"]
+        self.refused(self.run_in(root, refresh, **update), "an update's refresh does not make a second copy the installed one")
+        self.allowed(self.run_in(root, refresh, FLEET_PREFIX=prefix, **update), "the refresh in an update")
+        self.works(root)
+        # the other install updates: both stay installed
+        self.allowed(self.run_in(self.installed, refresh, **update), "the other install's update")
+        self.works(self.installed)
         self.works(root)
         self.refused(self.run_in(self.work, ["bash", "@/install/rules.sh", "refresh"], FLEET_UPDATE_MIGRATION_HANDLED="1"), "a worktree's")
+
+    def test_a_worktree_behind_the_prefix_link_is_still_a_work_copy(self):
+        prefix = tempfile.mkdtemp(dir=self.tmp)
+        os.makedirs(prefix + "/bin")
+        os.symlink(self.installed + "/bin/fleet", prefix + "/bin/fleet")
+        test = dict(HOME=tempfile.mkdtemp(dir=self.tmp), FLEET_STATE=tempfile.mkdtemp(dir=self.tmp), FLEET_PREFIX=prefix)
+        p = self.run_in(self.work, ["bash", "@/install/codex.sh", "--no-desks"], **test)
+        self.refused(p, "a test HOME, with the prefix of the real install")
+        self.assertIn("unset FLEET_PREFIX", p.stderr)
+        named = ["bash", "@/install/codex.sh", "--no-desks", "--prefix", prefix]
+        self.refused(self.run_in(self.work, named, **dict(test, FLEET_PREFIX=None)), "the same with --prefix")
+        self.assertEqual(os.path.realpath(prefix + "/bin/fleet"), self.installed + "/bin/fleet")
+        os.unlink(prefix + "/bin/fleet")
+        os.symlink(self.work + "/bin/fleet", prefix + "/bin/fleet")
+        self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], FLEET_PREFIX=prefix), "a worktree the prefix link names")
+
+    def test_an_install_with_its_own_records_folder_can_be_uninstalled(self):
+        root, prefix = copy_kit(os.path.join(self.tmp, "own-records")), tempfile.mkdtemp(dir=self.tmp)
+        folder = tempfile.mkdtemp(dir=self.home)
+        with open(folder + "/.fleet-install.json", "w") as f:
+            json.dump({"roots": [root]}, f)
+        self.allowed(self.run_in(root, ["bash", "@/install/rules.sh", "uninstall"], FLEET_STATE=folder, FLEET_PREFIX=prefix), "it")
+        self.allowed(self.run_in(root, ["bash", "@/install/rules.sh", "uninstall"], FLEET_STATE=folder), "without the prefix")
+        with open(folder + "/.fleet-install.json", "w") as f:
+            json.dump({"roots": [self.work]}, f)
+        self.refused(self.run_in(self.work, ["bash", "@/install/rules.sh", "uninstall"], FLEET_STATE=folder), "a worktree")
+        shutil.rmtree(folder)
+
+    def test_a_worktrees_bootstrap_asks_before_there_are_any_records(self):
+        before = snapshot(self.home)
+        p = self.run_in(self.work, ["bash", "@/bootstrap.sh", "--yes", "--no-tools", "--no-desks"], FLEET_STATE=self.tmp + "/not-there")
+        self.refused(p, "bootstrap")
+        self.assertEqual(snapshot(self.home), before)
+
+    def test_a_work_copy_builds_no_lane_home_in_the_real_records(self):
+        lane = os.path.join(self.state, "kiro", "lane")
+        self.refused(self.run_in(self.work, ["bash", "@/install/kiro-lane-home.sh", lane, "worker"]), "a kiro lane home")
+        self.assertFalse(os.path.exists(lane))
+
+    def test_a_worktree_may_install_under_a_prefix_of_its_own(self):
+        prefix = tempfile.mkdtemp(dir=self.tmp)
+        test = dict(HOME=tempfile.mkdtemp(dir=self.tmp), FLEET_STATE=tempfile.mkdtemp(dir=self.tmp))
+        for _ in range(2):  # the second run finds its own link there
+            p = self.run_in(self.work, ["bash", "@/install/codex.sh", "--no-desks", "--prefix", prefix], **test)
+            self.allowed(p, "a test home and a test prefix")
+        self.assertEqual(os.path.realpath(prefix + "/bin/fleet"), self.work + "/bin/fleet")
 
     def test_when_the_check_cannot_tell_the_kit_goes_on_and_says_so_once(self):
         link = os.path.join(self.home, ".local", "bin", "fleet")
@@ -599,6 +655,14 @@ class Unit(Base):
         self.addCleanup(os.chmod, folder, 0o700)
         os.makedirs(self.tmp + "/x", exist_ok=True)
         self.assertIn(self.g._write_marker(folder, ["/x"]), (False, True) if os.getuid() == 0 else (False,), "a folder it can't write is no error")
+
+    def test_a_prefix_needs_no_temp_folder_that_can_be_written(self):
+        """A read-only sandbox or a full disk: tempfile finds no folder, and a command that only reads must still work."""
+        body = ("import tempfile\ndef none(): raise FileNotFoundError(2, 'No usable temporary directory found')\n"
+                "tempfile.gettempdir = none\nimport fleet_state_guard as g; print(g.check(%r, write=False))" % self.state)
+        p = self.run_in(self.installed, ["python3", "-c", "import sys; sys.path.insert(0, sys.argv[1])\n" + body, "@/lib"],
+                        FLEET_PREFIX=self.home + "/opt")
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "True"), p.stderr)
 
     def test_an_installed_kit_gets_no_hook(self):
         for homes, wants in (([self.home], 0), ([self.home, self.tmp], 1)):

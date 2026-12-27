@@ -15,23 +15,28 @@ fleet_state_adopt() {
   _fleet_state_ask "$verb" "$1" "$2" || exit 3
 }
 
+# fleet_state_updated ROOT PATH: `fleet update` refreshed ROOT, so it stays installed, next to any other install.
+fleet_state_updated() { _fleet_state_ask updated "$1" "$2" || exit 3; }
+
 # fleet_state_home ROOT HOME VERB: may ROOT's installers change this home? VERB home: not a git worktree next to another
 # install. VERB uninstall: no work copy at all.
 fleet_state_home() { _fleet_state_ask "$3" "$1" "$2" || exit 3; }
 
 # fleet_state_server ROOT NAME: may the kit under ROOT talk to `tmux -L NAME`? 3 and two lines when that is the live
 # fleet's server and ROOT is not the installed kit. Only a name that can be the live one costs a Python start.
+# NAME default: the caller is about to stop tmux's default server, where an older fleet runs.
 fleet_state_server() {
   local dir=${TMUX_TMPDIR:-/tmp}
   [ -d "$dir" ] || dir=/tmp  # what tmux does with a folder that isn't there
-  local py=$1/lib/fleet_state_guard.py rc=0
+  local py=$1/lib/fleet_state_guard.py rc=0 verb=server
+  [ "$2" != default ] || verb=old-server
   if [ -z "${FLEET_LIVE_TMUX_SOCKET:-}" ]; then
-    [ "$2" = fleet ] || return 0
+    case $2 in fleet|default) ;; *) return 0 ;; esac
     dir=$(cd "$dir" 2>/dev/null && pwd -P) || return 0
     case $dir in /tmp|/private/tmp) ;; *) return 0 ;; esac
   fi
   [ -f "$py" ] || return 0
-  python3 -I -S -B "$py" server "$1" "$dir/tmux-$UID/$2" </dev/null || rc=$?
+  python3 -I -S -B "$py" "$verb" "$1" "$dir/tmux-$UID/$2" </dev/null || rc=$?
   [ "$rc" != 3 ] || return 3
 }
 
