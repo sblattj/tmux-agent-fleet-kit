@@ -241,6 +241,40 @@ class OneHolder(Case):
             pass
         return True
 
+    def test_a_killed_write_does_not_keep_its_command_waiting(self):
+        """kill -9 to the write's own shell while a slow jq runs: the command fails at once, the lock stays until jq ends."""
+        p, go = self.holder("bash", "h")
+        jq = int((self.t / "hold-h").read_text())
+        shell = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(jq)], capture_output=True, text=True).stdout)
+        self.assertNotEqual(shell, p.pid, "control: the write has a shell of its own")
+        os.kill(shell, signal.SIGKILL)
+        self.assertNotEqual(p.wait(10), 0)
+        self.busy(self.write("python", "early", FLEET_ROSTER_LOCK_TIMEOUT=1))
+        go()
+        self.ok(self.write("python", "next"))
+
+    def test_a_signal_just_before_the_file_is_made_leaves_no_signal_blocked(self):
+        got = subprocess.run([sys.executable, "-B", "-c", """
+import signal, sys
+sys.path.insert(0, sys.argv[1]); import fleet_roster as r
+real = signal.pthread_sigmask
+def late(how, sigs):
+    out = real(how, sigs)
+    if how == signal.SIG_BLOCK and sigs: raise KeyboardInterrupt  # what Python does with a signal it had already seen
+    return out
+signal.pthread_sigmask = late
+try: r.merge("X", {}); print("written")
+except KeyboardInterrupt: print("stopped", sorted(real(signal.SIG_BLOCK, [])))
+""", str(ROOT / "lib")], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(got.stdout, "stopped []\n", got.stderr)
+        self.assertFalse(os.path.lexists(self.fence))
+
+    def test_bash_writes_with_no_open_streams(self):
+        p = subprocess.run(["bash", "-c", 'exec bash -c "$0" "$@" <&- >&- 2>&-', BASH, "_", str(self.libs["new"]), "closed", '{"n": 1}'],
+                           env=self.env(), timeout=60)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("closed", self.rows())
+
     def test_ctrl_c_while_it_waits_prints_no_traceback(self):
         p, go = self.holder("python", "h")
         q = self.start("bash", "no")

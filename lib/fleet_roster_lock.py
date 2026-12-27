@@ -102,9 +102,9 @@ def take(state, fds, secs, check=lambda: None):
         old = OldFolder(fence_path(state))
         while True:
             check()
-            mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
-            made = False
+            mask, made = signal.pthread_sigmask(signal.SIG_BLOCK, []), False
             try:
+                signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)  # a signal from just before can still raise in here
                 made = _make_file(old.path)
             finally:
                 if not made:

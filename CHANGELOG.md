@@ -6,7 +6,7 @@
 
 - The lane roster has one lock, the same for bash and Python and on macOS and Linux, and the system drops it when its holder ends (refs #1114).
   - A killed or crashed writer no longer leaves a lock that the next one has to judge and take over, so two writers can't both get in that way.
-  - A command killed while it waits for the lock writes nothing later.
+  - A bash command killed while it waits for the lock writes nothing later. A part of it that runs in a subshell of its own goes on, as before.
   - It needs no `flock` program. `FLEET_ROSTER_LOCK`, which chose between the two old locks, does nothing now.
   - Lanes and tools still running v1.0.49 or older keep working next to it: each side waits for the other.
   - Going back to v1.0.49 or older needs no extra step, with one exception. If a roster write was killed with `kill -9` or by a power cut and nothing has written the roster or run a `fleet tick` since (a paused fleet's tick doesn't count), the older kit says `could not lock`. Then run `rm ~/.local/state/fleet/roster.lock.d` once (in `$FLEET_STATE` if you set it). Without `-r` it only ever removes that leftover file, never an older kit's lock.

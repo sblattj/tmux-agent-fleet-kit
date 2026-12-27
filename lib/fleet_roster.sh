@@ -23,6 +23,7 @@ roster_lock() { # -> 0 holding the lock; else nothing held and ROSTER_LOCK_WHY s
   { exec 8< "$STATE" 9>> "$STATE/roster.lock"; } || return 1
   # only the word "locked" counts: python also ends with 0 on an empty or cut-off file
   ROSTER_LOCK_WHY=$(python3 -ISB - take "$STATE" "${FLEET_ROSTER_LOCK_TIMEOUT:-30}" 8 9 7 <<< "$ROSTER_LOCK_PY")
+  exec 7>&-  # else a slow jq keeps the command waiting after this shell was killed
   [ "$ROSTER_LOCK_WHY" != locked ] || return 0
   : "${ROSTER_LOCK_WHY:=could not lock $ROSTER: the lock helper did not run}"
   exec 8<&- 9>&-
@@ -46,6 +47,7 @@ roster_write() { # jq-args...: one locked rewrite, in a (sub)shell of its own: i
   # Everything started under the lock is short and waited for, and keeps the lock open: if this shell is killed, the
   # lock lasts until its last command is done. TERM, INT, HUP and QUIT wait for the unlock.
   local t stop= why=
+  true >&2 || exec 2>/dev/null  # started with no stderr at all: roster_first needs one
   exec 7>&1
   trap 'stop=143' TERM; trap 'stop=130' INT; trap 'stop=129' HUP; trap 'stop=131' QUIT
   if ! roster_lock; then
