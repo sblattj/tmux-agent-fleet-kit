@@ -78,12 +78,13 @@ jobs:
     name: suite (${{ matrix.os }}, ${{ matrix.part }})
     # matrix.os stays macos-latest in job and artifact names; a manual run can put those parts on another macOS label
     runs-on: ${{ matrix.os == 'macos-latest' && inputs.macos_runner || matrix.os }}
-    # a safety net: 45 minutes on macOS (in December 2026 one of 5 parts took 17 to 45 minutes, by how slow its runner
+    # a safety net: 60 minutes on macOS (in December 2026 one of 5 parts took 17 to 45 minutes, by how slow its runner
     # was, and some were cut off. A tenth of the suite leaves room for a slow runner. The account runs 5 macOS jobs at
-    # once, so ten parts go in two rounds, #611), 18 on Linux (a part
+    # once, so ten parts go in two rounds, #611. One of the ten still took 40: the slowest runner needed 1.7 times the
+    # fastest one's time for the same tests, and a cut part costs a whole re-run), 18 on Linux (a part
     # is about 4 minutes with 26 parts, but run_all's per-file timeout is 900 s: above it, a hung file times out inside
     # run_all and its logs survive)
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 18 }}
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 18 }}
     strategy:
       fail-fast: false
       matrix:
@@ -204,7 +205,7 @@ jobs:
       - name: Test suite
         id: suite
         # below the job's limit: what is left is for the steps before it and for the logs
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && 40 || 16 }}
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 55 || 16 }}
         env:
           OUT: ${{ runner.temp }}/tafk-tests
           PART: ${{ matrix.part }}

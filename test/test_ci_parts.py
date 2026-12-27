@@ -605,9 +605,9 @@ class Workflow(unittest.TestCase):
     def test_each_broken_copy_is_red(self):
         job_if = "    needs: [suite]\n    if: always()\n"
         for name, old, new, want in (
-                ("step limit removed", "        timeout-minutes: ${{ matrix.os == 'macos-latest' && 40 || 16 }}\n", "",
+                ("step limit removed", "        timeout-minutes: ${{ matrix.os == 'macos-latest' && 55 || 16 }}\n", "",
                  "test step"),
-                ("step limit at the job's", "&& 40 || 16", "&& 45 || 16", "test step"),
+                ("step limit at the job's", "&& 55 || 16", "&& 60 || 16", "test step"),
                 ("suite id removed", "        id: suite\n", "", "id suite"),
                 ("collect not after a cancel", "if: always() && (steps.suite", "if: failure() && (steps.suite", "logs"),
                 ("upload not after a cancel", "if: always() && steps.collect", "if: failure() && steps.collect", "logs"),
