@@ -120,7 +120,7 @@ class Built(Mac):
         """macOS enforces the hardened runtime only while System Integrity Protection is on. Called after the control
         loaded, so a machine that says it is on still has to refuse the library."""
         said = run("/usr/bin/csrutil", "status", env=self.env).stdout.strip()
-        if "status: disabled" in said or "Custom Configuration" in said:
+        if "status: disabled" in said:  # "Custom Configuration" may still enforce it, so the test runs
             self.skipTest("this Mac doesn't enforce the hardened runtime: " + said.splitlines()[0])
 
     def test_1_build(self):

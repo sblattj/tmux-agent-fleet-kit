@@ -266,7 +266,8 @@ test mode.
 
 1. The app builds with the Command Line Tools alone; an ad hoc signed copy carries the hardened runtime and no
    entitlements.
-2. Started with `DYLD_INSERT_LIBRARIES` naming a test library, the app does not load it.
+2. Started with `DYLD_INSERT_LIBRARIES` naming a test library, the app does not load it. Where macOS says System Integrity
+   Protection is off this is skipped, so run it on a Mac that has it on before each new build of the app.
 3. Session: nothing works before Start; a second connection is refused; closing the first ends the session; the next one
    needs a new Start.
 4. Client against a fake socket (every OS): its tools, app not open, refused, connection lost, a cancel passed on; it
