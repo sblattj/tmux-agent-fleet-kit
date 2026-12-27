@@ -8,7 +8,7 @@
   and checks a subset (SYSTEM=N:FILE); a missing name and a file run outside the set are red; part.json holds one unit per process. One part dropped, one file run twice, one file missing from a record, one
   failed part, a cancelled or skipped job result, a stale commit, and a missing system each turn it red.
 - workflow: tests.yml has its triggers (push, pull request, nightly schedule, dispatch input), the matrix has exactly the
-  parts the last job expects for each macOS shape (none 0 for a release commit's push to main, full 5, set 5 of
+  parts the last job expects for each macOS shape (none 0 for a release commit's push to main, full 10, set 10 of
   test/macos_set.txt, pr 1 of test/macos_pr_set.txt, a subset of the set) and for Linux, and that job always runs,
   needs the parts, passes their result on and keeps the check's exit code. A copy with any of these broken is red.
   The README lists exactly the files of the set a pull request no longer runs on macOS.
@@ -112,7 +112,7 @@ class Split(unittest.TestCase):
         names, times = run_all.discover(), run_all.load_times(run_all.ci_times_path())
         quiet = run_all.load_quiet()
         for slots in (1, 4):  # 4: the -j every CI part runs at, which weighs the quiet file
-            for n in (1, 2, 3, 4, 5, 8, 9):
+            for n in (1, 2, 3, 4, 5, 8, 9, 10):
                 parts = run_all.split_parts(names, n, times, quiet, slots)
                 self.assertEqual(len(parts), n)
                 self.assertEqual(sorted(x for p in parts for x in p), names)
@@ -391,6 +391,22 @@ class Runs(unittest.TestCase):
         self.assertEqual(sorted(r.returncode for r in self.run_parts(self.d)), [0, 1])
         self.red("test_a.sh is FAIL")
 
+    def test_a_cut_off_part_is_red_and_says_what_it_was_doing(self):
+        def cut(r):
+            r["finished"] = False
+            gone = r["assigned"][-1]
+            r["results"] = [x for x in r["results"] if x["file"] != gone]
+            r["unfinished"], r["not_run"] = [gone], []
+        self.edit(1, cut)
+        self.red(f"{ME} part 1: was cut off after 2 of 3 files; still running: ")
+
+    def test_a_record_that_does_not_say_it_finished_is_red(self):
+        # every file passed, so nothing else is wrong: cut off before the retries or the last save
+        self.edit(1, lambda r: r.update(finished=False))
+        self.red(f"{ME} part 1: was cut off after 3 of 3 files")
+        self.edit(1, lambda r: r.pop("finished"))
+        self.red(f"{ME} part 1: was cut off")
+
     def test_job_result_other_than_success(self):
         for result in ("failure", "cancelled", "skipped", ""):
             with self.subTest(result=result):
@@ -605,21 +621,21 @@ class Workflow(unittest.TestCase):
                 ("tags removed", "    tags: ['v*']\n", "", "triggers"),
                 ("pull_request removed", "\n  pull_request:\n", "\n", "triggers"),
                 ("result not passed", ' --result "$RESULT"', "", "job result"),
-                ("full part dropped", '{"os":"macos-latest","part":"2/5","id":2},', "", "parts (full)"),
-                ("set part dropped", '{"os":"macos-latest","part":"2/5","id":2,"set":"test/macos_set.txt"},', "", "parts (set)"),
-                ("full expect changed", "'Darwin=5'", "'Darwin=6'", "parts (full)"),
-                ("set expect count changed", "Darwin=5:test/macos_set.txt", "Darwin=4:test/macos_set.txt", "parts (set)"),
-                ("set expect loses the set", "Darwin=5:test/macos_set.txt", "Darwin=5", "parts (set)"),
+                ("full part dropped", '{"os":"macos-latest","part":"2/10","id":2},', "", "parts (full)"),
+                ("set part dropped", '{"os":"macos-latest","part":"2/10","id":2,"set":"test/macos_set.txt"},', "", "parts (set)"),
+                ("full expect changed", "'Darwin=10'", "'Darwin=11'", "parts (full)"),
+                ("set expect count changed", "Darwin=10:test/macos_set.txt", "Darwin=9:test/macos_set.txt", "parts (set)"),
+                ("set expect loses the set", "Darwin=10:test/macos_set.txt", "Darwin=10", "parts (set)"),
                 ("linux expect changed", "--expect Linux=26", "--expect Linux=25", "parts ("),
-                ("condition differs in the last job", "inputs.macos == 'full')) && 'Darwin=5'",
-                 "inputs.macos == 'set')) && 'Darwin=5'", "different conditions"),
+                ("condition differs in the last job", "inputs.macos == 'full')) && 'Darwin=10'",
+                 "inputs.macos == 'set')) && 'Darwin=10'", "different conditions"),
                 ("schedule removed", "  schedule:\n    - cron: '17 6 * * *'\n", "", "triggers"),
                 ("dispatch input removed", "        options: [set, full, pr, none]\n", "", "triggers"),
                 ("pr input dropped", "options: [set, full, pr, none]", "options: [set, full, none]", "triggers"),
                 ("none input dropped", "options: [set, full, pr, none]", "options: [set, full, pr]", "triggers"),
                 ("none runs a macOS job", "'[{\"os\":\"ubuntu-latest\"",
                  "'[{\"os\":\"macos-latest\",\"part\":\"1/1\",\"id\":1},{\"os\":\"ubuntu-latest\"", "parts (none)"),
-                ("none expects macOS", "&& 'none' ||", "&& 'Darwin=5' ||", "parts (none)"),
+                ("none expects macOS", "&& 'none' ||", "&& 'Darwin=10' ||", "parts (none)"),
                 ("none condition differs in the last job", "inputs.macos == 'none')) && 'none'",
                  "inputs.macos == 'full')) && 'none'", "different conditions"),
                 ("tag pushes lose macOS", "fromJSON(((github.event_name == 'push' && github.ref == 'refs/heads/main' && ",
@@ -712,11 +728,11 @@ class Shapes(unittest.TestCase):
                 self.assertEqual(self.macos(self.ctx("push", message=msg)), ([], "none"))
 
     def test_its_tag_runs_the_full_suite_on_macos(self):
-        full = (["1/5", "2/5", "3/5", "4/5", "5/5"], "Darwin=5")
+        full = ([f"{i}/10" for i in range(1, 11)], "Darwin=10")
         self.assertEqual(self.macos(self.ctx("push", "refs/tags/v1.0.15", "release v1.0.15")), full)
 
     def test_other_pushes_to_main_and_the_nightly_run_stay_full(self):
-        full = (["1/5", "2/5", "3/5", "4/5", "5/5"], "Darwin=5")
+        full = ([f"{i}/10" for i in range(1, 11)], "Darwin=10")
         for ctx in (self.ctx("push", message="ci: split the parts (refs #702)"),
                     self.ctx("push", message="tests: release vs nightly shapes"),
                     self.ctx("schedule", message=""), self.ctx("workflow_dispatch", "refs/heads/x", macos="full")):
@@ -726,13 +742,29 @@ class Shapes(unittest.TestCase):
     def test_manual_none_reproduces_the_release_shape(self):
         self.assertEqual(self.macos(self.ctx("workflow_dispatch", "refs/heads/x", macos="none")), ([], "none"))
 
+    def test_the_macos_jobs_run_every_file_once(self):
+        """The files the matrix's own macOS jobs run, against the list itself and what five parts ran before (#611)."""
+        times, quiet = run_all.load_times(run_all.ci_times_path("Darwin")), run_all.load_quiet()
+        for shape, files in (("full", run_all.discover()), ("set", run_all.load_set(os.path.join(HERE, "macos_set.txt")))):
+            rows, _ = self.macos(self.ctx("workflow_dispatch", "refs/heads/x", macos=shape))
+            ran = []
+            for row in rows:
+                i, n = (int(x) for x in row.split(":")[0].split("/"))
+                ran += run_all.split_parts(files, n, times, quiet, 4)[i - 1]
+            before = [f for p in run_all.split_parts(files, 5, times, quiet, 4) for f in p]
+            with self.subTest(shape):
+                self.assertEqual(len(rows), 10)
+                self.assertGreater(len(files), 40)
+                self.assertEqual(sorted(ran), sorted(files), "a file runs twice or not at all")
+                self.assertEqual(sorted(ran), sorted(before), "not the files the five parts ran")
+
     def test_pull_requests_keep_their_shapes(self):
         pr = (["1/1:test/macos_pr_set.txt"], "Darwin=1:test/macos_pr_set.txt")
         self.assertEqual(self.macos(self.ctx("pull_request", "refs/pull/1/merge", "release v9.9.9",
                                              head_ref="fix/x")), pr)
         setshape = self.macos(self.ctx("pull_request", "refs/pull/1/merge", head_ref="integ/x"))
-        self.assertEqual(setshape[1], "Darwin=5:test/macos_set.txt")
-        self.assertEqual(len(setshape[0]), 5)
+        self.assertEqual(setshape[1], "Darwin=10:test/macos_set.txt")
+        self.assertEqual(len(setshape[0]), 10)
 
 
 if __name__ == "__main__":

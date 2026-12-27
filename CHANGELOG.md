@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changed
+
+- The kit's own test runner (`test/run_all.py`) waits for a quiet Mac and goes back up to 8 tests at once when there is room (refs #611).
+  - Before, a run that started while the Mac was still busy stayed at 4 at once to its end. Now it looks again before each test. Its own tests and the release gate's Linux leg don't count as other work, and each change is printed with its numbers.
+  - A run of the whole suite first waits up to 10 minutes for the Mac to get quiet. No run goes over 8 at once, before 16.
+- GitHub's Mac tests run in ten parts instead of five, so a part on a slow runner ends within its time limit (refs #611). No test is dropped.
+
+### Fixed
+
+- The test runner saves its results after every test file (refs #611). A run or a GitHub part that is cut off now shows what passed, what failed, what was running and what never ran, and `suite complete` never counts it as passed.
+- Two faults in the wake pointer test: one case failed when the input box was slow to draw, another passed although the code it calls had died (refs #611).
+
 ## v1.0.49 (2026-12-26)
 
 ### Added
