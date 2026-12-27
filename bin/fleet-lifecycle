@@ -3667,8 +3667,10 @@ cmd_restore() {
           else echo "OK $n runs; its new tool comes later (fleet tick)"; fi  # for the reason above
         elif [ "$toolrc" = 0 ] && [ "$(pyh restoreplan | jq -r --arg n "$n" 'select(.name == $n) | .action')" = restore ]; then
           roster_merge "$n" '{"restorePending":true}'; restore_closed "$n" "$np"  # its add is over, but it was live and isn't now
-        elif [ "$toolrc" = 0 ]; then echo "OK $n: its new tool is settled; it stays $(roster_get "$n" status)"
-        else echo "FAIL $n not restored"; failed="$failed $n"
+        elif [ "$toolrc" = 0 ]; then echo "OK $n: its new tool is settled; not opened again ($(pyh restoreplan | jq -r --arg n "$n" 'select(.name == $n) | .reason'))"
+        else
+          roster_merge "$n" '{"restorePending":true}'  # a rerun opens it, also once its add is over
+          echo "FAIL $n not restored"; failed="$failed $n"
         fi ;;
       clear)
         if [ "$dry" = 1 ]; then echo "would clear the restore marker of live $n"; else roster_merge "$n" '{"restorePending":null}'; fi ;;
@@ -3789,7 +3791,7 @@ cmd_retire() { # issue #710: close a parked or stopped worker's dead wait; it st
   [ ! -e "$landing" ] || mv "$landing" "$d/landing-screen.txt" || die "could not archive $landing"
   before=$status
   roster_merge "$name" "$(jq -n --arg at "$at" --arg why "$why" --arg was "$before" --arg d "$d" \
-    '{status:"done", launchPending:false, retiredAt:$at, retiredWhy:$why, retiredFrom:$was, retiredArchive:$d, toolsPending:null}')"
+    '{status:"done", launchPending:false, retiredAt:$at, retiredWhy:$why, retiredFrom:$was, retiredArchive:$d}')"  # an add on its way: fleet tick ends it and closes its ask (#1161)
   flog "$name retired (was $before): $why (archived to $d)"
   echo "OK retired $name (was $before; marker archived to $d); reopen it to resume"
 }

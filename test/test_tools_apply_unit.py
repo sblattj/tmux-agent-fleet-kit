@@ -1,11 +1,12 @@
 """Issue #1161: lib/fleet_tools_apply.py on real roster rows, with a stub OpenCode server. Its start, its look at a pane and
 its messages are replaced; test_tools_apply.sh runs those with a real tmux. Here: a deny that comes in while the tool is being
-given, what an allow may cover, whose turn it is in the tick, a lane that was retired or parked for the night meanwhile, and an
+given, what an allow may cover and whose rule it is, what a failure takes back, whose turn it is in the tick, a lane that was retired or parked for the night meanwhile, and an
 add that comes in while a start fails."""
 import http.server
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -127,7 +128,8 @@ class OpenCode(Case):
         self.oc = {"cli": "opencode", "port": self.port}
 
     def can(self, *names):
-        return ap.live_can(dict(self.oc, session_id="ses_1"), list(names))
+        row = self.row(more=self.oc)
+        return ap.live_can(row, list(names), asks.Box("A", row, list(names)))
 
     def test_a_deny_while_it_is_being_given_is_refused(self):
         for point in ("live", "live-sent", "live-seen"):
@@ -212,6 +214,64 @@ class OpenCode(Case):
         self.assertIn("Added: web.", self.to("A")[0])
         self.assertIn("Added: agents.", self.to("A")[1])
         self.assertIsNone(self.get()["toolsPending"])
+
+    def test_the_human_s_own_rule_for_the_same_tool(self):
+        """OpenCode shows the kit's rules and the human's as one, so the files say whose it is."""
+        proj, launched = os.path.join(self.dir, "opencode.json"), os.path.join(os.environ["FLEET_STATE"], "launch", "A.launch.json")
+        agent = os.path.join(self.dir, ".opencode", "agent", "x.md")
+        for d in (launched, agent):
+            os.makedirs(os.path.dirname(d))
+        for name, path, text in (("a deny", proj, '{"permission": {"webfetch": "deny"}}'), ("one that asks", proj, '{"permission": {"web*": "ask"}}'),
+                                 ("switched off", proj, '{"tools": {"webfetch": false}}'),
+                                 ("an agent's", proj, '{"agent": {"build": {"tools": {"webfetch": false}}}}'),
+                                 ("an agent file's", agent, "---\ndescription: x\npermission:\n  webfetch: deny\n---\nhi\n"),
+                                 ("given with --env", launched, json.dumps({"env": {"OPENCODE_CONFIG_CONTENT": '{"permission": {"webfetch": "deny"}}'}})),
+                                 ("rules in the environment", launched, json.dumps({"env": {"OPENCODE_PERMISSION": '{"webfetch": "deny"}'}}))):
+            with self.subTest(name):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                self.assertFalse(self.can("web"))
+                os.remove(path)
+        with open(proj, "w", encoding="utf-8") as f:
+            f.write('{"permission": {"bash": "ask"}}')
+        self.assertTrue(self.can("web"), "control: a rule for something else")
+        self.config["tools"] = {"webfetch": False}
+        self.assertFalse(self.can("web"), "a switch in the server's config is never the kit's")
+
+    def test_a_name_that_was_not_sent_can_be_denied(self):
+        self.put(A=self.row(more=self.oc))
+        busy = mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", None))
+        with mock.patch.object(ap, "_allowed", lambda *a: False), busy:
+            ap.run("A")
+        r = self.get()
+        r["tools"]["asks"].append({"id": "T8", "name": "agents", "state": "open", "why": "w", "by": "A"})
+        self.put(A=r)
+        asks.add("A", "agents", "")
+        self.assertEqual(asks.deny("T8", "no"), 0)
+        self.assertEqual((self.states(), self.get()["toolsPending"]["names"]), ({"T7": "coming", "T8": "denied"}, ["web"]))
+
+    def test_a_parked_lane_that_waits_for_its_ask(self):
+        """Its own server is down, so nobody can ask that for its turns."""
+        self.up.clear()
+        goal, state = os.path.join(self.dir, "g.json"), os.environ["FLEET_STATE"]
+        with open(goal, "w", encoding="utf-8") as f:
+            json.dump({"openCalls": [{"id": "c1", "status": "open", "question": "tools T7"}]}, f)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        for hold, opened in (("ROUTE", ["A"]), (None, [])):
+            with self.subTest(hold):
+                self.opened.clear()
+                os.makedirs(os.path.join(state, "goal-wait"), exist_ok=True)
+                with open(os.path.join(state, "goal-wait", "A.json"), "w", encoding="utf-8") as f:
+                    json.dump({"goal": goal, "goalMtime": os.path.getmtime(goal), "holds": {"c1": hold} if hold else {},
+                               "at": "2026-01-02T00:00:00Z"}, f)
+                if not hold:
+                    os.remove(f.name)
+                self.up.clear()
+                self.put(A=self.row(status="parked", more=dict(self.oc, port=port, goalFile=goal)))
+                ap.run("A")
+                self.assertEqual(self.opened, opened)
 
     def test_not_seen_after_it_was_sent(self):
         """The server takes the rule and doesn't keep it: the lane has to be closed, and a deny comes too late."""
@@ -318,6 +378,166 @@ class Lanes(Case):
             self.assertEqual(ap.closeable("A", row, row["toolsPending"]), ("it is in a turn", None))
             facts[:] = [{"turn": "idle"}, {"turn": "idle"}]
             self.assertEqual(ap.closeable("A", row, row["toolsPending"]), (None, True))
+
+    def test_a_restart_of_the_tmux_server_uses_up_no_try(self):
+        lock = os.path.join(os.environ["FLEET_STATE"], "locks", "tmux-restart")
+        os.makedirs(lock)
+        for step in ("waiting", "closing", "opening", "back", "telling"):
+            with self.subTest(step):
+                self.put(A=self.row(step, status="parked", closed=True))
+                self.assertEqual(ap.run("A"), 1)
+                m = self.get()["toolsPending"]
+                self.assertEqual((m["step"], m["tries"], self.opened, self.told), (step, 0, [], []))
+        shutil.rmtree(lock)
+        self.assertEqual((ap.run("A"), self.opened), (0, ["A"]), "control: it goes on once that is over")
+
+    def test_a_retired_lane_s_ask_is_over_too(self):
+        self.put(A=self.row("telling", names=(), ids=(), adds=("web",), status="done", more={"retiredAt": "2026-01-02T00:00:00Z"},
+                            more_=["web"], moreIds=["T7"]))
+        r = self.get()
+        r["toolsPending"]["more"] = r["toolsPending"].pop("more_")
+        r["tools"]["asks"] = [{"id": "T7", "name": "web", "state": "coming", "why": "w", "by": "A"}]
+        self.put(A=r)
+        ap.run("A")
+        self.assertEqual((self.states(), self.get()["toolsPending"]), ({"T7": "approved"}, None))
+
+    def test_an_add_said_again_takes_nothing_away(self):
+        r = self.row(names=("agents",), ids=(), adds=("web", "agents"))
+        r["tools"]["out"] = ["agents"]  # web is there since an earlier start
+        r["toolsPending"] = None
+        self.up["A"] = True
+        self.put(A=r)
+        asks.add("A", "web,agents", "")
+        asks.add("A", "web,agents", "", True)
+        m = self.get()["toolsPending"]
+        self.assertEqual((m["names"], m["nowFor"]), (["agents"], ["agents"]))
+        r = self.get()
+        r["toolsPending"]["step"], r["status"] = "opening", "parked"
+        self.put(A=r)
+        self.up.clear()
+        fails, real = [1], self.reopen
+        with mock.patch.object(ap, "_reopen", lambda *a: (False, "the window failed") if fails and fails.pop() else real(*a)):
+            ap.run("A")
+        self.assertEqual(self.get()["tools"]["adds"], ["web"])
+        self.assertIn("Not added: agents for A.", self.to("ROUTE")[0])
+
+    def test_a_lane_someone_opened_is_not_told_down(self):
+        for step, mark in (("telling", {}), ("telling", dict(names=(), ids=(), missing=["web"], missingIds=["T7"], failed="x"))):
+            with self.subTest(mark):
+                self.told.clear()
+                self.up["A"] = True
+                r = self.row(step, closed=True, tries=3, down=True, final=True, **mark)
+                r["tools"]["out"] = ["agents"]
+                self.put(A=r)
+                ap.run("A")
+                self.assertNotIn("NOT RUNNING", str(self.told))
+                self.assertIsNone(self.get()["toolsPending"])
+
+    def test_a_start_after_the_look_is_looked_at_too(self):
+        for out, said in ((["web", "agents"], None), (["agents"], "Added: web.")):
+            with self.subTest(said):
+                self.told.clear()
+                self.up.clear()
+                r = self.row("telling", closed=True, status="parked", seen=["2026-01-01T00:00:00Z", None])
+                r["tools"]["out"] = ["agents"]
+                r["tools"]["asks"][0]["state"] = "approved"
+                self.put(A=r)
+
+                def reopen(lane, fd, no_proof, out=out):
+                    r = self.get()
+                    r["tools"]["out"], r["at"], r["launched"] = out, "2026-01-03T00:00:00Z", "2026-01-03T00:00:00Z"
+                    self.put(A=r)
+                    self.up["A"] = True
+                    return True, ""
+                with mock.patch.object(ap, "_reopen", reopen), mock.patch.object(ap, "_script", lambda lane: ""):
+                    ap.run("A")
+                self.assertEqual(any("Added: web." in t for t in self.to("A")), bool(said), self.told)
+                self.assertEqual(self.states(), {"T7": "approved" if said else "open"})
+                self.assertEqual(self.get()["tools"]["adds"], ["web"] if said else [])
+                self.assertEqual(any("Not added: web" in t for t in self.to("ROUTE")), not said)
+
+    def test_only_the_refused_name_goes_back(self):
+        r = self.row(names=("web", "mcp:gone"), ids=("T7", "T8"), adds=("web", "mcp:gone"))
+        r["tools"]["out"] = ["web", "mcp:gone"]
+        self.up["A"] = True
+        self.put(A=r)
+        with mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", None)):
+            ap.run("A")
+        self.assertEqual((self.states(), self.get()["tools"]["adds"]), ({"T7": "coming", "T8": "open"}, ["web"]))
+        self.assertEqual(self.get()["toolsPending"]["names"], ["web"])
+        self.assertIn("Not added: mcp:gone for A (T8).", self.to("ROUTE")[0])
+
+    def test_an_add_between_the_check_and_the_giving_back(self):
+        r = self.row(names=("mcp:gone",), ids=("T7",), adds=("mcp:gone",))
+        r["tools"]["out"] = ["mcp:gone", "web"]
+        self.up["A"] = True
+        self.put(A=r)
+        real = ap._give_back
+
+        def late(*a, **k):
+            asks.add("A", "web", "please")
+            return real(*a, **k)
+        with mock.patch.object(ap, "_give_back", late), mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", None)):
+            ap.run("A")
+        self.assertEqual((self.get()["tools"]["adds"], self.get()["toolsPending"]["names"]), (["web"], ["web"]))
+
+    def test_an_ask_under_a_wider_name_goes_with_that_name(self):
+        """T7 asked for agents and `all` answered it; `all` fails, and web, added meanwhile, is no reason to call T7 done."""
+        r = self.row("opening", names=("all", "web"), ids=("T7",), adds=("all", "web"), snap=["all"])
+        r["tools"]["out"], r["tools"]["asks"][0]["name"] = ["all", "web", "agents"], "agents"
+        self.put(A=r)
+        self.up["A"] = True
+        with mock.patch.object(ap, "_start_of", lambda row: ["2026-01-02T00:00:00Z", None]), \
+                mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", None)):
+            ap.run("A")
+        self.assertEqual(self.states(), {"T7": "open"})
+        self.assertEqual(self.get()["toolsPending"]["names"], ["web"])
+
+    def test_now_is_for_the_names_it_was_said_for(self):
+        r = self.row(adds=())
+        r["toolsPending"], r["tools"]["asks"][0]["state"] = None, "open"
+        self.up["A"] = True
+        self.put(A=r)
+        asks.add("A", "web", "", True)
+        self.assertTrue(self.get()["toolsPending"]["now"])
+        asks.add("A", "agents", "")
+        asks.deny("T7", "no")
+        m = self.get()["toolsPending"]
+        self.assertEqual((m["names"], m["now"]), (["agents"], False))
+
+    def test_a_name_for_the_next_reopen_can_be_denied(self):
+        r = self.row("telling", more_=["agents"], moreIds=["T8"], adds=("web", "agents"))
+        r["toolsPending"]["more"] = r["toolsPending"].pop("more_")
+        r["tools"]["asks"].append({"id": "T8", "name": "agents", "state": "coming", "why": "w", "by": "A"})
+        self.put(A=r)
+        self.assertEqual(asks.deny("T8", "no"), 0)
+        m = self.get()["toolsPending"]
+        self.assertEqual((m["names"], m["more"], m["moreIds"], self.get()["tools"]["adds"]), (["web"], [], [], ["web"]))
+        with self.assertRaisesRegex(asks.Refused, "can't be denied any more"):
+            asks.deny("T7", "no")
+
+    def test_looks_that_take_all_the_time_hold_nobody_up(self):
+        self.up.update(A=True, B=True, C=True)
+        rows = {k: self.row() for k in "ABC"}
+        for i, k in enumerate("ABC"):
+            rows[k]["toolsPending"]["at"] = "2026-01-01T00:00:0%dZ" % i
+        self.put(**rows)
+        for _ in range(2):
+            looked = []
+
+            def closeable(lane, row, m, looked=looked):
+                looked.append(lane)
+                if lane == "C":
+                    return None, True
+                if len(looked) == 2:
+                    raise Killed()  # the job's own time is up
+                raise subprocess.TimeoutExpired("all-facts", 60)
+            with mock.patch.object(ap, "closeable", closeable):
+                try:
+                    ap.tick()
+                except Killed:
+                    pass
+        self.assertEqual(self.spawned, ["C"])
 
     def test_only_claude_shows_a_background_command(self):
         for cli in ("codex", "opencode"):

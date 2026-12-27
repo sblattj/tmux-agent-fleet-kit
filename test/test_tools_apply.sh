@@ -298,14 +298,22 @@ gone_() { # step closed: as a run leaves the row that was killed there; and the 
     missingIds: [], failed: "its last start left it out", closed: $c, tries: 0})'
   tmux -L "$SOCK" kill-pane -t "$(row "$A" .pane | tr -d '"')"; }
 for c in true false; do
-  again "$A"; add_ "$A" web; gone_ telling $c; restore_
+  again "$A"; add_ "$A" web; gone_ telling $c; FLEET_RESTORE_WAS_LIVE=$A restore_
   eq "restore, down before ROUTE heard that a tool didn't come (closed for it: $c): the lane runs again" "0 none 1 1" "$? $(step "$A") $(windows) $(said ROUTE "Not added: web")" || cat "$T/restore.out"
   has "and it says so" "$(cat "$T/restore.out")" "OK restored $A"
 done
+again "$A"; add_ "$A" web; gone_ telling false; restore_
+eq "control: a dead lane that restore wouldn't open anyway stays down" "0 none 0" "$? $(step "$A") $(windows)"
+has "and restore gives its own reason" "$(cat "$T/restore.out")" "OK $A: its new tool is settled; not opened again (goal "
 again "$A"; add_ "$A" web; gone_ back true; echo 9 > "$T/fail"; restore_
 eq "restore, and no start works: a failure, not a success" "0 none" "$(grep -c "OK restored $A" "$T/restore.out") $(step "$A")"
 has "it says which lane" "$(cat "$T/restore.out")" "FAIL $A not restored"; has "ROUTE hears it" "$(lastmsg ROUTE)" "It is NOT RUNNING"
-rm -f "${T:?}/fail"; "$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; eq "the lane is back for the rest" live "$(row "$A" .status | tr -d '"')"
+rm -f "${T:?}/fail"; restore_
+eq "a second restore opens it, though its add is over" "0 live $S" "$? $(row "$A" .status | tr -d '"') $(sid "$A")" || cat "$T/restore.out"
+again "$A"; ask_ "$A" web; add_ "$A" web; "$FLEET" park "$A" --no-compact --force >/dev/null 2>&1
+OUT=$("$FLEET" retire "$A" --why "not needed" --force 2>&1); eq "a lane is retired with an add on its way" 0 "$?" || printf '%s\n' "$OUT"
+job; eq "the 2-minute job ends that add: its ask is over, nothing is opened" "none approved 0 0" "$(step "$A") $(state_ "$A" "$ID") $(windows) $(said ROUTE "Not added")"
+"$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; eq "the lane is back for the rest" "live $S" "$(row "$A" .status | tr -d '"') $(sid "$A")"
 
 # ---- (7) cost mode: a lane past the threshold starts fresh on any other reopen, never on this one
 printf '{"on": true, "since": "2026-11-30T10:00:00Z", "by": "test", "parts": ["model","wake","idle_park","auto"]}' > "$FLEET_STATE/cost-mode.json"

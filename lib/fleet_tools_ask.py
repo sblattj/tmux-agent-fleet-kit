@@ -541,12 +541,15 @@ def add(lane, given, why, now=False):
         if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
             mark = None  # an earlier lane's of this name
         wait = [n for n in good if _waits(box, row, tools, n)]
-        if not (new or done or wait and (not mark or now and not mark.get("now"))):
+        in_mark = [(mark or {}).get(k) or [] for k in ("names", "more", "nowFor")]
+        if not (new or done or any(n not in in_mark[0] + in_mark[1] or now and n not in in_mark[2] for n in wait)):
             raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
                 "%s is %s, for %s" % (_s(wait), ON_ITS_WAY, lane) if wait else
                 "%s gets %s at its first start here anyway" % (lane, _s(good)) if _unstarted(row) else
                 "the last start of %s didn't leave out %s" % (lane, _s(good))))
-        said, ids = new + had or good, [a["id"] for a in done]
+        # what it has already stays out of the mark, else a reopen that fails would take it away
+        said = list(dict.fromkeys(new + had + wait)) or [a["name"] for a in done if _waits(box, row, tools, a["name"])] or good
+        ids = [a["id"] for a in done]
         if any(_waits(box, row, tools, n) for n in said + [a["name"] for a in done]):
             _can_reopen(lane, row)
             for a in done:
@@ -555,10 +558,12 @@ def add(lane, given, why, now=False):
                 # past the check, `names` is what was seen and is told as added: a new one waits for the next reopen
                 to = ("more", "moreIds") if mark.get("step") in ("back", "telling") else ("names", "ids")
                 mark = dict(mark, **{k: list(dict.fromkeys((mark.get(k) or []) + v)) for k, v in zip(to, (said, ids))})
+                mark["nowFor"] = list(dict.fromkeys((mark.get("nowFor") or []) + (said if now else [])))
+                mark["now"] = bool(mark["nowFor"])
                 if to[0] == "names":
-                    mark.update(now=bool(mark.get("now") or now), why=why or mark.get("why") or "")
+                    mark.update(why=why or mark.get("why") or "")
                 else:
-                    mark.update(moreNow=bool(mark.get("moreNow") or now), moreWhy=why or mark.get("moreWhy") or "")
+                    mark.update(moreWhy=why or mark.get("moreWhy") or "")
                 mark.pop("waits", None)
             else:
                 mark = apply.new_mark(said, ids, why, "%s:%s" % (kind, name), now, row.get("laneId"))
@@ -617,10 +622,11 @@ def deny(which, why):
 def _cancel(lane, row, tools, ask):
     """Take back a yes whose tool is still on its way, as long as nothing was closed for it."""
     mark, name = row.get(MARK), ask["name"]
-    if isinstance(mark, dict) and (mark.get("step") == "live" or mark.get("sent")):
+    if isinstance(mark, dict) and name in (mark.get("sent") or []):
         raise Refused("%s is being given to %s in its running session, so it can't be denied any more. Nothing was changed or sent" % (
             launch._shown(name), lane))
-    if isinstance(mark, dict) and mark.get("step") != "waiting":
+    later = isinstance(mark, dict) and name in (mark.get("more") or [])  # it waits for the next reopen
+    if isinstance(mark, dict) and mark.get("step") not in ("waiting", "live") and not later:
         raise Refused("%s was closed for %s a moment ago and comes back with it, so it can't be denied any more. Nothing was "
                       "changed or sent" % (lane, launch._shown(name)))
     if name not in tools["adds"]:
@@ -630,8 +636,11 @@ def _cancel(lane, row, tools, ask):
     if tools["answer"] == launch.UNANSWERED:
         row["keepTools"] = ",".join(n for n in _csv(row.get("keepTools")) if "tool:" + n != name)
     if isinstance(mark, dict):
-        mark = dict(mark, names=[n for n in mark["names"] if n != name], ids=[i for i in mark["ids"] if i != ask["id"]])
-        row[MARK] = mark if mark["names"] else None
+        ns, ids = ("more", "moreIds") if later else ("names", "ids")
+        mark = dict(mark, **{ns: [n for n in mark[ns] if n != name], ids: [i for i in mark.get(ids) or [] if i != ask["id"]],
+                             "nowFor": [n for n in mark.get("nowFor") or [] if n != name]})
+        mark["now"] = bool(mark["nowFor"])
+        row[MARK] = mark if mark["names"] or later else None
 
 
 def _find(which):
