@@ -308,6 +308,8 @@ class Refuse(Base):
         self.refused("run 7001 attempt 2, started after run 7002, ended failure", runs=both(conclusion="failure"), jobs=jobs)
         self.refused("run 7001 attempt 2, started after run 7002, is still queued", runs=both(status="queued", conclusion=None),
                      jobs=jobs)
+        red = green_run(self.sha, rid=7002, conclusion="failure")  # final, whatever the older one is still doing
+        self.refused("run 7002 attempt 1 ended failure", runs=[red, both(status="queued", conclusion=None)[1]], jobs=jobs)
         for runs in (both(), [green_run(self.sha, rid=7002), green_run(self.sha, conclusion="failure")]):  # green, or red before
             self.answer(runs=runs, jobs=jobs)
             self.assertEqual(self.gate("run", "--legs", "github").returncode, 0)
@@ -435,6 +437,11 @@ class VmLeg(Base):
         self.assertEqual(p.returncode, 0, p.stdout)
         self.assertEqual(self.gate("run", "--commit", self.sha, "--legs", "linux", STUB_MODE_linux="fail").returncode, 1)
         self.answer(runs=[green_run(self.sha)], jobs={"7001/1": green_jobs(self.sha)})
+        self.gate("run", "--commit", self.sha, "--legs", "mac", STUB_MODE_mac="fail")
+        p = self.gate("run", "--commit", self.sha, "--legs", "linux,github")  # no mac leg in it: only what it ran counts
+        self.assertRegex(p.stdout, rf"(?m)^GATE FAIL {self.sha} ")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.gate("run", "--commit", self.sha, "--legs", "linux", STUB_MODE_linux="fail")
         p = self.gate("run", "--commit", self.sha, "--legs", "mac,github")  # both pass, the VM's failure stays
         self.assertRegex(p.stdout, rf"(?m)^GATE FAIL {self.sha} ")
         self.assertEqual(p.returncode, 1, p.stdout)

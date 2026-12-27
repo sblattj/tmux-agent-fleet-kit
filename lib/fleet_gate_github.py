@@ -49,6 +49,8 @@ def pick_run(answer, sha):
     if not mine:
         raise Refused(f"no hand-started tests.yml run for {sha}", "absent")
     newest = max(mine, key=lambda r: r["id"])
+    if newest["status"] == "completed" and newest["conclusion"] != "success":
+        return newest  # refused for itself: no waiting for an older one
     for r in mine:
         if r["run_started_at"] > newest["run_started_at"] and (r["status"], r["conclusion"]) != ("completed", "success"):
             again = f"run {r['id']} attempt {r['run_attempt']}, started after run {newest['id']},"
