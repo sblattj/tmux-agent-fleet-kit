@@ -6108,7 +6108,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   reopen; the run holds the lane's own lifecycle lock. A run that was killed is finished by the next one, by what it sees: a
   lane that still runs from its old start was not closed, a pane that a cut-off start left is closed, and the message has a key,
   so it is written once. Several adds go into one reopen; an add that comes while the lane is being opened gets the next one,
-  also when that start fails (`more`). `yes` holds for each name the words of ROUTE's yes it stands on (its own, or `all` on a lane without an answer), `nowFor` the words `--now` was said with; a deny takes its word out of both, and `now` follows from them. `sent` holds the names given in the running session,
+  also when that start fails (`more`). `yes` holds for each name the words of ROUTE's yes it stands on (its own, or `all` on a lane without an answer), `nowFor` the words `--now` was said with; a deny takes its word out of both, and `now` follows from them. Both end with the reopen they were said for. `sent` holds the names given in the running session,
   `seen` the start that was looked at: a lane that was started once more before it heard is looked at again. A retired lane's add
   ends without a word and its ask counts as `approved`; one parked for the night waits until it is opened again.
 - **The check** goes by what the start did: the lane runs since then, `out` doesn't hold the name, and (Claude, a Codex

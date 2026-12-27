@@ -601,6 +601,46 @@ class Lanes(Case):
         m = self.get()["toolsPending"]
         self.assertEqual((m["names"], m["now"], m["nowFor"]), (["agents"], False, []))
 
+    def test_now_ends_with_the_reopen_it_was_said_for(self):
+        for step, mark in (("telling", {}), ("back", dict(tries=1))):
+            with self.subTest(step):
+                self.put(A=self.row("opening", names=("web",), ids=("T7",), adds=("web",), nowFor=["web"], now=True, snap=["web"],
+                                    start=["2025-01-01T00:00:00Z", None], **mark))
+                self.up["A"] = True
+                box = asks.Box("A", self.get(), ["web"])
+                with mock.patch.object(ap, "_script", lambda lane: ""):
+                    ap._look("A", box) if step == "telling" else ap._give_back("A", box, "x", "back", ["web"])
+                self.assertEqual((self.get()["toolsPending"]["missing"], self.states()), (["web"], {"T7": "open"}))
+                asks.add("A", "web", "")
+                m = self.get()["toolsPending"]
+                self.assertEqual((m["step"], m["more"], m["nowFor"], m["now"]), (step, ["web"], [], False))
+
+    def test_a_pause_that_begins_during_the_look_holds_the_close(self):
+        r, on = self.row(), []
+        self.up["A"] = True
+        self.put(A=r)
+
+        def facts(lane):
+            on.append(1)
+            return {"turn": "idle"}
+        with mock.patch.object(ap, "_facts", facts), mock.patch.object(ap.mesh, "restart_idle", lambda *a, **k: (True, "")), \
+                mock.patch.object(ap.fleet_pause, "on", lambda: bool(on)):
+            self.assertEqual(ap.closeable("A", r, r["toolsPending"]), ("the fleet is paused", None))
+
+    def test_a_pause_during_the_start_is_no_try(self):
+        for step, mark in (("opening", dict(snap=["web"])), ("back", dict(names=(), ids=(), missing=["web"], missingIds=["T7"], failed="x")),
+                           ("telling", dict(closed=True))):
+            with self.subTest(step):
+                on = []
+                self.up.clear()
+                r = self.row(step, tries=1, **mark)
+                r["status"] = "parked"
+                self.put(A=r)
+                with mock.patch.object(ap, "_reopen", lambda *a: (on.append(1), (False, "paused"))[1]), \
+                        mock.patch.object(ap.fleet_pause, "on", lambda: bool(on)):
+                    ap.run("A")
+                self.assertEqual((self.get()["toolsPending"]["step"], self.get()["toolsPending"]["tries"], len(on)), (step, 1, 1))
+
     def test_all_is_open_again_when_the_first_look_misses_one_of_its_tools(self):
         self.unanswered("all")
         asks.add("A", "all", "")

@@ -214,7 +214,7 @@ def closeable(lane, row, m):
     """(None, may its background commands end) or (why not now, None). An open turn always holds it, also with --now."""
     why, force = _closeable(lane, row, m, _facts(lane))
     if why is None:  # all of that took a moment, in which a turn can have begun
-        why = _busy(lane, row, _facts(lane))
+        why = _busy(lane, row, _facts(lane)) or _paused()  # or a pause
     return (why, None) if why else (None, force)
 
 
@@ -437,11 +437,13 @@ def live_add(row, names, box):
 
 # ---- the steps ---------------------------------------------------------------------------------------------------
 
+def _paused():
+    return "the fleet is paused" if fleet_pause.on() else restart_hold.reason()
+
+
 def _gates(lane, row, m):
     """What stops every step, and uses up no try. -> the lane's box"""
-    if fleet_pause.on():
-        raise Wait("the fleet is paused")
-    held = restart_hold.reason()
+    held = _paused()
     if held:
         raise Wait(held)
     if move.pending(lane):
@@ -474,6 +476,20 @@ def _reopen(lane, fd, no_proof):
     return rc == 0, _last(text)
 
 
+def _start_it(lane, fd, no_proof):
+    """_reopen, but one that a pause or a broken roles.toml stopped was no try: the step stays, and goes on once that is over."""
+    ok, why = _reopen(lane, fd, no_proof)
+    if not ok:
+        row = _row(lane)
+        m = _mark(row)
+        try:
+            _gates(lane, row, m)
+        except Wait:
+            _set(lane, tries=max(0, m["tries"] - 1))
+            raise
+    return ok, why
+
+
 def _undo(row, tools, names):
     """The names are no longer added: the next start leaves them out again."""
     tools["adds"] = [n for n in tools["adds"] if n not in names]
@@ -502,6 +518,7 @@ def _give_back(lane, box, why, step, names, final=False):
         _open_again(tools, gone_ids)
         m.update(step=step, missing=gone, missingIds=gone_ids, names=[], ids=[], failed=why, final=final, tries=0, more=more,
                  moreIds=more_ids, moreWhy=m.get("why") if more else "")
+        asks._settle(m)
     _edit(lane, edit)
 
 
@@ -539,6 +556,7 @@ def _look(lane, box):
         gone = list(dict.fromkeys(gone + sum(lost.values(), [])))
         m.update(step="telling", names=seen, ids=ids["seen"], missing=gone, missingIds=ids["gone"], more=more, moreIds=ids["more"], tries=0,
                  moreWhy=m.get("why") if more else "", failed="; ".join(dict.fromkeys(bad.get(n) or LEFT_OUT for n in gone)), seen=began)
+        asks._settle(m)
         row["launchPending"] = False
     _edit(lane, edit)
 
@@ -690,7 +708,7 @@ def _run(lane, fd, no_proof):
                     _set(lane, final=True, down=True)
                     continue
                 _set(lane, tries=m["tries"] + 1)
-                ok, why = _reopen(lane, fd, no_proof)
+                ok, why = _start_it(lane, fd, no_proof)
                 if not ok:
                     raise Wait("it is down and didn't start: %s" % why)
                 continue
@@ -703,9 +721,8 @@ def _run(lane, fd, no_proof):
                     _set(lane, step="telling", final=True, down=True)
                     continue
                 _set(lane, tries=m["tries"] + 1)
-                ok, why = _reopen(lane, fd, no_proof)
+                ok, why = _start_it(lane, fd, no_proof)
                 if not ok:
-                    _gates(lane, row, m)
                     _set(lane, failed="%s; and it didn't start again: %s" % (str(m["failed"]).split("; and it didn't", 1)[0], why))
                 continue
             _set(lane, step="telling")
@@ -809,12 +826,12 @@ def _open(lane, fd, m, no_proof):
         return m["names"]
     names = _edit(lane, edit)
     _die("opening")
-    ok, why = _reopen(lane, fd, no_proof)
+    ok, why = _start_it(lane, fd, no_proof)
     _die("reopened")
     if ok:
         return
     row = _row(lane)
-    box = _gates(lane, row, m)  # a pause or a broken roles.toml: the step stays, and it goes on once that is over
+    box = _gates(lane, row, m)
     if not (_alive(lane, row) and _start_of(row) != m.get("start")):
         _give_back(lane, box, "it could not be opened with the tool: %s" % why, "back", names)
 

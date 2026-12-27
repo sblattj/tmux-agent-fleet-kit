@@ -681,9 +681,12 @@ def deny(which, why):
 
 def _settle(mark):
     """`yes` and `nowFor` hold only what a name of the mark still goes by, and `now` follows from them."""
-    mark["yes"] = {n: _yes(mark, n) for n in mark["names"] + (mark.get("more") or [])}
+    names, more = mark["names"], mark.get("more") or []
+    if mark.get("step") in ("back", "telling"):  # that reopen is over, and so is the --now said for it: ROUTE may add the same once more
+        names = []
+    mark["yes"] = {n: _yes(mark, n) for n in names + more}
     mark["nowFor"] = [w for w in mark.get("nowFor") or [] if any(w in ws for ws in mark["yes"].values())]
-    mark["now"] = any(w in mark["yes"][n] for n in mark["names"] or mark.get("more") or [] for w in mark["nowFor"])
+    mark["now"] = any(w in mark["yes"][n] for n in names or more for w in mark["nowFor"])
     return mark
 
 
