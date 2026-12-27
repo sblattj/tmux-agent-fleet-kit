@@ -727,3 +727,4 @@ test_outbox_last_word_kept.py	330.0
 test_claude_background_default.py	40.0
 test_tools_sets.py	90.0
 test_launch_tools_answer.sh	300.0
+test_tools_carried.sh	370.0

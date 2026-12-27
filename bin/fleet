@@ -206,12 +206,13 @@
 #                                                       rules, mesh MCP, skills (lib/fleet_start_cost.py, issue #527)
 #   fleet pr-policy check|show|dry-run|path|example     PR action policy (#552): prefills a PR call's rec from
 #                                                       pr-policy.json in the fleet config dir; dry-run is read-only
-#   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--yes] [--dry-run] [FILE|-]
+#   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--tools ANSWER] [--no-proof] [--yes] [--dry-run] [FILE|-]
 #                                                       a standing loop lane per PR (issue #115): registers the loop and launches
 #                                                       its goal lane (fleet-goal new/condition + fleet launch ... goal); an
 #                                                       existing loop is not launched twice; a snapshot (FILE|-) lets it
 #                                                       derive --as; ROUTE or the human only
-#   fleet pr-loop sweep [FILE|-] [--as R] [--cli C]     PR snapshots (JSONL) -> start a loop for every PR waiting on us, wake a
+#   fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--tools ANSWER]
+#                                                       PR snapshots (JSONL) -> start a loop for every PR waiting on us, wake a
 #                                                       parked one; one line per PR, no prompt, no rollup to DECIDE;
 #                                                       SKIP idle: PR unchanged since the lane's last pass and it waits
 #                                                       on open calls (#344), so it is not woken
@@ -1400,7 +1401,7 @@ cmd_desktop() { # fleet desktop check [--goal FILE]: read-only, any role
 cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 fsforced=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local tools= toolsset=0 toolsgiven=0 toolsonly= toolsrec= toolsset_json= toolsline= toolssrc= mcpstrict= targs=()
+  local tools= toolsset=0 toolssaved= toolsgiven=0 toolsonly= toolsrec= toolsset_json= toolsline= toolssrc= mcpstrict= targs=()
   local clisrcflag= clireason=
   local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0 savedenv=0
   while [ $# -gt 0 ]; do
@@ -1418,6 +1419,7 @@ cmd_launch() {
       --size) [ $# -ge 2 ] || usage; size=$2; shift 2 ;;
       --role) [ $# -ge 2 ] || usage; role=$2; shift 2 ;;
       --keep-tools) [ $# -ge 2 ] || usage; keep=$2; shift 2 ;;
+      --tools-saved) toolssaved=1; shift ;;  # internal (issue #1135): --tools comes from a PR's registry row
       --tools) [ $# -ge 2 ] || usage; [ "$toolsset" = 0 ] || die "--tools is given twice; one comma list"; tools=$2; toolsset=1; shift 2 ;;
       --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
       --cost-tag) [ $# -ge 2 ] || usage; costtag=$2; shift 2 ;;
@@ -1483,6 +1485,7 @@ cmd_launch() {
         || die "$name not started: roles.toml may hide an [mcp_deny] entry (the lines above say where). Mend it (fleet roles check), then launch or reopen it"
       targs=(--name "$name" --role "$clirole" --mode "$mode" "--arg=$arg" "--needs=$needs" "--keep-tools=$keep" "--mcp=$mcpadd")
       [ "$toolsset" = 0 ] || targs+=("--tools=$tools")
+      [ -z "$toolssaved" ] || targs+=(--tools-saved)
       [ -z "$mcponly" ] || targs+=("--mcp-only=$mcponly")
       tpick=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_launch_tools.py" pick "${targs[@]}") || die "$name not started: its tool answer is refused (see above)"
       [ "$(jq -r .given <<< "$tpick")" != true ] || toolsgiven=1

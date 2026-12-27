@@ -6,6 +6,10 @@
 
 - A Claude lane can start with only the tools it needs (refs #1135): `fleet launch --tools base,agents`, or `tools` in the goal file. The lane gets exactly that set, its row says what it has, and one line in its instructions says what was left out. Without an answer a lane starts as before and its row says `unanswered`. Other CLIs check and record the answer, and start as before.
 - A mistake in roles.toml that could hide a `[mcp_deny]` entry now stops worker and probe starts, instead of starting them without the block (refs #1135). ROUTE and DECIDE get one message with the line to mend. Desks start as before, and other mistakes in the file change nothing.
+- A lane keeps its tool answer however it starts again (refs #1135): reopen, `--fresh`, a move to another CLI and back, restore, `fleet restart --all`, export and import, and a PR's lane that a sweep or the timer starts.
+  - `fleet pr-loop start` and `sweep` take `--tools`. The PR keeps the answer for its own lane; a lane shared by several PRs is never narrowed by it.
+  - A saved answer that can't be read never counts as a short one: the lane starts with everything, and that is said.
+  - `fleet restart --all` and `fleet prepare-restart` refuse before the first stop while a mistake in roles.toml could hide an `[mcp_deny]` entry, and name the lanes and the line. Before, the workers were left out or could not start again.
 - Groundwork for the same (refs #1135):
   - `lib/fleet_tools.py` turns an answer such as `base,agents` into the exact tool set of a worker or a probe on each CLI. The role's denies, the tools that ask a human and `[mcp_deny]` go on last, so no answer can lift them.
   - `fleet roles mcp-deny --strict worker|probe` fails with the line that is wrong where plain `mcp-deny` prints an empty list: a file that can't be read, or a mistake that could hide a `[mcp_deny]` entry. It also reads a `probe` key for probes.
