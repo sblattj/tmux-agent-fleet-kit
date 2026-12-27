@@ -22,6 +22,7 @@ export FLEET_KIRO_BIN=$HERE/stubs/acp-tui
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CLAUDE_HOME=$T/claude-home
+export FLEET_CLAUDE_JSON=$T/claude.json FLEET_CLAUDE_MANAGED_DIRS=$T/managed  # --tools reads these: never the host's own
 export CODEX_HOME=$T/codex-home
 export KIRO_HOME=$T/kiro-home
 export FLEET_STOP_WAIT=1
@@ -89,7 +90,7 @@ tui_off() { last_argv | jq -c '[.[] | select(startswith("--disallowed-tools=")) 
 saved() { jq -c '.L1.tools | [.answer, .adds]' "$FLEET_STATE/roster.json"; }
 OFF0=$(host_off)
 t "L1: the host starts without what the answer leaves out" jq -en --argjson o "$OFF0" '($o | index("Agent")) != null and ($o | index("WebFetch")) != null'
-jq '.L1.tools.adds = ["web"]' "$FLEET_STATE/roster.json" > "$T/roster.new" && mv "$T/roster.new" "$FLEET_STATE/roster.json"
+python3 "$HERE/../lib/fleet_roster.py" merge L1 "$(jq -c '{tools: (.L1.tools + {adds: ["web"]})}' "$FLEET_STATE/roster.json")" >/dev/null
 OFF1=$(jq -cn --argjson o "$OFF0" '$o - ["WebFetch", "WebSearch"]')
 FULL=$("$FLEET" launch --dry-run --cli claude --dir "$T" L0 prompt "$T/first.txt" 2>&1 | grep -oE -- '--disallowed-tools=[^ ]*' | head -1 | tr -d "'\\\\" |
   jq -Rc 'ltrimstr("--disallowed-tools=") | split(",") | sort')

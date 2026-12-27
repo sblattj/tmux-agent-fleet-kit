@@ -6006,10 +6006,10 @@ Part 4 below is how a launch uses the first two.
   From there it counts as an answer read back (the launcher's internal flag `--tools-saved`): a server that is gone
   since (or that another CLI can't give) is dropped with a note, so the lane still starts, and so is a `browser` that
   another CLI has no cdp-toolkit for: a sweep or a timer has nobody there to choose again. A reopen of that lane does
-  the same. A lane that did get its browser has `needs: browser` in its row, so a reopen without cdp-toolkit is refused.
-  `--needs browser`, or `--tools` with it for a new lane, is still refused; for a PR that is taken back or moved to
-  another lane, `--tools` counts as saved. When it is given it is checked like at a launch, also for a shared lane, and
-  `desktop` is refused: such a lane can't reopen. The check looks in `--dir`, else `FLEET_DIR`, else the current folder;
-  a PR taken back from a stopped goal lane starts in that lane's folder, so give `--dir` there. A PR's own lane that is
-  live or parked keeps what it has, and a note says `--tools` is not used. **A shared lane never gets the answer of a
-  PR**: it is kept for the day the PR has its own lane.
+  the same. A tmux lane on another CLI that did get its browser has `needs: browser` in its row, so a reopen without
+  cdp-toolkit is refused. `--needs browser`, or `--tools` with it for a new lane, is still refused; for a PR that is
+  taken back or moved to another lane, `--tools` counts as saved. When it is given it is checked like at a launch, also
+  for a shared lane, and `desktop` is refused: such a lane can't reopen. The check looks in `--dir`, else `FLEET_DIR`,
+  else the current folder; a PR taken back from a stopped goal lane starts in that lane's folder, so give `--dir` there.
+  A PR's own lane that is live or parked keeps what it has, and a note says `--tools` is not used. **A shared lane never
+  gets the answer of a PR**: it is kept for the day the PR has its own lane.
