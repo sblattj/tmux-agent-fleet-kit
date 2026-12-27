@@ -41,6 +41,7 @@ if HERE not in sys.path:
 import fleet_desks_off as desks_off  # noqa: E402
 import fleet_desks_retired as desks_retired  # noqa: E402
 import fleet_export as export  # noqa: E402
+import fleet_launch_tools as launch_tools  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_names as names  # noqa: E402
 import fleet_roles as roles  # noqa: E402
@@ -185,6 +186,8 @@ class Plan:
     def lane(self, v):
         if not {"row", "goal"} <= set(v) or not isinstance(v["row"], dict) or not isinstance(v["goal"], dict):
             raise damaged("a lane without its goal")
+        if launch_tools.damaged(v["row"].get("tools")):
+            raise damaged("the tool answer of a lane can't be read")
         row, goal = self.take("lane", export.ROW, v["row"]), self.take("goal", export.GOAL, v["goal"])
         if not {"name", "cli", "dir"} <= set(row):
             raise damaged("a lane without its name, CLI or folder")
@@ -192,6 +195,8 @@ class Plan:
             raise Fail("the file is not safe to use: a lane has the name of a desk")
         if not safe_dir(row["dir"]):
             raise Fail("the file is not safe to use: the folder of lane %s is not a plain full path" % row["name"])
+        if "tools" in row:
+            row["tools"] = dict({"out": [], "by": None, "at": None, "adds": [], "asks": []}, **row["tools"])
         export.prune_blocks(goal)
         if export.goal_problem(goal):
             raise damaged("the goal of lane %s does not pass fleet-goal check" % row["name"])

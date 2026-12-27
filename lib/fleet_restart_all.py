@@ -1171,6 +1171,10 @@ def main(argv):
         if os.path.lexists(fp.record_path()):
             print("FAIL a computer restart is open (%s): fleet restore brings that fleet back first" % fp.record_path(), file=sys.stderr)
             return 1
+        broken = fr.roles_broken(desktop=False)
+        if broken:
+            print("FAIL nothing was stopped now: %s" % broken, file=sys.stderr)
+            return 1
         if a.dry_run:
             return dry_run(a, me)
         if fp.on():

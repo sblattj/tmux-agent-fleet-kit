@@ -39,6 +39,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_desks_off as desks_off  # noqa: E402
 import fleet_desks_retired as desks_retired  # noqa: E402
+import fleet_launch_tools as launch_tools  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_names as names  # noqa: E402
 import fleet_roles as roles  # noqa: E402
@@ -136,6 +137,10 @@ class Plain:
         return type(v) is self.kind and (self.kind is bool or self.least <= v <= 10 ** 9)
 
 
+class Names:
+    """A list of names that travels whole or not at all: a tool answer with a name missing would take that tool away."""
+
+
 class Either:
     def __init__(self, *specs):
         self.specs = specs
@@ -162,7 +167,7 @@ NOTE = Either(S, {"at": WHEN, "note": S})
 ROW = {"name": LANE, "cli": Text("|".join(roles.CLIS)), "dir": S, "model": Text(MODEL), "modelSource": Text(SLUG),
        "effort": Text(SLUG), "effortSource": Text(SLUG), "keepTools": Text(WORDS), "blockedTools": Text(WORDS),
        "needs": Text(WORDS), "items": [S], "bundleReason": S, "decisionIds": [Text(CALL_ID)],
-       "decisionSource": Text(SLUG)}
+       "decisionSource": Text(SLUG), "tools": {"answer": Either(Names(), Text("unanswered")), "adds": Names(), "by": S, "at": WHEN}}
 
 GOAL_CALL = {"id": ID, "question": S, "status": S, "blocks": [ID], "answer": S, "at": WHEN, "answeredAt": WHEN,
              "openedAt": WHEN, "answeredBy": S, "on": S, "to": S, "desk": S, "rec": S, "note": S, "why": S, "resource": S}
@@ -179,7 +184,7 @@ GOAL = {
     "changelog": [Either(S, {"at": WHEN, "change": S, "why": S, "note": S, "what": S})],
     "followUps": [NOTE], "notes": Either(S, [NOTE]), "findings": Either(S, [NOTE]), "deliverables": [S], "issue": S,
     "authorizedBy": [Text(r"Q[0-9]{1,9}")], "complexity": Plain(int, 1), "parent": S, "bundleReason": S,
-    "costTag": S, "keepTools": [Text(SLUG)], "desktop": {"apps": [S], "trust": NUM},
+    "costTag": S, "keepTools": [Text(SLUG)], "tools": Either(Names(), S), "desktop": {"apps": [S], "trust": NUM},
 }
 
 TRIGGER = {"kind": Text("time|account-reset|call-answered|goal-done|issue-closed"), "ref": S}
@@ -205,7 +210,7 @@ LEFT = {
         goalSnapshot goalSnapshotRetry goalState goalStoppedAt idleParked laneId lastActive lastWorking launchPending
         launchWasContinuation legacyLaneSession mode nightParked opencodeApi pane parkLeft parkedAt pid port
         restorePending resume resumedAt retiredArchive retiredAt retiredFrom retiredWhy role session_id sidSince
-        startFromGoal status transport""".split()),
+        startFromGoal status tools.asks tools.out transport""".split()),
     "call": set("answer answeredAt refreshes revisions subjectCheck table.kind table.token pr alerted hash".split()),
     "reminder": set("kind token id state resolvedAt".split()),
 }
@@ -227,7 +232,7 @@ class Pick:
         """The copy of V, or None when it does not fit. None itself never travels."""
         if isinstance(spec, Either):
             for one in spec.specs:
-                if type(v) is {dict: dict, Keyed: dict, list: list}.get(type(one), str):
+                if type(v) is {dict: dict, Keyed: dict, list: list, Names: list}.get(type(one), str):
                     return self.take(one, v, at)
             return None
         if isinstance(spec, dict):
@@ -259,6 +264,10 @@ class Pick:
                 else:
                     out[self.string(k, here)] = got
             return out
+        if isinstance(spec, Names):
+            if not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
+                return None
+            return [self.string(x, at + (n,)) for n, x in enumerate(v, 1)]
         if isinstance(spec, list):
             if not isinstance(v, list):
                 return None
@@ -521,7 +530,8 @@ class Export:
             self.held.append(("lane", label, "its name in the roster does not match"))
             return False
         pick = Pick("lane", pack, LEFT["lane"])
-        out = pick.take(ROW, row)
+        lost = launch_tools.damaged(row.get("tools"))
+        out = pick.take(ROW, {k: v for k, v in row.items() if k != "tools" or not lost})
         goal_pick = Pick("goal", pack)
         new = goal_pick.take(GOAL, goal)
         pick.keys += ["goal: " + p for p in goal_pick.keys]
@@ -546,6 +556,8 @@ class Export:
             isinstance(mcp, dict) and (mcp.get("add") or mcp.get("only")))
         if extra:
             self.extra.append(name)
+        if lost:
+            self.left.append("lane %s: its saved tool answer can't be read, so it starts with everything there" % label)
         self.lanes.append({"row": out, "goal": new, "extraSettings": extra})
         return True
 

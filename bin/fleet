@@ -206,12 +206,13 @@
 #                                                       rules, mesh MCP, skills (lib/fleet_start_cost.py, issue #527)
 #   fleet pr-policy check|show|dry-run|path|example     PR action policy (#552): prefills a PR call's rec from
 #                                                       pr-policy.json in the fleet config dir; dry-run is read-only
-#   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--yes] [--dry-run] [FILE|-]
+#   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--tools ANSWER] [--no-proof] [--yes] [--dry-run] [FILE|-]
 #                                                       a standing loop lane per PR (issue #115): registers the loop and launches
 #                                                       its goal lane (fleet-goal new/condition + fleet launch ... goal); an
 #                                                       existing loop is not launched twice; a snapshot (FILE|-) lets it
 #                                                       derive --as; ROUTE or the human only
-#   fleet pr-loop sweep [FILE|-] [--as R] [--cli C]     PR snapshots (JSONL) -> start a loop for every PR waiting on us, wake a
+#   fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--tools ANSWER]
+#                                                       PR snapshots (JSONL) -> start a loop for every PR waiting on us, wake a
 #                                                       parked one; one line per PR, no prompt, no rollup to DECIDE;
 #                                                       SKIP idle: PR unchanged since the lane's last pass and it waits
 #                                                       on open calls (#344), so it is not woken
@@ -1223,6 +1224,19 @@ browser_preflight() { # cmd_launch locals: inspect the profile and overrides the
     || die "--needs browser for $cli ($clisrc CLI, $transport): ${why:-cdp-toolkit configuration could not be verified}"
 }
 
+# A sweep, a timer or a message starts a lane with nobody there to choose again. So a browser that only the saved answer
+# asks for (the PR's row, or the lane's own at a reopen), and that this CLI can't give here, is dropped with a note, like a
+# server that is gone. The answer stays whole. A browser in the row's own `needs` comes as --needs and is still refused.
+drop_saved_browser() { # cmd_launch locals
+  # die would undo the launch's files, and this is only a trial: it runs in a subshell with a die that only says why
+  if [ -z "$browserwhy" ]; then
+    ! browserwhy=$(die() { printf '%s\n' "$*"; exit 1; }; browser_preflight 2>&1) || return 0  # what a good check prints is no reason
+  fi
+  printf 'note: tools: dropped: browser: %s\n' "$(printf '%s' "$browserwhy" | tr '\n' ' ')" >&2
+  browser_needed=0 browserdropped=1
+  needs=$(printf '%s' "$needs" | tr ',' '\n' | { grep -vx browser || true; } | paste -sd, -)
+}
+
 # A lane can have several agent sessions. Publish its identity with the roster row
 # under the same lifecycle lock, before any post-launch proofs can fail.
 publish_lane_launch() {
@@ -1422,7 +1436,7 @@ cmd_desktop() { # fleet desktop check [--goal FILE]: read-only, any role
 cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 fsforced=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local tools= toolsset=0 toolsgiven=0 toolsonly= toolsrec= toolsset_json= toolscut= toolsline= toolssrc= mcpstrict= targs=()
+  local tools= toolsset=0 toolssaved= browsersaved= browserwhy= browserdropped= toolsgiven=0 toolsonly= toolsrec= toolsset_json= toolscut= toolsline= toolssrc= mcpstrict= targs=()
   local clisrcflag= clireason=
   local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0 savedenv=0
   while [ $# -gt 0 ]; do
@@ -1440,6 +1454,7 @@ cmd_launch() {
       --size) [ $# -ge 2 ] || usage; size=$2; shift 2 ;;
       --role) [ $# -ge 2 ] || usage; role=$2; shift 2 ;;
       --keep-tools) [ $# -ge 2 ] || usage; keep=$2; shift 2 ;;
+      --tools-saved) toolssaved=1; shift ;;  # internal (issue #1135): --tools comes from a PR's registry row
       --tools) [ $# -ge 2 ] || usage; [ "$toolsset" = 0 ] || die "--tools is given twice; one comma list"; tools=$2; toolsset=1; shift 2 ;;
       --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
       --cost-tag) [ $# -ge 2 ] || usage; costtag=$2; shift 2 ;;
@@ -1505,11 +1520,15 @@ cmd_launch() {
         || die "$name not started: roles.toml may hide an [mcp_deny] entry (the lines above say where). Mend it (fleet roles check), then launch or reopen it"
       targs=(--name "$name" --role "$clirole" --mode "$mode" "--arg=$arg" "--needs=$needs" "--keep-tools=$keep" "--mcp=$mcpadd")
       [ "$toolsset" = 0 ] || targs+=("--tools=$tools")
+      [ -z "$toolssaved" ] || targs+=(--tools-saved)
       [ -z "$mcponly" ] || targs+=("--mcp-only=$mcponly")
       tpick=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_launch_tools.py" pick "${targs[@]}") || die "$name not started: its tool answer is refused (see above)"
       [ "$(jq -r .given <<< "$tpick")" != true ] || toolsgiven=1
       toolsonly=$(jq -r .claude_only <<< "$tpick")
-      need1=$(jq -r .needs <<< "$tpick"); needs=${needs:+$needs${need1:+,}}$need1 ;;
+      need1=$(jq -r .needs <<< "$tpick")
+      # a saved answer asked for the browser, not the person at the keyboard: see drop_saved_browser
+      [ "$(jq -r .saved <<< "$tpick")" != true ] || case ",$need1," in *,browser,*) browsersaved=1 ;; esac
+      needs=${needs:+$needs${need1:+,}}$need1 ;;
     *) [ "$toolsset" = 0 ] || die "--tools is for a worker: a desk's tools are its role's" ;;
   esac
   for need1 in ${needs//,/ }; do
@@ -1651,7 +1670,8 @@ cmd_launch() {
   if [ "$cli" = codex ] && { [ "$browser_needed" = 1 ] || [ "$transport" = acp ] || [ "${#targs[@]}" != 0 ]; }; then
     if ! profile_python=$(codex_toml_python); then
       profile_python=python3
-      [ "$browser_needed" != 1 ] \
+      [ -z "$browsersaved" ] || browserwhy="Python 3.11+ is required to read cdp-toolkit TOML configuration"
+      [ "$browser_needed" != 1 ] || [ -n "$browsersaved" ] \
         || die "--needs browser for codex: Python 3.11+ is required to read cdp-toolkit TOML configuration"
       # a tmux lane goes on: lib/fleet_launch_tools.py says so when it needs one
       [ "$transport" != acp ] || die "--transport acp --cli codex: Python 3.11+ is required to read the Codex role profile"
@@ -2618,6 +2638,7 @@ agy_type &"
 
   local acpcfg= ccfg=
   [ "$transport" != acp ] || acp_config
+  [ -z "$browsersaved" ] || drop_saved_browser
   [ "$browser_needed" = 0 ] || browser_preflight
 
   # desks guard (issue #9): a lane reports to ROUTE and asks DECIDE, so it never starts in a fleet with neither.
@@ -3025,6 +3046,8 @@ EOF
 
   if [ -n "$needs" ]; then
     roster_merge "$name" "$(jq -n --arg needs "$needs" '{needs:$needs}')"
+  elif [ -n "$browserdropped" ] && [ -n "$(roster_get "$name" needs)" ]; then
+    roster_merge "$name" '{"needs":null}'  # an ended lane's row used again: a reopen would ask for the browser
   fi
   desktop_lock_release  # issue #935: the row now says needs=desktop, so the next launch's live-lane check sees this one
   local goal=n/a

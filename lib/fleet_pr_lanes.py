@@ -991,7 +991,7 @@ def drop_handoff(key, hid):
     edit_handoff(key, hid, lambda row: row.pop("handoff"))
 
 
-def open_lane(key, row, to, start_dir=None, cli=None, no_proof=False, yes=False):
+def open_lane(key, row, to, start_dir=None, cli=None, no_proof=False, yes=False, kept=True):
     """Writes 2 and 3: the target's goal file, and the lane when the roster has none. True when it was launched."""
     L = loops()
     with working("lane " + to):
@@ -1004,11 +1004,16 @@ def open_lane(key, row, to, start_dir=None, cli=None, no_proof=False, yes=False)
             if not have or os.path.realpath(os.path.expanduser(have)) != os.path.realpath(goal):
                 raise RuntimeError("a lane named %s exists and has another goal" % to)
             return False
+        # issue #1135: a shared lane works more PRs than this one, so the answer of one PR never narrows it
+        tools, lost = (None, None) if role else L.tool_answer(key, row, to)
+        if lost:
+            log(lost)
+            print(lost, file=sys.stderr)
         d = L.default_cli()
         # issue #754: a CLI read back from the registry is a plain string; when it is today's default, launch with the
         # default itself so its source (roles.toml, kit, fallback) is recorded instead of an explicit --cli
         argv = L.launch_argv(to, d if not cli or (getattr(cli, "source", None) is None and cli == d) else cli,
-                             cond, start_dir, no_proof, yes)
+                             cond, start_dir, no_proof, yes, tools, kept)
         env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME", "FLEET_GOAL_FILE")}
         log("%s launches %s for %s" % (caller()[0] or "operator", to, key))
         try:
@@ -1021,6 +1026,9 @@ def open_lane(key, row, to, start_dir=None, cli=None, no_proof=False, yes=False)
             if re.search(r"(?m)^FAIL spend ", text):
                 raise Held("the box's launch limit stopped %s; the PR stays where it is" % to)
             raise RuntimeError("fleet launch %s: %s" % (to, text.strip()[-400:]))
+        for ln in L.tool_notes(r):
+            log("%s: %s" % (key, ln))
+            print("%s: %s" % (key, ln), file=sys.stderr)
         return True
 
 

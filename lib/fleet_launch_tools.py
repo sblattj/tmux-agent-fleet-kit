@@ -6,7 +6,8 @@
       mistake that could hide an entry; the finding is on stderr and, without --quiet, ROUTE and DECIDE get one message
       per broken file. The lanes that wait are in $FLEET_STATE/roles-broken.json until the file reads well again.
   fleet_launch_tools.py pick OPTIONS
-      Before the CLI is chosen: {given, needs, claude_only}. claude_only names what only Claude can give.
+      Before the CLI is chosen: {given, needs, claude_only, saved}. claude_only names what only Claude can give; saved:
+      the answer is one read back (the lane's row, or --tools-saved), not one given now.
   fleet_launch_tools.py set OPTIONS --cli CLI --dir DIR [--deny JSON] [--env KEY=VALUE]... [--mcp-attached A,B]
                           [--config-stdin] [--gen v1|v2] [--local-model]
       The whole answer, checked by lib/fleet_tools.py: {given, record, source, notes}, and for a CLI in APPLIED also
@@ -381,11 +382,55 @@ def _spelled(answer):
 
 
 def _good(answer):
-    """Can it be read as an answer? A damaged row counts as one from before tool answers."""
+    """Can it be read as an answer?"""
     try:
         return bool(_read_names(answer))
     except ToolsError:
         return False
+
+
+def check_kept(cli, given, cwd):
+    """The names of an answer a PR's lane is started with later (issue #1135), or ToolsError. Looked at like a launch looks
+    at them, now that the one who gives them is there: a name that is gone later is only dropped."""
+    names = _read_names(given)
+    if "desktop" in names:
+        raise ToolsError("desktop can't be given to a PR's lane: it sleeps and reopens, and a lane that has desktop can't reopen")
+    try:
+        denied = fleet_roles.mcp_deny_strict("worker")
+    except fleet_roles.McpDenyError as e:
+        raise ToolsError(str(e)) from e
+    unread = []
+    box, deny, _, _ = _servers(cli, cwd or os.environ.get("FLEET_DIR") or os.getcwd(), {}, denied, unread)
+    if unread and "all" not in names:
+        raise ToolsError(_unread(unread, "left out") + "\nmend it, or give --tools all")
+    known = fleet_tools._Names("worker", cli, box, deny, {})
+    known.choices = [n for n in known.choices if n != "desktop"]  # what a refusal offers
+    for n in names:
+        why = known.why_not(n, False)
+        if not why and known.elsewhere(n):
+            why = "%s can't give a lane %s" % (cli, n)
+        if why:
+            known.refuse(why)
+    return names
+
+
+def _names_saved(v):
+    """Is it a saved list of names, with one at least that a kit can have written there?"""
+    if not isinstance(v, list) or not _good(v):
+        return False
+    known = fleet_tools._Names("worker", "claude", [], [], {}).choices
+    return any(n in known or n in ("all", "browser") or n.startswith(("mcp:", "tool:")) for n in v)
+
+
+def damaged(rec):
+    """Is there a saved `tools` field that isn't one a kit writes, in `answer` or in `adds`? Such a lane starts with
+    everything, and it is said: half of an answer would take away tools the lane was given. No field, or null, is a lane
+    from before. One unknown name among good ones is no damage: a newer kit can have written it. It is dropped with a note."""
+    if rec is None:
+        return False
+    if not isinstance(rec, dict) or not (rec.get("answer") == UNANSWERED or _names_saved(rec.get("answer"))):
+        return True
+    return rec.get("adds") not in (None, []) and not _names_saved(rec["adds"])
 
 
 def read_answer(o):
@@ -395,13 +440,13 @@ def read_answer(o):
     path, goal = _goal_file(o)
     if again:
         rec = row.get("tools")
-        old = not isinstance(rec, dict) or not _good(rec.get("answer"))
-        if old and isinstance(rec, dict):
-            out["notes"].append("its row's tools can't be read, so %s starts like a lane without an answer" % o.name)
-        if not old and rec.get("adds") and not _good(rec["adds"]):
-            rec = dict(rec, adds=[])
-            out["notes"].append("the tools added to %s later can't be read in its row and are left out" % o.name)
-        answer = "what it had (its row is from before tool answers)" if old else rec["answer"]
+        bad = damaged(rec)
+        old = bad or rec is None
+        if bad:
+            out["notes"].append("the saved tools of %s can't be read in its row, so it starts with everything, like a lane "
+                                "without an answer" % o.name)
+        answer = "everything (its saved tools can't be read)" if bad else \
+            "what it had (its row is from before tool answers)" if old else rec["answer"]
         given = not old and answer != UNANSWERED
         if o.tools is not None and (not given or _same(o.role, o.tools) != _same(o.role, answer)):
             raise ToolsError("--tools is for a first launch; %s starts again with %s" % (o.name, _spelled(answer)))
@@ -442,9 +487,10 @@ def pick(o):
     names = fleet_tools._split(a["answer"]) if a["given"] else []
     names = ["browser" if n == "mcp:" + BROWSER else n for n in names]
     needs = [n for n in ("browser", "desktop") if n in names]
-    only = [] if a["saved"] else [n for n in names if n == "desktop" or n in fleet_tools.CLAUDE_ONLY]
+    saved = a["saved"] or getattr(o, "tools_saved", False)
+    only = [] if saved else [n for n in names if n == "desktop" or n in fleet_tools.CLAUDE_ONLY]
     return {"given": a["given"], "needs": ",".join(n for n in needs if n not in _csv(o.needs)),
-            "claude_only": ", ".join(only)}
+            "claude_only": ", ".join(only), "saved": bool(saved)}
 
 
 # ---- the set -----------------------------------------------------------------------------------------------------
@@ -496,6 +542,7 @@ def make(o):
         raise ToolsError("a probe's tools are fixed: it takes no --tools yet")
     lane_env = dict(e.split("=", 1) for e in o.env if "=" in e)
     denied, unread = _denied(o), []
+    saved = a["saved"] or getattr(o, "tools_saved", False)  # a server that is gone since is dropped with a note
     b = None
     if o.cli in other_clis.CLIS:
         try:
@@ -509,24 +556,24 @@ def make(o):
         why = _unread(unread, "left out")
         if b and denied:
             raise ToolsError(why + "\nmend it, then start again")
-        if not a["saved"] and "all" not in a["answer"]:
+        if not saved and "all" not in a["answer"]:
             raise ToolsError(why + "\nmend it, or start with --tools all")
         out["notes"].append(why)
     if o.cli == "opencode" and b and b.unnamed:
         why = ("can't tell what OpenCode calls the agent in %s, so what is left out can't be taken from it: write its name on "
                "one line, as name: my-agent" % ", ".join(b.unnamed))
-        if not a["saved"]:  # `all` too: the tools that ask a human stay out for every answer
+        if not saved:  # `all` too: the tools that ask a human stay out for every answer
             raise ToolsError(why)
         out["notes"].append(why)
     rec = a["record"] or dict(fresh, by=_caller(), at=_now())
     r = fleet_tools.resolve(o.role, o.cli, a["answer"], adds=rec.get("adds") or [], servers=box, denied=deny,
-                            saved=a["saved"], own_env=_own_env(o.dir, lane_env))
+                            saved=saved, own_env=_own_env(o.dir, lane_env))
     out["notes"] += r["notes"]
     applied = o.cli in APPLIED
     if not applied and r["lean"] and r["names"][0] != "all":
         out["notes"].append("the answer is recorded; %s lanes still start with everything" % o.cli)
     left = list(r["out"]) if applied else []
-    out["record"] = dict(rec, answer=rec["answer"] if a["saved"] else r["answer"], out=left)
+    out["record"] = dict(rec, answer=a["answer"] if saved else r["answer"], out=left)
     attached = _csv(o.mcp_attached)
     direct = _direct_only(o.cli, o.dir, lane_env, b) if any(n.startswith("mcp:") for n in r["names"]) else []
     out["mcp_add"] = ",".join(n for n in direct if "mcp:" + n in r["names"] and n not in attached)
@@ -762,6 +809,7 @@ def main(argv):
     p.add_argument("--config-stdin", action="store_true")
     p.add_argument("--gen", default="")
     p.add_argument("--local-model", action="store_true")
+    p.add_argument("--tools-saved", action="store_true")  # --tools was checked when it was given and kept since
     o = p.parse_args(argv[1:])
     try:
         print(json.dumps((pick if argv[0] == "pick" else make)(o)))

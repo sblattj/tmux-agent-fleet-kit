@@ -3882,8 +3882,8 @@ WATCH or the human (`FLEET_ROLE` empty or `watch`); `migrate` plans from any lan
 ### Commands
 
 ```
-fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--yes] [--dry-run] [FILE|-]
-fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--dir D] [--no-proof]
+fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--tools ANSWER] [--no-proof] [--yes] [--dry-run] [FILE|-]
+fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--dir D] [--tools ANSWER] [--no-proof]
 fleet pr-loop eval [FILE|-] [--as R] [--json]
 fleet pr-loop ls [--json]
 fleet pr-loop update <repo>#<n> [FILE|-] [--call Qn]...
@@ -5869,7 +5869,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 
 ## Lean tools: the sets, the strict deny list and who may choose
 
-Parts 4 and 5 below are how a launch uses the first two.
+Parts 4 to 6 below are how a launch uses the first two.
 
 **1. `lib/fleet_tools.py`: `resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False, own_env=None)`**
 
@@ -5984,8 +5984,8 @@ Parts 4 and 5 below are how a launch uses the first two.
 - **Before the CLI is chosen, every worker and probe start checks `[mcp_deny]`** (`gate ROLE LANE`), reopens and ACP too.
   When it can't be trusted the start is refused, and ROUTE and DECIDE get one `ROLES-BROKEN` message per broken file.
   `$FLEET_STATE/roles-broken.json` has the file, the findings, `since` and the lanes that wait; the next good read
-  removes it. A dry run refuses too and tells nobody. A desk starts as before. `fleet restart --all` leaves a worker
-  running that such a file would keep from starting again.
+  removes it. A dry run refuses too and tells nobody. A desk starts as before. `fleet restart --all` and
+  `fleet prepare-restart` refuse before the first stop (6).
 
 **5. Codex and OpenCode** (`lib/fleet_tools_other_clis.py`)
 
@@ -6020,3 +6020,30 @@ Parts 4 and 5 below are how a launch uses the first two.
   start it is a note.
 - Not seen: servers and agents that an OpenCode plugin or an organization's remote config adds while it runs, and a managed
   config Codex fetches from an organization's cloud account.
+
+**6. Every later start keeps the answer** (issue #1135)
+
+- reopen, `--fresh`, `fleet move` there and back, `fleet restore`, `fleet restart --all`: the roster row decides, with its
+  `adds`. A row without the field gets none.
+- **A saved `tools` that can't be read, whole or in `adds`, is never a lean start** (`damaged()`): the lane starts like one
+  without an answer, a note says so, and the row's field stays as it is for a human to look at.
+- A roles.toml that may hide an `[mcp_deny]` entry stops `fleet restart --all` and `fleet prepare-restart` before the
+  first lane goes down, their dry runs too: exit 1, with the lanes, the file and the line. Only running workers and
+  probes count. `prepare-restart` looks again after its wait. `fleet desks restart DESK` still works.
+- **Export:** `answer`, `adds`, `by` and `at` travel, and the goal file's `tools`. `out` is worked out anew at each start, and
+  `asks` stay behind. A list of names travels whole or not at all. An answer that can't be read stays behind and is
+  named; an import file that has one is refused.
+- **PR lanes:** `fleet pr-loop start|sweep --tools ANSWER` starts the PR's lane with it and keeps the names in the PR's
+  registry row (`tools`, a list), because such a lane is launched anew when its roster row is gone. A later start, a sweep
+  and the timer's unfinished handoffs read it there. What was added to the lane later (`adds`) is in the roster row only,
+  so it is gone when a lane that is done or forgotten is launched anew.
+  From there it counts as an answer read back (the launcher's internal flag `--tools-saved`): a server that is gone
+  since (or that another CLI can't give) is dropped with a note, so the lane still starts, and so is a `browser` that
+  another CLI has no cdp-toolkit for: a sweep or a timer has nobody there to choose again. A reopen of that lane does
+  the same. A tmux lane on another CLI that did get its browser has `needs: browser` in its row, so a reopen without
+  cdp-toolkit is refused. `--needs browser`, or `--tools` with it for a new lane, is still refused; for a PR that is
+  taken back or moved to another lane, `--tools` counts as saved. When it is given it is checked like at a launch, also
+  for a shared lane, and `desktop` is refused: such a lane can't reopen. The check looks in `--dir`, else `FLEET_DIR`,
+  else the current folder; a PR taken back from a stopped goal lane starts in that lane's folder, so give `--dir` there.
+  A PR's own lane that is live or parked keeps what it has, and a note says `--tools` is not used. **A shared lane never
+  gets the answer of a PR**: it is kept for the day the PR has its own lane.
