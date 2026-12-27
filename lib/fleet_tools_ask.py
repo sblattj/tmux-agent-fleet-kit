@@ -579,7 +579,7 @@ def add(lane, given, why, now=False):
     else:
         done += "The kit closes %s and opens it again on its own session once its turn is over and nothing runs in it, or it waits " \
             "for this." % lane
-        if not now and row.get("cli") not in (None, "claude") and not (row["cli"] == "opencode" and row.get("opencodeApi") != "v2"):
+        if not now and row.get("cli") not in (None, "claude"):
             done += " %s doesn't show whether a background command runs, so if it doesn't wait for this: fleet tools add %s %s --now " \
                 "(that ends such a command, never a turn)." % (row["cli"], shlex.quote(lane), shlex.quote(",".join(new)))
     print("%s%s\n%s hears it once a check has seen it. How far it is: fleet tools %s" % (done, move, lane, lane))
@@ -617,6 +617,9 @@ def deny(which, why):
 def _cancel(lane, row, tools, ask):
     """Take back a yes whose tool is still on its way, as long as nothing was closed for it."""
     mark, name = row.get(MARK), ask["name"]
+    if isinstance(mark, dict) and (mark.get("step") == "live" or mark.get("sent")):
+        raise Refused("%s is being given to %s in its running session, so it can't be denied any more. Nothing was changed or sent" % (
+            launch._shown(name), lane))
     if isinstance(mark, dict) and mark.get("step") != "waiting":
         raise Refused("%s was closed for %s a moment ago and comes back with it, so it can't be denied any more. Nothing was "
                       "changed or sent" % (lane, launch._shown(name)))

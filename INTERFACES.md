@@ -6092,31 +6092,33 @@ Parts 4 to 6 below are how a launch uses the first two.
 - The lane is closed at a safe moment (`park --no-compact`) and opened again on its own session and goal, also in cost mode
   and past the spend guard. A check looks, and only then the lane hears `Added: NAME`, once, in ROUTE's name. Until then ROUTE,
   the lane's `fleet tools` and a second ask say `approved, on its way, not there yet`.
-- **When.** Never in a turn, with a dialog open, with an unread message, with text in its input box, or when any of it can't be read;
+- **When.** Never in a turn, with a dialog open, with an unread message under an hour old (the kit's rule for every park), with text in its input box, or when any of it can't be read;
   `--now` changes none of that. Then a lane that **agreed** is closed, background commands and all: its `fleet-goal wait` is
   live, a ROUTE hold of it names the ask (`tools T7`) or `tools reopen`, and no turn began since that wait. A lane woken for
-  something else has not agreed. Any other Claude or OpenCode 1 lane is closed when it has no background command and no side run;
-  Codex, Kiro and agy don't show such a command, so there ROUTE says `--now`. The park looks once more right before it closes.
+  something else has not agreed. Any other Claude lane is closed when it has no background command and no side run; the other
+  CLIs don't show such a command, so there ROUTE says `--now`. The turn is read again last, and the park looks once more right before it closes.
 - A parked lane is opened for it when it waits for this ask, or asked and has no goal file; any other gets it at its next start.
 - **Refused before anything is changed:** a lane with the desktop (it needs a fresh lane), a paused fleet, a lane without a session id,
   and all that 7 refuses. A pause, a lane lock somebody holds or a roles.toml that breaks later only holds it up.
-- **Who starts it:** the add itself, then `fleet tick`, with and without `--hooks-only`: one lane per run, detached, what was cut off
-  first. `fleet restore` finishes a lane that was closed for it; after `fleet prepare-restart` the tick does, once the pause is over.
+- **Who starts it:** the add itself, then `fleet tick`, with and without `--hooks-only`: one lane per run, detached, each in its
+  turn, what was cut off first. `fleet restore` finishes a lane that was closed for it, and says `OK restored` only when the lane runs; after `fleet prepare-restart` the tick does, once the pause is over.
 - **`toolsPending`** in the roster row: `{id, laneId, step, names, ids, why, by, now, tries, at, start, snap, ...}`, `step` one of
-  `waiting`, `closing`, `opening`, `back`, `telling`. It is written before each step. No roster lock is held over a park or a
+  `waiting`, `live`, `closing`, `opening`, `back`, `telling`. It is written before each step. No roster lock is held over a park or a
   reopen; the run holds the lane's own lifecycle lock. A run that was killed is finished by the next one, by what it sees: a
   lane that still runs from its old start was not closed, a pane that a cut-off start left is closed, and the message has a key,
-  so it is written once. Several adds go into one reopen; an add that comes while the lane is being opened gets the next one.
+  so it is written once. Several adds go into one reopen; an add that comes while the lane is being opened gets the next one,
+  also when that start fails. A retired lane's add ends without a word; one parked for the night waits until it is opened again.
 - **The check** goes by what the start did: the lane runs since then, `out` doesn't hold the name, and (Claude, a Codex
   server) the launch script doesn't switch it off. OpenCode 1 is asked itself (`/config`, the session's rules, `/mcp`). It
   doesn't prove that a server answers on Claude or Codex, so the message says to tell ROUTE if the tool isn't there. No
   transcript is read for it.
 - **When it isn't there** or the lane doesn't open with it: the name leaves `adds`, the lane runs on the set it had, the ask is
-  `open` again and ROUTE hears why. After three tries ROUTE and DECIDE hear it once.
-- `fleet tools deny ID` takes back a yes until the lane is being closed; from then on it is refused.
+  `open` again and ROUTE hears why. After three tries ROUTE and DECIDE hear it once, also that a lane doesn't start at all.
+- `fleet tools deny ID` takes back a yes until the lane is being closed, or given the tool in its running session; from then on it is refused.
 - **OpenCode 1, held back by a permission only:** the tool is allowed in the running session (`PATCH /session/ID`), without a
-  reopen and also in a turn. Such a rule wins over every config, so none is ever sent for a permission the worker's role file
-  sets (`bash`, `question`, ...). Its subagents may not get it. A server OpenCode has not started needs the reopen.
+  reopen and also in a turn. Such a rule wins over every config, so none is sent when its pattern could also match a permission
+  the worker's role file sets (`bash`, `question`, ...), any other rule that isn't a plain allow, or a tool of another server: then it
+  takes the reopen. It stays in the session: if the tool doesn't work after all, ROUTE hears that the session may still allow it. Its subagents may not get it. A server OpenCode has not started needs the reopen.
 - Codex keeps its first instructions when a session is resumed, so the message says that their "Left out here" line no longer
   counts for this tool, also after a compaction.
 - `FLEET_TOOLS_APPLY_SPAWN=0` only logs a start; `FLEET_TOOLS_APPLY_DIE=POINT` kills a run at that point (both for tests).

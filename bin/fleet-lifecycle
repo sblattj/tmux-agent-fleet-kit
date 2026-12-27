@@ -2646,7 +2646,8 @@ def cmd_restoreplan(args):
                 action, why = "skip", "not a standing desk; fleet tick looks after its jobs and starts it when one needs it"
             else:
                 action, why = "desk", "desk pane dead"
-        elif role == "worker" and isinstance(e.get("toolsPending"), dict) and e["toolsPending"].get("step") not in (None, "waiting") \
+        elif role == "worker" and isinstance(e.get("toolsPending"), dict) and e["toolsPending"].get("step") not in (None, "waiting", "live") \
+                and status != "done" and not e.get("retiredAt") \
                 and not e.get("nightParked"):  # issue #1161: that code knows how far it is, and tells the lane
             action, why = "tools", "a new tool was on its way when this stopped (step %s)" % e["toolsPending"]["step"]
         elif alive:
@@ -3552,6 +3553,13 @@ other lane: fleet reopen NAME.
 EOF
 }
 
+restore_closed() { # name no-proof-flag -> park what is left of a dead lane and open it again; sets cmd_restore's `failed`
+  if FLEET_ROLE= FLEET_PARK_REOPENS=1 bash "$HERE/fleet-lifecycle" park "$1" --no-compact --force && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$1" $2; then
+    roster_merge "$1" '{"restorePending":null}'; echo "OK restored $1 session $(roster_get "$1" session_id)"
+  else echo "FAIL $1 not restored"; failed="$failed $1"
+  fi
+}
+
 cmd_restore() {
   local reads=
   case "$#:$*" in
@@ -3566,7 +3574,7 @@ cmd_restore() {
       FLEET_STATE="$STATE" exec python3 "$HERE/../lib/fleet_restart.py" restore "$@"
     fi ;;
   esac
-  local dry=0 json= np= plan fb n failed= desks ref ddir rc
+  local dry=0 json= np= plan fb n failed= desks ref ddir rc toolrc
   while [ $# -gt 0 ]; do
     case $1 in
       --dry-run) dry=1; shift ;;
@@ -3643,10 +3651,7 @@ cmd_restore() {
         if [ "$dry" = 1 ]; then echo "would run: fleet park $n --no-compact; fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
         # the marker makes a rerun finish a lane whose park worked but whose reopen did not
         roster_merge "$n" '{"restorePending":true}'
-        if FLEET_ROLE= FLEET_PARK_REOPENS=1 bash "$HERE/fleet-lifecycle" park "$n" --no-compact --force && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
-          roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
-        else echo "FAIL $n not restored"; failed="$failed $n"
-        fi ;;
+        restore_closed "$n" "$np" ;;
       reopen)
         if [ "$dry" = 1 ]; then echo "would run: fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
         if FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
@@ -3655,10 +3660,14 @@ cmd_restore() {
         fi ;;
       tools)  # issue #1161
         if [ "$dry" = 1 ]; then echo "would go on with the new tool for $n: reopen it if it is down, look, tell it  (session $(roster_get "$n" session_id))"; continue; fi
-        if FLEET_ROLE= FLEET_STATE=$STATE FLEET_BIN=$fb python3 "$HERE/../lib/fleet_tools_apply.py" run "$n" $np; then
-          roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
-        elif FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_tools_apply.py" up "$n"; then  # only its tool waits, for the reason above
-          roster_merge "$n" '{"restorePending":null}'; echo "OK $n runs; its new tool comes later (fleet tick)"
+        toolrc=0; FLEET_ROLE= FLEET_STATE=$STATE FLEET_BIN=$fb python3 "$HERE/../lib/fleet_tools_apply.py" run "$n" $np || toolrc=$?
+        if FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_tools_apply.py" up "$n"; then
+          roster_merge "$n" '{"restorePending":null}'
+          if [ "$toolrc" = 0 ]; then echo "OK restored $n session $(roster_get "$n" session_id)"
+          else echo "OK $n runs; its new tool comes later (fleet tick)"; fi  # for the reason above
+        elif [ "$toolrc" = 0 ] && [ "$(pyh restoreplan | jq -r --arg n "$n" 'select(.name == $n) | .action')" = restore ]; then
+          roster_merge "$n" '{"restorePending":true}'; restore_closed "$n" "$np"  # its add is over, but it was live and isn't now
+        elif [ "$toolrc" = 0 ]; then echo "OK $n: its new tool is settled; it stays $(roster_get "$n" status)"
         else echo "FAIL $n not restored"; failed="$failed $n"
         fi ;;
       clear)
@@ -3780,7 +3789,7 @@ cmd_retire() { # issue #710: close a parked or stopped worker's dead wait; it st
   [ ! -e "$landing" ] || mv "$landing" "$d/landing-screen.txt" || die "could not archive $landing"
   before=$status
   roster_merge "$name" "$(jq -n --arg at "$at" --arg why "$why" --arg was "$before" --arg d "$d" \
-    '{status:"done", launchPending:false, retiredAt:$at, retiredWhy:$why, retiredFrom:$was, retiredArchive:$d}')"
+    '{status:"done", launchPending:false, retiredAt:$at, retiredWhy:$why, retiredFrom:$was, retiredArchive:$d, toolsPending:null}')"
   flog "$name retired (was $before): $why (archived to $d)"
   echo "OK retired $name (was $before; marker archived to $d); reopen it to resume"
 }

@@ -9,6 +9,7 @@ A CLI reads its tool set when it starts, so the lane is closed and opened again 
 roster row says how far that is, and is written before each step, so a run that is killed is finished by the next one:
 
   waiting  nothing is closed yet; the add can still be denied
+  live     OpenCode 1: it is being given in the running session
   closing  the lane is being parked
   opening  it is being opened with the tool
   back     that failed: it is being opened with the set it had
@@ -206,20 +207,33 @@ def agreed(lane, row, m, facts):
 
 def closeable(lane, row, m):
     """(None, may its background commands end) or (why not now, None). An open turn always holds it, also with --now."""
-    f = _facts(lane)
+    why, force = _closeable(lane, row, m, _facts(lane))
+    if why is None:  # all of that took a moment, in which a turn can have begun
+        why = _busy(lane, row, _facts(lane))
+    return (why, None) if why else (None, force)
+
+
+def _busy(lane, row, f):
     if f.get("turn") != "idle":
-        return {"open": "it is in a turn", "dialog": "a dialog is open in it"}.get(f.get("turn"), "can't tell whether it is in a turn"), None
+        return {"open": "it is in a turn", "dialog": "a dialog is open in it"}.get(f.get("turn"), "can't tell whether it is in a turn")
     if f.get("unreadYoung"):
-        return "it has a message it hasn't read yet", None
+        return "it has a message it hasn't read yet"
     if row.get("transport") != "acp":
         idle, why = mesh.restart_idle(row.get("pane"), lane, touch=False)
         if not idle:
-            return why, None
+            return why or "it is busy"
+    return None
+
+
+def _closeable(lane, row, m, f):
+    why = _busy(lane, row, f)
+    if why:
+        return why, None
     why = agreed(lane, row, m, f)
     if why is None or m.get("now"):
         return None, True
     cli = row.get("cli") or "claude"
-    if cli != "claude" and not (cli == "opencode" and row.get("opencodeApi") != "v2"):
+    if cli != "claude":
         return "%s, and %s doesn't show whether a background command runs: fleet tools add %s %s --now closes it once its turn " \
             "is over" % (why, cli, lane, ",".join(m["names"])), None
     if f.get("shell") or f.get("bgShell"):
@@ -322,26 +336,66 @@ def _opencode_lacks(row, name):
         time.sleep(0.5)
 
 
+def _overlap(a, b):
+    """Could one tool match both patterns? By what stands before the first wildcard, so rather yes than no."""
+    if not re.search(r"[*?]", a + b):
+        return a == b
+    a, b = (re.split(r"[*?]", x)[0] for x in (a, b))
+    return a.startswith(b) or b.startswith(a)
+
+
+def _limits(config):
+    """The patterns of every rule in this part of a config that isn't a plain allow."""
+    rules = config.get("permission")
+    rules = rules if isinstance(rules, dict) else {} if rules in (None, "allow") else {"*": rules}
+    tools = config.get("tools") if isinstance(config.get("tools"), dict) else {}
+    return [p for p, v in rules.items() if v != "allow" and not (isinstance(v, dict) and set(v.values()) == {"allow"})] \
+        + [p for p, on in tools.items() if on is False]
+
+
+def _live_plan(row, names, end):
+    """(the patterns, the session's rules, the allows to put behind them) when a permission alone holds these tools back;
+    None when one of them needs a reopen. An allow here would win over every other rule it matches, so there is none when it
+    could match a rule of the role, of the human, of another agent or of a server that is left out."""
+    if row.get("cli") != "opencode" or row.get("opencodeApi") == "v2" or row.get("transport") == "acp":
+        return None
+    config, mcp = oc._ask(row.get("port"), "/config", end), None
+    wanted = [p for n in names for p in _patterns(n)]
+    for n in names:
+        server, pats = _server(n), _patterns(n)
+        if not pats or not all(_denied(config.get("permission"), p) for p in pats):
+            return None
+        if server:
+            mcp = oc._ask(row.get("port"), "/mcp", end) if mcp is None else mcp
+            if not isinstance(mcp.get(server), dict) or mcp[server].get("status") != "connected" \
+                    or fleet_tools.opencode_clash(server, [s for s in mcp if s != server]):
+                return None
+    mine = _session_rules(row, end)
+    others = [p for p in _limits(config) if p not in wanted] + list(_role_rules())
+    for agent in (config.get("agent") or {}).values():
+        others += _limits(agent) if isinstance(agent, dict) else []
+    others += [str(r.get("permission")) for r in mine if r.get("action") != "allow"]
+    if any(_overlap(p, o) for p in wanted for o in others):
+        return None
+    return wanted, mine, [{"permission": p, "pattern": "*", "action": "allow"} for p in wanted if not _allowed(mine, p)]
+
+
+def live_can(row, names):
+    try:
+        return _live_plan(row, names, time.monotonic() + 15) is not None
+    except (oc.ServerError, AttributeError, OSError, ValueError, KeyError):
+        return False
+
+
 def live_add(row, names):
     """Give an OpenCode 1 lane these tools in its running session. True when a look afterwards finds them all; False when
-    one of them needs a reopen, and then nothing was sent."""
-    if row.get("cli") != "opencode" or row.get("opencodeApi") == "v2" or row.get("transport") == "acp":
-        return False
+    one of them needs a reopen."""
     end = time.monotonic() + 15
     try:
-        config, own = oc._ask(row.get("port"), "/config", end), _role_rules()
-        wanted = []
-        for n in names:
-            server, pats = _server(n), _patterns(n)
-            if not pats or own & set(pats) or not all(_denied(config.get("permission"), p) for p in pats):
-                return False
-            if server:
-                state = oc._ask(row.get("port"), "/mcp", end).get(server)
-                if not isinstance(state, dict) or state.get("status") != "connected":
-                    return False
-            wanted += pats
-        mine = _session_rules(row, end)
-        more = [{"permission": p, "pattern": "*", "action": "allow"} for p in wanted if not _allowed(mine, p)]
+        plan = _live_plan(row, names, end)
+        if plan is None:
+            return False
+        wanted, mine, more = plan
         if more:
             oc._ask(row.get("port"), "/session/%s" % row.get("session_id"), end, body={"permission": mine + more}, method="PATCH")
         _die("live-sent")
@@ -404,11 +458,16 @@ def _open_again(tools, ids):
 
 
 def _give_back(lane, why, step, final=False):
-    """The add didn't work: take it out of the row and leave its asks open."""
+    """The add didn't work: take it out of the row and leave its asks open. What was added after the reopen had begun was
+    never tried, so it waits for the next one."""
     def edit(row, tools, m):
-        _undo(row, tools, m["names"])
-        _open_again(tools, m["ids"])
-        m.update(step=step, missing=m["names"], missingIds=m["ids"], names=[], ids=[], failed=why, final=final, tries=0)
+        names, ids = (m["snap"], m.get("snapIds") or []) if m.get("snap") else (m["names"], m["ids"])
+        gone, gone_ids = [n for n in m["names"] if n in names], [i for i in m["ids"] if i in ids]
+        more, more_ids = [n for n in m["names"] if n not in names], [i for i in m["ids"] if i not in ids]
+        _undo(row, tools, gone)
+        _open_again(tools, gone_ids)
+        m.update(step=step, missing=gone, missingIds=gone_ids, names=[], ids=[], failed=why, final=final, tries=0, more=more,
+                 moreIds=more_ids, moreWhy=m.get("why") if more else "", moreNow=bool(m.get("now")) if more else False)
     _edit(lane, edit)
 
 
@@ -423,10 +482,12 @@ def _look(lane, box):
         if why:
             bad[n] = why
     snap = m.get("snap") or m["names"]
-    seen, gone = [n for n in m["names"] if n not in bad], [n for n in bad if n in snap]
+    looked = m["names"]
 
     def edit(row, tools, m):
-        more = [n for n in m["names"] if n not in seen and n not in gone]  # also one added while this looked
+        # by the names it has now: one can have been denied, or added, while this looked
+        seen, gone = [[n for n in m["names"] if n in looked and (n in bad) == b and (not b or n in snap)] for b in (False, True)]
+        more = [n for n in m["names"] if n not in seen and n not in gone]
         ids = {"seen": [], "gone": [], "more": []}
         for a in tools["asks"]:
             if a["id"] in m["ids"]:  # an ask can also be answered by a wider name than its own
@@ -454,30 +515,42 @@ def _deliver(sender, to, text, key, **more):
     return re.match(r"(reopened \S+; )?(delivered|queued)", said) is not None and "reopen FAILED" not in said, said
 
 
+def _tell_desks(lane, m, text, kind=""):
+    for to in [mesh.orch_name()] + ([mesh.desk_name()] if m.get("final") else []):
+        ok, said = _deliver("fleet", to, text, "tools-add-%s-%s%s" % (m["id"], to, kind and "-" + kind), wake_existing=True)
+        if not ok:
+            raise Wait("%s could not be told yet: %s" % (to, said))
+
+
 def _tell(lane):
-    """Step telling: each message once, whoever finishes it, and only then the mark goes."""
+    """Step telling: each message once, whoever finishes it, and only then the mark goes. -> is the lane down for good"""
     row = _row(lane)
     m = _mark(row)
+    down = bool(m.get("down"))
     if m["names"]:
         by = str(m.get("by") or "route:").split(":", 1)[0]
         text = asks.approved_text(m["ids"], m["names"], m.get("why") or "", row, by, live=bool(m.get("live")))
         # wake_existing: a run that was killed after it wrote the message may not have woken the lane or its goal yet
-        ok, said = _deliver(mesh.orch_name(), lane, text, "tools-add-%s-lane" % m["id"], wake_existing=True, reopen=False)
+        ok, said = _deliver(mesh.orch_name(), lane, text, "tools-add-%s-lane" % m["id"], wake_existing=not down, reopen=False,
+                            record_only=down)
         if not ok:
             raise Wait("the tool is there, but the lane could not be told yet: %s" % said)
+        if down:
+            _tell_desks(lane, m, "%s has %s now, but it went down before it heard and doesn't start, %d tries. It is NOT RUNNING: look at "
+                        "`fleet reopen %s`. The message waits in its inbox." % (lane, asks._s(m["names"]), TRIES, lane), "down")
         asks._log("added", lane, ids=m["ids"], names=m["names"])
     if m.get("missing"):
         what = "%s for %s%s" % (asks._s(m["missing"]), lane, " (%s)" % ", ".join(m["missingIds"]) if m.get("missingIds") else "")
         text = "Not added: %s. Why: %s. %s%s" % (
             what, str(m.get("failed") or "").rstrip("."),
-            "It is NOT RUNNING: look at `fleet reopen %s`. " % lane if m.get("down") else "It runs with the tools it had. ",
+            "It is NOT RUNNING: look at `fleet reopen %s`. " % lane if down else
+            "It runs with the tools it had. " if _alive(lane, row) else "It isn't running; its next start leaves this out. ",
             "The ask is open again: fleet tools add tries once more, fleet tools deny ends it." if m.get("missingIds") else
             "fleet tools add tries once more.")
-        for to in [mesh.orch_name()] + ([mesh.desk_name()] if m.get("final") else []):
-            ok, said = _deliver("fleet", to, text, "tools-add-%s-%s" % (m["id"], to), wake_existing=True)
-            if not ok:
-                raise Wait("%s could not be told yet: %s" % (to, said))
-        if m.get("closed") and not m.get("down"):  # from the fleet, not from ROUTE: its wait is not answered by this
+        if m.get("sent"):  # a rule given to a session stays in it
+            text += " Its session may still allow it."
+        _tell_desks(lane, m, text)
+        if m.get("closed") and not down:  # from the fleet, not from ROUTE: its wait is not answered by this
             text = "Your session was closed and opened again for %s, but it didn't come: %s. ROUTE knows. Go on without it; a " \
                 "wait for it still stands." % (asks._s(m["missing"]), str(m.get("failed") or "").rstrip("."))
             _deliver("fleet", lane, text, "tools-add-%s-lane-no" % m["id"], reopen=False, record_only=bool(mesh.read_goal_wait(lane)))
@@ -491,6 +564,7 @@ def _tell(lane):
         if more:
             m.update(new_mark(more, ids, why, by, now, row.get("laneId")))
     _edit(lane, edit)
+    return down
 
 
 def _wanted(lane, row, m):
@@ -502,30 +576,54 @@ def _wanted(lane, row, m):
     return bool(m["ids"]) and not row.get("goalFile")
 
 
+def _over(row):
+    return bool(row.get("retiredAt")) or row.get("status") in ("done", "archived")
+
+
+def _drop(lane, m, why):
+    """The add ends and nobody is told. What was approved stays so, and a next start here brings it."""
+    def edit(row, tools, now):
+        for a in tools["asks"]:
+            if a["id"] in now["ids"] and a["state"] == asks.COMING:
+                a["state"] = asks.APPROVED
+        now["step"] = None
+    _edit(lane, edit)
+    asks._log("add-dropped", lane, ids=m["ids"], names=m["names"], why=why)
+
+
 def _run(lane, fd, no_proof):
-    told = False
+    """-> (what to print, exit code: 0, or 3 when it is over but the lane doesn't start)"""
+    told = down = False
     for _ in range(12):  # each turn of it does one step
         row = _row(lane)
         m = _mark(row)
         if not m:
-            return "OK %s: %s" % (lane, "its tools are done" if told else "no add is waiting")
+            if down:
+                return "DOWN %s: it doesn't start; ROUTE knows" % lane, 3
+            return "OK %s: %s" % (lane, "its tools are done" if told else "no add is waiting"), 0
         if m.get("laneId") and row.get("laneId") and m["laneId"] != row["laneId"]:
-            _set(lane, step=None)  # another lane was started under this name since
-            asks._log("add-dropped", lane, ids=m["ids"], names=m["names"], why="a new lane has this name")
+            _drop(lane, m, "a new lane has this name")
             continue
+        if _over(row):
+            _drop(lane, m, "the lane is retired")
+            continue
+        if row.get("nightParked"):
+            raise Wait("it is parked for the night")
         step = m["step"]
         box = _gates(lane, row, m)
         up = _alive(lane, row)
         if step == "telling":
-            if m["names"] and not up:  # it went down before it heard; a message can't open it while this run has its lock
+            # it went down before it heard; a message can't open it while this run has its lock
+            if not up and not m.get("down") and (m["names"] or m.get("closed")):
                 if m["tries"] >= TRIES:
-                    raise Wait("the tool was there, but the lane is down and doesn't start: fleet reopen %s" % lane)
+                    _set(lane, final=True, down=True)
+                    continue
                 _set(lane, tries=m["tries"] + 1)
                 ok, why = _reopen(lane, fd, no_proof)
                 if not ok:
                     raise Wait("it is down and didn't start: %s" % why)
                 continue
-            _tell(lane)
+            down = _tell(lane)
             told = True
             continue
         if step == "back":
@@ -540,6 +638,17 @@ def _run(lane, fd, no_proof):
                     _set(lane, failed="%s; and it didn't start again: %s" % (str(m["failed"]).split("; and it didn't", 1)[0], why))
                 continue
             _set(lane, step="telling")
+            continue
+        if step == "live":
+            if up and _start_of(row) == m.get("start") and live_add(row, m["snap"]):
+                def edit(row, tools, m):
+                    tools["out"] = [n for n in tools["out"] if n not in m["snap"]]
+                    m["live"] = True
+                _edit(lane, edit)
+                _die("live-seen")
+                _look(lane, box)
+                continue
+            _set(lane, step="waiting", snap=None, snapIds=None)  # `sent` stays: it needs a reopen, and a deny comes too late
             continue
         if step in ("closing", "opening"):
             if up and _start_of(row) != m.get("start"):
@@ -571,13 +680,14 @@ def _run(lane, fd, no_proof):
                 raise Wait("it isn't running and doesn't wait for this; its next start brings it")
             _begin(lane, "opening", row)
             continue
-        if live_add(row, m["names"]):
-            def edit(row, tools, m):
-                tools["out"] = [n for n in tools["out"] if n not in m["names"]]
-                m["live"] = True
-            _edit(lane, edit)
-            _die("live-seen")
-            _look(lane, box)
+        if not m.get("sent") and live_can(row, m["names"]):
+            def begin(now, tools, mark, names=m["names"], start=_start_of(row)):
+                if mark["step"] != "waiting" or mark["names"] != names:
+                    raise Wait("the add changed a moment ago")
+                mark.update(step="live", sent=True, start=start, snap=mark["names"], snapIds=mark["ids"])
+                mark.pop("waits", None)
+            _edit(lane, begin)  # before anything is sent: from here on a deny is refused
+            _die("live")
             continue
         why, force = closeable(lane, row, m)
         if why:
@@ -633,8 +743,9 @@ def _open(lane, fd, m, no_proof):
 def run(lane, no_proof=False):
     try:
         with move.lane_lock(lane) as fd:
-            print(_run(lane, fd, no_proof))
-            return 0
+            text, rc = _run(lane, fd, no_proof)
+            print(text)
+            return rc
     except (Wait, move.Refused, asks.Refused) as e:
         print("WAIT %s: %s" % (lane, e))
         return 1
@@ -656,35 +767,44 @@ def spawn(lane):
 
 
 def _ready(lane, row, m):
+    tools = asks._tools(lane, row)  # a damaged record is refused, so nothing is started for it
+    if row.get("nightParked") and not _over(row):
+        return False
     if fleet_pause._flocked(os.path.join(launch.state_dir(), "move-locks", lane + ".lock")):
         return False
-    if m["step"] != "waiting":
+    if m["step"] != "waiting" or _over(row):
         return True
-    try:
-        tools = asks._tools(lane, row)
-        up = _alive(lane, row)
-        if not any(n in tools["out"] for n in m["names"]) and not asks._unstarted(row):
-            return up
-        if not up:
-            return _wanted(lane, row, m)
-        if row.get("cli") == "opencode" and row.get("opencodeApi") != "v2" and not m.get("waits"):
-            return True  # it may not have to be closed at all
-        return closeable(lane, row, m)[0] is None
-    except (Wait, asks.Refused):
-        return False
+    up = _alive(lane, row)
+    if not any(n in tools["out"] for n in m["names"]) and not asks._unstarted(row):
+        return up
+    if not up:
+        return _wanted(lane, row, m)
+    if row.get("cli") == "opencode" and row.get("opencodeApi") != "v2" and not m.get("waits"):
+        return True  # it may not have to be closed at all
+    return closeable(lane, row, m)[0] is None
 
 
 def tick():
-    """One add per run: those that were cut off first, then the oldest one that can go now."""
+    """One add per run, each lane in its turn, so that one that gets nowhere can't hold up the rest: those that were cut off
+    first, then the oldest one that can go now."""
     if os.environ.get("FLEET_TICK_READONLY") == "1" or fleet_pause.on():
         return
     todo = []
     for lane, row in asks._load().items():
         m = _mark(row) if isinstance(row, dict) and asks._is_worker(row) else None
         if m:
-            todo.append((m["step"] == "waiting", str(m.get("at")), lane, row, m))
-    for _, _, lane, row, m in sorted(todo, key=lambda x: x[:3]):
-        if _ready(lane, row, m):
+            todo.append((m.get("last") or 0, m["step"] == "waiting", str(m.get("at")), lane, row, m))
+    for _, _, _, lane, row, m in sorted(todo, key=lambda x: x[:4]):
+        try:
+            ready = _ready(lane, row, m)
+            if ready:
+                _set(lane, last=time.time())
+        except (Wait, asks.Refused):
+            continue
+        except Exception as e:  # noqa: BLE001  one lane's trouble is not the others'
+            mesh.log("tools-apply %s: tick could not look at it: %s: %s" % (lane, type(e).__name__, e))
+            continue
+        if ready:
             spawn(lane)
             print("TOOLS %s: %s" % (lane, "going on with its add" if m["step"] != "waiting" else "bringing it %s" % asks._s(m["names"])))
             return

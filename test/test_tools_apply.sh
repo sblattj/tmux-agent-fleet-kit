@@ -291,6 +291,22 @@ eq "the other waits for the next reopen" '["waiting",["agents"]]' "$(row "$A" '.
 rm -f "${FLEET_STATE:?}/inbox/${A:?}.jsonl"; ready "$A"; prompt_ "$A"; run_ "$A"  # as if it had read that message
 eq "which brings it, and then it is told" "none 0 1" "$(step "$A") $(said "$A" "Added: web") $(said "$A" "Added: agents. ")" || printf '%s\n' "$OUT"
 
+# a lane that went down after the look, with nothing but a tool that didn't come left to tell: restore brings the lane back
+# too, and says so only when it runs
+gone_() { # step closed: as a run leaves the row that was killed there; and the lane's pane is gone
+  edit --arg n "$A" --arg s "$1" --argjson c "$2" '.[$n].tools.adds = [] | .[$n].toolsPending |= (. + {step: $s, names: [], ids: [], missing: ["web"],
+    missingIds: [], failed: "its last start left it out", closed: $c, tries: 0})'
+  tmux -L "$SOCK" kill-pane -t "$(row "$A" .pane | tr -d '"')"; }
+for c in true false; do
+  again "$A"; add_ "$A" web; gone_ telling $c; restore_
+  eq "restore, down before ROUTE heard that a tool didn't come (closed for it: $c): the lane runs again" "0 none 1 1" "$? $(step "$A") $(windows) $(said ROUTE "Not added: web")" || cat "$T/restore.out"
+  has "and it says so" "$(cat "$T/restore.out")" "OK restored $A"
+done
+again "$A"; add_ "$A" web; gone_ back true; echo 9 > "$T/fail"; restore_
+eq "restore, and no start works: a failure, not a success" "0 none" "$(grep -c "OK restored $A" "$T/restore.out") $(step "$A")"
+has "it says which lane" "$(cat "$T/restore.out")" "FAIL $A not restored"; has "ROUTE hears it" "$(lastmsg ROUTE)" "It is NOT RUNNING"
+rm -f "${T:?}/fail"; "$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; eq "the lane is back for the rest" live "$(row "$A" .status | tr -d '"')"
+
 # ---- (7) cost mode: a lane past the threshold starts fresh on any other reopen, never on this one
 printf '{"on": true, "since": "2026-11-30T10:00:00Z", "by": "test", "parts": ["model","wake","idle_park","auto"]}' > "$FLEET_STATE/cost-mode.json"
 big() { printf '{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"assistant","content":[],"usage":{"input_tokens":900000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}\n' >> "$FLEET_CLAUDE_HOME/projects/slug/$(sid "$1").jsonl"; }
