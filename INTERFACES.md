@@ -281,7 +281,7 @@ An error other than "busy" fails at once and is named. The state folder must be 
 Kits up to v1.0.49 on macOS lock with a folder instead, `roster.lock.d/` with the owner's pid in it. A writer that has the
 system lock keeps them out by making a plain file of that name, only while it writes. What may be at that path:
 - a file: a write is running, or its writer was killed with `kill -9` (or a power cut). The next write uses it as it is
-  and removes it; so does every `fleet tick`. Kits up to v1.0.49 can't: see the CHANGELOG for going back.
+  and removes it; so does `fleet tick`, unless the fleet is paused or the tick is read-only. Kits up to v1.0.49 can't: see the CHANGELOG for going back.
 - a folder: an older writer has it. We wait, or take it over by the older kits' rules when its owner is gone (issues #237,
   #248, #1053), then make the file. No writer of this kit makes the folder. `FLEET_ROSTER_LOCK_NOPID_SECS` (whole seconds,
   default 5) is how long a folder without a pid counts as held, for tests.

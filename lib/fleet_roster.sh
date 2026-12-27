@@ -16,12 +16,13 @@ roster_write_owner() { # file: write this (sub)shell's own pid. $$ is the parent
   if [ -n "${BASHPID:-}" ]; then printf '%s\n' "$BASHPID" > "$1"; else sh -c 'echo $PPID' > "$1"; fi
 }
 
-roster_lock() { # -> 0 holding the lock; else nothing held and ROSTER_LOCK_WHY says why. Uses fd 8 and 9
+roster_lock() { # -> 0 holding the lock; else nothing held and ROSTER_LOCK_WHY says why. Uses fd 8 and 9, and 7:
+  # the pipe to the command that asked for the write. When that command is killed while we wait, we stop waiting too.
   ROSTER_LOCK_WHY="could not lock $ROSTER: the lock can't be opened in $STATE"
   mkdir -p "$STATE" || return 1
   { exec 8< "$STATE" 9>> "$STATE/roster.lock"; } || return 1
   # only the word "locked" counts: python also ends with 0 on an empty or cut-off file
-  ROSTER_LOCK_WHY=$(python3 -ISB - take "$STATE" "${FLEET_ROSTER_LOCK_TIMEOUT:-30}" 8 9 <<< "$ROSTER_LOCK_PY")
+  ROSTER_LOCK_WHY=$(python3 -ISB - take "$STATE" "${FLEET_ROSTER_LOCK_TIMEOUT:-30}" 8 9 7 <<< "$ROSTER_LOCK_PY")
   [ "$ROSTER_LOCK_WHY" != locked ] || return 0
   : "${ROSTER_LOCK_WHY:=could not lock $ROSTER: the lock helper did not run}"
   exec 8<&- 9>&-
@@ -29,6 +30,7 @@ roster_lock() { # -> 0 holding the lock; else nothing held and ROSTER_LOCK_WHY s
 }
 
 roster_unlock() { # the file goes first (never a folder: that is an older kit's), then the lock
+  trap '' TERM INT HUP QUIT  # Ctrl-C goes to rm as well: it must not end before the file is gone
   rm -f "$STATE/roster.lock.d" 2>/dev/null
   exec 8<&- 9>&-
 }
@@ -42,10 +44,14 @@ roster_first() { # no roster yet: 1.x records that the fleet starts on 1.x, so n
 
 roster_write() { # jq-args...: one locked rewrite, in a (sub)shell of its own: it ends here. What went wrong is on stdout.
   # Everything started under the lock is short and waited for, and keeps the lock open: if this shell is killed, the
-  # lock lasts until its last command is done. TERM, INT and HUP wait for the unlock.
+  # lock lasts until its last command is done. TERM, INT, HUP and QUIT wait for the unlock.
   local t stop= why=
-  trap 'stop=143' TERM; trap 'stop=130' INT; trap 'stop=129' HUP
-  roster_lock || { echo "$ROSTER_LOCK_WHY; not written"; exit 1; }
+  exec 7>&1
+  trap 'stop=143' TERM; trap 'stop=130' INT; trap 'stop=129' HUP; trap 'stop=131' QUIT
+  if ! roster_lock; then
+    [ -z "$stop" ] || { echo "stopped; $ROSTER not written"; exit "$stop"; }
+    echo "$ROSTER_LOCK_WHY; not written"; exit 1
+  fi
   if [ -n "$stop" ]; then why="stopped; $ROSTER not written"
   elif ! roster_first >&2; then why="could not write $ROSTER for the first time"
   else

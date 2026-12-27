@@ -195,7 +195,7 @@ class OneHolder(Case):
 
     def test_stop_signals_leave_no_file(self):
         for lang in LANGS:
-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
                 with self.subTest(lang=lang, sig=sig.name):
                     p, go = self.holder(lang, "%s-%s" % (lang, sig.name))
                     os.killpg(p.pid, sig)
@@ -203,6 +203,54 @@ class OneHolder(Case):
                     self.assertNotEqual(p.wait(30), 0)
                     wait_for(lambda: not os.path.lexists(self.fence), 5)
                     json.loads(self.roster.read_text())
+
+    def test_a_stop_signal_while_the_file_is_removed_leaves_no_file(self):
+        """Ctrl-C goes to every program of the command, so to rm as well."""
+        for sig in ("TERM", "INT", "HUP", "QUIT"):
+            with self.subTest(sig):
+                (self.shim / "rm").write_text('#!/bin/sh\ncase "$*" in *roster.lock.d) kill -%s 0; : > "%s" ;; esac\nexec /bin/rm "$@"\n'
+                                              % (sig, self.t / ("sent-" + sig)))
+                (self.shim / "rm").chmod(0o755)
+                self.write("bash", "s-" + sig)
+                wait_for(lambda: not os.path.lexists(self.fence), 5)
+                self.assertTrue((self.t / ("sent-" + sig)).exists(), "control: the signal was sent")
+
+    def test_a_command_killed_while_it_waits_writes_nothing_later(self):
+        for sig in (signal.SIGKILL, signal.SIGTERM):
+            with self.subTest(sig.name):
+                p, go = self.holder("python", "first-" + sig.name)
+                late = self.start("bash", "late-" + sig.name, FLEET_ROSTER_LOCK_TIMEOUT=30)
+                time.sleep(0.5)  # a waiter shows nothing we could poll; too early only makes this pass more easily
+                self.assertIsNone(late.poll(), "control: it waits")
+                late.send_signal(sig)  # to that one process, not to its group
+                late.wait(10)
+                wait_for(lambda: not self.alive(late.pid), 5)
+                go()
+                self.assertEqual(p.wait(30), 0)
+                self.ok(self.write("bash", "next-" + sig.name))
+                self.assertNotIn("late-" + sig.name, self.rows())
+                self.assertFalse(os.path.lexists(self.fence))
+
+    def alive(self, pgid):
+        """Is anything of this process group left?"""
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        return True
+
+    def test_ctrl_c_while_it_waits_prints_no_traceback(self):
+        p, go = self.holder("python", "h")
+        q = self.start("bash", "no")
+        time.sleep(0.5)
+        os.killpg(q.pid, signal.SIGINT)
+        out, err = q.communicate(timeout=20)
+        self.assertNotEqual(q.returncode, 0)
+        self.assertNotIn("Traceback", out + err)
+        go()
+        self.assertEqual(p.wait(30), 0)
 
     def test_no_lock_program_is_needed(self):
         for name in ("flock", "lockf", "perl"):
@@ -237,6 +285,18 @@ class OneHolder(Case):
                 self.assertNotIn("no", self.rows())
         helper.write_text(whole)
         self.ok(self.write("bash", "yes", "copy"))  # control
+
+    def test_a_shell_killed_as_it_gets_the_lock_leaves_no_file(self):
+        fds = [os.open(self.state, os.O_RDONLY), os.open(self.lock, os.O_RDWR | os.O_CREAT)]
+        (gone, out), (reads, caller) = os.pipe(), os.pipe()
+        os.close(gone)  # nobody reads the helper's word
+        for fd in (*fds, reads, caller):
+            self.addCleanup(os.close, fd)
+        got = subprocess.run([sys.executable, "-ISB", str(ROOT / "lib/fleet_roster_lock.py"), "take", str(self.state), "5", *map(str, fds), str(caller)],
+                             env=self.env(), pass_fds=[*fds, caller], stdout=out, stderr=subprocess.PIPE, text=True, timeout=30)
+        os.close(out)
+        self.assertEqual((got.returncode, got.stderr), (1, ""))
+        self.assertFalse(os.path.lexists(self.fence))
 
     def test_an_error_that_is_not_busy_is_said_at_once(self):
         self.lock.mkdir()
@@ -314,6 +374,71 @@ class SideBySide(Case):
                         self.ok(self.write(lang, row))
                         self.assertIn(row, self.rows())
                         self.assertFalse(os.path.lexists(self.fence))
+
+    def in_process(self, code):
+        """Run code with the new Python writer as r, its lock as k, and the old folder's path as d."""
+        head = "import os, sys; sys.path.insert(0, %r); import fleet_roster as r, fleet_roster_lock as k; d = %r\n" % (str(ROOT / "lib"), str(self.fence))
+        got = subprocess.run([sys.executable, "-B", "-c", head + code], env=self.env(FLEET_ROSTER_LOCK_TIMEOUT=2), capture_output=True, text=True, timeout=60)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        return got.stdout.strip()
+
+    def test_an_owner_that_comes_in_after_we_judged_the_dead_one_keeps_it(self):
+        """#248: we look again after the rename, and put a live owner's pid back."""
+        self.fence.mkdir()
+        (self.fence / "pid").write_text("999999")
+        said = self.in_process("""
+real, met = os.rename, []
+def rename(a, b):
+    if a == d + "/pid" and not met:
+        met.append(1); open(a, "w").write(str(os.getppid()))
+    return real(a, b)
+os.rename = rename
+try: r.merge("X", {}); print("in")
+except r.RosterLockTimeout as e: print("waited", len(met), e)
+""")
+        self.assertRegex(said, r"^waited 1 .*held by pid %d" % os.getpid())
+        self.assertEqual((self.fence / "pid").read_text(), str(os.getpid()))
+        self.assertNotIn("X", self.rows())
+        shutil.rmtree(self.fence)
+
+    def test_an_old_claim_with_our_own_pid_goes(self):
+        """#1053: a claim from before the last start of the computer that has the pid we have now is nobody's."""
+        self.fence.mkdir()
+        said = self.in_process("""
+me = str(os.getpid())
+open(d + "/claim.1.1", "w").write(me); open(d + "/boot." + me + ".11111111-2222-3333-4444-555555555555", "w").close()
+print(k.OldFolder(d).install(), sorted(n.split(".")[0] for n in os.listdir(d)))
+""")
+        self.assertEqual(said, "True ['boot', 'pid']")
+        shutil.rmtree(self.fence)
+
+    def test_the_dialog_watcher_loads_the_older_kits_code_after_going_back(self):
+        """The kit up to v1.0.49 has no lib/fleet_roster_lock.py. Gone for one look only: an update half way through."""
+        lib = self.t / "kit" / "lib"
+        shutil.copytree(ROOT / "lib", lib, ignore=shutil.ignore_patterns("__pycache__"))
+        code = """
+import os, sys, time
+lib, back = sys.argv[1], sys.argv[2] == "back"; helper = lib + "/fleet_roster_lock.py"
+sys.path.insert(0, lib); import fleet_account_dialog as a
+class Reloaded(Exception): pass
+def ex(*x): raise Reloaded
+a.os.execve, a.watches_on, a.scan, a.fleet_table.pending = ex, lambda: True, lambda on: [], lambda: None
+n = [0]
+def sleep(s):
+    n[0] += 1
+    if n[0] == 2: os.rename(helper, helper + ".x")
+    if n[0] == 3 and not back: os.rename(helper + ".x", helper)
+    if n[0] > 20: raise SystemExit("no reload")
+a.time.sleep = sleep
+try: a.run(poll=0.01)
+except Reloaded: print("reloaded at look", n[0])
+"""
+        for how, want in (("back", (0, "reloaded at look 3\n")), ("half", (1, ""))):
+            with self.subTest(how):
+                got = subprocess.run([sys.executable, "-B", "-c", code, str(lib), how], env=self.env(), capture_output=True, text=True, timeout=60)
+                self.assertEqual((got.returncode, got.stdout), want, got.stderr)
+                if how == "back":
+                    os.rename(lib / "fleet_roster_lock.py.x", lib / "fleet_roster_lock.py")
 
     def test_a_dead_folder_met_by_old_and_new_writers_together(self):
         gone = subprocess.Popen(["true"])

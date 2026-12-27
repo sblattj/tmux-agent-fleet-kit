@@ -12,24 +12,30 @@ locks makes a plain FILE of that name, writes, and removes it before it lets go.
             killed: it is used as it is. `fleet tick` removes it too (clear)
   a folder  an older kit's writer has it: we wait, or take it over the older kits' way when that writer is gone, remove
             it and then make our file. The takeover code here is only for that; no writer of this kit makes the folder
-TERM, INT and HUP wait until the file is gone, so only kill -9 or a power cut leaves it (or a signal that ends a program
-with more threads at once). Local disks only: a network folder may not have these locks.
+TERM, INT, HUP and QUIT wait until the file is gone, so it takes kill -9, a power cut or a rarer signal to leave it (or
+one that ends a program with more threads at once). Local disks only: a network folder may not have these locks.
 
-bash opens the two and passes the open files: `fleet_roster_lock.py take STATE SECS FD FD` locks them and prints `locked`,
-or why not. The locks belong to the open files, so they stay with the shell when this ends. It starts on every bash
-write: keep the imports few.
+bash opens the two and passes the open files: `fleet_roster_lock.py take STATE SECS FD FD PIPE` locks them and prints
+`locked`, or why not. The locks belong to the open files, so they stay with the shell when this ends. PIPE is where the
+command that wants the write reads its result: once nobody reads there, that command was killed and nothing is written
+for it any more. This starts on every bash write: keep the imports few.
 Python 3.9+ stdlib only.
 """
 import errno
 import fcntl
 import os
+import select
 import signal
 import stat
 import sys
 import time
 
-STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-PAUSE = 0.01
+STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+
+
+def pause(began):
+    """Between two looks. Who has waited for 2 s looks more often, so that newer writers don't keep getting in first."""
+    time.sleep(0.01 if time.monotonic() - began < 2 else 0.001)
 
 
 class RosterLockTimeout(Exception):
@@ -38,6 +44,10 @@ class RosterLockTimeout(Exception):
 
 class Unavailable(RosterLockTimeout):
     pass
+
+
+class CallerGone(Exception):
+    """The command that wanted this write was killed."""
 
 
 def fence_path(state):
@@ -56,8 +66,22 @@ def failed(state, e):
     return Unavailable("could not lock %s: %s" % (os.path.join(state, "roster.json"), e))
 
 
-def _flock(fd, deadline):
+def caller_check(pipe):
+    """A function that raises CallerGone once nobody reads the pipe any more."""
+    if pipe is None or not stat.S_ISFIFO(os.fstat(pipe).st_mode):
+        return lambda: None
+    poll = select.poll()
+    poll.register(pipe, select.POLLHUP)  # macOS says nothing when no event is asked for
+
+    def check():
+        if any(got & (select.POLLERR | select.POLLHUP) for _, got in poll.poll(0)):
+            raise CallerGone
+    return check
+
+
+def _flock(fd, began, deadline, check):
     while True:
+        check()
         try:
             return fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
@@ -65,17 +89,19 @@ def _flock(fd, deadline):
                 raise
         if time.monotonic() >= deadline:
             raise TimeoutError
-        time.sleep(PAUSE)
+        pause(began)
 
 
-def take(state, fds, secs):
+def take(state, fds, secs, check=lambda: None):
     """Lock the open files, then make the file. Returns the signal mask to put back once the file is gone."""
-    deadline, old = time.monotonic() + secs, None
+    began, old = time.monotonic(), None
+    deadline = began + secs
     try:
         for fd in fds:
-            _flock(fd, deadline)
+            _flock(fd, began, deadline, check)
         old = OldFolder(fence_path(state))
         while True:
+            check()
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
             made = False
             try:
@@ -89,7 +115,7 @@ def take(state, fds, secs):
                 continue
             if time.monotonic() >= deadline:
                 raise TimeoutError
-            time.sleep(PAUSE)
+            pause(began)
     except TimeoutError:
         pid = old.pid() if old else ""
         raise RosterLockTimeout("could not lock %s within %gs%s" % (
@@ -358,19 +384,28 @@ class OldFolder:
 
 
 def main(argv):
-    if len(argv) == 5 and argv[0] == "take":
+    if len(argv) == 6 and argv[0] == "take":
+        signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl-C while we wait: no traceback
+        check = caller_check(int(argv[5]))
         try:
-            take(argv[1], [int(argv[3]), int(argv[4])], seconds(argv[2]))
+            take(argv[1], [int(argv[3]), int(argv[4])], seconds(argv[2]), check)
         except RosterLockTimeout as e:
             print(e)
             return 1
-        print("locked", flush=True)
+        except CallerGone:
+            return 1
+        try:
+            check()
+            os.write(1, b"locked\n")
+        except (CallerGone, OSError):  # killed just now: the lock is still ours, so its file can go
+            drop_file(argv[1])
+            return 1
         return 0  # the signals stay held to the end of this process: the shell has the lock now
     if len(argv) == 2 and argv[0] == "clear":
         if clear(argv[1]):
             print("cleared the roster lock file a killed writer left")
         return 0
-    sys.stderr.write("usage: fleet_roster_lock.py take STATE SECS FD FD | clear STATE\n")
+    sys.stderr.write("usage: fleet_roster_lock.py take STATE SECS FD FD PIPE | clear STATE\n")
     return 2
 
 

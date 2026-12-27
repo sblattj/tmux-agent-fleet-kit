@@ -1004,7 +1004,9 @@ def _stamp():
         try:
             out.append(os.stat(f).st_mtime)
         except OSError:
-            return None
+            if f != fleet_roster.fleet_roster_lock.__file__:
+                return None
+            out.append(None)  # issue #1114: a kit up to v1.0.49 doesn't have it, so going back must start that kit's code
     return out
 
 
@@ -1017,7 +1019,7 @@ def run(once=False, poll=None):
         return 0
     mesh._atomic_write(os.path.join(_dir(), "run.pid"), "%d\n" % os.getpid())
     poll = poll or mesh._env_float("FLEET_ACCOUNT_DIALOG_POLL", POLL)
-    born, off = _stamp(), None
+    born, off, last = _stamp(), None, None
     while True:
         on = watches_on()
         tabled = fleet_table.pending()
@@ -1037,11 +1039,14 @@ def run(once=False, poll=None):
             return 0
         time.sleep(poll if off is None else min(poll, 0.5))
         now = _stamp()
-        if now and now != born:  # fleet update changed the kit: run the new code
+        # fleet update changed the kit: run the new code. A file that is gone must be gone on two looks: an update may be
+        # half way through replacing it
+        if now and now != born and (None not in now or now == last):
             lk.close()
             # issue #923: and drop a static credential an older kit's start left in the env
             os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), "run", "--poll", str(poll)],
                       cred_env.clean(os.environ))
+        last = now
 
 
 def running():
