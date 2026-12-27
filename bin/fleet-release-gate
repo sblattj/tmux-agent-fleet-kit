@@ -81,8 +81,18 @@ def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# `git worktree` reads the commondir file of every worktree of the repo and dies on one that another `git worktree add`
+# (a second gate, a lane) has made but not filled yet: "failed to read .git/worktrees/wt/commondir: Undefined error: 0"
+HALF_MADE = re.compile(r"worktrees/[^/\n]+/commondir\b")
+HALF_MADE_TRIES = 20
+
+
 def git(repo, *args, check=True):
-    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    for left in reversed(range(HALF_MADE_TRIES)):
+        p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+        if p.returncode == 0 or not left or args[0] != "worktree" or not HALF_MADE.search(p.stderr):
+            break
+        time.sleep(0.25)
     if check and p.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {p.stderr.strip()}")
     return p.stdout.strip() if p.returncode == 0 else None

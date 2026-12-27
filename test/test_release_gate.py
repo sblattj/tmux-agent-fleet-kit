@@ -580,6 +580,41 @@ class ReleaseGate(unittest.TestCase):
         self.assertEqual(machines, ["tafk-gate-ubuntu2604", "tafk-gate-ubuntu2604-2"])
         self.assertEqual(os.listdir(os.path.join(self.state, "test-slots")), [".mutex"], "machine locks freed")
 
+    def half_made_worktree(self, heals):
+        """Another process's `git worktree add`, stopped between making its commondir file and filling it. HEALS: it
+        goes on once git has failed on it twice. -> (gate run, how often git failed on it)"""
+        self.git("worktree", "add", "-q", "--detach", os.path.join(self.tmp, "other"), "HEAD")
+        half = os.path.join(self.repo, ".git", "worktrees", "other", "commondir")
+        open(half, "w").close()
+        bin_dir, count = os.path.join(self.tmp, "gitbin"), os.path.join(self.tmp, "failed")
+        os.makedirs(bin_dir)
+        with open(os.path.join(bin_dir, "git"), "w") as f:
+            f.write(f"""#!/bin/bash
+"{shutil.which('git')}" "$@" 2>"{self.tmp}/err.$$"; rc=$?
+cat "{self.tmp}/err.$$" >&2
+if grep -q 'worktrees/other/commondir' "{self.tmp}/err.$$"; then
+  echo x >> "{count}"
+  if [ {int(heals)} = 1 ] && [ "$(wc -l < "{count}")" -ge 2 ]; then echo ../.. > "{half}"; fi
+fi
+exit $rc
+""")
+        os.chmod(os.path.join(bin_dir, "git"), 0o755)
+        p = self.gate("run", "--legs", "linux", PATH=bin_dir + os.pathsep + os.environ["PATH"])
+        return p, len(slurp(count).split())
+
+    def test_a_worktree_another_process_is_still_making_does_not_end_the_gate(self):
+        p, failed = self.half_made_worktree(heals=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(failed, 2, "the case never came up")
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 2, "the gate's own worktree is gone")
+
+    def test_a_worktree_that_stays_half_made_ends_the_gate_with_gits_words(self):
+        p, failed = self.half_made_worktree(heals=False)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("worktrees/other/commondir", p.stderr)
+        self.assertGreater(failed, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "linux.info")), "a leg ran")
+
     def test_two_gates_on_a_one_machine_pool_queue_instead_of_failing(self):
         res = self.two_gates(TAFK_GATE_MACHINES="1")
         for text, rc, out, logdir, sha in res:
