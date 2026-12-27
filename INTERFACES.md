@@ -3543,7 +3543,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   hold no desk, and `fleet desks off` goes on (issue #1124).
   A worker that would be `park` but has asked for a tool nobody answered gets ACTION `keep-tool-ask`, and one with an add
   on its way `keep-tool-add` (issue #1163; `--json` has it as `toolsWait`, `ask`, `add` or empty). `fleet cleanup` parks
-  neither, and does not forget the row of a parked one.
+  neither, and does not forget the row of a parked one; one that is `done` it does, since nobody can answer it any more.
+  `fleet night` leaves such a PR-loop lane up.
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
   of `type` `page` from a read-only `GET <CDP base>/json/list` (the same base as `fleet browse`, 1.5 s timeout);
   A = pages with a cdp-toolkit origin record `origin-chrome-<targetId>.json` in `$CDP_ARTIFACT_DIR` (default
@@ -6148,6 +6149,8 @@ Parts 4 to 6 below are how a launch uses the first two.
   | `TOOL-ADD`: an approved tool that isn't there | 30 minutes after the yes | every 30 minutes | ROUTE, with what holds it up, looked at then, and the `--now` command |
   | `ROLES-BROKEN`: no lane starts because of roles.toml | the launcher's own notice | every 30 minutes | ROUTE and DECIDE, with the line to mend and the lanes that wait |
 
+  Finding out what holds the adds up takes 12 s each and 30 s in all at most; an add past that is said without it. One whose
+  record is gone or damaged, so that nothing brings the tool, is said as that.
   An ask that is on its way counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
   `FLEET_TICK_READONLY=1` send none.
 - `$FLEET_STATE/tools-remind.json` (`{KEY: {last, n, decide}}`) says what was sent. It is written before the message, under
@@ -6161,5 +6164,5 @@ Parts 4 to 6 below are how a launch uses the first two.
   looks at, also with `[compact_loop]` switched off, and reads only what is new.
 - **Never parked** while an ask is open or an add on its way: `keep-tool-ask`, `keep-tool-add` (`fleet tick`).
 - **`fleet move`** (with `--back` and `--dry-run` too) refuses a lane that was given `browser` or `mcp:cdp-toolkit` by name, also an add still on its way, when a
-  launch on the other CLI could not give it; the check is the launcher's own, as a dry run, and nothing is closed first. An answer of `all` is not
+  launch on the other CLI could not give it; the check is the launcher's own, as a dry run with the lane's saved `--env`, `--mcp` and `--mcp-only`, and nothing is closed first. An answer of `all` is not
   refused: it means what that CLI has.

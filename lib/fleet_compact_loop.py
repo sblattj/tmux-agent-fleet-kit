@@ -336,7 +336,12 @@ def first_request(messages, since, point):
 
 def oc_session(lane):
     if "session" not in lane:
-        lane["session"] = http(lane["port"], "/session/%s" % lane["session_id"])
+        try:
+            lane["session"] = http(lane["port"], "/session/%s" % lane["session_id"])
+        except (OSError, ValueError) as e:  # a server that hangs is waited for once a tick, not by each check
+            lane["session"] = e
+    if isinstance(lane["session"], Exception):
+        raise lane["session"]
     return lane["session"]
 
 

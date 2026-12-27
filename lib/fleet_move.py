@@ -205,8 +205,10 @@ def move_plan(name, args):
 def no_browser(name, cli, row):
     """Why a launch of the lane on CLI could not give it the browser, or None. The launcher's own dry run says so, since a
     real start only drops a saved browser with a note."""
+    mcp = read(state() / "launch" / (name + ".launch.json"), {}).get("mcp") or {}  # the move takes these and the env along
+    flags = [x for flag, key in (("--mcp", "add"), ("--mcp-only", "only")) if mcp.get(key) for x in (flag, mcp[key])]
     p = subprocess.run([BIN / "fleet", "launch", "--dry-run", "--cli", cli, "--dir", row.get("dir") or ".", "--needs", "browser",
-                        name, "prompt", "x"], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+                        "--saved-env", *flags, name, "prompt", "x"], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
     m = re.search(r"--needs browser for [^:]*: (.*)", p.stderr)
     return m[1].strip().rstrip(".") if p.returncode and m else None
 

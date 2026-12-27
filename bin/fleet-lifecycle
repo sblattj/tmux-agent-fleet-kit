@@ -2001,7 +2001,8 @@ def cmd_scan(args):
     for f in fs:
         if f["role"] != "worker" or f["status"] not in ("parked", "done") or f["paneAlive"]:
             continue
-        if f["goalState"] not in ("stopped", "achieved", "none") or f["toolsWait"]:  # its row holds the ask (#1163)
+        if f["goalState"] not in ("stopped", "achieved", "none") or (f["toolsWait"] and f["status"] != "done"):
+            # a parked lane's row holds its ask (#1163); in one that is done nobody can answer it any more
             continue
         last = max(f["lastActive"], to_epoch(r[f["name"]].get("parkedAt")))
         if last and NOW - last > STALE:

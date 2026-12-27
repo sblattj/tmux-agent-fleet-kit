@@ -90,6 +90,16 @@ eq "two asks, and a denied one is over" "tools=base ask=T9:browser 1m,T10:web 3h
 eq "an imported lane that hasn't started here" "tools=base tools-pending=browser" "$(col d3)"
 eq "an approved one that waits for the next start" "tools=base tools-pending=mcp:docs" "$(col d4)"
 eq "a desk has no such column" "" "$(col DECIDE)"
+mkdir -p "$T/odd"
+python3 - "$R" "$T/odd/roster.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["a\ud800"] = {"role": "worker"}; d["a\nc1\ttools=all"] = {"role": "worker"}
+json.dump(d, open(sys.argv[2], "w"))
+PY
+o=$(FLEET_STATE=$T/odd python3 "$KIT/lib/fleet_tools_watch.py" ls 2>&1)
+eq "a damaged lane name takes no other lane's column" "13 0" "$(printf '%s\n' "$o" | grep -c '	tools=') $(printf '%s\n' "$o" | grep -c Traceback)"
+eq "and gives none a false one" "c1	tools=base,agents" "$(printf '%s\n' "$o" | grep '^c1	')"
 eq "every lane is still listed" 14 "$("$FLEET" ls 2>/dev/null | grep -c ' cli=')"
 
 # ---- (2) an ask nobody answers
@@ -140,6 +150,14 @@ inn "with the command" "$(last ROUTE TOOL-ADD)" "fleet tools add b1 browser --no
 later 20; hooks; eq "20 minutes on: not again" 1 "$(msgs ROUTE 'TOOL-ADD')"
 sess 1 shell; later 10; hooks; eq "30 minutes on: again" 2 "$(msgs ROUTE 'TOOL-ADD')"
 inn "and the reason is a new one, its turn being over" "$(last ROUTE TOOL-ADD)" "no empty prompt"
+# a look that hangs keeps nobody's reminder from going out: a kit whose lifecycle never answers
+mkdir -p "$T/slow/bin"; cp -R "$KIT/lib" "$T/slow/lib"
+printf '#!/bin/sh\nexec sleep 60\n' > "$T/slow/bin/fleet-lifecycle"; chmod +x "$T/slow/bin/fleet-lifecycle"
+later 30; s=$(date +%s); python3 "$T/slow/lib/fleet_tools_watch.py" remind >/dev/null 2>&1; s=$(( $(date +%s) - s ))
+inn "a look that hangs: the reminder goes out without the reason" "$(last ROUTE TOOL-ADD)" "its state could not be read in 12 s"
+t "well inside the minute it gets" test "$s" -lt 40
+edit 'del(.b1.toolsPending.ids)'; printf '{}' > "$FLEET_STATE/tools-remind.json"; hooks
+inn "an add whose record is damaged is said, not waited for in silence" "$(last ROUTE TOOL-ADD)" "gone or damaged, so nothing brings it"
 eq "an ask on its way is never called unanswered" "0 0" "$(msgs ROUTE 'TOOL-ASK') $(msgs DECIDE 'TOOL-ASK')"
 
 # ---- (4) a broken roles.toml
@@ -153,11 +171,20 @@ rm -f "$FLEET_STATE/tools-remind.json"; since 1810; hooks
 eq "30 minutes: ROUTE hears it again" 2 "$(msgs ROUTE 'ROLES-BROKEN')"
 eq "and DECIDE" 2 "$(msgs DECIDE 'ROLES-BROKEN')"
 inn "with the lanes that wait" "$(last ROUTE ROLES-BROKEN)" "Waiting: wait1, wait2"
-inn "and the line" "$(last ROUTE ROLES-BROKEN)" "worker"
+inn "says that it is the second time" "$(last ROUTE ROLES-BROKEN)" "(still, after 30m)"
+inn "and the line" "$(last ROUTE ROLES-BROKEN)" "mcp_deny"
 hooks; eq "2 minutes on: not again" 2 "$(msgs ROUTE 'ROLES-BROKEN')"
 later 30; hooks; eq "30 minutes on: again" 3 "$(msgs ROUTE 'ROLES-BROKEN')"
-printf '[mcp_deny]\nworker = ["docs"]\n' > "$FLEET_ROLES_FILE"; later 30; hooks
-eq "mended: nothing more" 3 "$(msgs ROUTE 'ROLES-BROKEN')"
+for bad in 1e999 NaN '"x"'; do  # a damaged note: the wait starts anew, and the asks are still said
+  sed -E "s/\"since\": *[^,}]*/\"since\": $bad/" "$FLEET_STATE/roles-broken.json" > "$T/rb" && cp "$T/rb" "$FLEET_STATE/roles-broken.json"
+  printf '{}' > "$FLEET_STATE/tools-remind.json"; n=$(msgs ROUTE 'ROLES-BROKEN')
+  printf '{}' > "$R"; addlane r1 claude worker "" "" "$(tools '["base"]' '["web"]' '[]' "[$(ask T7 web open 900 r1)]")"; m=$(msgs ROUTE 'TOOL-ASK')
+  hooks; eq "a note since $bad: an ask is said all the same" "$n $((m+1))" "$(msgs ROUTE 'ROLES-BROKEN') $(msgs ROUTE 'TOOL-ASK')"
+  later 30; s=$(date +%s); until [ "$(date +%s)" != "$s" ]; do sleep 0.1; done  # the key of its message holds the second
+  hooks; eq "and 30 minutes on so is the file" $((n+1)) "$(msgs ROUTE 'ROLES-BROKEN')"
+done
+printf '[mcp_deny]\nworker = ["docs"]\n' > "$FLEET_ROLES_FILE"; n=$(msgs ROUTE 'ROLES-BROKEN'); later 30; hooks
+eq "mended: nothing more" "$n" "$(msgs ROUTE 'ROLES-BROKEN')"
 t "and the note is gone" test ! -e "$FLEET_STATE/roles-broken.json"
 rm -f "$FLEET_ROLES_FILE"
 
@@ -211,6 +238,7 @@ for n in q0 q1 q2; do eval "sess \$s_$n idle"; done
 # parked long ago: what cleanup forgets
 addlane s0 claude worker "$(uid 1)" "" "$(with "$(tools '["base"]' '["browser"]')" '{"status":"parked","parkedAt":"2026-01-02T00:00:00Z"}')"
 addlane s1 claude worker "$(uid 1)" "" "$(with "$(tools '["base"]' '["browser"]' '[]' "[$(ask T11 browser open 60 s1)]")" '{"status":"parked","parkedAt":"2026-01-02T00:00:00Z"}')"
+addlane s2 claude worker "$(uid 1)" "" "$(with "$(tools '["base"]' '["browser"]' '[]' "[$(ask T12 browser open 60 s2)]")" '{"status":"done","parkedAt":"2026-01-02T00:00:00Z"}')"
 touch -t 202601010000 "$FLEET_CLAUDE_HOME/projects/slug/$(uid 1).jsonl"
 FLEET_NOW=$(( $(date +%s) + 172800 )) "$LC" cleanup --apply > "$T/clean" 2>&1  # two days on
 lstat() { jq -r --arg n "$1" 'if has($n) then .[$n].status // "live" else "forgotten" end' "$R"; }
@@ -219,6 +247,7 @@ out_ "not one with an open ask" "$(cat "$T/clean")" "QUIET q1 "
 out_ "nor one with an add on its way" "$(cat "$T/clean")" "QUIET q2 "
 eq "control: it forgets a row that is long done" forgotten "$(lstat s0)"
 eq "not one whose ask is open" parked "$(lstat s1)"
+eq "but one that is done: nobody can answer it any more" forgotten "$(lstat s2)"
 
 # ---- (7) TOOL-MISSING
 fresh; NOW_=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
@@ -252,12 +281,17 @@ sub=${f%.jsonl}/subagents; mkdir -p "$sub/workflows/wf_1"
 hooks; eq "what no subagent has is no missing tool" 0 "$(msgs ROUTE 'TOOL-MISSING m1 agents')"
 use z2 Agent >> "$sub/workflows/wf_1/agent-b.jsonl"; hooks; res z2 "$(no Agent)" >> "$sub/workflows/wf_1/agent-b.jsonl"; hooks
 eq "a subagent's call, its answer written a look later" 1 "$(msgs ROUTE 'TOOL-MISSING m1 agents')"
+edit '.m1.tools.out += ["tool:Monitor"]'
+use y6 Monitor >> "$f"  # its answer comes 300 KB and a look later
+python3 -c 'import json,sys; print(json.dumps({"type":"user","timestamp":sys.argv[1],"message":{"role":"user","content":"x"*300000}}))' "$NOW_" >> "$f"
+hooks; res y6 "$(no Monitor)" >> "$f"; hooks
+eq "an answer far behind its call" 1 "$(msgs ROUTE 'TOOL-MISSING m1 tool:Monitor')"
 printf '[compact_loop]\nlimit = 0\nrepeats = 0\n' > "$FLEET_ROLES_FILE"
 { use y5 Workflow; res y5 "$(no Workflow)"; } >> "$f"; hooks
 eq "also with the compaction checks off" 1 "$(msgs ROUTE 'TOOL-MISSING m1 tool:Workflow')"
 rm -f "$FLEET_ROLES_FILE" "$FLEET_STATE/compact-loop/m1.json"; hooks
-eq "a lost record says nothing twice" 4 "$(msgs ROUTE 'TOOL-MISSING')"
-edit --arg at "$(iso_ago -1)" '.m1.resumedAt = $at'; hooks; eq "nor does a reopen" 4 "$(msgs ROUTE 'TOOL-MISSING')"
+eq "a lost record says nothing twice" 5 "$(msgs ROUTE 'TOOL-MISSING')"
+edit --arg at "$(iso_ago -1)" '.m1.resumedAt = $at'; hooks; eq "nor does a reopen" 5 "$(msgs ROUTE 'TOOL-MISSING')"
 
 cx=$CODEX_HOME/sessions/2026/01/01/rollout-2026-01-01T00-00-00-$(uid 6).jsonl
 cxr() { jq -cn --arg at "$NOW_" --argjson p "$1" '{timestamp:$at,type:"response_item",payload:$p}'; }
@@ -297,6 +331,9 @@ ocs ses_m $((ms+1)) > "$T/oc/session.ses_m"; ocm invalid "$(gone docs_read)" > "
 printf '[%s]' "$(ocs ses_c $((ms+1)))" > "$T/oc/session.ses_m.children"; ocm invalid "$(gone webfetch)" > "$T/oc/session.ses_c.message"
 hooks; eq "OpenCode: its own answer to a call is" 1 "$(msgs ROUTE 'TOOL-MISSING m3 mcp:docs')"
 eq "and in a subagent's session" 1 "$(msgs ROUTE 'TOOL-MISSING m3 web: it called webfetch')"
+printf '[%s,%s]' "$(ocs ses_x $((ms+2)))" "$(ocs ses_c $((ms+2)))" > "$T/oc/session.ses_m.children"  # ses_x can't be read
+ocm invalid "$(gone task)" > "$T/oc/session.ses_c.message"; hooks
+eq "one session that can't be read doesn't hide the others" 1 "$(msgs ROUTE 'TOOL-MISSING m3 agents')"
 
 # ---- (8) a move that would lose the browser
 fresh; "$KIT/bin/fleet-goal" new "$T/mv.goal.json" --goal 'Move test' --report-to ROUTE >/dev/null
@@ -312,12 +349,18 @@ for c in codex opencode kiro agy; do
   eq "to $c, which can't give it here: refused" 1 "$rc"; inn "and why" "$o" "was given the browser, and $c can't give it here: "
   t "the row is as it was" cmp "$T/before" "$R"; t "and no move began" test ! -e "$FLEET_STATE/moves/mv1/transaction.json"
 done
-mv_ '["base","browser"]' '[]'; o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); rc=$?; eq "a dry run says so too" 1 "$rc"
-mv_ '["base"]' '[]' "$(mark '["browser"]' '[]' 60)"; "$FLEET" move mv1 --cli codex >/dev/null 2>&1; eq "and so does an add on its way" 1 $?
+mv_ '["base","browser"]' '[]'; o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); inn "a dry run says so too" "$o" "can't give it here: "
+mv_ '["base"]' '[]' "$(mark '["browser"]' '[]' 60)"; inn "and so does an add on its way" "$("$FLEET" move mv1 --cli codex 2>&1)" "can't give it here: "
 mv_ '["base"]' '["browser"]' '{"cliMoves":[{"cli":"codex","session_id":"old"}]}'; o=$("$FLEET" move mv1 --back 2>&1); inn "and --back" "$o" "can't give it here: "
 mv_ '["base"]' '[]'; o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); inn "control: without the browser it may go" "$o" "DRY RUN mv1 from=claude to=codex"
 mv_ '["all"]' '[]'; o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); inn "all means what the CLI has: it may go" "$o" "DRY RUN mv1"
 printf '[mcp_servers.cdp-toolkit]\ncommand = "true"\n' > "$CODEX_HOME/config.toml"
 mv_ '["base"]' '["browser"]'; o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); inn "control: a Codex that has it may take the lane" "$o" "DRY RUN mv1 from=claude to=codex"
+# the lane's own --env and --mcp count, since the move takes them along
+mkdir -p "$T/codex2" "$FLEET_STATE/launch"; mv "$CODEX_HOME/config.toml" "$T/codex2/config.toml"
+jq -cn --arg h "$T/codex2" '{env:{CODEX_HOME:$h},mcp:{add:"",only:""}}' > "$FLEET_STATE/launch/mv1.launch.json"
+o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); inn "a CODEX_HOME of the lane's own that has the browser: it may go" "$o" "DRY RUN mv1"
+mv "$T/codex2/config.toml" "$CODEX_HOME/config.toml"
+o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); inn "one that lacks it, though the default has it: refused" "$o" "can't give it here: "
 
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAIL"; exit 1; }

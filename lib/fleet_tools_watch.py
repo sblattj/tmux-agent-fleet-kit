@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
 import time
 
@@ -20,7 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ASK_EVERY, ADD_EVERY, ROLES_EVERY = 600, 1800, 1800
 TELL_DECIDE = 3     # with this reminder about an ask DECIDE hears of it too, once
 LINES = 20          # in one message to ROUTE
-LOOK_FOR = 30       # seconds for finding out what holds the adds up; the rest is said without a reason
+LOOK_FOR, ONE_LOOK = 30, 12  # seconds to find out what holds the adds up, all and each; the rest is said without a reason
+LANE = re.compile(r"[A-Za-z0-9._-]+\Z")  # a damaged key could print a line for another lane
 OPEN, COMING = "open", "coming"  # lib/fleet_tools_ask.py
 
 
@@ -42,8 +44,9 @@ def _names(*lists):
 
 
 def _mark(row):
+    """Its add, as far as it can be read: lib/fleet_tools_apply.py is stricter, see _add."""
     m = row.get("toolsPending")
-    return m if isinstance(m, dict) and isinstance(m.get("step"), str) else None
+    return m if isinstance(m, dict) else None
 
 
 def waits(row):
@@ -53,6 +56,24 @@ def waits(row):
     m, asks = _mark(row) or {}, _asks(row)
     return [a for a in asks if a.get("state") == OPEN], \
         _names(m.get("names"), m.get("more"), [a.get("name") for a in asks if a.get("state") == COMING])
+
+
+def _add(row):
+    """What the reminder goes by: the add as lib/fleet_tools_apply.py reads it, or a stand-in with `lost` when names are on
+    their way by the row and there is no such record, so nothing brings them."""
+    names = waits(row)[1]
+    if not names and not _mark(row):
+        return None
+    import fleet_tools_apply as apply
+    m = apply._mark(row) if _worker(row) else None
+    if m or not names:
+        return m
+    times = [a.get("answeredAt") or a.get("at") for a in _asks(row) if a.get("state") == COMING]
+    return {"id": "lost", "lost": True, "names": names, "at": max(times, key=epoch, default=None)}
+
+
+def _real(v):
+    return type(v) in (int, float) and abs(v) < 1e12  # neither NaN nor Infinity, which JSON can hold here
 
 
 def wants_browser(row):
@@ -122,7 +143,7 @@ def ls():
             seen[key] = launch.damaged(rec)
         return seen[key]
     for name, row in _roster().items():
-        if isinstance(row, dict) and _worker(row):
+        if isinstance(row, dict) and _worker(row) and LANE.match(name):
             try:
                 text = column(row, damaged, now)
             except Exception:  # noqa: BLE001  one lane's damaged record never hides the others
@@ -155,7 +176,7 @@ def due(seen, key, at, every, now):
     """Is it time for this reminder? `seen` is what was sent, and what this one leaves there is kept. A time that can't be
     right (damaged, or in the future after a clock went back) starts the wait anew: not a flood, and not silence."""
     st = seen.get(key)
-    if not (isinstance(st, dict) and all(type(st.get(k)) in (int, float) for k in ("last", "n"))):
+    if not (isinstance(st, dict) and all(_real(st.get(k)) for k in ("last", "n"))):
         if 0 < at <= now and now - at < every:
             seen.pop(key, None)  # its own time says when, nothing to keep yet
             return False
@@ -196,7 +217,7 @@ def _remind(state, now):
     was = _json(path)
     seen, keep, lines, late, adds = json.loads(json.dumps(was)), set(), [], [], []
     for lane, row in sorted(_roster().items()):
-        if not isinstance(row, dict) or row.get("status") in ("done", "archived"):
+        if not isinstance(row, dict) or not LANE.match(lane) or row.get("status") in ("done", "archived"):
             continue
         who = "%s:%s" % (lane, row.get("laneId") or "")
         for a in waits(row)[0]:
@@ -206,7 +227,7 @@ def _remind(state, now):
                 lines.append(ask_line(lane, a, now))
             if key in seen and seen[key]["n"] >= TELL_DECIDE and not seen[key].get("decide"):
                 late.append((key, lane, a))
-        m = _mark(row) if _worker(row) else None
+        m = _add(row)
         if m:
             key = "add:%s:%s" % (who, m.get("id"))
             keep.add(key)
@@ -246,7 +267,7 @@ def _remind(state, now):
     for to in (mesh.orch_name(), mesh.desk_name()) if broken else ():
         send(to, broken[0], broken[1])
     end = time.time() + LOOK_FOR  # last, since a look at a lane takes a moment and nothing else may wait for it
-    to_route([x for x in (add_line(lane, m, now, time.time() < end) for lane, m in adds) if x])
+    to_route([x for x in (add_line(lane, m, now, min(ONE_LOOK, end - time.time())) for lane, m in adds) if x])
 
 
 def ask_line(lane, a, now):
@@ -262,13 +283,24 @@ def decide_line(lane, a, now):
             shlex.quote(_word(a.get("name"))), shlex.quote(_word(a.get("id"))))
 
 
+class _Late(BaseException):
+    """Not an Exception, so nothing in the look takes it for a failure of its own and goes on."""
+
+
 def add_line(lane, m, now, look):
-    """What holds an add up, looked at now, not what its record says. None: nobody waits for it."""
+    """What holds an add up, looked at now for at most LOOK seconds, not what its record says. None: nobody waits for it."""
     names, do = _names(m.get("names"), m.get("more")), "--now closes it once its turn is over: "
-    why = "what holds it up was not looked at" if not look else None
-    if look:
+    why = "it wasn't looked at this time"
+    if m.get("lost"):
+        why, do = "its record in the roster is gone or damaged, so nothing brings it", "say it again: "
+    elif look > 0:
         import fleet_tools_apply as apply
-        try:
+
+        def late(*_):
+            raise _Late
+        was = signal.signal(signal.SIGALRM, late)
+        signal.setitimer(signal.ITIMER_REAL, look, 1)  # its state is asked of other programs, and one that hangs must not
+        try:                                        # keep the message from going out
             row = apply._row(lane)
             m = apply._mark(row)
             if not m:
@@ -283,8 +315,13 @@ def add_line(lane, m, now, look):
                 why = apply.closeable(lane, row, m)[0] or "nothing any more, so the next tick closes it and opens it again"
         except (apply.Wait, apply.asks.Refused) as e:
             why = str(e)
+        except _Late:
+            why = "its state could not be read in %d s" % look
         except Exception as e:  # noqa: BLE001  the reminder goes out all the same
             why = "can't tell (%s: %s)" % (type(e).__name__, e)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, was)
     why = _word(" ".join(why.split(": fleet tools add ")[0].splitlines()))
     return "TOOL-ADD %s: %s is approved and still not there (%s). What holds it up: %s. Next: %sfleet tools add %s %s --now" % (
         lane, _csv(names).replace(",", ", "), _age(epoch(m.get("at")), now), why, do, shlex.quote(lane), shlex.quote(",".join(names)))
@@ -303,7 +340,7 @@ def roles_broken(state, seen, keep, now):
                 os.unlink(note)
             return None
         st = _json(note)
-    since = st.get("since") if type(st.get("since")) in (int, float) else 0
+    since = st.get("since") if _real(st.get("since")) else 0
     lanes = sorted(st["lanes"]) if isinstance(st.get("lanes"), dict) else []
     key = "roles:%s:%d" % (st.get("what"), since)
     keep.add(key)
@@ -322,7 +359,7 @@ CLAUDE_SAYS = re.compile(r"<tool_use_error>Error: No such tool available: ([A-Za
 OPENCODE_SAYS = re.compile(r"The arguments provided to the tool are invalid: Model tried to call unavailable tool '([^']+)'\. Available tools: ")
 CODEX_SAYS = re.compile(r"unsupported call: (\S+)\Z")
 NEEDLE = {"claude": b"No such tool available", "codex": b"unsupported call: "}
-FIRST, BACK = 8 << 20, 256 << 10  # read of a file at the first look; and again, for the call a new result belongs to
+FIRST = 8 << 20  # read of a file at the first look; and again before new rows with the needle, for the call they belong to
 CODEX_TOOLS = {"agents": ("spawn_agent",)}
 
 
@@ -334,7 +371,11 @@ def group(cli, raw, out):
         server = fleet_tools.BROWSER if name == "browser" else name[4:] if name.startswith("mcp:") else None
         if server:
             prefix = fleet_tools.opencode_prefix(server)
-            if raw.startswith(prefix) if cli == "opencode" else re.match(r"mcp__(plugin_[A-Za-z0-9-]+_)?%s_" % re.escape(prefix), raw):
+            if cli == "opencode":
+                if raw.startswith(prefix):
+                    return name
+            elif re.match(r"mcp__(plugin_[A-Za-z0-9-]+_)?(%s|%s)_" % (re.escape(prefix), re.escape(re.sub("_+", "_", prefix))), raw):
+                # the second: Claude writes a run of _ in a claude.ai connector's name as one
                 return name
         elif raw in known.get(name, ()) or name == "tool:" + raw:
             return name
@@ -353,7 +394,7 @@ def _new_rows(path, at, needle):
         end = at + new.rfind(b"\n") + 1
         if needle not in new[:end - at]:
             return end, []
-        f.seek(max(0, at - BACK))
+        f.seek(max(0, at - FIRST))
         text = f.read(end - f.tell())
     rows = []
     for ln in text.splitlines():
@@ -427,19 +468,27 @@ def called(lane, st):
         if lane.get("opencodeApi") == "v2":
             return
         import fleet_compact_loop as loop
-        was, sid = st.get("updated"), lane["session_id"]
-        now = st["updated"] = dict(was) if isinstance(was, dict) else {}
+        was, sid, port = st.get("updated"), lane["session_id"], lane["port"]
+        seen = was if isinstance(was, dict) else {}
+        now = st["updated"] = dict(seen)
+        todo = [loop.oc_session(lane)]  # raises when the server doesn't answer: then nothing else is asked of it
         try:
-            subs = loop.http(lane["port"], "/session/%s/children" % sid) or []
+            todo += loop.http(port, "/session/%s/children" % sid) or []
         except (OSError, ValueError):  # an older server without that list: the lane's own calls still count
-            subs = []
-        for s in [loop.oc_session(lane)] + [s for s in subs if isinstance(s, dict) and isinstance(s.get("id"), str)]:
-            key, stamp = s.get("id") or sid, _ms(s, "updated")
-            if stamp and (stamp == now.get(key) or stamp < since):
+            pass
+        for i, s in enumerate(todo):
+            if not isinstance(s, dict) or (i and not isinstance(s.get("id"), str)):
                 continue
-            yield from opencode_missing(loop.oc_messages(lane) if key == sid else loop.http(
-                lane["port"], "/session/%s/message" % key, timeout=15), since)
-            now[key] = stamp
+            key, stamp = s["id"] if i else sid, _ms(s, "updated")
+            if stamp and (stamp == seen.get(key) or stamp < since):
+                continue
+            try:
+                yield from opencode_missing(loop.http(port, "/session/%s/message" % key, timeout=15) if i else loop.oc_messages(lane), since)
+                now[key] = stamp
+            except TimeoutError:
+                return  # it hangs, and each of the others would wait as long
+            except (OSError, ValueError):
+                continue  # one session that can't be read; it is asked again next time
         return
     path, find = lane.get("file"), {"claude": claude_missing, "codex": codex_missing}.get(cli)
     if not path or not find:

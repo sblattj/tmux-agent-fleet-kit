@@ -189,6 +189,8 @@ def plan(flag_desks=None):
             busy.append((lane, "%d unread message(s) under an hour old" % f["unreadYoung"]))
         elif f.get("bgShell"):  # issue #390: a park would kill it
             busy.append((lane, "a background command still runs in its session"))
+        elif f.get("toolsWait"):  # issue #1163: a parked lane is not where its tool is brought
+            busy.append((lane, "it asked for a tool nobody has answered" if f["toolsWait"] == "ask" else "a tool is on its way to it"))
         elif f.get("lastActive") and now - f["lastActive"] < idle:
             busy.append((lane, "active %s ago (night_lane_idle %s)" % (_age(now - f["lastActive"]), _age(idle))))
         else:
