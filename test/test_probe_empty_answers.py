@@ -122,7 +122,8 @@ class EmptyAnswers(unittest.TestCase):
     # ---- the other tools that take a path
     def test_log(self):
         self.assertIn("matches no file at HEAD", self.ok("git_log", path="nosuch"))
-        self.assertIn("matches no file at HEAD~1 or HEAD", self.ok("git_log", path="nosuch", ref="HEAD~1..HEAD"))
+        for ref in ("HEAD~1..HEAD", "HEAD~1..", "HEAD~1..."):
+            self.assertIn("matches no file at HEAD~1 or HEAD", self.ok("git_log", path="nosuch", ref=ref))
         self.assertEqual(self.ok("git_log", path="src", ref="HEAD~1..HEAD"), "(no commits)")
         self.assertEqual(self.ok("git_log", ref="HEAD..HEAD"), "(no commits)")
         self.assertIn("second", self.ok("git_log", path="test"))  # control
@@ -154,10 +155,12 @@ class EmptyAnswers(unittest.TestCase):
         repo = P.clone_dir(self.pid)
         os.symlink("src", os.path.join(repo, "swap"))
         text = self.ok("git_grep", pattern="retries", path="swap/gone.ts")
-        self.assertIn("the path swap/gone.ts (a link to src/gone.ts in the checkout, and that is what git was asked)", text)
-        self.assertIn("(no matches) (a link to src in", self.ok("git_grep", pattern="zebra-9", path="swap"))
-        self.assertIn("a link to src/gone.ts", self.ok("git_log", path="swap/gone.ts"))
-        self.assertNotIn("a link", self.ok("git_grep", pattern="retries", path="src/../nosuch"))  # control: no link
+        self.assertIn("the path swap/gone.ts (in the checkout that is src/gone.ts, which is what was looked at)", text)
+        self.assertIn("(no matches) (in the checkout that is src, ", self.ok("git_grep", pattern="zebra-9", path="swap"))
+        self.assertIn("in the checkout that is src/gone.ts", self.ok("git_log", path="swap/gone.ts"))
+        self.assertIn("(no commits) (in the checkout that is src,", self.ok("git_log", path="swap", ref="HEAD~1..HEAD"))
+        self.assertIn("(no differences) (in the checkout that is src,", self.ok("git_diff", path="swap"))
+        self.assertNotIn("in the checkout", self.ok("git_grep", pattern="retries", path="src/../nosuch"))  # control: no link
 
     def test_show_says_a_file_is_missing_not_the_ref(self):
         text, err = self.call("git_show", path="nosuch.txt")
@@ -189,6 +192,27 @@ class EmptyAnswers(unittest.TestCase):
         self.assertIn("passing out", text)
         self.assertIn(GONE, self.ok("git_log", path="never.txt"))  # control
 
+    def test_a_merge_that_left_the_path_alone_is_not_named(self):
+        repo = P.clone_dir(self.pid)
+
+        def git(*a):
+            subprocess.run(["git", "-C", repo, "-c", "user.name=Ann Example", "-c", "user.email=ann@example.com"] +
+                           list(a), check=True, stdout=subprocess.DEVNULL)
+
+        def change(name):
+            with open(os.path.join(repo, name), "a") as f:
+                f.write("more\n")
+            git("add", name)
+            git("commit", "-q", "-m", "change " + name)
+        git("checkout", "-q", "-b", "feature")
+        change("mine.txt")
+        git("checkout", "-q", "main")
+        change("README.md")
+        git("checkout", "-q", "feature")
+        git("merge", "-q", "--no-ff", "-m", "merge main", "main")
+        self.assertEqual(self.ok("git_log", path="README.md", ref="main..HEAD"), "(no commits)")
+        self.assertIn("change mine.txt", self.ok("git_log", path="mine.txt", ref="main..HEAD"))  # control
+
     def test_a_path_at_one_end_of_a_log_range(self):
         self.assertEqual(self.ok("git_log", path="test", ref="HEAD..HEAD~1"), "(no commits)")
 
@@ -204,7 +228,11 @@ class EmptyAnswers(unittest.TestCase):
             f.write('[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n')
         text = self.ok("git_grep", pattern="x", path="sub")
         self.assertNotIn(GONE, text)
-        self.assertIn("links or submodules", text)
+        self.assertIn("submodules or files git takes as binary", text)
+        subprocess.run(["git", "-C", repo, "update-index", "--cacheinfo", "160000,%s,sub" % ("1" * 40)], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=Ann Example", "-c", "user.email=ann@example.com", "commit",
+                        "-q", "-m", "bump"], check=True)
+        self.assertIn("Subproject commit " + "1" * 40, self.ok("git_diff", base="HEAD~1", head="HEAD", path="sub"))
         os.mkdir(os.path.join(repo, "bare"))
         self.assertEqual(self.ok("read", path="bare"), "(empty folder)")
         subprocess.run(["git", "-C", repo, "symbolic-ref", "HEAD", "refs/heads/unborn"], check=True)

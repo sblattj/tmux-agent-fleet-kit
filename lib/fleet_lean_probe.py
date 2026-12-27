@@ -29,8 +29,14 @@ RULES = "probe-rules.md"
 END = "<!-- end of probe rules -->"  # the last line of that file: without it the file was cut short
 # mesh tools a probe has no use for, over the ones roles/probe.claude.json already denies; its inbox stays
 MESH_EXTRA = ("decision_refresh", "decision_revise", "outbox_verify", "peer_list", "side_end", "side_list", "side_start")
-# lean_probe where a key goes (line start, after a table's dot, in an inline table), also misspelled; not in a value
-NAMED = re.compile(r"""^[\W_]*lean[\W_]*prob|^[^=]*\.\s*["']?lean[\W_]*prob|[{,]\s*["']?lean[\W_]*prob\w*["']?\s*=""", re.I)
+# the key's name, also behind a prefix (export, fleet_), but not a longer name (lean_problem, lean-probe-3)
+NAMED = re.compile(r"(?<![a-z])lean[\W_]*prob(?:e?s?)(?![a-z]|[-_]\w)", re.I)
+QUOTED = re.compile(r"""("(?:\\.|[^"\\])*"|'[^']*')(\s*[=:])?|#.*""")
+
+
+def names_it(line):
+    """Does this line name lean_probe outside a comment and a quoted value? A quoted key counts."""
+    return bool(NAMED.search(QUOTED.sub(lambda m: m.group(0) if m.group(2) else " _ ", line)))
 
 
 def config_dir():
@@ -39,16 +45,16 @@ def config_dir():
 
 
 def setting():
-    """(value, error): error when roles.toml can't say, so a mistyped "off" is never taken for on.
+    """(value, error): error when roles.toml can't say, so an "off" that didn't load is never taken for on.
 
-    The key counts only when the file names it once and that line loaded. Anything else that looks like it (in a table,
-    misspelled, no equals sign, twice) is an error: the text is what tells, since each such line fails in its own way."""
+    The key counts only when one line names it and that line loaded. In a table, without an equals sign, twice or with
+    a bad value is an error. The text is what tells, since each such line fails to load in its own way."""
     s, path, err = fleet_roles.load(warn=False)
-    if err and (err.startswith("can't read") or "key lean_probe:" in err):
+    if err and err.startswith("can't read"):
         return None, "%s: %s" % (path, err)
     try:
         with open(path, encoding="utf-8-sig") as f:
-            named = [n for n, line in enumerate(f, 1) if NAMED.search(line.split("#")[0])]
+            named = [n for n, line in enumerate(f, 1) if names_it(line)]
     except FileNotFoundError:
         named = []
     except (OSError, ValueError) as e:

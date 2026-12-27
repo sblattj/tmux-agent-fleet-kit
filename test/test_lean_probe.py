@@ -26,8 +26,10 @@ LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
 STUBS = os.path.join(ROOT, "test", "stubs")
 sys.path.insert(0, LIB)
+sys.path.insert(0, os.path.join(ROOT, "test"))
 import fleet_lean_probe as L  # noqa: E402
 import fleet_probe_contract  # noqa: E402
+import loopback_httpd  # noqa: E402
 
 OWN = "OWN-RULE-7731: never read the attic folder."
 END = "<!-- end of probe rules -->"
@@ -316,14 +318,20 @@ class Text(Lean):
                     "\ufeff" + off, "'lean_probe' = \"off\"\n", "[lean_probe]\n", 'lean_probe.mode = "off"\n',
                     'lean-probe = "off"\n', 'Lean_Probe = "off"\n', 'lean_probes = "off"\n', 'lean_prob = "off"\n',
                     off + off, 'lean_probe = "on"\n[cli]\n' + off, "cli." + off,
-                    'cli = {desks = "claude", lean_probe = "off"}\n'):  # an "off" in the wrong place or spelling
+                    'cli = {desks = "claude", lean_probe = "off"}\n',
+                    'export lean_probe="off"\n', 'cost_cap = 80 lean_probe = "off"\n', '[cli] lean_probe = "off"\n',
+                    'lean_probe = "on"\nexport lean_probe = "off"\n', 'fleet_lean_probe = "off"\n', "no_lean_probe = true\n",
+                    'info_pane_tint = "#18202e", lean_probe = "off"\n', 'roles = { "lean_probe" : "off" }\n'):  # an "off" in the wrong place or spelling
             self.write("config/roles.toml", bad)
             p = self.plan()
             self.assertFalse(p["lean"], bad)
             self.assertTrue(p["why"].startswith("warn: "), (bad, p))
         for text, lean in (("# lean_probe = off\n", True), ('lean_probe = "on"  # not lean_probe = "off"\n', True),
                            ('[cli]\nnope = "kit-lean-probe, lean_probe"\n', True), ('no_such_key = ["a", "lean-probe"]\n', True),
-                           ('note = "a clean problem"\n', True), (off + "no_such_key = 1\n", False)):  # control: a comment is no setting, a real one holds
+                           ('note = "a clean problem"\n', True), ('cost_source = "acme {lean_probe=1}"\n', True),
+                           ("lean_problem = 1\n", True), ('[model]\nlean-probe-3 = "opus"\n', True),
+                           ('[mcp_deny]\nworker = [\n"lean-probe",\n]\n', True), ("clean_probe = 1\n", True),
+                           ("foo = key lean_probe_x: y\n", True), (off + "no_such_key = 1\n", False)):  # control: a comment is no setting, a real one holds
             self.write("config/roles.toml", text)
             p = self.plan()
             self.assertEqual((p["lean"], p.get("why", "").startswith("warn: ")), (lean, False), text)
@@ -418,7 +426,7 @@ class RealClaude(Lean):
 
             def log_message(self, *a):
                 pass
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api)
+        srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), Api)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             env = dict(self.env, ANTHROPIC_BASE_URL="http://127.0.0.1:%d" % srv.server_port, ANTHROPIC_API_KEY="none",

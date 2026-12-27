@@ -643,8 +643,8 @@ def _tree_has(repo, ref, rel, literal):
 
 
 def _linked(path, rel):
-    """What to add behind PATH when check_path followed a link in the checkout: git was asked about REL, not PATH."""
-    return "" if os.path.normpath(path) == rel else " (a link to %s in the checkout, and that is what git was asked)" % cap(rel, 200)
+    """What to add behind PATH when check_path turned it into another one (a link in the checkout): REL was asked for."""
+    return "" if os.path.normpath(path) == rel else " (in the checkout that is %s, which is what was looked at)" % cap(rel, 200)
 
 
 def no_file(path, rel, refs, literal, done="looked at"):
@@ -685,13 +685,13 @@ def v_git_log(pid, a):
     if out:
         return out
     if rel:  # git leaves out a file that came and went on a merged side branch, unless asked for the full history
-        out = run_git(repo, args[:head] + ["--full-history"] + args[head:])
+        out = run_git(repo, args[:head] + ["--full-history", "--simplify-merges"] + args[head:])
         if out:
             return out
-    ends = re.split(r"\.\.\.?", a.get("ref") or "HEAD")
+    ends = [e or "HEAD" for e in re.split(r"\.\.\.?", a.get("ref") or "HEAD")]  # HEAD~1.. ends at HEAD
     if rel and not any(_tree_has(repo, e, rel, False) for e in ends):
         return no_file(a["path"], rel, ends, False)
-    return "(no commits)"
+    return "(no commits)" + (_linked(a["path"], rel) if rel else "")
 
 
 def v_git_show(pid, a):
@@ -712,7 +712,7 @@ def v_git_show(pid, a):
 def v_git_diff(pid, a):
     repo = clone_dir(pid)
     base = check_ref(a.get("base") or "HEAD~1")
-    args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", base]
+    args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", base]  # a bump shows
     if a.get("head"):
         args.append(check_ref(a["head"]))
     rel = check_path(repo, a["path"]) if a.get("path") else None
@@ -724,7 +724,7 @@ def v_git_diff(pid, a):
     ends = [base, a.get("head") or "HEAD"]
     if rel and not any(_tree_has(repo, e, rel, False) for e in ends):
         return no_file(a["path"], rel, ends, False, "compared")
-    return "(no differences)"
+    return "(no differences)" + (_linked(a["path"], rel) if rel else "")
 
 
 def v_git_blame(pid, a):
@@ -761,7 +761,7 @@ def v_git_grep(pid, a):
     if rel and not _tree_has(repo, at[0], rel, True):
         return no_file(a["path"], rel, at, True, "searched")
     if not run_git(repo, ["grep", "-l", "-I", "-e", ""] + where, ok_codes=(0, 1), extra_env=literal):
-        return "nothing was searched: %s at %s holds no text to search (only binary or empty files, links or submodules)" % (
+        return "nothing was searched: %s at %s holds no text to search (only empty files, links, submodules or files git takes as binary)" % (
             "the path " + cap(a["path"], 200) + _linked(a["path"], rel) if rel else "the clone", at[0])
     return "(no matches)" + (_linked(a["path"], rel) if rel else "")
 
