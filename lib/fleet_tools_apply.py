@@ -555,7 +555,8 @@ def _look_again(lane, box):
     def edit(row, tools, m):
         gone = [n for n in m["names"] if n in bad]
         m["names"] = [n for n in m["names"] if n not in bad]
-        ids = [a["id"] for a in tools["asks"] if a["id"] in m["ids"] and gone and (a["name"] in gone + tools["out"] or not m["names"])]
+        lost = gone + tools["out"] + ["all"] * ("all" not in m["names"])  # `all` is not given with one of its tools gone
+        ids = [a["id"] for a in tools["asks"] if a["id"] in m["ids"] and gone and (a["name"] in lost or not m["names"])]
         for a in tools["asks"]:
             if a["id"] in ids:
                 a["state"] = asks.COMING
@@ -620,11 +621,11 @@ def _tell(lane):
     _die("told")
 
     def edit(row, tools, m):
-        more, ids, why, now = m.get("more") or [], m.get("moreIds") or [], m.get("moreWhy") or "", m.get("nowFor")
-        by = m.get("by") or "route:"
+        more, ids, why, now = m.get("more") or [], m.get("moreIds") or [], m.get("moreWhy") or "", m.get("nowFor") or []
+        by, by_all = m.get("by") or "route:", m.get("byAll") or []
         m.clear()
         if more:
-            m.update(new_mark(more, ids, why, by, now, row.get("laneId")))
+            m.update(new_mark(more, ids, why, by, now, row.get("laneId")), byAll=by_all)
     _edit(lane, edit)
     return down
 

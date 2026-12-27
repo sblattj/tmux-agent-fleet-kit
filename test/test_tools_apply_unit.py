@@ -497,6 +497,72 @@ class Lanes(Case):
                     self.assertEqual((r["toolsPending"] or {}).get("names"), None if len(denied) == 2 else [tools[1]])
                     self.assertEqual((self.states()["T2"], r["tools"]["adds"]), ("open", tools[1:] if len(denied) == 1 else []))
 
+    def test_a_name_that_went_back_can_be_added_again_beside_the_wider_one(self):
+        for given in ("web", "tool:Workflow"):
+            with self.subTest(given):
+                r = self.row(names=("web",), ids=("T2",), adds=("agents",))
+                r["tools"]["out"], r["toolsPending"] = ["web", "tool:Workflow"], None
+                r["tools"]["asks"][0]["state"] = "open"
+                self.put(A=r)
+                asks.add("A", given, "")
+                self.assertEqual(self.get()["toolsPending"]["names"], [given])
+                self.assertEqual(self.states(), {"T2": "coming" if given == "web" else "open"}, "no yes without the tool")
+
+    def unanswered(self, *names):
+        tools = ["tool:Workflow", "tool:ScheduleWakeup"]
+        r = self.row(adds=(), names=names, ids=["T%d" % (i + 1) for i in range(len(names))])
+        r["blockedTools"], r["toolsPending"] = ",".join(t[5:] for t in tools), None
+        r["tools"].update(answer=asks.launch.UNANSWERED, out=list(tools))
+        for a in r["tools"]["asks"]:
+            a["state"] = "open"
+        self.up["A"] = True
+        self.put(A=r)
+        return tools
+
+    def test_all_is_open_again_when_a_later_start_lost_one_of_its_tools(self):
+        tools = self.unanswered("all")
+        asks.add("A", "all", "")
+        r = self.get()
+        r["tools"]["out"], r["resumedAt"] = tools[:1], "2026-02-01T00:00:00Z"
+        r["tools"]["asks"][0]["state"] = "approved"
+        r["toolsPending"].update(step="telling", seen=["2026-01-01T00:00:00Z", None], snap=tools)
+        self.put(A=r)
+        with mock.patch.object(ap, "_script", lambda lane: ""):
+            ap.run("A")
+        self.assertEqual((self.states(), self.get()["tools"]["adds"]), ({"T1": "open"}, tools[1:]))
+        self.assertNotIn("T1", self.to("A")[0])
+        self.assertIn("(T1)", self.to("ROUTE")[0])
+
+    def test_a_yes_to_all_can_be_taken_back_without_an_answer(self):
+        tools = self.unanswered("all")
+        asks.add("A", "all", "")
+        asks.deny("T1", "no")
+        r = self.get()
+        self.assertEqual((self.states(), r["tools"]["adds"], r["keepTools"], r["toolsPending"]), ({"T1": "denied"}, [], "", None))
+        for first in (True, False):  # what ROUTE named itself stays
+            with self.subTest(first):
+                self.unanswered("all")
+                for given in (tools[0], "all") if first else ("all", tools[0]):
+                    asks.add("A", given, "")
+                asks.deny("T1", "no")
+                self.assertEqual(self.get()["tools"]["adds"], tools[:1])
+        self.unanswered("all", tools[0])  # so does one with an ask of its own
+        asks.add("A", "all", "")
+        asks.deny("T1", "no")
+        r = self.get()
+        self.assertEqual((self.states(), r["tools"]["adds"], r["toolsPending"]["names"]), ({"T1": "denied", "T2": "coming"}, tools[:1], tools[:1]))
+        r["toolsPending"]["step"] = "opening"
+        self.put(A=r)
+        with self.assertRaisesRegex(asks.Refused, "can't be denied any more"):
+            asks.deny("T2", "no")
+
+    def test_now_for_the_wider_name_is_not_said_for_what_it_brings(self):
+        self.wider()
+        asks.add("A", "agents", "", True)
+        self.assertTrue(self.get()["toolsPending"]["now"])
+        asks.deny("T1", "no")
+        self.assertEqual((self.get()["toolsPending"]["names"], self.get()["toolsPending"]["now"]), (["web"], False))
+
     def test_a_yes_said_after_the_wider_one_outlasts_its_deny(self):
         self.wider()
         asks.add("A", "agents", "")

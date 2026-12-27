@@ -6108,7 +6108,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   reopen; the run holds the lane's own lifecycle lock. A run that was killed is finished by the next one, by what it sees: a
   lane that still runs from its old start was not closed, a pane that a cut-off start left is closed, and the message has a key,
   so it is written once. Several adds go into one reopen; an add that comes while the lane is being opened gets the next one,
-  also when that start fails (`more`). `nowFor` holds the names `--now` was said for, `sent` those given in the running session,
+  also when that start fails (`more`). `nowFor` holds the names `--now` was said for, `byAll` the tools only a yes to `all` brought (a lane without an answer), `sent` those given in the running session,
   `seen` the start that was looked at: a lane that was started once more before it heard is looked at again. A retired lane's add
   ends without a word and its ask counts as `approved`; one parked for the night waits until it is opened again.
 - **The check** goes by what the start did: the lane runs since then, `out` doesn't hold the name, and (Claude, a Codex
@@ -6118,7 +6118,7 @@ Parts 4 to 6 below are how a launch uses the first two.
 - **When it isn't there**, can't be given any more or the lane doesn't open with it: that name, and no other, leaves `adds`, the lane runs on the set it had, the ask is
   `open` again and ROUTE hears why. After three tries ROUTE and DECIDE hear it once, also that a lane doesn't start at all.
 - `fleet tools deny ID` takes back a yes until the lane is being closed, or given that tool in its running session; from then on it is refused. One that
-  waits for the next reopen (`more`) can still be denied. An ask that a wider name answers (`web`, by `agents`) is in `adds` and in the mark by its own name too, so a deny of the wider one leaves it on its way; it can't be denied itself while the wider one brings it. A lane without an answer has the tools in both, never `all`.
+  waits for the next reopen (`more`) can still be denied. An ask that a wider name answers (`web`, by `agents`) is in `adds` and in the mark by its own name too, so a deny of the wider one leaves it on its way; it can't be denied itself while the wider one brings it. A lane without an answer has the tools in both, never `all`; a deny of its ask for `all` takes back the tools nobody said yes to by name. A name the last start left out can be added again, also when a wider one stayed.
 - **OpenCode 1, held back by a permission only:** the tool is allowed in the running session (`PATCH /session/ID`), without a
   reopen and also in a turn. Such a rule wins over every config, so none is sent when its pattern could also match a permission
   the worker's role file sets (`bash`, `question`, ...), any other rule that isn't a plain allow, or a tool of another server: then it
