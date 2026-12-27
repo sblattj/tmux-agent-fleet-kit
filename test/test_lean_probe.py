@@ -11,6 +11,7 @@ starts to load.
 import http.server
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -326,17 +327,55 @@ class Text(Lean):
             p = self.plan()
             self.assertFalse(p["lean"], bad)
             self.assertTrue(p["why"].startswith("warn: "), (bad, p))
+        for text in ('[cli]\nnope = "lean_probe"\n', "lean_problem = 1\n", '[model]\nlean-probe-3 = "opus"\n',
+                     "lean_porbe = 'off'\n", 'lean = "off"\n', '[lean]\nprobe = "off"\n', 'lean_pr\nobe = "off"\n',
+                     "cost_tag = 'a', lean_probe = 'off'\n", '"lean\\u005fprobe" = "off"\n', "turn lean_probe off\n",
+                     "lena_pr\n#obe = 'off'\n", "le\n#an_probe = 'off'\n", 'lean_probe = "\\u006fn"\n', 'lean_probe = "on"\nlean_probe = "on"\n'):  # in doubt: full
+            self.write("config/roles.toml", text)
+            p = self.plan()
+            self.assertEqual((p["lean"], p["why"].startswith("warn: ")), (False, True), text)
         for text, lean in (("# lean_probe = off\n", True), ('lean_probe = "on"  # not lean_probe = "off"\n', True),
-                           ('[cli]\nnope = "kit-lean-probe, lean_probe"\n', True), ('no_such_key = ["a", "lean-probe"]\n', True),
-                           ('note = "a clean problem"\n', True), ('cost_source = "acme {lean_probe=1}"\n', True),
-                           ("lean_problem = 1\n", True), ('[model]\nlean-probe-3 = "opus"\n', True),
-                           ('[mcp_deny]\nworker = [\n"lean-probe",\n]\n', True), ("clean_probe = 1\n", True),
-                           ("foo = key lean_probe_x: y\n", True), (off + "no_such_key = 1\n", False)):  # control: a comment is no setting, a real one holds
+                           ('cost_source = "acme {lean_probe=1}"\n', True), ('cost_tag = "lean-probe"\n', True),
+                           ('[mcp_deny]\nworker = ["lean-probe"]\n', True), ('[model]\nprobe = "opus"\n', True),
+                           ("[model]\nprobe = \n", True), ("no_such_key = 1\n", True), ("nonsense\n[nope]\nx = 1\n", True),
+                           ('nonsense\n# lean_probe = "off"\n', True), ("nonsense\n# the probe\n", True),
+                           ("  lean_probe='on'\t# yes\n", True), ("\n", True),
+                           (off + "no_such_key = 1\n", False)):  # control: another key's mistake is not ours
             self.write("config/roles.toml", text)
             p = self.plan()
             self.assertEqual((p["lean"], p.get("why", "").startswith("warn: ")), (lean, False), text)
-        self.write("config/roles.toml", "no_such_key = 1\n")
-        self.assertTrue(self.plan()["lean"])  # control: another key's mistake is not ours
+
+    def test_every_other_setting_leaves_it_alone(self):
+        """Each known key with a value that can't be read, or misspelled by one letter, still starts lean."""
+        import fleet_roles
+        for k in [k for k in fleet_roles.TOP if k != "lean_probe"] + ["[%s]" % t for t in fleet_roles.TABLES]:
+            for line in (k + " = ?", k[:2] + k[3:] + ' = "x"'):
+                self.write("config/roles.toml", line + "\n")
+                with mock.patch.dict(os.environ, self.env):
+                    self.assertEqual(L.setting(), ("on", None), line)
+
+    def test_a_damaged_line_never_starts_lean(self):
+        """Up to three random edits of an "off" line, alone or among other settings. What is left out: a line that became
+        a comment, and one that now plainly says on."""
+        seed = int(os.environ.get("FLEET_LEAN_PROBE_SEED") or random.randrange(10 ** 9))
+        rnd, done, chars = random.Random(seed), 0, "abelnoprf_-=\"' .#[]{},;:0\n\t\\\u0435\u2028\ufeff"
+        with mock.patch.dict(os.environ, self.env):
+            for _ in range(int(os.environ.get("FLEET_LEAN_PROBE_ROUNDS") or 3000)):
+                line = rnd.choice(('lean_probe = "off"', 'lean_probe="off"  # full starts', "lean_probe = 'off'"))
+                for _ in range(rnd.randint(1, 3)):
+                    at, how = rnd.randrange(len(line)), rnd.randrange(6)
+                    a, c, b = line[:at], line[at], line[at + 1:]
+                    line = (a + b, a + rnd.choice(chars) + c + b, a + rnd.choice(chars) + b, a + b[:1] + c + b[1:],
+                            a + c + c + b, a + c.swapcase() + b)[how]
+                before, after = rnd.choice((("", ""), ("cost_cap = 80\n", ""), ('cost_tag = "x"\n', "\n[cli]\n"),
+                                            ("[cli]\n", ""), ('lean_probe = "on"\n', ""), ("cost_cap = 80 ", ""),
+                                            ('cost_tag = "a", ', ""), ("cli = { ", " }")))
+                if line.lstrip().startswith("#") or re.search(r"""(?m)^\s*lean_probe\s*=\s*(["'])on\1\s*(#.*)?$""", line):
+                    continue
+                done += 1
+                self.write("config/roles.toml", before + line + after + "\n")
+                self.assertNotEqual(L.setting()[0], "on", "seed %d: %r" % (seed, before + line + after))
+        self.assertGreater(done, 100)
 
 
 class OpenCode(Lean):

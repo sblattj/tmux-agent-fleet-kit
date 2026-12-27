@@ -29,14 +29,29 @@ RULES = "probe-rules.md"
 END = "<!-- end of probe rules -->"  # the last line of that file: without it the file was cut short
 # mesh tools a probe has no use for, over the ones roles/probe.claude.json already denies; its inbox stays
 MESH_EXTRA = ("decision_refresh", "decision_revise", "outbox_verify", "peer_list", "side_end", "side_list", "side_start")
-# the key's name, also behind a prefix (export, fleet_), but not a longer name (lean_problem, lean-probe-3)
-NAMED = re.compile(r"(?<![a-z])lean[\W_]*prob(?:e?s?)(?![a-z]|[-_]\w)", re.I)
-QUOTED = re.compile(r"""("(?:\\.|[^"\\])*"|'[^']*')(\s*[=:])?|#.*""")
+KEY = "leanprobe"  # lean_probe without what is not a letter
+SETS = re.compile(r"""[ \t]*lean_probe[ \t]*=[ \t]*(["'])(on|off)\1[ \t]*(#.*)?""")
+STRING = r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[\w.+-]+)"""
+HEADER = re.compile(r"\s*\[[\w. -]+\]\s*(?:#.*)?")
+PLAIN = re.compile(r"\s*(?:%s|\[\s*(?:%s\s*,?\s*)*\])\s*(?:#.*)?" % (STRING, STRING))  # one value, or one list of them
 
 
-def names_it(line):
-    """Does this line name lean_probe outside a comment and a quoted value? A quoted key counts."""
-    return bool(NAMED.search(QUOTED.sub(lambda m: m.group(0) if m.group(2) else " _ ", line)))
+def resembles(text):
+    """Could TEXT be a damaged lean_probe?"""
+    return distance(text) <= 3
+
+
+def distance(text):
+    """How many letters TEXT's nearest piece is away from lean_probe: lost, added, changed or swapped. 0 with "lean"."""
+    text = "".join(c for c in text.lower() if c.isalpha())
+    rows = [[0] * (len(text) + 1)]  # rows[i][j]: the edits that turn i letters of the name into a piece ending at j
+    for i, k in enumerate(KEY, 1):
+        rows.append([i])
+        for j, c in enumerate(text, 1):
+            rows[i].append(min([rows[i - 1][j] + 1, rows[i][j - 1] + 1, rows[i - 1][j - 1] + (k != c)] + [
+                rows[i - 2 - a][j - 2 - b] + 1 + a + b for a in range(3) for b in range(3 - a)  # swapped, a or b between
+                if i > 1 + a and j > 1 + b and k == text[j - 2 - b] and c == KEY[i - 2 - a]]))
+    return 0 if "lean" in text else min(rows[-1])
 
 
 def config_dir():
@@ -45,24 +60,48 @@ def config_dir():
 
 
 def setting():
-    """(value, error): error when roles.toml can't say, so an "off" that didn't load is never taken for on.
+    """(value, error). It is on when roles.toml has no such setting, or one plain line that says on.
 
-    The key counts only when one line names it and that line loaded. In a table, without an equals sign, twice or with
-    a bad value is an error. The text is what tells, since each such line fails to load in its own way."""
-    s, path, err = fleet_roles.load(warn=False)
-    if err and err.startswith("can't read"):
-        return None, "%s: %s" % (path, err)
+    Nothing here lists wrong spellings. A line the loader took as another setting is that setting; anything else that
+    resembles lean_probe, wherever it is, is an error, and the caller then starts full. A comment line is no setting."""
+    path = fleet_roles.path()
     try:
-        with open(path, encoding="utf-8-sig") as f:
-            named = [n for n, line in enumerate(f, 1) if names_it(line)]
+        with open(path) as f:
+            text = f.read()
     except FileNotFoundError:
-        named = []
+        return fleet_roles.KIT_TOP["lean_probe"], None
     except (OSError, ValueError) as e:
         return None, "can't read %s (%s)" % (path, getattr(e, "strerror", None) or "not text")
-    if named and (len(named) > 1 or "lean_probe" not in s):
-        return None, '%s:%s: lean_probe goes in once, above the first [table], as lean_probe = "on" or "off"' % (
-            path, ",".join(map(str, named)))
-    return s.get("lean_probe", fleet_roles.KIT_TOP["lean_probe"]), None
+    _, findings, _ = fleet_roles.read(text)
+    bad = {e.line for e in findings}
+    took = {n: (table, k) for table, keys in fleet_roles.parse(text, []).items() for k, (_, n) in keys.items()
+            if n not in bad}
+    said, odd, left = [], [], []
+
+    def look():  # the lines in a row that nobody took, as one text: a stray line break can split the name
+        if resembles(" ".join(line for _, line in left)):
+            odd.extend(n for n, _ in left)
+        left.clear()
+    for n, line in enumerate(text.splitlines(), 1):
+        table, k = took.get(n, (None, None))
+        if (table, k) == ("top", "lean_probe") and SETS.fullmatch(line):
+            said.append(SETS.fullmatch(line).group(2))
+        elif k and k != "lean_probe" and PLAIN.fullmatch(line.split("=", 1)[1]):
+            look()
+            if (table != "top" or k not in fleet_roles.TOP) and resembles(k):
+                odd.append(n)
+        elif line.lstrip().startswith("#"):  # a comment, unless a stray break put the end of the name there
+            if left and distance(" ".join(x for _, x in left) + line) < distance(line):
+                left.append((n, line))
+        elif n not in bad and HEADER.fullmatch(line):
+            look()
+        elif line.strip():
+            left.append((n, line))
+    look()
+    if odd or len(said) > 1:
+        return None, '%s%s: lean_probe goes in once, on a line of its own above the first [table], as ' \
+            'lean_probe = "on" or "off"' % (path, ":" + ",".join(map(str, odd)) if odd else "")
+    return said[0] if said else fleet_roles.KIT_TOP["lean_probe"], None
 
 
 def read(path):
