@@ -360,11 +360,21 @@ def role_files_elsewhere(cli):
         "codex": ("CODEX_HOME", ".codex", "fleet-*.config.toml"),
         "kiro": ("KIRO_HOME", ".kiro", "agents/fleet-*.json"),
         "agy": ("FLEET_AGY_HOME", ".gemini", "config/agents/fleet-*.md"),
+        "opencode": ("FLEET_OC_CONFIG_DIR", "", "opencode.json"),
     }.get(cli, (None, None, None))
     if not var:
         return ""
     root = os.environ.get(var) or os.path.join(home(), default)
-    if glob.glob(os.path.join(glob.escape(root), pattern)):
+    if cli == "opencode" and not os.environ.get(var):
+        root = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home(), ".config"), "opencode")
+    found = glob.glob(os.path.join(glob.escape(root), pattern))
+    if cli == "opencode" and found:
+        try:
+            with open(found[0], encoding="utf-8", errors="replace") as f:
+                found = '"fleet-' in f.read()
+        except OSError:
+            pass
+    if found:
         return ""
     return "; no role files in %s: if they are in another folder, set %s to it first" % (root, var)
 

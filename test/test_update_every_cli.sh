@@ -324,8 +324,7 @@ new_home elsewhere
 CODEX_HOME=$H/other inst codex
 update
 eq "elsewhere: update exits 4, the marker stays old" "$rc $(marker codex)" "4 v$A"
-has "elsewhere: says to set CODEX_HOME, and how to drop it" '^FAIL no role files for codex in .*set CODEX_HOME to it.*delete .*/installed/codex$' "$tmp/update.log"
-has "elsewhere: names codex with its command" '^STILL OLD: codex .*fleet install codex --no-desks$' "$tmp/update.log"
+has "elsewhere: names codex, how to drop it, CODEX_HOME and the command" '^STILL OLD: codex: no role files .*delete .*/installed/codex.*set CODEX_HOME to it first.*fleet install codex --no-desks$' "$tmp/update.log"
 has "elsewhere: doctor's line has the variable too" 'no role files in .*set CODEX_HOME to it first' <(fleet doctor install 2>/dev/null)
 eq "elsewhere: doctor says it too" "$(doc codex)" "stale fleet install codex --no-desks"
 CODEX_HOME=$H/other fleet rules refresh > "$tmp/scope.log" 2>&1
@@ -351,7 +350,16 @@ eq "folder back: the named command brings it up to date" "$? $(marker codex) $(s
 new_home blockonly; inst codex
 rm "$H"/.codex/fleet-*.config.toml; update
 eq "block only: update exits 4, the marker stays old" "$rc $(marker codex)" "4 v$A"
-has "block only: named" '^FAIL no role files for codex in ' "$tmp/update.log"
+has "block only: named" '^STILL OLD: codex: no role files for codex in ' "$tmp/update.log"
+# it doesn't hold back a scope move of the others, and with FLEET_CLIS leaving it out it is no error
+inst kiro; fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
+eq "block only: a scope move goes through, and still exits 4" "$? $(fleet rules scope)" "4 global"
+echo 'FLEET_CLIS="claude,kiro"' >> "$H/.config/fleet/rules.env"; fleet rules refresh > "$tmp/scope.log" 2>&1
+eq "block only, not in FLEET_CLIS: exits 0" "$? $(marker codex)" "0 v$A"
+has "block only, not in FLEET_CLIS: a note with the command" '^note: codex was not refreshed.*fleet install codex --no-desks$' "$tmp/scope.log"
+FLEET_CLIS="claude codex" fleet rules refresh > "$tmp/scope.log" 2>&1
+eq "block only, in FLEET_CLIS: exits 4 (control)" "$?" 4
 rm "$H/.config/fleet/installed/codex"; fleet rules refresh > "$tmp/scope.log" 2>&1
 eq "block only: without the marker nothing is left to say" "$? $(grep -c 'STILL OLD\|no role files' "$tmp/scope.log")" "0 0"
 
@@ -379,6 +387,16 @@ inside kiro "$H/.kiro/steering"
 inside agy "$H/.gemini/config/skills"
 inside agy "$H/.gemini/config/rules"
 inside opencode "$P"
+if [ "$(id -u)" != 0 ]; then
+  printf 'v0.0.1 2026-01-01T00:00:00Z\n' > "$H/.config/fleet/installed/opencode"
+  chmod 311 "$H/.local/share"; fleet rules refresh > "$tmp/scope.log" 2>&1
+  eq "inside: ~/.local/share without listing is fine" "$? $(marker opencode)" "0 v$(cat "$K/VERSION")"
+  chmod 755 "$H/.local/share"
+fi
+printf 'v0.0.1 2026-01-01T00:00:00Z\n' > "$H/.config/fleet/installed/opencode"
+has "doctor: OpenCode's folder variable" 'set FLEET_OC_CONFIG_DIR to it first' <(FLEET_OC_CONFIG_DIR=$H/none fleet doctor install 2>/dev/null)
+eq "doctor: no such hint where the files are" "$(fleet doctor install 2>/dev/null | grep -c 'FLEET_OC_CONFIG_DIR to it')" 0
+fleet rules refresh > "$tmp/scope.log" 2>&1
 # in lanes scope no home config has a rules copy, so a rules place that is away is no reason to stop
 fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
 mv "$H/.codex/AGENTS.md" "$H/md.disk" 2>/dev/null; ln -s "$H/nowhere/x" "$H/.codex/AGENTS.md"

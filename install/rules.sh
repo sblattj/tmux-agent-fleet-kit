@@ -205,7 +205,10 @@ cli_away() { # cli
     codex) at=("$CODEX_HOME_DIR" "$CODEX_HOME_DIR/rules" "$CODEX_HOME_DIR/rules/fleet-outbox.rules" "$CODEX_HOME_DIR"/fleet-*.config.toml)
       rules=("$CODEX_MD") ;;
     opencode) at=("$OC")
-      if oc_agents; then at+=("$data" "$data/opencode-goal-pro-max-complete-plugin" "$data/opencode-compact-at-token-limit"); fi ;;
+      if oc_agents; then
+        [ -x "$data" ] || at+=("$data")  # it needs no listing
+        at+=("$data/opencode-goal-pro-max-complete-plugin" "$data/opencode-compact-at-token-limit")
+      fi ;;
     kiro) at=("${KIRO_AGENTS%/agents}" "$KIRO_AGENTS" "$KIRO_AGENTS"/fleet-*.json)
       rules=("${KIRO_STEER%/*}" "$KIRO_STEER") ;;
     agy) at=("${AGY_AGENTS%/config/agents}" "${AGY_AGENTS%/agents}" "$AGY_AGENTS" "$AGY_AGENTS"/fleet-*.md "$AGY_SKILLS")
@@ -228,7 +231,17 @@ not_found_text() { # cli
     kiro) at=${KIRO_HOME:-$HOME/.kiro} var=KIRO_HOME ;;
     agy) at=${FLEET_AGY_HOME:-$HOME/.gemini} var=FLEET_AGY_HOME ;;
   esac
-  printf '%s\n' "no role files for $1 in $at, so nothing there was refreshed. If they are in another folder, set $var to it for this and every later update. If $1 should have none, delete $FC_FLEET_DIR/installed/$1"
+  printf '%s\n' "no role files for $1 in $at, so none were refreshed. If $1 should have none, delete $FC_FLEET_DIR/installed/$1. If they are in another folder, set $var to it first, for this and every later update. Then run: fleet install $1 --no-desks$(install_flags "$1")"
+}
+# FLEET_CLIS (env, else rules.env), when set, is the list of CLIs in use, as in fleet doctor: one it leaves out is never
+# a reason for exit 4
+unlisted() { # cli
+  local v
+  if [ -n "${FLEET_CLIS+x}" ]; then v=$FLEET_CLIS
+  else v=$(sed -n 's/^[[:space:]]*FLEET_CLIS=//p' "$FC_FLEET_DIR/rules.env" 2>/dev/null | tail -1 | tr -d "\"'"); fi
+  v=$(printf '%s' "$v" | tr ',\t' '  ')
+  [ -n "${v// /}" ] || return 1
+  case " $v " in *" $1 "*) return 1 ;; esac
 }
 
 # Everything one CLI has from the kit, in one go. It runs in a subshell of its own (refresh_every), so a problem with one
@@ -284,7 +297,7 @@ refresh_one() { # cli
   mark=$FC_FLEET_DIR/installed/$cli
   if [ "$FC_DRY" = 0 ] && [ -z "$NO_MARK" ] && [ -f "$mark" ] && [ "$(cut -d' ' -f1 "$mark")" != "v$(tr -d ' \n' < "$FC_REPO/VERSION")" ]; then
     if [ "$cli" = claude ] || role_files "$cli"; then fc_mark_installed "$cli"
-    elif ! cli_gone "$cli"; then fc_die "$(not_found_text "$cli")"; fi
+    elif ! cli_gone "$cli"; then exit 42; fi  # refresh_every says it
   fi
 }
 # issue #542: after `fleet uninstall` the role files and skills stay, but the names they carry are gone with rules.env, so
@@ -298,18 +311,19 @@ no_layer_behind() {
     [ -f "$FC_FLEET_DIR/installed/$cli" ] && [ "$(cut -d' ' -f1 "$FC_FLEET_DIR/installed/$cli")" != "$v" ] || continue
     if ! cli_gone "$cli" && away=$(cli_away "$cli"); then
       printf 'STILL OLD: %s: %s can not be opened; bring it back or make it readable, then run: fleet install %s --no-desks%s\n' "$cli" "$away" "$cli" "$(install_flags "$cli")" >&2
-      rc=4; continue
+      unlisted "$cli" || rc=4
+      continue
     fi
     if role_files "$cli"; then
       if cli_gone "$cli"; then gone_note "$cli"; continue; fi  # nothing to bring up to date until it is back
       printf 'STILL OLD: %s has role files from an older kit, and without the rules layer they are not refreshed; to bring both back up to date, run: fleet install %s --no-desks%s\n' "$cli" "$cli" "$(install_flags "$cli")" >&2
-      rc=4
+      unlisted "$cli" || rc=4
     elif [ "$cli" = claude ]; then fc_mark_installed claude
     elif ! cli_gone "$cli"; then fc_warn "$(not_found_text "$cli")"; fi
   done
   return $rc
 }
-BEHIND="" FC_NOTE_LATER=1
+BEHIND="" NOFILES="" FC_NOTE_LATER=1
 refresh_every() {
   local cli rc
   fc_gone_roles  # once, not once per CLI
@@ -318,7 +332,11 @@ refresh_every() {
     set +e  # not `( ... ) ||`: bash ignores set -e inside that, and a failed step would pass
     ( set -e; refresh_one "$cli" ); rc=$?
     set -e
-    [ "$rc" = 0 ] || BEHIND="$BEHIND $cli"
+    if [ "$rc" = 0 ]; then continue; fi
+    if unlisted "$cli"; then
+      fc_say "note: $cli was not refreshed; FLEET_CLIS leaves it out, so that is no error. To refresh it: fleet install $cli --no-desks$(install_flags "$cli")"
+    elif [ "$rc" = 42 ]; then NOFILES="$NOFILES $cli"
+    else BEHIND="$BEHIND $cli"; fi
   done
 }
 fc_rm_dir() {
@@ -422,7 +440,7 @@ case $cmd in
         FC_RULES_SCOPE=lanes; fc_write_fleet_md
         fc_warn "the rules scope stays lanes, because not every CLI could move. Fix what is named here, then run again: fleet rules refresh --rules-scope global"
       else
-        lanes_dir_done
+        case " $NOFILES " in *" opencode "*) ;; *) lanes_dir_done ;; esac  # an opencode.json elsewhere may use them
         for cli in claude codex opencode kiro agy; do
           if want "$cli" || [ ! -f "$FC_FLEET_DIR/installed/$cli" ] || cli_gone "$cli"; then continue; fi
           fc_warn "$cli was left out of this move (--cli) and has no fleet rules until you run: fleet install $cli --no-desks$(install_flags "$cli")"
@@ -433,7 +451,8 @@ case $cmd in
       fi
     fi
     fc_unknown_note
-    if [ -n "$BEHIND" ]; then
+    if [ -n "$BEHIND$NOFILES" ]; then
+      for cli in $NOFILES; do printf 'STILL OLD: %s: %s\n' "$cli" "$(not_found_text "$cli")" >&2; done
       for cli in $BEHIND; do
         printf 'STILL OLD: %s has files from an older kit; fix what the WARN or error line above names, then run: fleet install %s --no-desks%s\n' "$cli" "$cli" "$(install_flags "$cli")" >&2
       done

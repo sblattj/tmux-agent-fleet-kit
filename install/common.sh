@@ -481,7 +481,7 @@ fc_jq_edit() {
 fc_phys() {
   local p=$1 rest=""
   while [ ! -d "$p" ] && [ "$p" != / ] && [ "$p" != . ]; do rest=/$(basename "$p")$rest; p=$(dirname "$p"); done
-  printf '%s%s' "$(cd "$p" && pwd -P)" "$rest"
+  printf '%s%s' "$(cd "$p" 2>/dev/null && pwd -P)" "$rest"
 }
 
 # fc_git_root <path>: the top of the git work tree that holds <path> (or would hold it); empty when none or no git.
