@@ -368,7 +368,9 @@ class Lanes(Case):
                 self.assertEqual(self.spawned, [])
         self.assertEqual((self.opened, self.told), ([], []))
         self.put(A=self.row("telling", status="parked", closed=True))
-        self.assertEqual((ap.run("A"), self.opened), (0, ["A"]), "control: a lane that is only down is opened")
+        with mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", False)):
+            ap.run("A")
+        self.assertEqual(self.opened, ["A"], "control: a lane that is only down is opened")
 
     def test_an_add_during_a_start_that_fails(self):
         self.put(A=self.row("opening", status="parked"))
@@ -428,7 +430,9 @@ class Lanes(Case):
                 m = self.get()["toolsPending"]
                 self.assertEqual((m["step"], m["tries"], self.opened, self.told), (step, 0, [], []))
         shutil.rmtree(lock)
-        self.assertEqual((ap.run("A"), self.opened), (0, ["A"]), "control: it goes on once that is over")
+        with mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", False)):
+            ap.run("A")
+        self.assertEqual(self.opened, ["A"], "control: it goes on once that is over")
 
     def test_a_retired_lane_s_ask_is_over_too(self):
         self.put(A=self.row("telling", names=(), ids=(), adds=("web",), status="done", more={"retiredAt": "2026-01-02T00:00:00Z"},
@@ -519,7 +523,7 @@ class Lanes(Case):
         self.put(A=r)
         return tools
 
-    def test_all_is_open_again_when_a_later_start_lost_one_of_its_tools(self):
+    def test_all_waits_on_when_a_later_start_lost_one_of_its_tools(self):
         tools = self.unanswered("all")
         asks.add("A", "all", "")
         r = self.get()
@@ -527,11 +531,14 @@ class Lanes(Case):
         r["tools"]["asks"][0]["state"] = "approved"
         r["toolsPending"].update(step="telling", seen=["2026-01-01T00:00:00Z", None], snap=tools)
         self.put(A=r)
-        with mock.patch.object(ap, "_script", lambda lane: ""):
+        with mock.patch.object(ap, "_script", lambda lane: ""), mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", False)):
             ap.run("A")
-        self.assertEqual((self.states(), self.get()["tools"]["adds"]), ({"T1": "open"}, tools[1:]))
+        m = self.get()["toolsPending"]
+        self.assertEqual((self.states(), self.get()["tools"]["adds"], m["names"], m["ids"]), ({"T1": "coming"}, tools, tools[:1], ["T1"]))
         self.assertNotIn("T1", self.to("A")[0])
-        self.assertIn("(T1)", self.to("ROUTE")[0])
+        self.assertEqual(self.to("ROUTE"), [])
+        asks.deny("T1", "no")  # the yes to `all` still is what brings it
+        self.assertEqual((self.states(), self.get()["toolsPending"]), ({"T1": "denied"}, None))
 
     def test_a_yes_to_all_can_be_taken_back_without_an_answer(self):
         tools = self.unanswered("all")
@@ -654,6 +661,18 @@ class Lanes(Case):
                 self.assertEqual((m["now"], m["nowFor"], self.states()), (True, ["web"], {"T1": "coming"}))
                 with self.assertRaises(asks.Nothing):
                     asks.add("A", "all", "", True)
+
+    def test_now_said_with_a_standing_all_beside_a_new_name_counts_for_both(self):
+        r = self.row(names=("web",), ids=("T1",), adds=("all", "web"))
+        r["tools"]["out"] = ["web", "tool:Artifact"]
+        r["tools"]["asks"].append({"id": "T2", "name": "tool:Artifact", "state": "open", "why": "w", "by": "A"})
+        self.put(A=r)
+        asks.add("A", "all,tool:Artifact", "", True)
+        with self.assertRaises(asks.Nothing):
+            asks.add("A", "all,tool:Artifact", "", True)
+        asks.deny("T2", "no")
+        m = self.get()["toolsPending"]
+        self.assertEqual((m["names"], m["now"], m["nowFor"]), (["web"], True, ["web"]))
 
     def test_a_second_yes_outlasts_the_look_at_a_start_that_lost_the_tool(self):
         r = self.row("telling", names=("web",), ids=("T1",), adds=("web",), nowFor=["web"], now=True)
@@ -818,16 +837,65 @@ class Lanes(Case):
         self.up["A"] = True
         return r
 
-    def test_a_later_start_without_the_wider_name_opens_its_ask(self):
+    def test_what_a_later_start_lost_waits_for_the_next_reopen_with_its_ask(self):
         r = self.again(["agents", "web"], ("agents", "mcp:docs"), ("T7",), ("agents", "mcp:docs"))
         r["tools"]["asks"][0].update(name="web", state="approved")
         self.put(A=r)
-        with mock.patch.object(ap, "_script", lambda lane: ""):
+        with mock.patch.object(ap, "_script", lambda lane: ""), mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", False)):
             ap.run("A")
-        self.assertEqual(self.states(), {"T7": "open"})
+        m = self.get()["toolsPending"]
+        self.assertEqual((self.states(), m["step"], m["names"], m["ids"], m["tries"]), ({"T7": "coming"}, "waiting", ["agents"], ["T7"], 1))
         self.assertNotIn("T7", self.to("A")[0])
+        self.assertEqual(self.to("ROUTE"), [])
 
-    def test_route_hears_of_a_loss_after_its_first_message(self):
+    def test_what_later_starts_lose_each_time_ends_after_three_tries(self):
+        self.put(A=self.again(["web", "agents"], ("web",), ("T7",), ("web",)))
+        tells, starts, real = [], [], ap._look
+
+        def reopen(*a):
+            starts.append(1)
+            r = self.get()
+            r["resumedAt"], r["status"], self.up["A"] = "2026-06-01T00:00:%02dZ" % len(starts), "live", True
+            r["tools"]["out"] = ["agents"]
+            self.put(A=r)
+            return True, ""
+
+        def call(*a, **k):
+            r = self.get()
+            r["status"], self.up["A"] = "parked", False
+            self.put(A=r)
+            return 0, ""
+
+        def look(lane, box):  # it comes with each reopen, and a start from outside loses it before the lane is told
+            real(lane, box)
+            tells.append(1)
+            r = self.get()
+            r["resumedAt"] = "2027-01-01T00:00:%02dZ" % len(tells)
+            r["tools"]["out"] = ["web", "agents"]
+            self.put(A=r)
+        with mock.patch.object(ap, "_script", lambda lane: ""), mock.patch.object(ap, "_look", look), \
+                mock.patch.object(ap, "_reopen", reopen), mock.patch.object(ap, "_call", call), \
+                mock.patch.object(ap, "closeable", lambda *a: (None, True)):
+            for _ in range(6):
+                if self.get()["toolsPending"]:
+                    ap.run("A")
+        self.assertEqual((len(starts), len(tells), self.states(), self.get()["toolsPending"]), (2, 2, {"T7": "open"}, None))  # and the first
+        self.assertEqual([len(self.to(x)) for x in ("ROUTE", "DECIDE")], [1, 1])
+
+    def test_a_wider_name_added_since_brings_the_ask_of_what_was_lost(self):
+        for wide in ("agents", "all"):
+            for now in (True, False):
+                with self.subTest(wide=wide, now=now):
+                    r = self.again(["web", "agents"], ("web",), ("T7",), ("web",))
+                    r["tools"]["asks"][0]["state"] = "approved"
+                    self.put(A=r)
+                    asks.add("A", wide, "", now)
+                    ap._look_again("A", asks.Box("A", self.get(), ["web"]))
+                    m = self.get()["toolsPending"]
+                    self.assertEqual((self.states(), sorted(m["more"]), m["moreIds"], m["missing"], m["now"]),
+                                     ({"T7": "coming"}, sorted([wide, "web"]), ["T7"], [], now))
+
+    def test_route_hears_once_of_what_failed_though_another_was_lost_since(self):
         keys = []
         with mock.patch.object(ap.mesh, "deliver", lambda f, to, text, message_key="", **k: (keys.append((to, message_key)), "delivered")[1]):
             for start in (None, ["2025-01-01T00:00:00Z", None]):
@@ -836,10 +904,11 @@ class Lanes(Case):
                 r["tools"]["asks"][0]["state"] = "approved"
                 r["toolsPending"]["seen"] = start or ap._start_of(r)
                 self.put(A=r)
-                with mock.patch.object(ap, "_script", lambda lane: ""):
+                with mock.patch.object(ap, "_script", lambda lane: ""), mock.patch.object(ap, "closeable", lambda *a: ("busy", False)):
                     ap.run("A")
         mine = [k for to, k in keys if to == "ROUTE"]
-        self.assertEqual((len(mine), len(set(mine))), (2, 2))
+        self.assertEqual((len(mine), len(set(mine))), (2, 1))  # one key: the second is the same message
+        self.assertEqual((self.get()["toolsPending"]["names"], self.states()), (["web"], {"T7": "coming"}))
 
     def test_an_add_said_again_takes_nothing_away(self):
         r = self.row(names=("agents",), ids=(), adds=("web", "agents"))
@@ -869,7 +938,8 @@ class Lanes(Case):
                 r = self.row(step, closed=True, tries=3, down=True, final=True, **mark)
                 r["tools"]["out"] = ["agents"]
                 self.put(A=r)
-                ap.run("A")
+                with mock.patch.object(ap, "_script", lambda lane: ""):
+                    ap.run("A")
                 self.assertNotIn("NOT RUNNING", str(self.told))
                 self.assertIsNone(self.get()["toolsPending"])
 
@@ -889,12 +959,13 @@ class Lanes(Case):
                     self.put(A=r)
                     self.up["A"] = True
                     return True, ""
-                with mock.patch.object(ap, "_reopen", reopen), mock.patch.object(ap, "_script", lambda lane: ""):
+                with mock.patch.object(ap, "_reopen", reopen), mock.patch.object(ap, "_script", lambda lane: ""), \
+                        mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", False)):
                     ap.run("A")
                 self.assertEqual(any("Added: web." in t for t in self.to("A")), bool(said), self.told)
-                self.assertEqual(self.states(), {"T7": "approved" if said else "open"})
-                self.assertEqual(self.get()["tools"]["adds"], ["web"] if said else [])
-                self.assertEqual(any("Not added: web" in t for t in self.to("ROUTE")), not said)
+                self.assertEqual(self.states(), {"T7": "approved" if said else "coming"})
+                self.assertEqual((self.get()["tools"]["adds"], self.to("ROUTE")), (["web"], []))
+                self.assertEqual((self.get()["toolsPending"] or {}).get("names"), None if said else ["web"])
 
     def test_only_the_refused_name_goes_back(self):
         r = self.row(names=("web", "mcp:gone"), ids=("T7", "T8"), adds=("web", "mcp:gone"))

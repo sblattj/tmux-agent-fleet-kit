@@ -602,7 +602,8 @@ def add(lane, given, why, now=False):
             by_name = n in good or n in mine or n in before and n not in old
             return [n] * by_name + ["all"] * ("all" in good and n != "all" and tools["answer"] == launch.UNANSWERED) or old.get(n) or [n]
         # an `all` that stands already waits for nothing, but --now said with it is for what it brings and is on its way
-        brought = [n for n in old if now and n not in wait and _waits(box, row, tools, n) and box.covers(good, n)
+        stands = [n for n in good if now and n not in new + wait]
+        brought = [n for n in old if stands and n not in wait and _waits(box, row, tools, n) and box.covers(stands, n)
                    and not set(old[n]) & set(mark.get("nowFor") or [])]
         if not (new or done or brought or any(set(words(n)) - set(old.get(n) or []) or now and
                                    set(words(n)) & set(good) - set(mark.get("nowFor") or []) for n in wait)):
@@ -613,9 +614,10 @@ def add(lane, given, why, now=False):
         # what it has already stays out of the mark, else a reopen that fails would take it away
         said = list(dict.fromkeys(new + had + wait + brought + single([a["name"] for a in done if _waits(box, row, tools, a["name"])]))) or good
         ids = [a["id"] for a in done]
-        yes, now_for = {n: list(dict.fromkeys((old.get(n) or []) + words(n))) for n in said}, good if now else []
-        if now and not any(set(good) & set(ws) for ws in yes.values()):
-            now_for = list(dict.fromkeys(w for ws in yes.values() for w in ws))  # `all` stands already, and this answers a name that went back
+        yes, now_for = {n: list(dict.fromkeys((old.get(n) or []) + words(n))) for n in said}, list(good) if now else []
+        for n in yes if stands else ():
+            if not set(good) & set(yes[n]) and box.covers(stands, n):
+                now_for += [w for w in yes[n] if w not in now_for]
         if any(_waits(box, row, tools, n) for n in said + [a["name"] for a in done]):
             _can_reopen(lane, row)
             for a in done:
@@ -628,7 +630,7 @@ def add(lane, given, why, now=False):
                 if to[0] == "names":
                     mark.update(why=why or mark.get("why") or "")
                 else:
-                    mark.update(moreWhy=why or mark.get("moreWhy") or "")
+                    mark.update(moreWhy=why or mark.get("moreWhy") or "", spent=0)  # a new yes gets all its tries
                 mark.pop("waits", None)
             else:
                 mark = apply.new_mark(said, ids, why, "%s:%s" % (kind, name), now_for, row.get("laneId"), yes)
@@ -687,10 +689,10 @@ def deny(which, why):
 def _settle(mark):
     """`yes` and `nowFor` hold only what a name of the mark still goes by, and `now` follows from them."""
     names, more = mark["names"], mark.get("more") or []
+    mark["yes"] = {n: _yes(mark, n) for n in names + more}
     if mark.get("step") in ("back", "telling"):  # that reopen is over, and so is the --now said for it: ROUTE may add the same once more
         names = []
-    mark["yes"] = {n: _yes(mark, n) for n in names + more}
-    mark["nowFor"] = [w for w in mark.get("nowFor") or [] if any(w in ws for ws in mark["yes"].values())]
+    mark["nowFor"] = [w for w in mark.get("nowFor") or [] if any(w in mark["yes"][n] for n in names + more)]
     mark["now"] = any(w in mark["yes"][n] for n in names or more for w in mark["nowFor"])
     return mark
 
