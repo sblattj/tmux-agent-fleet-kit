@@ -113,6 +113,17 @@ for n in $LANES; do
   eq "$n is on Codex" codex "$(field "$n" cli)"
   same='if type == "object" then {answer, adds, at, by} else . end'
   eq "move: $n keeps answer, additions and when" "$(jq -c "$same" <<< "$f0")" "$(fieldof "$n" | jq -c "$same")"
+  case $n in "$D"|"$E") eq "move: $n" "says so" "$(tosay "$n")" ;; esac
+done
+# what is out is worked out for Codex, from the same answer and additions, and the lane is told
+cxout() { jq -r --arg n "$1" '.[$n].tools.out // [] | if type == "array" then "," + join(",") + "," else "none" end' "$R"; }
+cxsays() { grep -o 'Left out here and in your subagents: [^.]*' "$FLEET_STATE/launch/$1.sh" | head -1; }
+has "on Codex the answer leaves the agents out" "$(cxout "$A")" ",agents,"; has "and its lane is told" "$(cxsays "$A")" ": agents"
+hasnt "on Codex too the addition brings them back" "$(cxout "$B")" ",agents,"; hasnt "and the line doesn't name them" "$(cxsays "$B")" "agents"
+has "the agents are switched off for the first" "$(cat "$FLEET_STATE/launch/$A.sh")" "agents.enabled=false"
+hasnt "and not for the second" "$(cat "$FLEET_STATE/launch/$B.sh")" "agents.enabled=false"
+for n in $N $O $D $E; do
+  eq "on Codex $n is told of nothing" "" "$(cxsays "$n")"; hasnt "and has the agents" "$(cat "$FLEET_STATE/launch/$n.sh")" "agents.enabled=false"
 done
 again $LANES; mark $LANES
 for n in $LANES; do run "$FLEET" move "$n" --back; eq "move $n back" 0 "$rc" || said; eq "$n is on Claude" claude "$(field "$n" cli)"; done
@@ -224,6 +235,15 @@ fromdir "$T/proj"; eq "a server of the folder the lane starts in is known" 0 "$r
 fromdir "$W"; eq "and in another folder it is not" 1 "$rc"
 echo '{' > "$T/proj/.mcp.json"; fromdir "$T/proj"; has "a server file that can't be read is said" "$out" "can't read"
 start 3 --tools base,tool:ReportFindings --cli codex; eq "a name Codex can't give is refused" 1 "$rc"
+mkdir -p "$CODEX_HOME/plugins/cache/shop/pl/1.0/.codex-plugin"; cp "$CODEX_HOME/config.toml" "$T/noplugin.toml" 2>/dev/null || : > "$T/noplugin.toml"
+echo '{"name":"pl"}' > "$CODEX_HOME/plugins/cache/shop/pl/1.0/.codex-plugin/plugin.json"
+echo '{"mcpServers":{"plugsrv":{"command":"x"}}}' > "$CODEX_HOME/plugins/cache/shop/pl/1.0/.mcp.json"
+printf '\n[plugins."pl@shop"]\nenabled = true\n' >> "$CODEX_HOME/config.toml"
+if python3 -c 'import tomllib' 2>/dev/null; then  # Codex's settings can't be read without it
+  start 3 --tools base,mcp:plugsrv --cli codex --dry-run; eq "a server of a Codex plugin is known, as at a launch" 0 "$rc" || said
+else echo "SKIP a server of a Codex plugin: this python3 has no tomllib"; fi
+start 3 --tools base,mcp:nosuch --cli codex --dry-run; eq "and one nobody has is refused" 1 "$rc"
+cp "$T/noplugin.toml" "$CODEX_HOME/config.toml"
 start 3 --tools bsae; eq "a misspelled name is refused" 1 "$rc"; eq "and nothing is registered" none "$(lane 3)"
 run "$FLEET" pr-loop start "example/$REPO#3" --as author --cli claude --dry-run --tools base,web; has "a dry run shows it" "$out" "--tools base,web"
 start 1 --tools base; has "a running lane keeps what it has, and that is said" "$out" "--tools is not used"
@@ -244,6 +264,7 @@ has "and that is said" "$out" "starts with everything"
 gone "$l1"; jq --arg k "example/$REPO#1" '.loops[$k].tools = ["base", "web", "tool:ReportFindings"]' "$P" > "$T/p" && cp "$T/p" "$P"
 sweep 1 --cli codex; eq "a name that only Claude has doesn't keep a Codex lane down" "0 codex" "$rc $(field "$l1" cli)" || said
 eq "and the answer stays whole there" '["base","web","tool:ReportFindings"]' "$(answer "$l1")"
+has "what the rest leaves out is out on Codex" "$(cxout "$l1")" ",agents,"; has "and the lane is told" "$(cxsays "$l1")" ": agents"
 run "$FLEET" launch --cli codex --dir "$W" --no-proof --needs browser "TCCDX$$" prompt hi; eq "control: Codex has no cdp-toolkit here" 1 "$rc"; has "and that is the reason" "$out" "--needs browser for codex"
 run "$FLEET" launch --cli codex --dir "$W" --no-proof --tools base,browser "TCCDX$$" prompt hi; eq "nor does an answer given now start without it" 1 "$rc"; has "for the same reason" "$out" "--needs browser for codex"
 eq "and neither left a lane" "" "$(field "TCCDX$$" cli)"

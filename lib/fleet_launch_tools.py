@@ -61,6 +61,7 @@ def state_dir():
     return fleet_roles.state_dir()
 
 
+NOT_PASSED = ("OPENCODE_CONFIG", "OPENCODE_PERMISSION")  # of bin/fleet OC_STRIP, those that say where a config is: a lane doesn't get them
 BUILT_IN = ("claude-in-chrome", "computer-use")  # servers inside Claude Code, in no file
 
 
@@ -396,13 +397,16 @@ def check_kept(cli, given, cwd):
     if "desktop" in names:
         raise ToolsError("desktop can't be given to a PR's lane: it sleeps and reopens, and a lane that has desktop can't reopen")
     try:
-        denied = fleet_roles.mcp_deny_strict("worker")
+        denied = _denied(cli, fleet_roles.mcp_deny_strict("worker"))
     except fleet_roles.McpDenyError as e:
         raise ToolsError(str(e)) from e
-    unread = []
-    box, deny, _, _ = _servers(cli, cwd or os.environ.get("FLEET_DIR") or os.getcwd(), {}, denied, unread)
-    if unread and "all" not in names:
-        raise ToolsError(_unread(unread, "left out") + "\nmend it, or give --tools all")
+    unread, cwd = [], cwd or os.environ.get("FLEET_DIR") or os.getcwd()
+    b = _box_here(cli, cwd, denied, names)
+    box, deny, _, _ = _servers(cli, cwd, {}, denied, unread, b)
+    if unread and (b and denied or "all" not in names):
+        raise ToolsError(_unread(unread, "left out") + "\nmend it%s" % ("" if b and denied else ", or give --tools all"))
+    if b and cli == "opencode" and b.unnamed:
+        raise ToolsError(_unnamed(b))
     known = fleet_tools._Names("worker", cli, box, deny, {})
     known.choices = [n for n in known.choices if n != "desktop"]  # what a refusal offers
     for n in names:
@@ -412,6 +416,30 @@ def check_kept(cli, given, cwd):
         if why:
             known.refuse(why)
     return names
+
+
+def _box_here(cli, cwd, denied, names):
+    """_box for a lane nobody has launched yet: what this shell's own env says. None when only the launch can tell."""
+    if cli not in other_clis.CLIS:
+        return None
+    if cli == "codex":
+        try:
+            import tomllib  # noqa: F401
+        except ImportError:  # the launch looks for a Python that has it
+            return None
+    env = {k: v for k, v in os.environ.items() if v and (k in ("HOME", "CODEX_HOME", "XDG_CONFIG_HOME")
+                                                         or k.startswith("OPENCODE_") and k not in NOT_PASSED)}
+    try:
+        return other_clis.box(cli, cwd, env, "worker", "", os.environ.get("OPENCODE_CONFIG_CONTENT", "") if cli == "opencode" else "")
+    except ToolsError as e:
+        if denied or "all" not in names:
+            raise ToolsError("%s\nmend it%s" % (e, "" if denied else ", or give --tools all"))
+        return None
+
+
+def _unnamed(b):
+    return "can't tell what OpenCode calls the agent in %s, so what is left out can't be taken from it: write its name on " \
+        "one line, as name: my-agent" % ", ".join(b.unnamed)
 
 
 def _names_saved(v):
@@ -529,7 +557,7 @@ def make(o):
     if not a["given"]:
         if a["source"] == "none":
             out["record"] = dict(fresh, by=_caller(), at=_now())
-        denied = _denied(o)
+        denied = _denied(o.cli, json.loads(o.deny))
         if o.cli in other_clis.CLIS and denied:
             b = _box(o)
             if b.unread:
@@ -541,7 +569,7 @@ def make(o):
     if o.role == "probe":
         raise ToolsError("a probe's tools are fixed: it takes no --tools yet")
     lane_env = dict(e.split("=", 1) for e in o.env if "=" in e)
-    denied, unread = _denied(o), []
+    denied, unread = _denied(o.cli, json.loads(o.deny)), []
     saved = a["saved"] or getattr(o, "tools_saved", False)  # a server that is gone since is dropped with a note
     b = None
     if o.cli in other_clis.CLIS:
@@ -560,8 +588,7 @@ def make(o):
             raise ToolsError(why + "\nmend it, or start with --tools all")
         out["notes"].append(why)
     if o.cli == "opencode" and b and b.unnamed:
-        why = ("can't tell what OpenCode calls the agent in %s, so what is left out can't be taken from it: write its name on "
-               "one line, as name: my-agent" % ", ".join(b.unnamed))
+        why = _unnamed(b)
         if not saved:  # `all` too: the tools that ask a human stay out for every answer
             raise ToolsError(why)
         out["notes"].append(why)
@@ -621,12 +648,11 @@ def _box(o):
     return other_clis.box(o.cli, o.dir, env, o.role, o.gen, sys.stdin.read() if o.config_stdin else "")
 
 
-def _denied(o):
+def _denied(cli, names):
     """[mcp_deny]'s names. Claude calls a plugin's server plugin:PLUGIN:SERVER; the others know it as SERVER."""
-    names = json.loads(o.deny)
-    if o.cli in other_clis.CLIS:
+    if cli in other_clis.CLIS:
         more = [n.rsplit(":", 1)[1] for n in names if n.startswith("plugin:")]
-        names += [n for n in more if fleet_roles.norm_server(n) not in map(fleet_roles.norm_server, fleet_tools.OWN_SERVERS)]
+        names = names + [n for n in more if fleet_roles.norm_server(n) not in map(fleet_roles.norm_server, fleet_tools.OWN_SERVERS)]
     return names
 
 
