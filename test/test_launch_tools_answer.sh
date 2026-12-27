@@ -266,14 +266,17 @@ cl --tools base "$L" prompt "$P"; t "a name with line ends stays on the line" ha
 mv "$T/mcp.keep" "$W/.mcp.json"
 rm -r "$FLEET_CLAUDE_HOME/skills" "$W/.claude"
 
-# ---- (3) the other CLIs: checked and recorded, started as before
+# ---- (3) the other CLIs: checked and recorded
 mkdir -p "$W/.codex"; printf '[mcp_servers.cx]\ncommand = "x"\n' > "$W/.codex/config.toml"
 for c in codex opencode kiro agy; do
   run --cli "$c" "$L" prompt "$P"; a=$(norm <<< "$OUT"); arc=$RC
   run --cli "$c" --tools base "$L" prompt "$P"
   eq "$c: the answer is taken" "$arc" "$RC"
-  eq "$c: recorded, nothing out" '["base"] []' "$(rec | jq -c .answer) $(rec | jq -c .out)"
-  eq "$c: starts as before" "$a" "$(norm <<< "$OUT")"
+  eq "$c: recorded" '["base"]' "$(rec | jq -c .answer)"
+  case $c in kiro|agy)  # the others get their set: test_launch_tools_other_clis.sh
+    eq "$c: nothing out" '[]' "$(rec | jq -c .out)"
+    eq "$c: starts as before" "$a" "$(norm <<< "$OUT")";;
+  esac
   run --cli "$c" --tools base,tool:Workflow "$L" prompt "$P"; eq "$c: a Claude-only name is refused" 1 "$RC"
 done
 run --cli codex --tools base,browser "$L" prompt "$P"; a=$RC

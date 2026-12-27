@@ -21,7 +21,7 @@
   fleet roles claude-window             the CLAUDE_CODE_AUTO_COMPACT_WINDOW a Claude launch exports (issue #603): the
                                         Claude threshold plus Claude's 33000 autocompact buffer, so the lane compacts
                                         at the threshold (on a model whose window is smaller, at its window minus 33000)
-  fleet roles mcp-deny ROLE             the JSON list of MCP server names [mcp_deny] leaves out of ROLE's Claude lanes
+  fleet roles mcp-deny ROLE             the JSON list of MCP server names [mcp_deny] leaves out of ROLE's lanes
                                         (issue #920; [] when none); the launcher merges it as deniedMcpServers
   fleet roles keep-tools ROLE           the JSON list of what [keep_tools] brings back for a Claude desk (issue #920;
                                         [] when none); the launcher then doesn't turn those off
@@ -113,7 +113,7 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
   threshold = 150000
 
-  [mcp_deny]             # issue #920: MCP servers this box leaves out of a Claude role's lanes (merged into the lane's
+  [mcp_deny]             # issue #920: MCP servers this box leaves out of a role's lanes (merged into the lane's
   decide = ["oss-search"]  # --settings as deniedMcpServers); a role key or default; the fleet server can't be listed
 
   [keep_tools]           # issue #920: tools the kit turns off for a Claude desk that this box wants back there; a desk
@@ -1163,7 +1163,7 @@ def _per_role(s, setting, role):
 
 
 def mcp_deny(role, settings=None):
-    """Issue #920: the MCP server names [mcp_deny] leaves out of ROLE's Claude lanes (role key, else default), [] when
+    """Issue #920: the MCP server names [mcp_deny] leaves out of ROLE's lanes (role key, else default), [] when
     none. Deduped, file order kept."""
     s = load(warn=False)[0] if settings is None else settings
     v = _per_role(s, "mcp_deny", role) or []

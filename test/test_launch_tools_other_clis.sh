@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# Lean tools, part 3 (#1135): a worker's tool answer on Codex and OpenCode, over tmux and ACP.
+#  (1) Codex: the servers it really has, the options of each answer, the line, over ACP too  (2) [mcp_deny] with and
+#  without an answer  (3) OpenCode: the rules at both levels, whatever the person's config allows  (4) skill names
+#  (5) every block stays for every answer  (6) desks and unanswered lanes as before  (7) Kiro and agy  (8) the file's life.
+# What the launch would run is read out of a dry run and worked out the way each CLI does it (test/lean_cli_eval.py).
+# LAUNCH_TOOLS_TEST_KIT runs another tree (a red run against an older commit). Exit 1 on any FAIL.
+set -u
+. "$(dirname "$0")/scrub_secret_env.sh"
+for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+for v in $(env | sed -n 's/^\(OPENCODE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+unset SLASH_COMMAND_TOOL_CHAR_BUDGET CODEX_CONFIG CLAUDE_CONFIG_DIR TMUX TMUX_PANE
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+KIT=$(cd "${LAUNCH_TOOLS_TEST_KIT:-$HERE/..}" && pwd -P)
+FLEET=$KIT/bin/fleet
+T=$(mktemp -d "${TMPDIR:-/tmp}/lnchcli.XXXXXX")
+T=$(cd "$T" && pwd -P)
+. "$HERE/no_host_tick.sh"
+no_host_tick "$T"
+export FLEET_TMUX_SOCKET=lnchcli-$$ FLEET_TMUX_SESSION=lnchcli
+export FLEET_STATE=$T/state FLEET_CONFIG_DIR=$T/config FLEET_CLAUDE_HOME=$T/claude-home FLEET_CLAUDE_MANAGED_DIRS=$T/managed
+export FLEET_ROLES_FILE=$T/config/roles.toml FLEET_CLAUDE_JSON=$T/claude.json HOME=$T/home
+export CODEX_HOME=$T/codex KIRO_HOME=$T/kiro XDG_CONFIG_HOME=$T/xdg FLEET_AGY_HOME=$T/agy OPENCODE_TEST_MANAGED_CONFIG_DIR=$T/oc-managed
+export FLEET_OC_COMPACT_PLUGIN_DIR=$HERE/stubs/opencode-compact-plugin
+export FLEET_NO_DESKS=1 FLEET_SIDE_WATCH_SPAWN=0 FLEET_STOP_WAIT=0
+for c in claude codex kiro opencode agy; do export "FLEET_$(printf '%s' "$c" | tr a-z A-Z)_BIN=$HERE/stubs/$c"; done
+W=$T/work
+mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$FLEET_CLAUDE_HOME/projects/slug" "$T/managed" "$CODEX_HOME" "$KIRO_HOME" \
+  "$XDG_CONFIG_HOME/opencode" "$OPENCODE_TEST_MANAGED_CONFIG_DIR" "$HOME" "$W/.codex" "$W/.git"
+. "$HERE/reap_run_procs.sh"
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+PY=
+for c in $(type -aP python3) /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+  if [ -x "$c" ] && "$c" -c 'import tomllib' 2>/dev/null; then PY=$c; break; fi
+done
+[ -n "$PY" ] || { echo "SKIP: no Python with tomllib, which a Codex lane with an answer needs"; exit 0; }
+
+ROLES=$FLEET_ROLES_FILE
+FAILS=0
+t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
+eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
+has() { printf '%s' "$1" | grep -qF -- "$2"; }
+hasnt() { ! printf '%s' "$1" | grep -qF -- "$2"; }
+ctl=$(FAILS=0; eq "inner" a b; echo "inner_fails=$FAILS")
+t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
+
+L=LTO$$  # lane names no other test file uses
+P=$T/prompt.txt; echo 'Do the thing.' > "$P"
+run() { OUT=$("$FLEET" launch --dry-run --dir "$W" "$@" 2>"$T/err"); RC=$?; ERR=$(cat "$T/err"); }
+acp() { export FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent"; }  # any transport: tmux launches don't read it
+acp
+rec() { printf '%s\n' "$OUT" | sed -n 's/^## tools {/{/p'; }
+outs() { rec | jq -r '.out | join(",")'; }
+norm() { sed -E 's/[0-9a-f]{8}-[0-9a-f-]{27}/UUID/g; s/20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z/NOW/g; s/--port [0-9]+/--port N/g; s/"--port", *"[0-9]+"/"--port","N"/g'; }
+same() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1"; diff <(tr ' ,' '\n\n' <<< "$2") <(tr ' ,' '\n\n' <<< "$3") | cut -c1-300 | head -20; FAILS=$((FAILS+1)); fi; }
+deny() { printf '[mcp_deny]\nworker = [%s]\n' "$1" > "$ROLES"; }
+: > "$ROLES"
+
+# ---- (1) Codex
+printf 'developer_instructions = "THE ROLE \xf0\x9f\x9a\x80 \\"text\\""\n[mcp_servers.fleet]\nenabled_tools = ["peer_send"]\n' > "$CODEX_HOME/fleet-worker.config.toml"
+cat > "$CODEX_HOME/config.toml" <<'E'
+[mcp_servers.fleet]
+command = "python3"
+[mcp_servers.docs]
+command = "x"
+[mcp_servers.web-docs]
+url = "https://example.invalid/mcp"
+[mcp_servers."a.b"]
+command = "x"
+[mcp_servers.asleep]
+command = "x"
+enabled = false
+[plugins."on@shop"]
+enabled = true
+[plugins."gone@shop"]
+enabled = false
+E
+for p in on gone; do
+  mkdir -p "$CODEX_HOME/plugins/cache/shop/$p/1.0"
+  printf '{"mcpServers":{"plug-%s":{"command":"x"}}}' "$p" > "$CODEX_HOME/plugins/cache/shop/$p/1.0/.mcp.json"
+done
+printf '[mcp_servers.proj]\ncommand = "x"\n' > "$W/.codex/config.toml"
+echo '{"servers":{"dirsrv":{"command":"/bin/echo"},"rolesrv":{"command":"/bin/echo"}},"roles":{"worker":["rolesrv"]}}' > "$FLEET_CONFIG_DIR/mcp.json"
+cx() { run --cli codex "$@"; CX=$(printf '%s' "$OUT" | "$PY" "$HERE/lean_cli_eval.py" codex "$CODEX_HOME" "$W" fleet-worker); }
+q() { printf '%s' "$CX" | jq -r "$1"; }
+on() { q '.on | sort | join(",")'; }
+FLEETS='["peer_list","peer_send","peer_inbox","decision_open"]'
+cx "$L" prompt "$P"
+eq "control: without an answer every server is on" "a.b,docs,fleet,plug-on,proj,rolesrv,web-docs" "$(on)"
+cx --tools base "$L" prompt "$P"
+eq "codex base: launches" 0 "$RC"
+eq "codex base: only the fleet's own server is on" fleet "$(on)"
+eq "codex base: Codex takes the config" "" "$(q '.errors | join("; ")')"
+eq "codex base: no subagents, no web, no account apps" "false disabled false" "$(q '"\(.config.agents.enabled) \(.config.web_search) \(.config.features.apps)"')"
+eq "codex base: the fleet server keeps its short tool list" "$FLEETS" "$(q '.config.mcp_servers.fleet.enabled_tools | tojson')"
+t "codex base: the role text is still there" has "$(q .config.developer_instructions)" 'THE ROLE 🚀 "text"'
+t "codex base: and then the line" has "$(q .config.developer_instructions)" "Left out here and in your subagents: agents, web"
+eq "codex base: the line is there once" 1 "$(q .config.developer_instructions | grep -c 'Left out here')"
+for x in docs web-docs a.b plug-on proj rolesrv; do t "codex base: $x is named as out" has ",$(outs)," ",mcp:$x,"; done
+for x in asleep plug-gone; do t "codex base: $x, which was off before, is not" hasnt ",$(outs)," ",mcp:$x,"; done
+t "codex base: a browser this Codex lacks is not named" hasnt ",$(outs)," ",browser,"
+cx --tools base,agents,mcp:docs,mcp:a.b "$L" prompt "$P"
+eq "codex: the named servers are on" "a.b,docs,fleet" "$(on)"
+eq "codex: agents brings the web" "null null" "$(q '"\(.config.agents.enabled) \(.config.web_search)"')"
+cx --tools base,mcp:dirsrv "$L" prompt "$P"
+eq "codex: a named server of mcp.json is attached, the role's own not" "dirsrv,fleet" "$(on)"
+cx --tools all "$L" prompt "$P"
+eq "codex all: everything" "a.b,docs,fleet,plug-on,proj,rolesrv,web-docs" "$(on)"
+t "codex all: no line" hasnt "$OUT" "Left out"
+for a in base base,web,mcp:docs all; do
+  cx --transport acp --tools "$a" "$L" prompt "$P"; ACPCX=$CX
+  eq "codex $a, ACP: launches" 0 "$RC"
+  cx --tools "$a" "$L" prompt "$P"
+  for k in '.on | sort' '.config.agents.enabled' .config.web_search '.config.features.apps' '.config.mcp_servers.fleet.enabled_tools'; do
+    eq "codex $a: ACP gives the same ($k)" "$(q "$k | tojson")" "$(printf '%s' "$ACPCX" | jq -r "$k | tojson")"
+  done
+  eq "codex $a: ACP says the same line" "$(q '.config.developer_instructions // ""' | grep 'Left out')" "$(printf '%s' "$ACPCX" | jq -r '.config.developer_instructions // ""' | grep 'Left out')"
+done
+cx --transport acp --tools base --env 'CODEX_CONFIG={"web_search":"live","agents":{"enabled":true},"developer_instructions":"MINE","mcp_servers":{"docs":{"enabled":true},"envsrv":{"command":"x"},"fleet":{"enabled_tools":["everything"]}}}' "$L" prompt "$P"
+eq "codex ACP: --env CODEX_CONFIG can't bring a tool back" "fleet disabled false" "$(on) $(q '"\(.config.web_search) \(.config.agents.enabled)"')"
+eq "codex ACP: nor widen the fleet's own" "$FLEETS" "$(q '.config.mcp_servers.fleet.enabled_tools | tojson')"
+t "codex ACP: its own text stays, with the line after it" has "$(q .config.developer_instructions | tr '\n' ' ')" "MINE  Left out here"
+printf 'developer_instructions = "THE PROJECT"\n[mcp_servers.proj]\ncommand = "x"\n' > "$W/.codex/config.toml"
+cx --tools base "$L" prompt "$P"
+t "codex: a project's own text, which Codex would use, is the one that stays" has "$(q .config.developer_instructions)" "THE PROJECT"
+printf '[mcp_servers.proj]\ncommand = "x"\n' > "$W/.codex/config.toml"
+cp "$CODEX_HOME/config.toml" "$T/cx.toml"; echo 'broken = = ' >> "$CODEX_HOME/config.toml"
+cx --tools base "$L" prompt "$P"; eq "codex: a config that can't be read refuses the answer" 1 "$RC"; t "and names the file" has "$ERR" config.toml
+deny '"docs"'; cx "$L" prompt "$P"; eq "and a lane without an answer, when a server is denied" 1 "$RC"; : > "$ROLES"
+cx --tools all "$L" prompt "$P"; eq "codex: but not all" 0 "$RC"
+cp "$T/cx.toml" "$CODEX_HOME/config.toml"
+
+# ---- (2) [mcp_deny], with and without an answer
+OCF=$XDG_CONFIG_HOME/opencode/opencode.json
+SRV='"mcp":{"docs":{"type":"local","command":["x"]},"docs_two":{"type":"remote","url":"https://example.invalid"},"cdp-toolkit":{"type":"local","command":["x"]}}'
+AG='"agent":{"fleet-worker":{"mode":"primary","permission":{"bash":{"*":"allow","rm *":"deny"},"question":"deny"}},"helper":{"mode":"subagent","permission":{"webfetch":"allow","docs_*":"allow"}}}'
+cfg() { printf '%s' "$1" > "$OCF"; }
+cfg "{$SRV,$AG}"
+oc() { run --cli opencode "$@"; OC=$(printf '%s' "$OUT" | "$PY" "$HERE/lean_cli_eval.py" opencode "$OCF" "$W"); }
+o() { printf '%s' "$OC" | jq -r "$1"; }
+deny '"docs"'
+for a in "" base all base,mcp:web-docs; do for tr in tmux acp; do
+  cx --transport "$tr" ${a:+--tools "$a"} "$L" prompt "$P"
+  eq "codex $tr, answer '$a': a denied server is off and Codex takes the config" "0 false []" "$RC $(q '"\(.config.mcp_servers.docs.enabled) \(.errors | tojson)"')"
+done; done
+cx --transport acp --env 'CODEX_CONFIG={"mcp_servers":{"docs":{"enabled":true}}}' "$L" prompt "$P"
+eq "codex: --env CODEX_CONFIG can't switch a denied one on, without an answer either" false "$(q .config.mcp_servers.docs.enabled)"
+cx --tools base "$L" prompt "$P"; t "a denied server is not offered to the lane" hasnt ",$(outs)," ",mcp:docs,"
+for a in "" base all base,mcp:docs_two; do for tr in tmux acp; do
+  oc --transport "$tr" ${a:+--tools "$a"} "$L" prompt "$P"
+  eq "opencode $tr, answer '$a': a denied server is off" "0 false" "$RC $(o .config.mcp.docs.enabled)"
+done; done
+oc --tools base,mcp:docs_two "$L" prompt "$P"; t "opencode: and a named one whose name begins the same stays" has "$(o '.allowed["fleet-worker"] | join(",")')" docs_two_ask
+oc --env 'OPENCODE_CONFIG_CONTENT={"mcp":{"docs":{"type":"local","command":["x"],"enabled":true}}}' "$L" prompt "$P"
+eq "opencode: --env can't switch it on" false "$(o .config.mcp.docs.enabled)"
+echo '{"mcp":{"docs":{"type":"local","command":["x"],"enabled":true}}}' > "$OPENCODE_TEST_MANAGED_CONFIG_DIR/opencode.json"
+run --cli opencode "$L" prompt "$P"; eq "opencode: a managed config that switches it on refuses the start" 1 "$RC"; t "and says why" has "$ERR" "mcp_deny"
+rm "$OPENCODE_TEST_MANAGED_CONFIG_DIR/opencode.json"
+for c in codex opencode; do
+  : > "$ROLES"; run --cli $c "$L" prompt "$P"; a=$(norm <<< "$OUT"); deny '"other"'; run --cli $c "$L" prompt "$P"
+  same "$c: a list that names none of the lane's servers changes nothing" "$a" "$(norm <<< "$OUT")"
+  deny '"docs"'; run --cli $c --role route "$L" desk; b=$(norm <<< "$OUT"); : > "$ROLES"; run --cli $c --role route "$L" desk
+  same "$c: a desk starts the same with a denied server" "$(norm <<< "$OUT")" "$b"
+done
+: > "$ROLES"
+
+# ---- (3) OpenCode
+allowed() { o ".allowed[\"$1\"] | sort | join(\",\")"; }
+BASE=bash,edit,fleet_peer_send,read,skill
+n=0
+for user in '' '"permission":{"webfetch":"allow","docs_*":"allow"},' '"permission":"allow",' '"permission":{"web*":"allow","*":"allow","docs_ask":"allow"},'; do
+  n=$((n+1)); cfg "{$user$SRV,$AG}"
+  oc "$L" prompt "$P"; t "control, config $n: without an answer the web is on" has ",$(allowed fleet-worker)," ,webfetch,
+  for tr in tmux acp; do
+    oc --transport "$tr" --tools base "$L" prompt "$P"
+    for who in fleet-worker helper general; do
+      eq "opencode $tr base, config $n: $who has only the base and the fleet" "$BASE" "$(allowed $who)"
+    done
+  done
+  oc --tools base,web,mcp:docs_two "$L" prompt "$P"
+  eq "opencode, config $n: what is named is there" "bash,codesearch,docs_two_ask,edit,fleet_peer_send,read,skill,webfetch,websearch" "$(allowed fleet-worker | sed 's/docs_ask,//')"
+done
+cfg "{$SRV,$AG}"
+oc --tools base "$L" prompt "$P"
+eq "opencode base: what is out" "agents,browser,mcp:dirsrv,mcp:docs,mcp:docs_two,mcp:rolesrv,web" "$(rec | jq -r '.out | sort | join(",")')"
+text() { printf '%s\n' "$OUT" | awk '/^## tools text /{f=1;next} /^## /{f=0} f'; }
+t "opencode base: the line is in the lane's own file" has "$(text)" "Left out here and in your subagents: agents, web"
+eq "opencode base: which its config names" "$FLEET_STATE/launch/$L.tools.md" "$(o '.config.instructions[-1]')"
+eq "opencode base: a role's own deny inside a tool stays" deny "$(o '.config.agent["fleet-worker"].permission.bash["rm *"]')"
+mkdir -p "$W/.opencode/agent"; printf -- '---\ndescription: d\nmode: subagent\npermission:\n  webfetch: allow\n---\nHi\n' > "$W/.opencode/agent/mdhelper.md"
+oc --tools base "$L" prompt "$P"
+eq "opencode: an agent in a markdown file is cut too" "$BASE" "$(allowed mdhelper)"
+rm -rf "${W:?}/.opencode"
+oc --tools base --env 'OPENCODE_CONFIG_CONTENT={"permission":{"webfetch":"allow"},"agent":{"mine":{"permission":{"task":"allow"}}}}' "$L" prompt "$P"
+eq "opencode: --env OPENCODE_CONFIG_CONTENT can't bring a tool back" "$BASE $BASE" "$(allowed fleet-worker) $(allowed mine)"
+oc --tools base --env 'OPENCODE_PERMISSION={"webfetch":"allow","task":"allow"}' "$L" prompt "$P"
+eq "opencode: nor OPENCODE_PERMISSION" "$BASE" "$(allowed fleet-worker)"
+oc --tools all "$L" prompt "$P"
+t "opencode all: every tool" has ",$(allowed fleet-worker)," ",webfetch,websearch,"
+t "opencode all: nothing to tell" hasnt "$OUT" "## tools text"
+echo '{ broken' > "$W/opencode.json"
+run --cli opencode --tools base "$L" prompt "$P"; eq "opencode: a config that can't be read refuses the answer" 1 "$RC"; t "and names the file" has "$ERR" "opencode.json"
+run --cli opencode --tools all "$L" prompt "$P"; eq "opencode: but not all" 0 "$RC"
+rm "$W/opencode.json"
+V1=$FLEET_OPENCODE_BIN; export FLEET_OPENCODE_BIN=$T/opencode-v2; mkdir "$T/oc2"
+printf '#!/usr/bin/env bash\nexport OC2_DIR=%q\nexec python3 %q "$@"\n' "$T/oc2" "$HERE/stubs/opencode-v2" > "$FLEET_OPENCODE_BIN"; chmod +x "$FLEET_OPENCODE_BIN"
+run --cli opencode --tools base "$L" prompt "$P"
+eq "OpenCode 2: starts, with nothing out" "0 " "$RC $(outs)$([ "$RC" = 0 ] || tail -1 "$T/err")"
+t "and says so" has "$ERR" "OpenCode 2 starts with everything"
+export FLEET_OPENCODE_BIN=$V1
+
+# ---- (4) skill names
+sk() { mkdir -p "$1/$2"; printf -- '---\nname: %s\n%s---\nBody\n' "$2" "${3-description: What it does
+}" > "$1/$2/SKILL.md"; }
+sk "$HOME/.claude/skills" homeskill; sk "$W/.claude/skills" projskill; sk "$HOME/.claude/skills" nodesc ""
+sk "$HOME/.claude/skills" both; sk "$HOME/.agents/skills" both
+sk "$HOME/.claude/skills" mineoff; cfg "{\"permission\":{\"skill\":{\"mineoff\":\"deny\"}},$SRV,$AG}"
+hidden() { printf '%s\n' "$OUT" | grep -Ec "^export OPENCODE_DISABLE_CLAUDE_CODE_SKILLS='?1"; }
+oc --tools base "$L" prompt "$P"
+eq "skills: without the answer the descriptions go" 1 "$(hidden)"
+for x in homeskill projskill; do t "skills: $x is named" has "$(text)" "$x"; done
+for x in nodesc both mineoff; do t "skills: $x, which this doesn't hide, is not" hasnt "$(text)" "$x"; done
+t "skills: with the folder to read" has "$(text)" "$HOME/.claude/skills: homeskill"
+t "skills: and how" has "$(text)" "SKILL.md"
+oc --transport acp --tools base "$L" prompt "$P"; eq "skills: over ACP too" 1 "$(hidden)"
+for a in base,skills all; do oc --tools $a "$L" prompt "$P"; eq "skills: $a keeps the list" "0 0" "$(hidden) $(text | grep -c homeskill)"; done
+oc "$L" prompt "$P"; eq "skills: no answer keeps the list" 0 "$(hidden)"
+oc --tools base --env OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=0 "$L" prompt "$P"; t "skills: a person's own setting stays" hasnt "$(text)" homeskill
+for i in $(seq 100 400); do sk "$HOME/.claude/skills" "skill-number-$i"; done
+oc --tools base "$L" prompt "$P"
+t "skills: a long list is cut at 3,000 characters" test "$(text | sed -n 's/^- [^:]*: //p' | wc -c)" -lt 3100
+t "skills: and says how many are missing" bash -c 'printf "%s" "$1" | grep -Eq "[0-9]+ more \(list that folder\)"' _ "$(text)"
+rm -rf "${HOME:?}/.claude" "${HOME:?}/.agents" "${W:?}/.claude"
+
+# ---- (5) every block, for every answer
+cfg "{\"permission\":{\"question\":\"allow\",\"plan_enter\":\"allow\"},$SRV,$AG}"
+for a in base base,skills,agents,web,browser,mcp:docs all; do for tr in tmux acp; do
+  oc --transport $tr --tools "$a" "$L" prompt "$P"
+  eq "blocks, opencode $tr $a: nothing that waits for a human" "0 false" "$RC $(o '[.allowed[][]] | any(. == "question" or . == "plan_enter" or . == "plan_exit")')"
+done; done
+for a in base base,skills,agents,web,mcp:docs all; do for tr in tmux acp; do
+  cx --transport $tr --tools "$a" "$L" prompt "$P"
+  eq "blocks, codex $tr $a: every switch of the role file is off" "0 " "$RC $(printf '%s' "$CX" | "$PY" "$HERE/lean_cli_eval.py" codex-blocks "$KIT")"
+done; done
+
+# ---- (6) a desk and a lane without an answer
+if [ -n "${LAUNCH_TOOLS_BASE_KIT:-}" ]; then
+  B=$(cd "$LAUNCH_TOOLS_BASE_KIT" && pwd -P)
+  for c in codex opencode kiro agy; do for tr in tmux acp; do for who in worker route auth inbox; do
+    if [ $who = worker ]; then args=("$L" prompt "$P"); else args=(--role $who "$L" desk); fi
+    run --cli $c --transport $tr "${args[@]}"; new="$RC $(norm <<< "$OUT" | sed "s#$KIT#KIT#g; s#${HERE%/test}#KIT#g")"
+    FLEET=$B/bin/fleet; run --cli $c --transport $tr "${args[@]}"; old="$RC $(norm <<< "$OUT" | sed "s#$B#KIT#g; s#${HERE%/test}#KIT#g")"
+    FLEET=$KIT/bin/fleet
+    same "as before: $c $tr $who (rc ${old%% *})" "$old" "$new"
+  done; done; done
+else echo "SKIP (6) needs LAUNCH_TOOLS_BASE_KIT"; fi
+for c in codex opencode; do run --cli $c "$L" prompt "$P"; t "$c without an answer: nothing is said of tools" hasnt "$OUT$ERR" "Left out"; done
+
+# ---- (7) Kiro and agy record the answer and start with everything
+for c in kiro agy; do
+  run --cli $c "$L" prompt "$P"; a=$(norm <<< "$OUT" | grep -v '^## tools'); arc=$RC
+  run --cli $c --tools base "$L" prompt "$P"
+  eq "$c: recorded, nothing out" "$arc"' ["base"] []' "$RC $(rec | jq -c .answer) $(rec | jq -c .out)"
+  same "$c: starts as before" "$a" "$(norm <<< "$OUT" | grep -v '^## tools\|^(nothing to tell')"
+  t "$c: and says so" has "$ERR" "$c starts with all"
+done
+
+# ---- (8) the lane's own file: written at a start, gone with the lane
+F=$FLEET_STATE/launch/$L.tools.md
+t "a dry run writes no file" test ! -e "$F"
+OUT=$("$FLEET" launch --no-proof --dir "$W" --cli opencode --transport tmux --tools base "$L" prompt "$P" 2>"$T/err"); eq "a live start" 0 "$?"
+t "the file is there and only the user can read it" bash -c '[ "$(ls -l "$1" | cut -c1-10)" = "-rw-------" ] && grep -q "Left out here" "$1"' _ "$F"
+"$FLEET" stop "$L" >/dev/null 2>&1; t "it goes with the lane" test ! -e "$F"
+
+[ "$FAILS" = 0 ] || { echo "FAILS=$FAILS"; exit 1; }
+echo "ALL PASS"

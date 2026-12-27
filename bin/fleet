@@ -721,6 +721,12 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 # ---------------------------------------------------------------- ACP transport (issue #291)
 # acp_config and acp_start run inside cmd_launch and read its locals (bash dynamic scope): cli bin port model role dir
 # name mode resume sid text rpin rflags mcpargs mcpnames. The host is lib/fleet_acp_host.py; see its header.
+OC_STRIP="OPENCODE_PURE OPENCODE_CONFIG OPENCODE_PERMISSION OPENCODE_ALWAYS_NOTIFY_UPDATE OPENCODE_ENABLE_QUESTION_TOOL OPENCODE_EXPERIMENTAL OPENCODE_EXPERIMENTAL_PLAN_MODE OPENCODE_EXPERIMENTAL_WORKSPACES"
+# what decides where OpenCode reads its config from
+OC_PLACES="XDG_CONFIG_HOME OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_CONFIG_PROJECT_DISABLE OPENCODE_TEST_HOME OPENCODE_TEST_MANAGED_CONFIG_DIR"
+opencode_tools() { # stdin a lane's OpenCode config or permission rules -> the same with its tool answer in (#1135)
+  { printf '%s\n' "$toolscut"; cat; } | python3 "$ROOT/lib/fleet_tools_other_clis.py" "$@"
+}
 opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP), so prompts never stall a lane
   # Autoupdate off, unattended permissions (every action key allowed so project opencode.json "ask" rules cannot win by
   # key ordering, while question/plan_enter/plan_exit stay denied so --bypass never re-enables blocking QuestionTool),
@@ -736,8 +742,9 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   if [ "${ocgen:-}" != v2 ] && [ -n "${selected_profile:-}" ]; then
     goalcmd=$(jq -cn --arg a "$selected_profile" '{command: {goal: {description: "Set a session-scoped goal and auto-continue until complete.", template: "$ARGUMENTS", agent: $a}}}')
   fi
-  strip="$strip OPENCODE_PURE OPENCODE_CONFIG OPENCODE_PERMISSION OPENCODE_ALWAYS_NOTIFY_UPDATE OPENCODE_ENABLE_QUESTION_TOOL OPENCODE_EXPERIMENTAL OPENCODE_EXPERIMENTAL_PLAN_MODE OPENCODE_EXPERIMENTAL_WORKSPACES"
+  strip="$strip $OC_STRIP"
   if [ "$role" = probe ]; then
+    [ -z "$toolscut" ] || goalcmd=$(opencode_tools opencode-config "$toolsfile" <<< "$goalcmd") || die "$name not started: could not switch its denied servers off"
     occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$goalcmd") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
     exports="export OPENCODE_DISABLE_AUTOUPDATE=1"
     [ "$occ" = '{}' ] || exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
@@ -757,7 +764,7 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
     # issue #894: it reads every OpenCode config file this lane will load, so it gets the lane's dir and real env
     local lmk lmv lmargs=() lmtext=$text
     [ "$resume" = 0 ] || lmtext=$resume_text
-    for lmk in HOME XDG_CONFIG_HOME OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_CONFIG_PROJECT_DISABLE OPENCODE_TEST_HOME OPENCODE_TEST_MANAGED_CONFIG_DIR; do
+    for lmk in HOME $OC_PLACES; do
       lmv=$(launch_config_env "$lmk")
       [ -z "$lmv" ] || lmargs+=(--env "$lmk=$lmv")
     done
@@ -765,8 +772,12 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
       --text-bytes $(( $(printf '%s' "$lmtext" | wc -c) + $(cat "$ROOT/roles/$role.md" 2>/dev/null | wc -c) )) \
       ${lmargs[@]+"${lmargs[@]}"} <<< "$occ") || die "${occ#FAIL }"
   fi
+  if [ -n "$toolscut" ]; then # issue #1135: what the lane's answer leaves out, after everything that could bring it back
+    occ=$(opencode_tools opencode-config "$toolsfile" <<< "$occ") || die "$name not started: its tool answer could not be put in its config"
+  fi
   occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
   exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
+  [ -z "$toolscut" ] || exports=$exports$(jq -r '.env | to_entries[] | "\nexport \(.key)=\(.value | @sh)"' <<< "$toolscut")
   if [ -n "${localm:-}" ]; then # issue #765: a LAN endpoint's per-device key is read when the lane starts, straight
     # into the lane's env (the config holds {env:FLEET_LOCAL_MODEL_KEY}), so no argv, script file or dry run holds it
     local ksrc q_lm lmfixed
@@ -1004,9 +1015,19 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   # "total"; the user's codex config (or the role profile already in CODEX_CONFIG) ranks as theirs, capped at 200000
   ccfg=$(python3 "$ROOT/lib/fleet_compact_codex.py" merge-json --codex-home "$codex_home" --profile "fleet-$role" <<< "$ccfg") \
     || die "--transport acp --cli codex: compact threshold"
+  if [ -n "$toolscut" ]; then # issue #1135: last, so an --env CODEX_CONFIG can't bring back what the lane is started without
+    ccfg=$({ printf '%s\n' "$toolscut"; printf '%s' "$ccfg"; } | python3 "$ROOT/lib/fleet_tools_other_clis.py" codex-config) \
+      || die "$name not started: its tool answer could not be put in its CODEX_CONFIG"
+  fi
   acpcfg=$(jq -c --rawfile cc <(printf '%s' "$ccfg") --arg cp "$bin" '. + {env: ((.env // {}) + {CODEX_CONFIG: $cc, CODEX_PATH: $cp,
       INITIAL_AGENT_MODE: "agent-full-access"}), requireMode: "agent-full-access",
       requireModeWhy: "codex keeps no mode with the session: INITIAL_AGENT_MODE must be set on every start and reopen"}' <<< "$acpcfg")
+}
+
+tools_file() { # cmd_launch locals: what an OpenCode lane reads at every start about its tools (#1135); no text, no file
+  local ttext=
+  [ "$cli" != opencode ] || [ -z "$toolscut" ] || ttext=$(jq -r .text <<< "$toolscut")
+  if [ -n "$ttext" ]; then private_write "$toolsfile" "$ttext" || die "could not write $toolsfile"; else rm -f "$toolsfile"; fi
 }
 
 acp_start() { # write the script and config, start the host detached (no pane), wait for its session, write the roster
@@ -1023,6 +1044,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     esac
   fi
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
+  tools_file
   private_file "$sh"; printf '%s\n' "$body" > "$sh"; chmod 700 "$sh"  # issue #1024: it exports the lane's --env values
   private_write "$adir/$name.config.json" "$acpcfg" || die "could not write $adir/$name.config.json"  # issue #1024: env values
   rm -f "$adir/$name.status.json" "$adir/$name.agent"
@@ -1400,7 +1422,7 @@ cmd_desktop() { # fleet desktop check [--goal FILE]: read-only, any role
 cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 fsforced=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local tools= toolsset=0 toolsgiven=0 toolsonly= toolsrec= toolsset_json= toolsline= toolssrc= mcpstrict= targs=()
+  local tools= toolsset=0 toolsgiven=0 toolsonly= toolsrec= toolsset_json= toolscut= toolsline= toolssrc= mcpstrict= targs=()
   local clisrcflag= clireason=
   local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0 savedenv=0
   while [ $# -gt 0 ]; do
@@ -1626,11 +1648,13 @@ cmd_launch() {
   fi
 
   local profile_python=python3
-  if [ "$cli" = codex ] && { [ "$browser_needed" = 1 ] || [ "$transport" = acp ]; }; then
+  if [ "$cli" = codex ] && { [ "$browser_needed" = 1 ] || [ "$transport" = acp ] || [ "${#targs[@]}" != 0 ]; }; then
     if ! profile_python=$(codex_toml_python); then
+      profile_python=python3
       [ "$browser_needed" != 1 ] \
         || die "--needs browser for codex: Python 3.11+ is required to read cdp-toolkit TOML configuration"
-      die "--transport acp --cli codex: Python 3.11+ is required to read the Codex role profile"
+      # a tmux lane goes on: lib/fleet_launch_tools.py says so when it needs one
+      [ "$transport" != acp ] || die "--transport acp --cli codex: Python 3.11+ is required to read the Codex role profile"
     fi
   fi
 
@@ -2061,17 +2085,35 @@ cmd_launch() {
   # A probe gets only roles.probe servers, each behind its tools allowlist proxy (fleet_mcp_direct.py refuses one
   # without a list, or one that allows a call_tool gateway).
   mcpnames=$(python3 "$ROOT/lib/fleet_mcp_direct.py" names "${mcpargs[@]}" 2>&1) || die "direct MCP (mcp.json): ${mcpnames#FAIL }"
+  local ocgen=
   if [ "${#targs[@]}" != 0 ]; then  # the lane's tools: the whole answer, now that its CLI, folder and env are known
-    local ti tadd
+    local ti tadd toolspy=python3 toolscfg= tk tv
     targs+=(--cli "$cli" --dir "$dir" --deny "$mcpstrict" "--mcp-attached=$mcpnames")
     for ti in ${ENVK[@]+"${!ENVK[@]}"}; do  # only these: an --env value can be a secret, and argv is public (#1024)
       case ${ENVK[$ti]} in HOME|CLAUDE_CONFIG_DIR|CLAUDE_CODE_PLUGIN_CACHE_DIR|CLAUDE_CODE_PLUGIN_DIRS|CLAUDE_CODE_PLUGIN_SEED_DIR|SLASH_COMMAND_TOOL_CHAR_BUDGET) targs+=(--env "${ENVK[$ti]}=${ENVV[$ti]}") ;; esac
     done
     [ "$(python3 "$ROOT/lib/fleet_artifact_tool.py" lane 2>/dev/null)" != on ] || targs+=(--artifact-on)
-    toolsset_json=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_launch_tools.py" set "${targs[@]}") || die "$name not started: its tool answer is refused (see above)"
+    case $cli in
+      codex) toolspy=$profile_python
+        targs+=(--env "CODEX_HOME=$codex_home")
+        [ "$transport" != acp ] || toolscfg=$(occ= strip=$STRIP launch_config_env CODEX_CONFIG) ;;
+      opencode)
+        if [ "$transport" != acp ] || [ -z "${FLEET_ACP_AGENT_CMD:-}" ]; then
+          ocgen=$(python3 "$ROOT/lib/fleet_opencode.py" detect "$bin" 2>&1) || die "opencode: $ocgen"
+        fi
+        targs+=(--gen "$ocgen")
+        [ -z "$localm" ] || targs+=(--local-model)
+        toolscfg=$(occ= strip="$STRIP $OC_STRIP" launch_config_env OPENCODE_CONFIG_CONTENT)
+        for tk in HOME $OC_PLACES OPENCODE_DISABLE_CLAUDE_CODE OPENCODE_DISABLE_CLAUDE_CODE_SKILLS OPENCODE_DISABLE_EXTERNAL_SKILLS; do
+          tv=$(occ= strip="$STRIP $OC_STRIP" launch_config_env "$tk")
+          [ -z "$tv" ] || targs+=(--env "$tk=$tv")
+        done ;;
+    esac
+    [ -z "$toolscfg" ] || targs+=(--config-stdin)
+    toolsset_json=$(printf '%s' "$toolscfg" | FLEET_STATE=$STATE "$toolspy" "$ROOT/lib/fleet_launch_tools.py" set "${targs[@]}") || die "$name not started: its tool answer is refused (see above)"
     jq -r '.notes[] | "note: tools: " + .' <<< "$toolsset_json" >&2
     toolsrec=$(jq -c '.record // empty' <<< "$toolsset_json"); toolssrc=$(jq -r .source <<< "$toolsset_json")
-    toolsline=$(jq -r '.line // ""' <<< "$toolsset_json")
+    toolsline=$(jq -r '.line // ""' <<< "$toolsset_json"); toolscut=$(jq -c '.cut // empty' <<< "$toolsset_json")
     tadd=$(jq -r .mcp_add <<< "$toolsset_json")
     if [ -n "$tadd" ]; then  # a server the answer names that only mcp.json has
       mcpadd=${mcpadd:+$mcpadd,}$tadd mcpargs=(--role "$role" --add "$mcpadd")
@@ -2129,10 +2171,10 @@ cmd_launch() {
   [ "$resume" = 1 ] || { [ "$cli" != claude ] || sid=$(new_uuid); }
   [ "$cli" != claude ] || [ -n "$sid" ] || sid=$(new_uuid)
 
-  local port= ocgen=
+  local port=
   if [ "$cli" = opencode ]; then
     need python3; port=$(free_port)
-    if [ "$transport" != acp ] || [ -z "${FLEET_ACP_AGENT_CMD:-}" ]; then # issue #389: v1 and v2 start differently
+    if [ -z "$ocgen" ] && { [ "$transport" != acp ] || [ -z "${FLEET_ACP_AGENT_CMD:-}" ]; }; then # issue #389: v1 and v2 start differently
       ocgen=$(python3 "$ROOT/lib/fleet_opencode.py" detect "$bin" 2>&1) || die "opencode: $ocgen"
     fi
     if [ -n "$localm" ]; then # issue #899: on v2 a provider name of this box's own, kept in the state dir
@@ -2142,7 +2184,7 @@ cmd_launch() {
   fi
 
   local ldir=$STATE/launch
-  local sh=$ldir/$name.sh txt=$ldir/$name.txt mcpfile=$ldir/$name.mcp.json mcpfilejson=
+  local sh=$ldir/$name.sh txt=$ldir/$name.txt toolsfile=$ldir/$name.tools.md mcpfile=$ldir/$name.mcp.json mcpfilejson=
   local q_dir q_txt q_bin q_state q_session q_log q_logdir
   q_dir=$(printf '%q' "$dir"); q_txt=$(printf '%q' "$txt"); q_bin=$(printf '%q' "$bin")
   q_state=$(printf '%q' "$STATE"); q_session=$(printf '%q' "$SESSION")
@@ -2308,6 +2350,11 @@ cmd_launch() {
       if [ -f "$codex_home/fleet-$role.config.toml" ]; then selected_profile=fleet-$role; rflags=" -p $selected_profile"
       elif [ "$role" = probe ]; then die "codex profile fleet-probe not installed (run install/codex.sh); a probe lane never launches without its allowlist"
       elif [ "$transport" != acp ]; then printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "$codex_home" "$role" "$role" >&2; fi  # acp: lib/fleet_acp_codex.py falls back to the kit profile and warns
+      if [ -n "$toolscut" ] && [ "$transport" = tmux ]; then
+        local oddargs=
+        oddargs=$(python3 "$ROOT/lib/fleet_tools_other_clis.py" codex-odd-args <<< "$toolscut") || die "$name not started: its tool answer could not be put in its command"
+        rflags="$rflags${oddargs:+ $oddargs}"
+      fi
       if [ -n "$mcpnames" ]; then # issue #87: -c mcp_servers.<name>.* overrides, one per key
         local citem  # issue #1024: env values go in the 0600 file, read by lib/fleet_mcp_env.py, never on argv
         mcpfilejson=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex-env "${mcpargs[@]}" 2>&1) || die "direct MCP: ${mcpfilejson#FAIL }"
@@ -2475,6 +2522,12 @@ cmd_launch() {
         if [ "$mode" = goal ] || [ "$resumed_mode" = goal ]; then
           cmd="$cmd --enable goals -c disable_paste_burst=true"
         fi
+        if [ -n "$toolscut" ]; then # issue #1135: what this lane is started without and the line that says so, after every other -c
+          local cutargs=
+          cutargs=$(python3 "$ROOT/lib/fleet_tools_other_clis.py" codex-args <<< "$toolscut") \
+            && [ -n "$cutargs" ] || die "$name not started: its tool answer could not be put in its command"
+          cmd="$cmd $cutargs"
+        fi
         if [ "$resume" = 1 ]; then
           local q_cgoal q_chome q_csid
           q_cgoal=$(printf '%q' "$ROOT/lib/fleet_codex_goal.py")
@@ -2628,8 +2681,18 @@ export $lk=$(printf '%q' "$lv")"
   fi
   for i in ${CAK[@]+"${!CAK[@]}"}; do userexp="$userexp
 export ${CAK[$i]}=$(printf '%q' "${CAV[$i]}")"; done
-  for i in ${ENVK[@]+"${!ENVK[@]}"}; do userexp="$userexp
-export ${ENVK[$i]}=$(printf '%q' "${ENVV[$i]}")"; done
+  local uval
+  for i in ${ENVK[@]+"${!ENVK[@]}"}; do
+    uval=${ENVV[$i]}
+    if [ -n "$toolscut" ] && [ "$cli" = opencode ]; then  # issue #1135: these stand in for the lane's own config
+      case ${ENVK[$i]} in
+        OPENCODE_CONFIG_CONTENT) uval=$(printf '%s' "$uval" | opencode_tools opencode-config "$toolsfile") ;;
+        OPENCODE_PERMISSION) [ -z "$uval" ] || uval=$(printf '%s' "$uval" | opencode_tools opencode-permission) ;;
+      esac || die "${ENVK[$i]}: $name not started, its tool answer could not be put in"
+    fi
+    userexp="$userexp
+export ${ENVK[$i]}=$(printf '%q' "$uval")"
+  done
   # issue #143: a lane's cost tag is only its own. A tagged launching shell (a desk with a cost_tag launching a worker)
   # must not pass its fleet.cost_tag down: with a tag, the parent's entry is dropped before the lane's is appended (one
   # fleet.cost_tag, never two); without one, the script drops an inherited FLEET_COST_TAG and fleet.cost_tag at run time
@@ -2853,6 +2916,7 @@ EOF
     [ -z "$mcpfilejson" ] || [ "$transport" = acp ] || printf '## mcp config %s (0600; env values hidden here)\n%s\n' "$mcpfile" \
       "$(jq -c '.mcpServers |= map_values(if has("env") then .env |= map_values("<hidden>") else . end)' <<< "$mcpfilejson")"
     [ "$toolsgiven" = 0 ] || printf '## tools %s\n%s\n' "$toolsrec" "${toolsline:-(nothing to tell the lane)}"
+    [ "$(jq -r '.text // ""' <<< "${toolscut:-null}")" = "" ] || [ "$cli" != opencode ] || printf '## tools text %s\n%s\n' "$toolsfile" "$(jq -r .text <<< "$toolscut")"
     printf '## tmux %s\n' "$tmcmd"
     desktop_lock_release
     return 0
@@ -2881,6 +2945,7 @@ EOF
   [ "$cli" != agy ] || agy_settings "$rdir/$role.agy.json" "$dir" "$agyadir" > "$agyset" || die "could not write $agyset"
   if [ -n "$mcpfilejson" ]; then private_write "$mcpfile" "$mcpfilejson" || die "could not write $mcpfile"
   else rm -f "$mcpfile"; fi  # issue #1024: no stale copy of an earlier launch's env values
+  tools_file
   private_file "$sh"; printf '%s\n' "$body" > "$sh"; chmod 700 "$sh"  # issue #1024: it exports the lane's --env values
 
   rm -f "$ldir/$name.fs-start"
@@ -4038,7 +4103,7 @@ signed_in() { local binary; binary=$(fleet_cli_bin claude) || return 2; python3 
 sign_in_die() { # name pid pane suffix -> stop the half-started lane, then FAIL naming the screen (issue #1049)
   local name=$1 pid=$2 pane=$3 sfx=${4:-} left how again
   if left=$(stop_lane_pane "$name" "$pane" 2>/dev/null); then
-    rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # same lifetime as cmd_stop (#1024)
+    rm -f "${STATE:?}/launch/${name:?}.mcp.json" "${STATE:?}/launch/${name:?}.tools.md"  # same lifetime as cmd_stop (#1024)
     flog "$name stopped at Claude Code's first-start or sign-in screen pane=$pane${left:+ leftover=$left}"
     roster_merge "$name" '{"launchPending":false}'
     how="the half-started lane was stopped."
@@ -4094,7 +4159,7 @@ cmd_stop() {
     # A CLI can outlive the pane's SIGHUP. Stop only the captured process tree.
     left=$(stop_lane_pane "$name" "$pane" $keep) || die "could not kill pane $pane"
   fi
-  rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # issue #1024: the direct servers' env values live no longer than the lane
+  rm -f "${STATE:?}/launch/${name:?}.mcp.json" "${STATE:?}/launch/${name:?}.tools.md"  # issue #1024: the direct servers' env values live no longer than the lane
   flog "$name stopped pane=$pane${left:+ leftover=$left}"
   echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}"
   # Reap unreserved tabs as before. Keep reservations so this lane can continue on the same tabs.
@@ -4112,7 +4177,7 @@ acp_stop() { # issue #291: name [--keep-sides] -> the host's stop verb (cancel, 
   python3 "$ROOT/lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
   left=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" end "$name" --tree $keep) || rc=$?
   case $rc in 0|3) ;; *) die "$name not stopped: $left" ;; esac
-  rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # issue #1024; the host config keeps them (0600) for a reopen
+  rm -f "${STATE:?}/launch/${name:?}.mcp.json" "${STATE:?}/launch/${name:?}.tools.md"  # issue #1024; the host config keeps them (0600) for a reopen
   flog "$name stopped transport=acp host=$hpid${left:+ leftover=$left}"
   echo "OK stopped $name transport=acp host=$hpid${left:+ (ended leftover pid $left)}"
   roster_merge "$name" '{"browseStopped":true,"launchPending":false}'

@@ -5869,7 +5869,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 
 ## Lean tools: the sets, the strict deny list and who may choose
 
-Part 4 below is how a launch uses the first two.
+Parts 4 and 5 below are how a launch uses the first two.
 
 **1. `lib/fleet_tools.py`: `resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False, own_env=None)`**
 
@@ -5907,7 +5907,7 @@ Part 4 below is how a launch uses the first two.
 | CLI | `set` | Goes where |
 |---|---|---|
 | Claude | `deny`: tool names. `tools`: a probe's allow list, `null` for a worker. `env`: the skills cap, or empty | `--disallowed-tools`; `--tools`; `env` of the lane's settings file. `servers_off` as `deniedMcpServers` |
-| Codex | `config`: nested keys, the denied and left-out servers and the profile's own blocks included | `-c` or `CODEX_CONFIG`, after anything the user passes in |
+| Codex | `config`: nested keys, the denied and left-out servers and the profile's own blocks included. Unless the answer is `all`, `features.apps` is off (the account's connectors, which no config file lists) | `-c` or `CODEX_CONFIG`, after anything the user passes in |
 | OpenCode | `permission` in rule order (the last match wins) and `tools` | the top level and the lane's agent, both. A left-out server is a `NAME_*` rule there; switch only `blocked` ones off for good |
 | Kiro | `tools`, `rules` | the agent file. Leave `servers_off` out of it (UNPROVEN) |
 | agy | `deny` | its settings. A rule for a whole server is UNPROVEN, so none is made: the launcher must handle `servers_off` |
@@ -5917,14 +5917,14 @@ Part 4 below is how a launch uses the first two.
   read as `browser`, so `names` has one name for it.
 - `skills` never takes the Skill tool away and is never in `out`. On Claude, without it `set.env` has
   `SLASH_COMMAND_TOOL_CHAR_BUDGET=3000` (`SKILLS_CAP`): every skill's name stays in the list, nearly all descriptions
-  go, and `notes` says so. With `skills` or `all` there is no cap from the kit. On Codex and OpenCode skills stay as they
-  are, with a note. A role file that denies the whole tool (`Skill` in any case, `Skill(*)`; on OpenCode `skill`) still
+  go, and `notes` says so. With `skills` or `all` there is no cap from the kit. On Codex skills stay as they
+  are, with a note; on OpenCode the launch hides the `.claude` ones and gives their names (part 5). A role file that denies the whole tool (`Skill` in any case, `Skill(*)`; on OpenCode `skill`) still
   wins, and the cap and the note go. A deny of one skill, `Skill(name)`, leaves both.
 - For ROUTE's guide: "Claude workers see every skill's name but almost no descriptions. Name the skill in the goal when
   you know it. Add `skills` when the work may need one you can't name. Unsure: `all`." In a trial, 3 capped lanes missed
   a vaguely named skill and reported DONE with a wrong result.
-- UNPROVEN: what Codex does with `enabled = false` for a server it doesn't have. `resolve` writes it only for names in
-  `servers`; prove it before any launch writes one for another name.
+- Codex 0.177.4 refuses to start on `enabled = false` alone for a server it doesn't have: the entry needs a transport.
+  `resolve` writes it only for names in `servers`; the launch adds a transport of the right kind (part 5).
 - If an add is already there is the caller's check: compare `names`.
 - The blocks are added in one last step, `_put_blocks_last`. Change nothing in the result after it.
 
@@ -5966,8 +5966,8 @@ Part 4 below is how a launch uses the first two.
   `ReportFindings`) out, and its row says `unanswered`; `--tools all` lifts that block too.** Not sure means `all`.
 - A Claude lane gets exactly the set: `--disallowed-tools` (the two human tools first), `deniedMcpServers` and `env` in
   its settings file, and one "Left out here and in your subagents" line at the end of `launch/NAME.role.md`, at every
-  start. The text is in one place, `line()` and `HOW_TO_ASK`. On the other CLIs (not in `APPLIED`) the answer is checked
-  and recorded, `out` is empty, a note says so, and the lane starts as before.
+  start. The text is in one place, `line()` and `HOW_TO_ASK`. Codex and OpenCode lanes get theirs as part 5 says. On Kiro and
+  agy (not in `APPLIED`) the answer is checked and recorded, `out` is empty, a note says so, and the lane starts as before.
 - Which servers a Claude lane could load is read from every place Claude Code reads one (user, folder and its parents,
   plugins from every source, managed, connectors, `mcp.json`). A file there that can't be read, a plugin's bundle
   behind a link, or a plugin that Claude Code would download at the start, refuses a first launch with an answer other than `all`. A
@@ -5986,3 +5986,23 @@ Part 4 below is how a launch uses the first two.
   `$FLEET_STATE/roles-broken.json` has the file, the findings, `since` and the lanes that wait; the next good read
   removes it. A dry run refuses too and tells nobody. A desk starts as before. `fleet restart --all` leaves a worker
   running that such a file would keep from starting again.
+
+**5. Codex and OpenCode** (`lib/fleet_tools_other_clis.py`)
+
+- `box(cli, ...)` reads what the lane would have, from every file that CLI reads: servers, agents, instructions, and what
+  it could not read. `cut(...)` turns the resolver's set into one small JSON, the cut, and the verbs `codex-args`,
+  `codex-odd-args`, `codex-config`, `opencode-config` and `opencode-permission` put it on what the launch already made. It
+  goes on last, so `--env CODEX_CONFIG`, `OPENCODE_CONFIG_CONTENT` or `OPENCODE_PERMISSION` can't bring a tool back.
+- **Codex:** `-c` flags over tmux, the same keys in `CODEX_CONFIG` over ACP, again at every start. A switched-off server
+  gets a dummy transport of its own kind, because Codex refuses an entry with none or with two. A name with a dot goes in one
+  inline `mcp_servers={...}` table, before every other `mcp_servers` flag. The line follows the text Codex would use anyway
+  in `developer_instructions`: over tmux a trusted project's own text replaces the role's, as before.
+- **OpenCode:** a deny for each left-out tool, at the top and on every agent in the config. Each comes twice: as itself, and
+  in a spelling no config uses (`webfetc?`, `docs_?*`), since the last matching rule wins and a key keeps the place it
+  first had. A denied server is switched off by its entry. OpenCode 2 starts with everything, and a note says so.
+- **OpenCode, no `skills` and no `all`, workers only:** `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1`, and the names this hides
+  (3,000 characters at most, with the folder of each) go in the lane's own file, `launch/NAME.tools.md`, next to the line. A
+  setting of the person's own that hides skills stays, and then there is no list. A dry run prints the file as `## tools text`.
+- `[mcp_deny]` holds without an answer too, for a worker that has such a server. A desk doesn't read it here.
+- A config that can't be read refuses a start that would need it: an answer other than `all`, or any denied server.
+- Not seen: servers and agents that an OpenCode plugin or an organization's remote config adds while it runs.

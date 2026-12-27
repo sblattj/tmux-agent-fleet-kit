@@ -171,6 +171,7 @@ def _put_blocks_last(result, role, cli, servers, denied):
             got["tools"] = [t for t in got["tools"] if t.lower() not in low]
     elif cli == "codex":
         # only a server Codex has: for any other it would find one with no command, and refuse its whole config
+        # (lib/fleet_tools_other_clis.py gives each a dummy one, and knows which ones Codex really has)
         off = {s: {"enabled": False} for s in servers if s in r["blocked"]}
         _merge(got["config"], {"mcp_servers": off})
         _merge(got["config"], _codex_blocks("%s.codex.toml" % role))
@@ -316,6 +317,8 @@ def _worker_set(r, cli, have, box, wanted, own_env):
             config["agents"] = {"enabled": False}
         if not have("web"):
             config["web_search"] = "disabled"
+        if not have("all"):
+            config["features"] = {"apps": False}  # the account's connectors, which are in no file here
         r["set"] = {"config": config}
     elif cli == "opencode":
         rules = {t: "deny" for n, ts in OPENCODE.items() if not have(n) for t in ts}
@@ -328,10 +331,10 @@ def _worker_set(r, cli, have, box, wanted, own_env):
             else:
                 rules[prefix[s] + "*"] = "deny"
         r["set"] = {"permission": rules, "tools": {}}
-    if cli in ("codex", "opencode"):
+    if cli == "codex":
         if not have("skills"):
-            r["notes"].append("skills stay as they are on %s: the answer changes nothing there" % cli)
-    elif cli != "claude":
+            r["notes"].append("skills stay as they are on codex: the answer changes nothing there")
+    elif cli in ("kiro", "agy"):
         r["set"] = {"tools": ["*"], "rules": []} if cli == "kiro" else {"deny": []}
         r["lean"], off, out = False, [], []
         r["notes"].append("%s starts with all, whatever the answer: nothing is left out" % cli)

@@ -402,17 +402,17 @@ class Sets(unittest.TestCase):
                 self.assertIn(rule, r["set"]["deny"])
                 self.assertEqual((r["set"]["env"], r["notes"]), (self.CAP, [self.NAMES_ONLY]))
 
-    def test_an_opencode_role_that_blocks_skills_has_no_skills_note(self):
+    def test_an_opencode_role_that_blocks_skills_keeps_its_block(self):
         for key, value, whole in (("permission", {"skill": "deny"}, True), ("permission", {"skill": {"*": "deny"}}, True),
                                   ("tools", {"skill": False}, True), ("permission", {"skill": "allow"}, False),
                                   ("permission", {"skill": {"deploy": "deny"}}, False), ("tools", {"skill": True}, False)):
             with self.subTest(key=key, value=value), self.role_with("worker.opencode.json", key, value):
                 r = resolve("worker", "opencode", "base")
-                self.assertEqual("skills stay" in " ".join(r["notes"]), not whole)
+                self.assertNotIn("skills stay", " ".join(r["notes"]))  # the launch hides them and names them
                 if whole:
                     self.assertEqual(r["set"][key]["skill"], value["skill"])
 
-    def test_other_clis_keep_their_skills_and_say_so(self):
+    def test_the_sets_of_other_clis_leave_skills_alone_and_codex_says_so(self):
         for cli in ("codex", "opencode"):
             for answer in ("base", "skills", "all"):
                 with self.subTest(cli=cli, answer=answer):
@@ -420,7 +420,7 @@ class Sets(unittest.TestCase):
                     self.assertNotIn("skill", json.dumps(r["set"]).lower().replace("skill_mcp_dependency_install", ""))
                     self.assertNotIn("env", r["set"])
                     self.assertNotIn("skills", r["out"])
-                    self.assertEqual("skills stay" in " ".join(r["notes"]), answer == "base")
+                    self.assertEqual("skills stay" in " ".join(r["notes"]), cli == "codex" and answer == "base")
             self.assertEqual(resolve("worker", cli, "base")["set"], resolve("worker", cli, "skills")["set"])
         for cli in PROBE_CLIS:
             self.assertFalse(resolve("probe", cli, "base")["set"].get("env"))
@@ -449,6 +449,7 @@ class Sets(unittest.TestCase):
         c = r["set"]["config"]
         self.assertIs(c["agents"]["enabled"], False)
         self.assertEqual(c["web_search"], "disabled")
+        self.assertIs(c["features"]["apps"], False)  # the account's connectors, which no config file lists
         for s in ("cdp-toolkit", "docs", "notes_db"):
             self.assertIs(c["mcp_servers"][s]["enabled"], False)
         self.assertNotIn("gone.server", c["mcp_servers"])  # a server Codex has no command for breaks its config
@@ -457,6 +458,7 @@ class Sets(unittest.TestCase):
         self.assertNotIn("web_search", c)
         self.assertNotIn("docs", c["mcp_servers"])
         c = resolve("worker", "codex", "all")["set"]["config"]
+        self.assertNotIn("apps", c.get("features", {}))
         self.assertEqual({k for k, v in c["mcp_servers"].items() if v.get("enabled") is False}, {"notes_db"})
 
     def test_opencode(self):

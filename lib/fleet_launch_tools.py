@@ -8,8 +8,12 @@
   fleet_launch_tools.py pick OPTIONS
       Before the CLI is chosen: {given, needs, claude_only}. claude_only names what only Claude can give.
   fleet_launch_tools.py set OPTIONS --cli CLI --dir DIR [--deny JSON] [--env KEY=VALUE]... [--mcp-attached A,B]
+                          [--config-stdin] [--gen v1|v2] [--local-model]
       The whole answer, checked by lib/fleet_tools.py: {given, record, source, notes}, and for a CLI in APPLIED also
-      {deny, servers_off, env, line, kept, blocked}. mcp_add names servers of mcp.json the launcher must attach.
+      line, with {deny, servers_off, env, kept, blocked} on Claude and {cut} on Codex and OpenCode, which
+      lib/fleet_tools_other_clis.py puts in. Those two get a cut without an answer as well, when the lane has a server
+      the human denied. mcp_add names servers of mcp.json the launcher must attach. --config-stdin: the config the
+      lane gets with --env is on stdin (its values are nobody else's business). --gen: OpenCode's version.
   fleet_launch_tools.py log NAME CLI ROLE SOURCE RECORD
       One line for this launch in $FLEET_STATE/tools-log.jsonl.
 
@@ -38,11 +42,12 @@ import fleet_claude_mesh  # noqa: E402
 import fleet_mcp_direct  # noqa: E402
 import fleet_roles  # noqa: E402
 import fleet_tools  # noqa: E402
+import fleet_tools_other_clis as other_clis  # noqa: E402
 from fleet_tools import BROWSER, ToolsError  # noqa: E402
 
 ROOT = os.path.dirname(HERE)
 UNANSWERED = "unanswered"
-APPLIED = ("claude",)  # the CLIs whose launch puts the set in; on the others the answer is checked and recorded
+APPLIED = ("claude",) + other_clis.CLIS  # the CLIs whose launch puts the set in; on the others the answer is checked and recorded
 BLOCK = ("Workflow", "ScheduleWakeup", "ReportFindings")  # bin/fleet WORKER_BLOCK, for the row's keepTools
 CLAUDE_AI_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
 CLAUDE_AI = "claude.ai "  # how Claude Code names the servers of the account's connectors
@@ -444,9 +449,17 @@ def pick(o):
 
 # ---- the set -----------------------------------------------------------------------------------------------------
 
-def _servers(cli, cwd, lane_env, denied, unread):
-    """(box, denied, browsers, others) for the resolver, which knows the browser by one name only."""
-    names, others = claude_servers(cwd, lane_env, unread) if cli == "claude" else (other_servers(cli, cwd, unread), [])
+def _servers(cli, cwd, lane_env, denied, unread, b=None):
+    """(box, denied, browsers, others) for the resolver, which knows the browser by one name only. b: the lane's own
+    servers on Codex and OpenCode."""
+    others = []
+    if b:
+        names = list(b.servers)
+        unread += b.unread
+    elif cli == "claude":
+        names, others = claude_servers(cwd, lane_env, unread)
+    else:
+        names = other_servers(cli, cwd, unread)
     try:
         names += list(fleet_mcp_direct.load()["servers"])
     except (OSError, fleet_mcp_direct.ConfigError):
@@ -470,14 +483,32 @@ def make(o):
     if not a["given"]:
         if a["source"] == "none":
             out["record"] = dict(fresh, by=_caller(), at=_now())
+        denied = json.loads(o.deny)
+        if o.cli in other_clis.CLIS and denied:
+            b = _box(o)
+            if b.unread:
+                raise ToolsError(_unread(b.unread, "switched off as [mcp_deny] says") + "\nmend it, then start again")
+            blocked = _denied_here(b, o, denied)
+            if blocked:
+                out["cut"] = other_clis.cut(o.cli, b, [], blocked, _csv(o.mcp_attached), None, "")
         return out
     if o.role == "probe":
         raise ToolsError("a probe's tools are fixed: it takes no --tools yet")
     lane_env = dict(e.split("=", 1) for e in o.env if "=" in e)
     denied, unread = json.loads(o.deny), []
-    box, deny, browsers, others = _servers(o.cli, o.dir, lane_env, denied, unread)
+    b = None
+    if o.cli in other_clis.CLIS:
+        try:
+            b = _box(o)
+        except ToolsError as e:
+            if denied or "all" not in a["answer"]:
+                raise ToolsError("%s\nmend it%s" % (e, "" if denied else ", or start with --tools all"))
+            out["notes"].append(str(e))  # `all` leaves nothing out, so there is nothing to miss
+    box, deny, browsers, others = _servers(o.cli, o.dir, lane_env, denied, unread, b)
     if unread:
-        why = "can't read %s, so an MCP server in it can't be left out" % ", ".join(dict.fromkeys(unread))
+        why = _unread(unread, "left out")
+        if b and denied:
+            raise ToolsError(why + "\nmend it, then start again")
         if not a["saved"] and "all" not in a["answer"]:
             raise ToolsError(why + "\nmend it, or start with --tools all")
         out["notes"].append(why)
@@ -491,13 +522,17 @@ def make(o):
     left = list(r["out"]) if applied else []
     out["record"] = dict(rec, answer=rec["answer"] if a["saved"] else r["answer"], out=left)
     attached = _csv(o.mcp_attached)
-    direct = _direct_only(o.cli, o.dir, lane_env) if any(n.startswith("mcp:") for n in r["names"]) else []
+    direct = _direct_only(o.cli, o.dir, lane_env, b) if any(n.startswith("mcp:") for n in r["names"]) else []
     out["mcp_add"] = ",".join(n for n in direct if "mcp:" + n in r["names"] and n not in attached)
     if not applied:
         return out
     got, off = r["set"], list(r["servers_off"])
     if BROWSER in off:
         off += browsers
+    if o.cli != "claude":
+        if b:
+            _other_cut(o, r, b, off, _denied_here(b, o, denied), left, out)
+        return out
     wanted = [n[4:] for n in r["names"] if n.startswith("mcp:")]
     all_in = r["names"][0] == "all"
     env = dict(got["env"])
@@ -523,9 +558,56 @@ def make(o):
     return out
 
 
-def _direct_only(cli, cwd, lane_env):
+def _unread(paths, what):
+    return "can't read %s, so an MCP server in it can't be %s" % (", ".join(dict.fromkeys(paths)), what)
+
+
+def _box(o):
+    """What a Codex or OpenCode lane has: its config files, as they read with the lane's own env."""
+    env = {k: v for k, v in (e.split("=", 1) for e in o.env if "=" in e) if v}
+    return other_clis.box(o.cli, o.dir, env, o.role, o.gen, sys.stdin.read() if o.config_stdin else "")
+
+
+def _denied_here(b, o, denied):
+    """The lane's servers the human switched off, as this lane spells them."""
+    no = {fleet_roles.norm_server(n) for n in denied}
+    own = {fleet_roles.norm_server(n) for n in fleet_tools.OWN_SERVERS}
+    here = list(dict.fromkeys(list(b.servers) + _csv(o.mcp_attached)))
+    return [n for n in here if fleet_roles.norm_server(n) in no - own
+            or _is_browser(n) and fleet_roles.norm_server(BROWSER) in no]
+
+
+def _other_cut(o, r, b, off, blocked, left, out):
+    """The set of a Codex or OpenCode lane, and what is really out there."""
+    have = list(dict.fromkeys(list(b.servers) + _csv(o.mcp_attached)))
+    lean, skills = r["names"][0] != "all", None
+    if not any(_is_browser(n) for n in have) and "browser" in left:
+        left.remove("browser")  # there is none to miss
+    left = [n for n in left if b.servers.get(n[4:] if n.startswith("mcp:") else "", {"on": True})["on"]]
+    for n in r["names"]:
+        if n.startswith("mcp:") and not b.servers.get(n[4:], {"on": True})["on"]:
+            out["notes"].append("%s is switched off in %s's own config, so the lane doesn't get it" % (n, o.cli))
+    got = r["set"]
+    if o.cli == "opencode" and o.gen == "v2":
+        got, left = None, []
+        if lean:
+            out["notes"].append("OpenCode 2 starts with everything, whatever the answer: nothing is left out")
+    elif o.cli == "opencode" and lean and "skills" not in r["names"] and not o.local_model \
+            and got["permission"].get("skill") != "deny":
+        skills = b.skills()
+        if skills is None:
+            out["notes"].append("skills: the list follows your own OPENCODE_DISABLE_* settings")
+        elif skills:
+            out["notes"].append("skills: names only; add `skills` for the descriptions")
+    out["record"]["out"] = left
+    out["line"] = line(left)
+    out["cut"] = other_clis.cut(o.cli, b, [n for n in off if n in have], blocked, _csv(o.mcp_attached), got,
+                                out["line"], skills)
+
+
+def _direct_only(cli, cwd, lane_env, b=None):
     """The servers only mcp.json has: a lane that names one gets it from the launcher."""
-    seen = claude_servers(cwd, lane_env, [])[0] if cli == "claude" else other_servers(cli, cwd, [])
+    seen = b.servers if b else claude_servers(cwd, lane_env, [])[0] if cli == "claude" else other_servers(cli, cwd, [])
     return [n for n in fleet_mcp_direct.load()["servers"] if n not in seen]
 
 
@@ -657,6 +739,9 @@ def main(argv):
     p.add_argument("--deny", default="[]")
     p.add_argument("--env", action="append", default=[])
     p.add_argument("--artifact-on", action="store_true")
+    p.add_argument("--config-stdin", action="store_true")
+    p.add_argument("--gen", default="")
+    p.add_argument("--local-model", action="store_true")
     o = p.parse_args(argv[1:])
     try:
         print(json.dumps((pick if argv[0] == "pick" else make)(o)))

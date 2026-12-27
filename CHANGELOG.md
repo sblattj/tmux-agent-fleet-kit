@@ -4,7 +4,9 @@
 
 ### Added
 
-- A Claude lane can start with only the tools it needs (refs #1135): `fleet launch --tools base,agents`, or `tools` in the goal file. The lane gets exactly that set, its row says what it has, and one line in its instructions says what was left out. Without an answer a lane starts as before and its row says `unanswered`. Other CLIs check and record the answer, and start as before.
+- A Claude, Codex or OpenCode lane can start with only the tools it needs (refs #1135): `fleet launch --tools base,agents`, or `tools` in the goal file. The lane gets exactly that set, its row says what it has, and one line in its instructions says what was left out. Without an answer a lane starts as before and its row says `unanswered`. Kiro and agy check and record the answer, and start with everything.
+  - On OpenCode, a lane whose answer has no `skills` gets the names of your `.claude` skills and how to read one, instead of every description, so its first request is smaller. `--tools base,skills` keeps the full list.
+- `[mcp_deny]` now also holds for Codex and OpenCode workers (refs #1135). **This changes existing setups:** a server you listed there for `worker` or `default` is off in every such lane from its next start, with or without a tool answer. A list that names none of the lane's servers changes nothing, and desks start as before.
 - A mistake in roles.toml that could hide a `[mcp_deny]` entry now stops worker and probe starts, instead of starting them without the block (refs #1135). ROUTE and DECIDE get one message with the line to mend. Desks start as before, and other mistakes in the file change nothing.
 - Groundwork for the same (refs #1135):
   - `lib/fleet_tools.py` turns an answer such as `base,agents` into the exact tool set of a worker or a probe on each CLI. The role's denies, the tools that ask a human and `[mcp_deny]` go on last, so no answer can lift them.
