@@ -513,7 +513,7 @@ def _look(lane, box):
     m, tools, began = _mark(row), asks._tools(lane, row), _start_of(row)
     bad = {}
     for n in m["names"]:
-        why = "its last start left it out" if asks._waits(box, row, tools, n) else _held(lane, row, n)
+        why = "its last start left it out" if n in tools["out"] or asks._waits(box, row, tools, n) else _held(lane, row, n)
         if why:
             bad[n] = why
     snap = m.get("snap") or m["names"]
@@ -548,14 +548,14 @@ def _look_again(lane, box):
     m, tools, began = _mark(row), asks._tools(lane, row), _start_of(row)
     bad = {}
     for n in m["names"]:
-        why = "its last start left it out" if asks._waits(box, row, tools, n) else _held(lane, row, n)
+        why = "its last start left it out" if n in tools["out"] or asks._waits(box, row, tools, n) else _held(lane, row, n)
         if why:
             bad[n] = why
 
     def edit(row, tools, m):
         gone = [n for n in m["names"] if n in bad]
         m["names"] = [n for n in m["names"] if n not in bad]
-        ids = [a["id"] for a in tools["asks"] if a["id"] in m["ids"] and gone and (a["name"] in gone or not m["names"])]
+        ids = [a["id"] for a in tools["asks"] if a["id"] in m["ids"] and gone and (a["name"] in gone + tools["out"] or not m["names"])]
         for a in tools["asks"]:
             if a["id"] in ids:
                 a["state"] = asks.COMING
@@ -563,7 +563,8 @@ def _look_again(lane, box):
         _undo(row, tools, gone)
         tools["out"] += [n for n in gone if n not in tools["out"]]
         m.update(ids=[i for i in m["ids"] if i not in ids], missing=(m.get("missing") or []) + gone, missingIds=(m.get("missingIds") or []) + ids,
-                 failed="; ".join(dict.fromkeys([x for x in [m.get("failed")] if x] + [bad[n] for n in gone])), seen=began, live=False)
+                 failed="; ".join(dict.fromkeys([x for x in [m.get("failed")] if x] + [bad[n] for n in gone])), seen=began, live=False,
+                 looks=(m.get("looks") or 0) + bool(gone))  # said once more, though the first text was sent already
     _edit(lane, edit)
 
 
@@ -609,11 +610,12 @@ def _tell(lane):
             "fleet tools add tries once more.")
         if set(m.get("sent") or []) & set(m["missing"]):  # a rule given to a session stays in it
             text += " Its session may still allow it."
-        _tell_desks(lane, m, text)
+        more = "again%d" % m["looks"] if m.get("looks") else ""
+        _tell_desks(lane, m, text, more)
         if m.get("closed") and not down:  # from the fleet, not from ROUTE: its wait is not answered by this
             text = "Your session was closed and opened again for %s, but it didn't come: %s. ROUTE knows. Go on without it; a " \
                 "wait for it still stands." % (asks._s(m["missing"]), str(m.get("failed") or "").rstrip("."))
-            _deliver("fleet", lane, text, "tools-add-%s-lane-no" % m["id"], reopen=False, record_only=bool(mesh.read_goal_wait(lane)))
+            _deliver("fleet", lane, text, "tools-add-%s-lane-no%s" % (m["id"], more), reopen=False, record_only=bool(mesh.read_goal_wait(lane)))
         asks._log("add-failed", lane, ids=m.get("missingIds"), names=m["missing"], why=m.get("failed"))
     _die("told")
 
@@ -629,7 +631,7 @@ def _tell(lane):
 
 def _wanted(lane, row, m):
     """Does a lane that isn't running get opened for this add? Only one that waits for it; any other gets it at its next start."""
-    if row.get("nightParked") or row.get("retiredAt") or row.get("status") not in (None, "live", "parked"):
+    if row.get("nightParked") or row.get("status") not in (None, "live", "parked"):
         return False
     if not agreed(lane, row, m, _facts(lane), up=False):
         return True
@@ -637,7 +639,7 @@ def _wanted(lane, row, m):
 
 
 def _over(row):
-    return bool(row.get("retiredAt")) or row.get("status") in ("done", "archived")
+    return row.get("status") in ("done", "archived")  # not by retiredAt, which stays in the row of a lane that was opened again
 
 
 def _drop(lane, m, why):
@@ -706,7 +708,8 @@ def _run(lane, fd, no_proof):
             _set(lane, step="telling")
             continue
         if step == "live":
-            if up and _start_of(row) == m.get("start") and live_add(row, m["snap"], box):
+            # a kill can lie between the first check and this: a block that came since still wins
+            if up and _start_of(row) == m.get("start") and not _refused(box, m["snap"]) and live_add(row, m["snap"], box):
                 def edit(row, tools, m):
                     tools["out"] = [n for n in tools["out"] if n not in m["snap"]]
                     m["live"] = True
@@ -736,12 +739,7 @@ def _run(lane, fd, no_proof):
                 raise Wait("its next start brings it, and it isn't running")
             _look(lane, box)  # another start brought it
             continue
-        bad = {}
-        for n in m["names"]:
-            try:
-                box.check([n], True)
-            except asks.Refused as e:
-                bad[n] = str(e).splitlines()[0]
+        bad = _refused(box, m["names"])
         if bad:
             _give_back(lane, box, "; ".join(dict.fromkeys(bad.values())), "telling", list(bad))
             continue
@@ -783,6 +781,17 @@ def _run(lane, fd, no_proof):
             if m["tries"] + 1 < TRIES:
                 raise Wait("it could not be closed: %s" % _last(text))
     raise Wait("it needs another run")
+
+
+def _refused(box, names):
+    """{name: why} of those that can't be given (any more)."""
+    bad = {}
+    for n in names:
+        try:
+            box.check([n], True)
+        except asks.Refused as e:
+            bad[n] = str(e).splitlines()[0]
+    return bad
 
 
 def _begin(lane, step, row):

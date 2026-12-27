@@ -6118,7 +6118,7 @@ Parts 4 to 6 below are how a launch uses the first two.
 - **When it isn't there**, can't be given any more or the lane doesn't open with it: that name, and no other, leaves `adds`, the lane runs on the set it had, the ask is
   `open` again and ROUTE hears why. After three tries ROUTE and DECIDE hear it once, also that a lane doesn't start at all.
 - `fleet tools deny ID` takes back a yes until the lane is being closed, or given that tool in its running session; from then on it is refused. One that
-  waits for the next reopen (`more`) can still be denied.
+  waits for the next reopen (`more`) can still be denied. An ask that only the denied name would have answered (`web`, by `agents`) is `open` again.
 - **OpenCode 1, held back by a permission only:** the tool is allowed in the running session (`PATCH /session/ID`), without a
   reopen and also in a turn. Such a rule wins over every config, so none is sent when its pattern could also match a permission
   the worker's role file sets (`bash`, `question`, ...), any other rule that isn't a plain allow, or a tool of another server: then it

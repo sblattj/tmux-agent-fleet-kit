@@ -238,6 +238,26 @@ class OpenCode(Case):
         self.config["tools"] = {"webfetch": False}
         self.assertFalse(self.can("web"), "a switch in the server's config is never the kit's")
 
+    def test_a_block_that_came_after_a_kill_wins(self):
+        self.put(A=self.row(names=("mcp:docs",), adds=("mcp:docs",), more=self.oc))
+        r = self.get()
+        r["tools"]["out"] = ["mcp:docs", "agents"]
+        self.put(A=r)
+        with open(os.path.join(self.dir, "opencode.json"), "w", encoding="utf-8") as f:
+            f.write('{"mcp": {"docs": {"type": "local", "command": ["x"]}}}')
+
+        def die(at):
+            if at == "live":
+                raise Killed()
+        with mock.patch.object(ap, "_die", die), self.assertRaises(Killed):
+            ap.run("A")
+        self.assertEqual(self.get()["toolsPending"]["step"], "live", "control: it could be given until then")
+        with open(os.environ["FLEET_ROLES_FILE"], "w", encoding="utf-8") as f:
+            f.write('[mcp_deny]\nworker = ["docs"]\n')
+        ap.run("A")
+        self.assertEqual((self.patches, self.to("A"), self.states()), ([], [], {"T7": "open"}))
+        self.assertIn("Not added: mcp:docs", self.to("ROUTE")[0])
+
     def test_a_name_that_was_not_sent_can_be_denied(self):
         self.put(A=self.row(more=self.oc))
         busy = mock.patch.object(ap, "closeable", lambda *a: ("it is in a turn", None))
@@ -400,6 +420,85 @@ class Lanes(Case):
         self.put(A=r)
         ap.run("A")
         self.assertEqual((self.states(), self.get()["toolsPending"]), ({"T7": "approved"}, None))
+
+    def test_a_lane_opened_again_after_it_was_retired_gets_its_tool(self):
+        self.put(A=self.row("telling", more={"retiredAt": "2026-01-02T00:00:00Z"}))
+        self.up["A"] = True
+        with mock.patch.object(ap, "_script", lambda lane: ""):
+            r = self.get()
+            r["tools"]["out"] = ["agents"]
+            self.put(A=r)
+            ap.run("A")
+        self.assertIn("Added: web.", self.to("A")[0])
+
+    def wider(self, cli="claude"):
+        """T1 asked for agents, T2 for web, and agents brings web."""
+        r = self.row(names=("agents", "web"), ids=("T1", "T2"), adds=(), more={"cli": cli})
+        r["toolsPending"] = None
+        for a in r["tools"]["asks"]:
+            a["state"] = "open"
+        self.up["A"] = True
+        self.put(A=r)
+
+    def test_a_deny_of_the_wider_name_opens_what_it_answered(self):
+        self.wider()
+        asks.add("A", "agents", "")
+        self.assertEqual(self.states(), {"T1": "coming", "T2": "coming"})
+        asks.deny("T1", "no")
+        self.assertEqual((self.states(), self.get()["toolsPending"]), ({"T1": "denied", "T2": "open"}, None))
+        self.assertNotIn("answer", self.get()["tools"]["asks"][1])
+        asks.add("A", "web", "")
+        self.assertEqual(self.states(), {"T1": "denied", "T2": "coming"})
+        asks.add("A", "agents", "")
+        self.assertEqual(self.get()["toolsPending"]["names"], ["web", "agents"])
+
+    def test_what_a_wider_name_brings_is_not_told_after_that_was_denied(self):
+        for cli in ("claude", "codex"):
+            with self.subTest(cli):
+                self.told.clear()
+                self.wider(cli)
+                r = self.get()
+                r["tools"]["asks"].pop()
+                self.put(A=r)
+                asks.add("A", "agents", "")
+                try:
+                    asks.add("A", "web", "")
+                except asks.Nothing as e:
+                    self.assertIn("on its way", str(e))
+                asks.deny("T1", "no")
+                with mock.patch.object(ap, "_script", lambda lane: ""):
+                    ap.run("A")
+                self.assertNotIn("Added", str(self.told))
+                self.assertEqual((self.get()["toolsPending"], self.get()["tools"]["adds"]), (None, []))
+
+    def again(self, out, names, ids, adds, **mark):
+        r = self.row("telling", names=names, ids=ids, adds=adds, seen=["2025-01-01T00:00:00Z", None], **mark)
+        r["tools"]["out"] = out
+        self.up["A"] = True
+        return r
+
+    def test_a_later_start_without_the_wider_name_opens_its_ask(self):
+        r = self.again(["agents", "web"], ("agents", "mcp:docs"), ("T7",), ("agents", "mcp:docs"))
+        r["tools"]["asks"][0].update(name="web", state="approved")
+        self.put(A=r)
+        with mock.patch.object(ap, "_script", lambda lane: ""):
+            ap.run("A")
+        self.assertEqual(self.states(), {"T7": "open"})
+        self.assertNotIn("T7", self.to("A")[0])
+
+    def test_route_hears_of_a_loss_after_its_first_message(self):
+        keys = []
+        with mock.patch.object(ap.mesh, "deliver", lambda f, to, text, message_key="", **k: (keys.append((to, message_key)), "delivered")[1]):
+            for start in (None, ["2025-01-01T00:00:00Z", None]):
+                r = self.again(["web", "agents"] if start else ["agents"], ("web",), ("T7",), ("web",), missing=["mcp:x"], missingIds=[], failed="x",
+                               id="one")
+                r["tools"]["asks"][0]["state"] = "approved"
+                r["toolsPending"]["seen"] = start or ap._start_of(r)
+                self.put(A=r)
+                with mock.patch.object(ap, "_script", lambda lane: ""):
+                    ap.run("A")
+        mine = [k for to, k in keys if to == "ROUTE"]
+        self.assertEqual((len(mine), len(set(mine))), (2, 2))
 
     def test_an_add_said_again_takes_nothing_away(self):
         r = self.row(names=("agents",), ids=(), adds=("web", "agents"))

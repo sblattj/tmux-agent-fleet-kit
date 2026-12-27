@@ -309,7 +309,7 @@ again "$A"; add_ "$A" web; gone_ back true; echo 9 > "$T/fail"; restore_
 eq "restore, and no start works: a failure, not a success" "0 none" "$(grep -c "OK restored $A" "$T/restore.out") $(step "$A")"
 has "it says which lane" "$(cat "$T/restore.out")" "FAIL $A not restored"; has "ROUTE hears it" "$(lastmsg ROUTE)" "It is NOT RUNNING"
 rm -f "${T:?}/fail"; restore_
-eq "a second restore opens it, though its add is over" "0 live $S" "$? $(row "$A" .status | tr -d '"') $(sid "$A")" || cat "$T/restore.out"
+eq "a second restore opens it, though its add is over" "0 live $S yes" "$? $(row "$A" .status | tr -d '"') $(sid "$A") $(python3 "$APPLY" up "$A" && echo yes)" || cat "$T/restore.out"
 again "$A"; ask_ "$A" web; add_ "$A" web; "$FLEET" park "$A" --no-compact --force >/dev/null 2>&1
 OUT=$("$FLEET" retire "$A" --why "not needed" --force 2>&1); eq "a lane is retired with an add on its way" 0 "$?" || printf '%s\n' "$OUT"
 job; eq "the 2-minute job ends that add: its ask is over, nothing is opened" "none approved 0 0" "$(step "$A") $(state_ "$A" "$ID") $(windows) $(said ROUTE "Not added")"
@@ -401,15 +401,16 @@ hasnt "nothing leaves it out any more" "$(row "$O" .tools.out)" '"web"'; has "a 
 python3 - "$KIT/lib" "$(cat "$T/port")" > "$T/oc.out" 2>&1 <<'E'
 import sys
 sys.path.insert(0, sys.argv[1])
-import fleet_tools_apply as a, fleet_tools
+import fleet_tools_apply as a, fleet_tools, fleet_tools_ask
 row = {"cli": "opencode", "port": int(sys.argv[2]), "session_id": "ses_1"}
-print("v2", a.live_add(dict(row, opencodeApi="v2"), ["agents"]))
-print("off", a.live_add(row, ["mcp:offsrv"]))
+box = fleet_tools_ask.Box("none", row, [])
+print("v2", a.live_add(dict(row, opencodeApi="v2"), ["agents"], box))
+print("off", a.live_add(row, ["mcp:offsrv"], box))
 fleet_tools.OPENCODE["bad"] = ("bash",)
-print("shell", a.live_add(row, ["bad"]))
-print("mixed", a.live_add(row, ["agents", "bad"]))
-print("dead", a.live_add(dict(row, port=1), ["agents"]))
-print("yes", a.live_add(row, ["agents"]))
+print("shell", a.live_add(row, ["bad"], box))
+print("mixed", a.live_add(row, ["agents", "bad"], box))
+print("dead", a.live_add(dict(row, port=1), ["agents"], box))
+print("yes", a.live_add(row, ["agents"], box))
 E
 eq "OpenCode 2, a server that is off, the shell, a mix, no server: nothing sent" "v2 False off False shell False mixed False dead False yes True" "$(tr '\n' ' ' < "$T/oc.out" | sed 's/ $//')"
 eq "one request each for the two that may" "2 0" "$(grep -c . "$T/patches") $(grep -c '"bash"' "$T/patches")"

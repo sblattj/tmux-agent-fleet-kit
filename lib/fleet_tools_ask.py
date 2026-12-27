@@ -541,14 +541,19 @@ def add(lane, given, why, now=False):
         if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
             mark = None  # an earlier lane's of this name
         wait = [n for n in good if _waits(box, row, tools, n)]
+        # the mark holds what waits under its own name. One that only a wider name brings (web, by agents) isn't in `adds`
+        direct = [n for n in wait if n in _waiting(tools)]
         in_mark = [(mark or {}).get(k) or [] for k in ("names", "more", "nowFor")]
-        if not (new or done or any(n not in in_mark[0] + in_mark[1] or now and n not in in_mark[2] for n in wait)):
+        if not (new or done or any(n not in in_mark[0] + in_mark[1] for n in direct)
+                or now and wait and any(n not in in_mark[2] for n in direct or in_mark[0] + in_mark[1])):
             raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
                 "%s is %s, for %s" % (_s(wait), ON_ITS_WAY, lane) if wait else
                 "%s gets %s at its first start here anyway" % (lane, _s(good)) if _unstarted(row) else
                 "the last start of %s didn't leave out %s" % (lane, _s(good))))
         # what it has already stays out of the mark, else a reopen that fails would take it away
-        said = list(dict.fromkeys(new + had + wait)) or [a["name"] for a in done if _waits(box, row, tools, a["name"])] or good
+        said, names = list(dict.fromkeys(new + had + wait)) or good, list(dict.fromkeys(new + had + direct))
+        if not names and not mark:
+            names = _waiting(tools)
         ids = [a["id"] for a in done]
         if any(_waits(box, row, tools, n) for n in said + [a["name"] for a in done]):
             _can_reopen(lane, row)
@@ -557,8 +562,8 @@ def add(lane, given, why, now=False):
             if mark:  # one reopen brings them all
                 # past the check, `names` is what was seen and is told as added: a new one waits for the next reopen
                 to = ("more", "moreIds") if mark.get("step") in ("back", "telling") else ("names", "ids")
-                mark = dict(mark, **{k: list(dict.fromkeys((mark.get(k) or []) + v)) for k, v in zip(to, (said, ids))})
-                mark["nowFor"] = list(dict.fromkeys((mark.get("nowFor") or []) + (said if now else [])))
+                mark = dict(mark, **{k: list(dict.fromkeys((mark.get(k) or []) + v)) for k, v in zip(to, (names, ids))})
+                mark["nowFor"] = list(dict.fromkeys((mark.get("nowFor") or []) + ((names or in_mark[0] + in_mark[1]) if now else [])))
                 mark["now"] = bool(mark["nowFor"])
                 if to[0] == "names":
                     mark.update(why=why or mark.get("why") or "")
@@ -566,7 +571,7 @@ def add(lane, given, why, now=False):
                     mark.update(moreWhy=why or mark.get("moreWhy") or "")
                 mark.pop("waits", None)
             else:
-                mark = apply.new_mark(said, ids, why, "%s:%s" % (kind, name), now, row.get("laneId"))
+                mark = apply.new_mark(names, ids, why, "%s:%s" % (kind, name), now, row.get("laneId"))
             row[MARK] = mark
             return said, ids, row, True
         return said, ids, row, False
@@ -604,23 +609,29 @@ def deny(which, why):
     def edit(roster, row, tools, seen):
         for a in tools["asks"]:
             if a["id"] == which:
-                if a["state"] == COMING:
-                    _cancel(lane, row, tools, a)
-                elif a["state"] != OPEN:
+                if a["state"] not in (COMING, OPEN):
                     raise Refused("%s is answered already: %s was %s%s. Nothing was changed or sent" % (
                         which, launch._shown(a["name"]), a["state"], " (%s)" % a["answer"] if a.get("answer") else ""))
+                if a["state"] == COMING and seen is None:
+                    raise _Moved()  # answered since that look
+                again = _cancel(lane, row, tools, a, seen) if a["state"] == COMING else []
                 a.update(state=DENIED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
-                return a, row
+                return a, row, again
         raise Refused("%s has no ask %s any more" % (lane, which))
 
-    found, row = _change(lane, lambda row: None, edit)
+    def look(row):  # what the lane has is only asked when the yes is taken back
+        return Box(lane, row, []) if any(a["id"] == which and a["state"] == COMING for a in _tools(lane, row)["asks"]) else None
+
+    found, row, again = _change(lane, look, edit)
     _log("deny", lane, id=which, name=found["name"], why=why, by="%s:%s" % (kind, name))
-    return _tell_lane(lane, denied_text(found, row, kind), "Denied, %s: %s for %s." % (
-        which, launch._shown(found["name"]), lane))
+    return _tell_lane(lane, denied_text(found, row, kind), "Denied, %s: %s for %s.%s" % (
+        which, launch._shown(found["name"]), lane, " Open again, since only that would have brought it: %s." % ", ".join(
+            "%s (%s)" % (a["id"], launch._shown(a["name"])) for a in again) if again else ""))
 
 
-def _cancel(lane, row, tools, ask):
-    """Take back a yes whose tool is still on its way, as long as nothing was closed for it."""
+def _cancel(lane, row, tools, ask, box):
+    """Take back a yes whose tool is still on its way, as long as nothing was closed for it. -> other asks that only this
+    name answered (web, by agents): they are open again."""
     mark, name = row.get(MARK), ask["name"]
     if isinstance(mark, dict) and name in (mark.get("sent") or []):
         raise Refused("%s is being given to %s in its running session, so it can't be denied any more. Nothing was changed or sent" % (
@@ -632,6 +643,7 @@ def _cancel(lane, row, tools, ask):
     if name not in tools["adds"]:
         raise Refused("%s was added to %s as part of %s, so it can't be taken back alone. Nothing was changed or sent" % (
             launch._shown(name), lane, _s(tools["adds"])))
+    waited = [a for a in tools["asks"] if a is not ask and a["state"] == COMING and _waits(box, row, tools, a["name"])]
     tools["adds"].remove(name)
     if tools["answer"] == launch.UNANSWERED:
         row["keepTools"] = ",".join(n for n in _csv(row.get("keepTools")) if "tool:" + n != name)
@@ -640,7 +652,15 @@ def _cancel(lane, row, tools, ask):
         mark = dict(mark, **{ns: [n for n in mark[ns] if n != name], ids: [i for i in mark.get(ids) or [] if i != ask["id"]],
                              "nowFor": [n for n in mark.get("nowFor") or [] if n != name]})
         mark["now"] = bool(mark["nowFor"])
+        again = [a for a in waited if a["id"] in mark[ids] and not _waits(box, row, tools, a["name"])]
+        mark[ids] = [i for i in mark[ids] if i not in [a["id"] for a in again]]
+        for a in again:
+            a["state"] = OPEN
+            for k in ("answer", "answeredAt", "answeredBy"):
+                a.pop(k, None)
         row[MARK] = mark if mark["names"] or later else None
+        return again
+    return []
 
 
 def _find(which):

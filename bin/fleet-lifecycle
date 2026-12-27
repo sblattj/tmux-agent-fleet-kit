@@ -2647,13 +2647,15 @@ def cmd_restoreplan(args):
             else:
                 action, why = "desk", "desk pane dead"
         elif role == "worker" and isinstance(e.get("toolsPending"), dict) and e["toolsPending"].get("step") not in (None, "waiting", "live") \
-                and status != "done" and not e.get("retiredAt") \
+                and status != "done" \
                 and not e.get("nightParked"):  # issue #1161: that code knows how far it is, and tells the lane
             action, why = "tools", "a new tool was on its way when this stopped (step %s)" % e["toolsPending"]["step"]
         elif alive:
             action, why = ("clear", "live again; restore marker cleared") if pend else ("skip", "live")
         elif pend and status in ("parked", "done"):
             action, why = "reopen", "parked by an earlier restore that did not finish"
+        elif pend and status == "live" and role == "worker":  # issue #1161: no start worked, so its row still says live
+            action, why = "restore", "an earlier restore could not open it"
         elif status != "live":
             action, why = "skip", "status " + status
         elif name in was_live:
