@@ -377,9 +377,10 @@ def cut(cli, b, off, blocked, attached, got, line, skills=None):
         return {"config": config, "off": servers, "own": own, "here": [n for n in own if n in b.servers],
                 "line": line, "text": b.text}
     deny = [k for k, v in obj(got.get("permission")).items() if v == "deny"]
-    # a blocked one is switched off, and a rule for `docs` as well would take the tools of a named `docs_two`
-    deny += [x for x in (tools_of(n) for n in off if n not in blocked) if deny and x not in deny]
-    return {"deny": deny, "agents": b.agents if deny else [], "off": blocked, "env": {SKILLS_OFF: "1"} if skills else {},
+    # one that is switched off gets no rule: a rule for `docs` would take the tools of a named `docs_two`
+    switched = blocked + [n for n in off if n in obj(got.get("mcp")) and n not in blocked]
+    deny += [x for x in (tools_of(n) for n in off if n not in switched) if deny and x not in deny]
+    return {"deny": deny, "agents": b.agents if deny else [], "off": switched, "env": {SKILLS_OFF: "1"} if skills else {},
             "text": "\n\n".join(x for x in (line, skills_text(skills)) if x)}
 
 

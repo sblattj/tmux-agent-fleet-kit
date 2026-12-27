@@ -323,14 +323,14 @@ def _worker_set(r, cli, have, box, wanted, own_env):
     elif cli == "opencode":
         rules = {t: "deny" for n, ts in OPENCODE.items() if not have(n) for t in ts}
         prefix = {s: re.sub(r"[^A-Za-z0-9_-]", "_", s) + "_" for s in box}
-        for s in list(off):
+        by_entry = {}  # a rule for `docs` would also take the tools of a wanted `docs_two`
+        for s in off:
             if any(p.startswith(prefix[s]) or (p == "fleet_" and prefix[s].startswith(p))
                    for p in [prefix[w] for w in wanted] + ["fleet_"]):
-                off.remove(s)
-                r["notes"].append("mcp:%s stays in: a rule against it could also take tools that must stay" % s)
+                by_entry[s] = {"enabled": False}
             else:
                 rules[prefix[s] + "*"] = "deny"
-        r["set"] = {"permission": rules, "tools": {}}
+        r["set"] = {"permission": rules, "tools": {}, "mcp": by_entry}
     if cli == "codex":
         if not have("skills"):
             r["notes"].append("skills stay as they are on codex: the answer changes nothing there")

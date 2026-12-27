@@ -618,7 +618,8 @@ def _other_cut(o, r, b, off, blocked, left, out):
     out["line"] = line(left)
     cut = out["cut"] = other_clis.cut(o.cli, b, [n for n in off if n in have], blocked, _csv(o.mcp_attached), got,
                                       out["line"], skills)
-    back = [n for n in off if n in b.managed] + b.back(cut["config"]) if o.cli == "codex" else b.back(cut["deny"])
+    back = [n for n in off if n in b.managed] + b.back(cut["config"]) if o.cli == "codex" \
+        else [n for n in cut["off"] if n in b.managed] + b.back(cut["deny"])
     if back:
         out["notes"].append("this Mac's managed %s config may bring these back, since it goes over everything a launch can "
                             "set: %s" % (o.cli, ", ".join(back)))

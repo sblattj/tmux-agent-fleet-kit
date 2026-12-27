@@ -316,7 +316,8 @@ class Inputs(unittest.TestCase):
         r = ft.resolve("worker", "opencode", "base", servers=["fleet_peer", "fle", "docs"])
         self.assertEqual([k for k in r["set"]["permission"] if k.startswith("fleet")], [])
         self.assertIn("docs_*", r["set"]["permission"])
-        self.assertIn("fleet_peer", " ".join(r["notes"]))
+        self.assertEqual(r["set"]["mcp"], {"fleet_peer": {"enabled": False}})
+        self.assertIn("mcp:fleet_peer", r["out"])
 
 
 class Sets(unittest.TestCase):
@@ -468,8 +469,11 @@ class Sets(unittest.TestCase):
         p = resolve("worker", "opencode", "all")["set"]["permission"]
         self.assertEqual(json.dumps(p), json.dumps(role_json("worker.opencode.json")["permission"]))
         # one server's name can begin another's: leaving out `docs` must not take `docs_two`
-        p = resolve("worker", "opencode", "mcp:docs_two", servers=["docs", "docs_two"])["set"]["permission"]
-        self.assertFalse([k for k in p if k.startswith("docs")])
+        r = resolve("worker", "opencode", "mcp:docs_two", servers=["docs", "docs_two"])
+        self.assertFalse([k for k in r["set"]["permission"] if k.startswith("docs")])
+        self.assertEqual(r["set"]["mcp"], {"docs": {"enabled": False}})  # so it goes by its entry
+        self.assertIn("mcp:docs", r["out"])
+        self.assertEqual(resolve("worker", "opencode", "base", servers=["docs", "docs_two"])["set"]["mcp"], {})
 
     def test_opencode_never_allows_what_the_role_file_does_not(self):
         def allows(d, path=()):

@@ -242,8 +242,14 @@ for user in '' '"permission":{"webfetch":"allow","docs_*":"allow"},' '"permissio
       eq "opencode $tr base, config $n: $who has only the base and the fleet" "$BASE" "$(allowed $who)"
     done
   done
+  for tr in tmux acp; do
+    oc --transport "$tr" --tools base,web,mcp:docs_two "$L" prompt "$P"
+    eq "opencode $tr, config $n: a server left out whose name begins a named one's is off, by its entry" "false null" "$(o '"\(.config.mcp.docs.enabled) \(.config.mcp.docs_two.enabled)"')"
+    t "and is in the record" has ",$(rec | jq -r '.out | join(",")')," ",mcp:docs,"
+    t "and in the line" has "$(printf '%s\n' "$OUT" | grep '^Left out here')" "docs"
+  done
   oc --tools base,web,mcp:docs_two "$L" prompt "$P"
-  eq "opencode, config $n: what is named is there" "bash,codesearch,docs_two_ask,edit,fleet_peer_send,read,skill,webfetch,websearch" "$(allowed fleet-worker | sed 's/docs_ask,//')"
+  eq "opencode, config $n: what is named is there" "bash,codesearch,docs_two_ask,edit,fleet_peer_send,read,skill,webfetch,websearch" "$(allowed fleet-worker)"
 done
 cfg "{$SRV,$AG}"
 oc --tools base "$L" prompt "$P"
