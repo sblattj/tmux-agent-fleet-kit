@@ -604,7 +604,7 @@ def _other_cut(o, r, b, off, blocked, left, out):
             out["notes"].append("%s is switched off in %s's own config, so the lane doesn't get it" % (n, o.cli))
     got = r["set"]
     if o.cli == "opencode" and o.gen == "v2":
-        got, left = None, []
+        got, off, left = None, [], []
         if lean:
             out["notes"].append("OpenCode 2 starts with everything, whatever the answer: nothing is left out")
     elif o.cli == "opencode" and lean and "skills" not in r["names"] and not o.local_model \

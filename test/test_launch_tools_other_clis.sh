@@ -358,6 +358,9 @@ printf '#!/usr/bin/env bash\nexport OC2_DIR=%q\nexec python3 %q "$@"\n' "$T/oc2"
 run --cli opencode --tools base "$L" prompt "$P"
 eq "OpenCode 2: starts, with nothing out" "0 " "$RC $(outs)$([ "$RC" = 0 ] || tail -1 "$T/err")"
 t "and says so" has "$ERR" "OpenCode 2 starts with everything"
+cfg "{$SRV,$AG}"; oc --tools base,mcp:docs_two "$L" prompt "$P"
+eq "OpenCode 2: no server is switched off, one with a name like another's too" "0 true []" \
+  "$RC $(o '"\(.config.mcp | has("docs") and has("docs_two")) \([.config.mcp[] | select(.enabled == false)] | tojson)"')"
 export FLEET_OPENCODE_BIN=$V1
 
 # ---- (4) skill names
