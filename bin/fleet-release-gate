@@ -182,14 +182,14 @@ def proof_text(legs):
 
 
 def vm_failed_after_tag(rec):
-    """The loud line for a commit whose VM leg failed after it was tagged, or may have been: GitHub allowed it. Else ""."""
+    """The loud line for a commit whose VM leg failed after it was tagged, or may have been (GitHub was asked). Else ""."""
     tag = rec.get("tag")
     if not rec["legs"].get("linux") or passed(rec["legs"], "linux"):
         return ""
     if not tag:
-        return (f"!!! VM LEG FAILED {rec['sha']}, GitHub's Linux run passed: do not tag it. If it is tagged already, do not "
+        return (f"!!! VM LEG FAILED {rec['sha']}: do not tag it, whatever GitHub's run says. If it is tagged already, do not "
                 "install it on the fleet's own machines, and leave the tag and release as they are"
-                if passed(rec["legs"], "github") else "")
+                if rec["legs"].get("github") else "")
     return (f"!!! VM LEG FAILED AFTER THE TAG {tag} {rec['sha']}: do not install {tag} on the fleet's own machines. The tag and "
             f"release stay as they are. A fault of the run: `fleet release-gate after-tag {tag}` again. A real fault: "
             "a new patch release")
@@ -483,7 +483,7 @@ def cmd_run(a, tag=None):
     if os.path.lexists(pause):
         refuse("the fleet is paused. Retry after fleet resume.")
     repo = repo_root(a.repo)
-    legs = [l.strip() for l in a.legs.split(",") if l.strip()]
+    legs = list(dict.fromkeys(l.strip() for l in a.legs.split(",") if l.strip()))  # each leg once
     bad = [l for l in legs if l not in LEGS]
     if bad or not legs:
         refuse(f"--legs takes mac, linux and github, split by commas, not {a.legs!r}")
@@ -539,8 +539,11 @@ def cmd_run(a, tag=None):
             with lock_print:
                 done[r.leg] = res
                 if took and all(l in done for l in legs if l != "github"):  # only GitHub is waited for: no test runs here
-                    took = False
-                    lib.free_slot(lib.state_dir(), holder=f"release-gate:{sha[:12]}", pid=os.getpid())
+                    try:
+                        lib.free_slot(lib.state_dir(), holder=f"release-gate:{sha[:12]}", pid=os.getpid())
+                        took = False
+                    except OSError as e:  # freed at the end instead
+                        print(f"release-gate: the test slot is not free yet: {e}", flush=True)
                 if "STILL BUSY: " in res["reason"]:
                     print("release-gate: " + res["reason"], flush=True)
                 if res["flaky"]:

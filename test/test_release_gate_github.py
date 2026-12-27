@@ -417,7 +417,15 @@ class VmLeg(Base):
         s = self.gate("status", self.sha)
         self.assertEqual(s.returncode, 1, s.stdout)
         self.assertNotIn("AFTER THE TAG", s.stdout)
-        self.assertRegex(s.stdout, rf"(?m)^!!! VM LEG FAILED {self.sha}, GitHub's Linux run passed: do not tag it")
+        self.assertRegex(s.stdout, rf"(?m)^!!! VM LEG FAILED {self.sha}: do not tag it")
+        self.answer(mode="down")  # a later look at a GitHub that is down keeps the line
+        self.gate("run", "--commit", self.sha, "--legs", "github")
+        self.assertRegex(self.gate("status", self.sha).stdout, rf"(?m)^!!! VM LEG FAILED {self.sha}: do not tag it")
+
+    def test_a_leg_named_twice_runs_once(self):
+        self.assertEqual(self.gate("run", "--commit", self.sha, "--legs", "mac,mac").returncode, 0)
+        with open(os.path.join(self.out, "mac.ran")) as f:
+            self.assertEqual(f.read().split(), ["ran"])
 
     def test_after_tag_takes_a_lightweight_tag(self):
         self.git("tag", "light", self.sha)
