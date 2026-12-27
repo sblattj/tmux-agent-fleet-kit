@@ -324,10 +324,32 @@ new_home elsewhere
 CODEX_HOME=$H/other inst codex
 update
 eq "elsewhere: the marker stays old" "$(marker codex)" "v$A"
-has "elsewhere: says so, with both ways out" '^WARN: no kit files for codex in .*set CODEX_HOME to it.*fleet install codex --no-desks$' "$tmp/update.log"
+has "elsewhere: says so, with both ways out" '^WARN: no role files for codex in .*set CODEX_HOME to it.*fleet install codex --no-desks$' "$tmp/update.log"
 eq "elsewhere: doctor says it too" "$(doc codex)" "stale fleet install codex --no-desks"
 CODEX_HOME=$H/other fleet rules refresh > "$tmp/scope.log" 2>&1
 eq "elsewhere: with CODEX_HOME set, a refresh updates them" "$? $(marker codex) $(state "$H/other/rules/fleet-outbox.rules")" "0 v$B fresh"
+
+# 10j. a folder that is there but can't be opened (its disk is away, or it is closed): STILL OLD, and bringing it back helps
+new_home away; inst codex; inst kiro; inst agy
+for d in codex kiro gemini; do mv "$H/.$d" "$H/disk-$d"; ln -s "$H/nowhere/$d" "$H/.$d"; done
+update
+eq "away: update exits 4, the markers stay old" "$rc $(marker codex) $(marker kiro) $(marker agy)" "4 v$A v$A v$A"
+for c in codex kiro agy; do has "away: names $c with its command" "^STILL OLD: $c .*fleet install $c --no-desks" "$tmp/update.log"; done
+has "away: says to bring the folder back" "\\.codex can't be opened.*bring that folder back" "$tmp/update.log"
+for d in codex kiro gemini; do rm "$H/.$d"; mv "$H/disk-$d" "$H/.$d"; done
+if [ "$(id -u)" != 0 ]; then
+  chmod 000 "$H/.codex"; fleet rules refresh > "$tmp/scope.log" 2>&1
+  eq "closed folder: exits 4, only that CLI stays old" "$? $(marker codex) $(marker kiro) $(marker agy)" "4 v$A v$B v$B"
+  chmod 700 "$H/.codex"
+fi
+fleet install codex --no-desks > "$tmp/scope.log" 2>&1
+eq "folder back: the named command brings it up to date" "$? $(marker codex) $(state "$H/.codex/rules/fleet-outbox.rules")" "0 v$B fresh"
+
+# 10k. the rules block alone, without the role files, is not "up to date"
+new_home blockonly; inst codex
+rm "$H"/.codex/fleet-*.config.toml; update
+eq "block only: the marker stays old" "$(marker codex)" "v$A"
+has "block only: named" '^WARN: no role files for codex in ' "$tmp/update.log"
 
 # 10i. a removed OpenCode whose opencode.json can't be edited: a note, and the other CLIs still move
 all goneoc; OC=$H/.config/opencode/opencode.json
@@ -339,6 +361,7 @@ eq "removed, broken opencode.json: update exits 0" "$rc" 0
 has "removed, broken opencode.json: a note" '^note: the opencode command was not found' "$tmp/update.log"
 fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
 eq "removed, broken opencode.json: the others move, its prompts stay" "$? $(fleet rules scope) $(grep -c 'fleet-rules:end' "$H/.codex/AGENTS.md") $([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" "0 global 1 there"
+has "removed, broken opencode.json: the note has the command for later" 'When it is back, .*fleet install opencode --no-desks$' "$tmp/scope.log"
 unset FLEET_OPENCODE_BIN
 
 # 10g. linked agy skills: the command keeps them linked

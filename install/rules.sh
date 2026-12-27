@@ -194,14 +194,21 @@ role_files() { # cli
     *) false ;;
   esac
 }
-kit_files_found() { # cli
-  role_files "$1" || case $1 in
-    codex) has_block "$CODEX_MD" ;;
-    kiro) [ -f "$KIRO_STEER" ] ;;
-    agy) [ -f "$AGY_RULE" ] ;;
-    claude) true ;;
-    *) false ;;
+# a folder of this CLI that is there but can't be used: a link to nowhere (a disk that is away), or closed to you
+cli_away() { # cli
+  local d dirs
+  case $1 in
+    codex) dirs=("$CODEX_HOME_DIR") ;;
+    opencode) dirs=("$OC") ;;
+    kiro) dirs=("${KIRO_AGENTS%/agents}" "$KIRO_AGENTS") ;;
+    agy) dirs=("${AGY_AGENTS%/config/agents}" "${AGY_AGENTS%/agents}" "$AGY_AGENTS") ;;
+    *) return 1 ;;
   esac
+  for d in "${dirs[@]}"; do
+    if [ -L "$d" ] && [ ! -e "$d" ]; then printf '%s\n' "$d"; return 0; fi
+    if [ -d "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then printf '%s\n' "$d"; return 0; fi
+  done
+  return 1
 }
 not_found_warn() { # cli
   local at var
@@ -211,23 +218,26 @@ not_found_warn() { # cli
     kiro) at=${KIRO_HOME:-$HOME/.kiro} var=KIRO_HOME ;;
     agy) at=${FLEET_AGY_HOME:-$HOME/.gemini} var=FLEET_AGY_HOME ;;
   esac
-  fc_warn "no kit files for $1 in $at, so none were refreshed. If they are in another folder, set $var to it and run: fleet rules refresh. To put them in $at, run: fleet install $1 --no-desks$(install_flags "$1")"
+  fc_warn "no role files for $1 in $at, so none were refreshed. If they are in another folder, set $var to it and run: fleet rules refresh. To put them in $at, run: fleet install $1 --no-desks$(install_flags "$1")"
 }
 
 # Everything one CLI has from the kit, in one go. It runs in a subshell of its own (refresh_every), so a problem with one
 # CLI never keeps the next one old.
 refresh_one() { # cli
-  local cli=$1 mark err NO_MARK=
+  local cli=$1 mark err away NO_MARK=
   if [ "$cli" = opencode ] && oc_there && oc_agents_text; then
     # without this check oc_agents says "no fleet agents" and OpenCode would be skipped without a word
     if cli_gone opencode && ! { [ -r "$OC/opencode.json" ] && jq . "$OC/opencode.json" >/dev/null 2>&1; }; then
-      fc_say "note: the opencode command was not found on this machine; $OC/opencode.json can't be edited, so its kit files are kept as they are"
+      fc_say "note: the opencode command was not found on this machine; $OC/opencode.json can't be edited, so its kit files are kept as they are. When it is back, fix that file and run: fleet install opencode --no-desks"
       return 0
     fi
     fc_need jq
     [ -r "$OC/opencode.json" ] || fc_die "$OC/opencode.json can't be read; make it (and its folder) readable for you, or fix the link"
     err=$(jq . "$OC/opencode.json" 2>&1 >/dev/null) \
       || fc_die "$OC/opencode.json is not plain JSON, so the kit can't edit it: take out the comment or trailing comma (${err#jq: })"
+  fi
+  if [ -f "$FC_FLEET_DIR/installed/$cli" ] && ! cli_gone "$cli" && away=$(cli_away "$cli"); then
+    fc_die "$away can't be opened (a link to nowhere, or closed to you), so nothing for $cli was refreshed: bring that folder back or make it readable"
   fi
   if [ "$FC_RULES_SCOPE" = lanes ]; then
     # issue #94: no home config keeps a copy; each fleet lane gets the rules with its role prompt
@@ -263,7 +273,7 @@ refresh_one() { # cli
   # the version fleet doctor compares with the kit; only for a CLI an installer marked, and only when all of it worked
   mark=$FC_FLEET_DIR/installed/$cli
   if [ "$FC_DRY" = 0 ] && [ -z "$NO_MARK" ] && [ -f "$mark" ] && [ "$(cut -d' ' -f1 "$mark")" != "v$(tr -d ' \n' < "$FC_REPO/VERSION")" ]; then
-    if kit_files_found "$cli"; then fc_mark_installed "$cli"
+    if [ "$cli" = claude ] || role_files "$cli"; then fc_mark_installed "$cli"
     elif ! cli_gone "$cli"; then not_found_warn "$cli"; fi
   fi
 }
@@ -271,11 +281,15 @@ refresh_one() { # cli
 # a refresh can't render them again. Name each CLI that still has some from an older kit; for the others there is nothing
 # left to refresh, so claude's marker moves on.
 no_layer_behind() {
-  local cli v rc=0
+  local cli v away rc=0
   v=v$(tr -d ' \n' < "$FC_REPO/VERSION")
   for cli in claude codex opencode kiro agy; do
     want "$cli" || continue
     [ -f "$FC_FLEET_DIR/installed/$cli" ] && [ "$(cut -d' ' -f1 "$FC_FLEET_DIR/installed/$cli")" != "$v" ] || continue
+    if ! cli_gone "$cli" && away=$(cli_away "$cli"); then
+      printf 'STILL OLD: %s: %s can not be opened; bring that folder back or make it readable, then run: fleet install %s --no-desks%s\n' "$cli" "$away" "$cli" "$(install_flags "$cli")" >&2
+      rc=4; continue
+    fi
     if role_files "$cli"; then
       if cli_gone "$cli"; then gone_note "$cli"; continue; fi  # nothing to bring up to date until it is back
       printf 'STILL OLD: %s has role files from an older kit, and without the rules layer they are not refreshed; to bring both back up to date, run: fleet install %s --no-desks%s\n' "$cli" "$cli" "$(install_flags "$cli")" >&2
