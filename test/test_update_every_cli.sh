@@ -379,6 +379,13 @@ away_refresh
 eq "moved away: seen again, the rules are in every home" "$? $(homes 2>/dev/null | xargs)" "0 1 2 1"
 eq "moved away: and the role files no longer carry them" "$(grep -l 'Fleet operating rules' "$H"/o/codex/fleet-*.toml "$H"/o/kiro/agents/fleet-*.json "$H"/o/agy/config/agents/fleet-*.md | wc -l | tr -d ' ') $(grep -c fleet/lanes "$H/o/oc/opencode.json")" "0 0"
 
+# rules taken out with uninstall --cli stay out, also with a fleet-* file of your own that has them in it
+sed 's/^/# /' "$K/rules/AGENTS.fleet.md" > "$H/o/codex/fleet-mine.config.toml"
+CODEX_HOME=$H/o/codex fleet uninstall --cli codex > "$tmp/scope.log" 2>&1
+eq "own role file: the uninstall took them out (control)" "$(grep -c 'fleet-rules:end' "$H/o/codex/AGENTS.md" 2>/dev/null || true) $(grep -c '## Fleet operating rules' "$H/o/codex/fleet-mine.config.toml")" "0 1"
+away_refresh
+eq "own role file: a refresh doesn't put them back" "$? $(grep -c 'fleet-rules:end' "$H/o/codex/AGENTS.md" 2>/dev/null || true)" "0 0"
+
 # 10l. one place inside a CLI's folder that can't be opened (the rest can) is not "nothing installed there"
 all inside; P=$H/.local/share/opencode-goal-pro-max-complete-plugin
 inside() { # CLI PATH: on a link to nowhere, then closed; then back

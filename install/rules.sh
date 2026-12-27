@@ -248,7 +248,15 @@ unlisted() { # cli
   case " $v " in *" $1 "*) return 1 ;; esac
 }
 
-carries_rules() { grep -qs 'Fleet operating rules' "$@"; } # role files...
+# only the kit's own role files count: a fleet-* file of yours that mentions the rules must not bring them back
+carries_rules() { # dir ending
+  local f
+  for f in "$FC_ROLES_DIR"/*.md; do
+    if fc_role_gone "$(basename "$f" .md)"; then continue; fi  # never rendered again (issue #653)
+    if grep -qs '## Fleet operating rules' "$1/fleet-$(basename "$f" .md)$2"; then return 0; fi
+  done
+  return 1
+}
 
 # Everything one CLI has from the kit, in one go. It runs in a subshell of its own (refresh_every), so a problem with one
 # CLI never keeps the next one old.
@@ -289,10 +297,10 @@ refresh_one() { # cli
     # role files still in lanes form (another CODEX_HOME or the like, away when the scope moved) lose the rules they carry
     # below, so the home config gets them
     case $cli in
-      codex) if has_block "$CODEX_MD" || carries_rules "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_upsert_rules "$CODEX_MD"; fi ;;
+      codex) if has_block "$CODEX_MD" || carries_rules "$CODEX_HOME_DIR" .config.toml; then fc_upsert_rules "$CODEX_MD"; fi ;;
       opencode) if oc_agents && oc_points_at_lanes; then fc_opencode_rules "$OC"; fi ;;
-      kiro) if [ -f "$KIRO_STEER" ] || carries_rules "$KIRO_AGENTS"/fleet-*.json; then fc_render_rules; fc_commit "$FC_TMP" "$KIRO_STEER" "fleet rules (Kiro steering)"; fi ;;
-      agy) if [ -f "$AGY_RULE" ] || carries_rules "$AGY_AGENTS"/fleet-*.md; then agy_render; fi ;;
+      kiro) if [ -f "$KIRO_STEER" ] || carries_rules "$KIRO_AGENTS" .json; then fc_render_rules; fc_commit "$FC_TMP" "$KIRO_STEER" "fleet rules (Kiro steering)"; fi ;;
+      agy) if [ -f "$AGY_RULE" ] || carries_rules "$AGY_AGENTS" .md; then agy_render; fi ;;
     esac
   fi
   roles_one "$cli"
