@@ -76,7 +76,8 @@ def _row(lane):
 
 def _mark(row):
     m = row.get(MARK)
-    ok = isinstance(m, dict) and isinstance(m.get("step"), str) and all(isinstance(m.get(k), list) for k in ("names", "ids"))
+    ok = isinstance(m, dict) and isinstance(m.get("step"), str) and all(isinstance(m.get(k), list) for k in ("names", "ids")) \
+        and all(isinstance(m.get(k) or [], list) for k in ("more", "moreIds"))
     return m if ok else None
 
 

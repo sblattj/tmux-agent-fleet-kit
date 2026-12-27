@@ -508,6 +508,21 @@ class Lanes(Case):
                 self.assertEqual(self.get()["toolsPending"]["names"], [given])
                 self.assertEqual(self.states(), {"T2": "coming" if given == "web" else "open"}, "no yes without the tool")
 
+    def test_a_damaged_record_is_written_anew_by_the_same_yes(self):
+        """The reminder of such an add tells ROUTE to say it again, so that has to mend it."""
+        damage = {"none": None, "no ids": {"ids": None}, "no names": {"names": None}, "no step": {"step": None},
+                  "a string": {"names": "web"}, "more is a string": {"more": "web"},
+                  "--now said before": {"ids": None, "nowFor": ["web"], "yes": {"web": ["web"]}}}
+        for what, change in damage.items():
+            with self.subTest(what):
+                r = self.row()
+                r["toolsPending"] = change and dict(r["toolsPending"], **change)
+                self.up["A"] = True
+                self.put(A=r)
+                asks.add("A", "web", "", now=True)
+                m = ap._mark(self.get())
+                self.assertEqual((m["step"], m["names"], m["ids"], m["now"]), ("waiting", ["web"], ["T7"], True))
+
     def unanswered(self, *names):
         tools = ["tool:Workflow", "tool:ScheduleWakeup"]
         r = self.row(adds=(), names=names, ids=["T%d" % (i + 1) for i in range(len(names))])

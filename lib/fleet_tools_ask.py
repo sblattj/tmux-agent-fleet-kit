@@ -589,7 +589,7 @@ def add(lane, given, why, now=False):
                 if a["name"] == "tool:Artifact" and a["name"] not in tools["adds"]:
                     _add(row, tools, [a["name"]], has=True)  # a setting gave it since the ask; the yes outlasts that setting
                     had.append(a["name"])
-        mark = row.get(MARK) if isinstance(row.get(MARK), dict) else None
+        mark = apply._mark(row)  # None too for a damaged one, which nothing would ever bring: this yes writes it anew
         if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
             mark = None  # an earlier lane's of this name
         # a lane without an answer never has `all` in its row, only the tools: the mark goes by those, or `all` would outlast them
@@ -635,7 +635,9 @@ def add(lane, given, why, now=False):
                     mark.update(moreWhy=why or mark.get("moreWhy") or "")
                 mark.pop("waits", None)
             else:
-                mark = apply.new_mark(said, ids, why, "%s:%s" % (kind, name), now_for, row.get("laneId"), yes)
+                # an ask said to be on its way with no record that brings it, which was lost, comes with this one
+                strays = [a["id"] for a in tools["asks"] if a["state"] == COMING and a["name"] in said + good and a["id"] not in ids]
+                mark = apply.new_mark(said, ids + strays, why, "%s:%s" % (kind, name), now_for, row.get("laneId"), yes)
             row[MARK] = _settle(mark)
             return said, ids, row, True
         return said, ids, row, False
