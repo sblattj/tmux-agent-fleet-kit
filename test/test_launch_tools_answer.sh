@@ -208,15 +208,16 @@ def go(text, *roles):
     open(os.environ["FLEET_ROLES_FILE"], "w").write(text)
     for r in roles:
         try:
-            f.gate(r, "x", False)
+            f.gate(r, "x" + r, False)
         except f.fleet_roles.McpDenyError:
             pass
-    return len(sent), len({k for k, _ in sent}), sent[-1][1].split(": no ")[1].split(" until")[0]
+    return len(sent), len({k for k, _ in sent}), sent[-1][1].split(": no ")[1].split(" until")[0], \
+        sent[-1][1].split("Waiting: ")[1].split(". Next")[0]
 print(go('[mcp_deny]\nworker = ["a"]\n[model]\ndefault = ["b"]\nprobe = ["c"]\n', "worker", "probe", "worker", "probe"),
       go('[mcp_deny]\nprobe = ["a"]\n[model]\ndefault = ["b"]\n', "worker", "probe", "worker"))
 E
 eq "one message key per broken file, whoever starts, and it names who can't" \
-  "(8, 1, 'worker or probe starts') (4, 1, 'worker starts')" "$(cat "$T/two.out")"
+  "(8, 1, 'worker or probe starts', 'xprobe, xworker') (4, 1, 'worker starts', 'xworker')" "$(cat "$T/two.out")"
 jq '.enabledPlugins["late@gone"]=true' "$T/s.keep" > "$S"
 cl --tools base "$L" prompt "$P"; eq "one of a marketplace this box doesn't know can't load: starts" 0 "$RC"
 cp "$T/s.keep" "$S"

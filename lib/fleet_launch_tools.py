@@ -576,7 +576,7 @@ def gate(role, lane, quiet):
     except fleet_roles.McpDenyError as e:
         if not quiet:
             try:
-                _tell(note, lane, e.file, _broken() or {role: e})
+                _tell(note, lane, role, e.file, _broken() or {role: e})
             except Exception as x:  # noqa: BLE001  the refusal stands, told or not
                 sys.stderr.write("WARN could not tell ROUTE and DECIDE about it: %s\n" % x)
         raise
@@ -601,7 +601,7 @@ class _lock:
         self.f.close()
 
 
-def _tell(note, lane, path, errors):
+def _tell(note, lane, role, path, errors):
     import fleet_mesh
     os.makedirs(state_dir(), exist_ok=True)
     findings = list(dict.fromkeys(x for e in errors.values() for x in str(e).splitlines()))
@@ -611,7 +611,8 @@ def _tell(note, lane, path, errors):
         if st.get("what") != what:
             st = {"what": what, "file": path, "findings": findings, "since": time.time(),
                   "lanes": {} if not st else st.get("lanes", {})}
-        st["lanes"].setdefault(lane, _now())
+        st["lanes"].setdefault(lane, {"at": _now(), "role": role})
+        st["lanes"] = {n: x for n, x in st["lanes"].items() if x["role"] in errors}  # the others can start again
         tmp = "%s.%d" % (note, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, indent=1)
