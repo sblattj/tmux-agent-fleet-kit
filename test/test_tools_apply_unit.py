@@ -627,6 +627,43 @@ class Lanes(Case):
                 mock.patch.object(ap.fleet_pause, "on", lambda: bool(on)):
             self.assertEqual(ap.closeable("A", r, r["toolsPending"]), ("the fleet is paused", None))
 
+    def test_now_counts_for_a_name_that_went_back_while_all_stayed(self):
+        for now in (True, False):
+            for step in ("waiting", "telling"):
+                with self.subTest(now=now, step=step):
+                    r = self.row(step, names=("agents",), ids=(), adds=("all", "agents"))
+                    r["tools"].update(out=["web"] + ["agents"] * (step == "waiting"),
+                                      asks=[{"id": "T1", "name": "web", "state": "open", "why": "w", "by": "A"}])
+                    self.put(A=r)
+                    asks.add("A", "all", "", now)
+                    m = self.get()["toolsPending"]
+                    self.assertIn("web", m["names"] + (m.get("more") or []))
+                    self.assertEqual((self.states(), m["now"], m["nowFor"]), ({"T1": "coming"}, now, ["web"] if now else []))
+
+    def test_a_command_that_begins_during_the_look_holds_the_close(self):
+        r, looks = self.row(), []
+        self.put(A=r)
+
+        def facts(lane):
+            looks.append(1)
+            return {"turn": "idle", "shell": len(looks) > 1}
+        with mock.patch.object(ap, "_facts", facts), mock.patch.object(ap.mesh, "restart_idle", lambda *a, **k: (True, "")), \
+                mock.patch.object(ap.subprocess, "run", lambda *a, **k: mock.Mock(stdout="")):
+            self.assertEqual(ap.closeable("A", r, r["toolsPending"]), ("it isn't on a wait, and it has a background command running", None))
+
+    def test_a_start_on_the_way_back_leaves_out_what_came_meanwhile(self):
+        import types
+        for step, given in (("back", ["agents"]), ("telling", ["agents"]), ("waiting", ["agents", "web"]), ("opening", ["agents", "web"])):
+            for ans in (["base"], asks.launch.UNANSWERED):
+                with self.subTest(step=step, answer=ans):
+                    r = self.row(step, names=(), ids=(), adds=("agents", "web"))
+                    r["tools"]["answer"] = ans
+                    r["toolsPending"]["more"] = ["web"]
+                    self.put(A=r)
+                    o = types.SimpleNamespace(name="A", mode="resume", arg="ses_1", role="worker", cli="claude", tools=None)
+                    self.assertEqual(asks.launch.read_answer(o)["record"]["adds"], given)
+                    self.assertEqual(self.get()["tools"]["adds"], ["agents", "web"])
+
     def test_a_pause_during_the_start_is_no_try(self):
         for step, mark in (("opening", dict(snap=["web"])), ("back", dict(names=(), ids=(), missing=["web"], missingIds=["T7"], failed="x")),
                            ("telling", dict(closed=True))):

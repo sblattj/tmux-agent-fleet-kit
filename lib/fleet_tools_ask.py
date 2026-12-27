@@ -611,6 +611,8 @@ def add(lane, given, why, now=False):
         said = list(dict.fromkeys(new + had + wait + single([a["name"] for a in done if _waits(box, row, tools, a["name"])]))) or good
         ids = [a["id"] for a in done]
         yes, now_for = {n: list(dict.fromkeys((old.get(n) or []) + words(n))) for n in said}, good if now else []
+        if now and not any(set(good) & set(ws) for ws in yes.values()):
+            now_for = list(dict.fromkeys(w for ws in yes.values() for w in ws))  # `all` stands already, and this answers a name that went back
         if any(_waits(box, row, tools, n) for n in said + [a["name"] for a in done]):
             _can_reopen(lane, row)
             for a in done:

@@ -466,6 +466,13 @@ def damaged(rec):
     return rec.get("adds") not in (None, []) and not _names_saved(rec["adds"])
 
 
+def for_the_next(row):
+    """The names of an add that this start leaves out: the lane is on its way back to the set it had, or to the one that was
+    seen, and what came meanwhile waits for the reopen after it (`more`, lib/fleet_tools_apply.py). It could break this start."""
+    m = row.get("toolsPending")
+    return m.get("more") or [] if isinstance(m, dict) and m.get("step") in ("back", "telling") else []
+
+
 def read_answer(o):
     """{given, source, answer, record, saved, notes}. record: the row's own, for a lane that starts again."""
     out = {"given": False, "source": "none", "answer": None, "record": None, "saved": False, "notes": []}
@@ -481,6 +488,8 @@ def read_answer(o):
         answer = "everything (its saved tools can't be read)" if bad else \
             "what it had (its row is from before tool answers)" if old else rec["answer"]
         given = not old and answer != UNANSWERED
+        if not old and rec.get("adds"):  # the row keeps them: bin/fleet puts what this start didn't have into `out`
+            rec = dict(rec, adds=[n for n in rec["adds"] if n not in for_the_next(row)])
         if o.tools is not None and (not given or _same(o.role, o.tools) != _same(o.role, answer)):
             raise ToolsError("--tools is for a first launch; %s starts again with %s" % (o.name, _spelled(answer)))
         if goal is not None and (not given or _differs(o.role, goal, answer)):

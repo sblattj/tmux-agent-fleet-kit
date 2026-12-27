@@ -142,7 +142,7 @@ printf '[mcp_servers.usersrv]\ncommand = "x"\n[mcp_servers.denied]\ncommand = "x
 printf '[mcp_deny]\nworker = ["denied"]\n' > "$FLEET_ROLES_FILE"
 printf 'Do the thing.\n' > "$T/p.txt"
 
-A=TPA$$ C=TPC$$ X=TPX$$ O=TPO$$  # lane names no other test file uses
+A=TPA$$ C=TPC$$ X=TPX$$ O=TPO$$ U=TPU$$  # lane names no other test file uses
 start() { OUT=$("$FLEET" launch --no-proof --dir "$W" "$@" 2>&1); RC=$?; }
 start --cli claude --role route ROUTE prompt "$T/p.txt"; eq "ROUTE runs" 0 "$RC" || printf '%s\n' "$OUT"
 start --cli claude --role decide DECIDE prompt "$T/p.txt"; eq "DECIDE runs" 0 "$RC" || printf '%s\n' "$OUT"
@@ -316,6 +316,26 @@ again "$A"; ask_ "$A" web; add_ "$A" web; "$FLEET" park "$A" --no-compact --forc
 OUT=$("$FLEET" retire "$A" --why "not needed" --force 2>&1); eq "a lane is retired with an add on its way" 0 "$?" || printf '%s\n' "$OUT"
 job; eq "the 2-minute job ends that add: its ask is over, nothing is opened" "none approved 0 0" "$(step "$A") $(state_ "$A" "$ID") $(windows) $(said ROUTE "Not added")"
 "$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; eq "the lane is back for the rest" "live $S" "$(row "$A" .status | tr -d '"') $(sid "$A")"
+
+# a tool that is added while the lane goes back to the set it had is not in that start, which it could break as well: it comes with the next
+back_() { # LANE NAME: as a run leaves the row that was killed after another tool's start failed, NAME added since
+  edit --arg n "$1" --arg t "$2" '.[$n].toolsPending |= (. + {step: "back", names: [], ids: [], missing: ["browser"], missingIds: [], failed: "test",
+    closed: true, tries: 0, more: [$t], moreIds: [], moreWhy: ""})'
+  tmux -L "$SOCK" kill-pane -t "$(row "$1" .pane | tr -d '"')"; }
+start --cli claude "$U" prompt "$T/p.txt"; eq "a lane without a tool answer runs" 0 "$RC" || printf '%s\n' "$OUT"
+t "$U's pane takes commands" waitfor test -s "$T/run/$U/up"
+for p in "$A web WebSearch" "$U tool:Workflow Workflow"; do
+  read -r n name tool <<< "$p"
+  ready "$n"; prompt_ "$n"; [ "$n" = "$U" ] || again "$n"
+  rm -f "${T:?}/windows"; add_ "$n" "$name"; back_ "$n" "$name"; die_at told "$n"
+  has "$name added on the way back: that start leaves it out" "$(tail -1 "$T/run/$n/starts")" "$tool"
+  eq "and it still waits ($name)" "1 telling [\"$name\"] 1" "$(windows) $(step "$n") $(row "$n" .tools.adds) $(row "$n" .tools.out | grep -c "\"$name\"")"
+  ready "$n"; prompt_ "$n"; run_ "$n"; eq "it hears that the other one didn't come ($name)" "1 1" "$(windows) $(said "$n" "but it didn't come")"
+  rm -f "${FLEET_STATE:?}/inbox/${n:?}.jsonl"; prompt_ "$n"; run_ "$n"  # as if it had read that the other one didn't come
+  eq "the next one brings it ($name)" "2 none 1" "$(windows) $(step "$n") $(said "$n" "Added: $name. ")" || printf '%s\n' "$OUT"
+  hasnt "it is in that start ($name)" "$(tail -1 "$T/run/$n/starts")" "$tool"
+done
+"$FLEET" park "$U" --no-compact --force >/dev/null 2>&1
 
 # ---- (7) cost mode: a lane past the threshold starts fresh on any other reopen, never on this one
 printf '{"on": true, "since": "2026-11-30T10:00:00Z", "by": "test", "parts": ["model","wake","idle_park","auto"]}' > "$FLEET_STATE/cost-mode.json"

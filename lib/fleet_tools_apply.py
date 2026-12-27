@@ -213,8 +213,9 @@ def agreed(lane, row, m, facts, up=True):
 def closeable(lane, row, m):
     """(None, may its background commands end) or (why not now, None). An open turn always holds it, also with --now."""
     why, force = _closeable(lane, row, m, _facts(lane))
-    if why is None:  # all of that took a moment, in which a turn can have begun
-        why = _busy(lane, row, _facts(lane)) or _paused()  # or a pause
+    if why is None:  # all of that took a moment, in which a turn, a command or a pause can have begun
+        why, force = _closeable(lane, row, m, _facts(lane), again=force is False)
+        why = why or _paused()
     return (why, None) if why else (None, force)
 
 
@@ -230,7 +231,7 @@ def _busy(lane, row, f):
     return None
 
 
-def _closeable(lane, row, m, f):
+def _closeable(lane, row, m, f, again=False):
     why = _busy(lane, row, f)
     if why:
         return why, None
@@ -245,6 +246,8 @@ def _closeable(lane, row, m, f):
         return "%s, and it has a background command running" % why, None
     if f.get("sides"):
         return "%s, and it has a side run" % why, None
+    if again:
+        return None, False
     p = subprocess.run([sys.executable, os.path.join(HERE, "fleet_pr_loop.py"), "lane-state", lane], capture_output=True, text=True, timeout=60)
     if p.stdout.strip() and not f.get("goalWait"):
         return "its PR waits on us", None

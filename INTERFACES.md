@@ -6096,7 +6096,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   `--now` changes none of that. Then a lane that **agreed** is closed, background commands and all: its `fleet-goal wait` is
   live, a ROUTE hold of it names the ask (`tools T7`) or `tools reopen`, and no turn began since that wait. A lane woken for
   something else has not agreed; for a lane that isn't running the wait alone is enough. Any other Claude lane is closed when it has no background command and no side run; the other
-  CLIs don't show such a command, so there ROUTE says `--now`. The turn is read again last, and the park looks once more right before it closes.
+  CLIs don't show such a command, so there ROUTE says `--now`. All of it is read again last, and the park looks once more right before it closes.
 - A parked lane is opened for it when it waits for this ask, or asked and has no goal file; any other gets it at its next start.
 - **Refused before anything is changed:** a lane with the desktop (it needs a fresh lane), a paused fleet, a lane without a session id,
   and all that 7 refuses. A pause, a `fleet tmux-socket restart`, a lane lock somebody holds or a roles.toml that breaks later only
@@ -6108,7 +6108,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   reopen; the run holds the lane's own lifecycle lock. A run that was killed is finished by the next one, by what it sees: a
   lane that still runs from its old start was not closed, a pane that a cut-off start left is closed, and the message has a key,
   so it is written once. Several adds go into one reopen; an add that comes while the lane is being opened gets the next one,
-  also when that start fails (`more`). `yes` holds for each name the words of ROUTE's yes it stands on (its own, or `all` on a lane without an answer), `nowFor` the words `--now` was said with; a deny takes its word out of both, and `now` follows from them. Both end with the reopen they were said for. `sent` holds the names given in the running session,
+  also when that start fails (`more`): a start in `back` or `telling` leaves it out, so it can't break the way back. `yes` holds for each name the words of ROUTE's yes it stands on (its own, or `all` on a lane without an answer), `nowFor` the words `--now` was said with; a deny takes its word out of both, and `now` follows from them. Both end with the reopen they were said for. `sent` holds the names given in the running session,
   `seen` the start that was looked at: a lane that was started once more before it heard is looked at again. A retired lane's add
   ends without a word and its ask counts as `approved`; one parked for the night waits until it is opened again.
 - **The check** goes by what the start did: the lane runs since then, `out` doesn't hold the name, and (Claude, a Codex

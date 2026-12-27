@@ -3473,7 +3473,9 @@ cmd_reopen() {
   # Keep the lane's tool set: a lane launched before the worker tool block has no blockedTools
   # in the roster and had every tool, so it keeps all of them.
   if [ "$(jq -r --arg n "$name" '.[$n] | has("blockedTools")' "$ROSTER" 2>/dev/null)" = true ]; then
-    keep=$(roster_get "$name" keepTools); [ -z "$keep" ] || set -- "$@" --keep-tools "$keep"
+    # but for a tool that waits for the reopen after this one (for_the_next in lib/fleet_launch_tools.py)
+    keep=$(jq -r --arg n "$name" '.[$n] | (.toolsPending | if type == "object" and (.step == "back" or .step == "telling") then .more else null end
+      | . // [] | map(ltrimstr("tool:"))) as $later | (.keepTools // "") | split(",") - $later | join(",")' "$ROSTER"); [ -z "$keep" ] || set -- "$@" --keep-tools "$keep"
   else
     set -- "$@" --keep-tools all
   fi
