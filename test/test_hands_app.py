@@ -6,7 +6,8 @@
   library  started with DYLD_INSERT_LIBRARIES the app doesn't load a foreign library. Controls, or the pass would
            prove nothing: the same app signed without the hardened runtime does load it. Two more copies tell the two
            protections apart: one that listens to DYLD_ variables still refuses the library (library validation), and
-           it loads once that check is off too.
+           it loads once that check is off too. Skipped after the control where macOS says System Integrity
+           Protection is off.
   button   the test button's steps against a made-up Mac (hands/checks/button_checks.swift, its own program).
   install  the refusals of `build.sh install`: wrong commit, changed files, no certificate. HOME is a scratch folder, so
            macOS sees no login keychain and nothing can land in the real ~/Applications. An install that succeeds needs
@@ -115,6 +116,13 @@ class Built(Mac):
         self.stop(self.started(app, DYLD_INSERT_LIBRARIES=lib, HANDS_TEST_MARK=mark))
         return os.path.exists(mark)
 
+    def needs_sip(self):
+        """macOS enforces the hardened runtime only while System Integrity Protection is on. Called after the control
+        loaded, so a machine that says it is on still has to refuse the library."""
+        said = run("/usr/bin/csrutil", "status", env=self.env).stdout.strip()
+        if "status: disabled" in said or "Custom Configuration" in said:
+            self.skipTest("this Mac doesn't enforce the hardened runtime: " + said.splitlines()[0])
+
     def test_1_build(self):
         self.ok("/usr/bin/codesign", "--verify", "--strict", "--deep", self.app)
         self.assertIn("runtime", self.flags(self.app))
@@ -147,6 +155,7 @@ class Built(Mac):
     def test_2_foreign_library(self):
         self.assertTrue(self.loads(self.copy("soft")), "control: without the hardened runtime the library must load, "
                                                        "or this test can't tell")
+        self.needs_sip()
         self.assertFalse(self.loads(self.app), "the app loaded a foreign library")
 
     def test_2_library_validation_alone(self):
@@ -154,6 +163,7 @@ class Built(Mac):
         both = self.rights("both.plist", "allow-dyld-environment-variables", "disable-library-validation")
         self.assertTrue(self.loads(self.copy("both", "-o", "runtime", "--entitlements", both)),
                         "control: with both protections off the library must load")
+        self.needs_sip()
         self.assertFalse(self.loads(self.copy("env-only", "-o", "runtime", "--entitlements", env_only)),
                          "library validation let a foreign library in")
 
