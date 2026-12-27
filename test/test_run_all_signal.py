@@ -263,15 +263,16 @@ class RunAllSignal(unittest.TestCase):
         with open(os.path.join(d, "runner.log")) as f:
             self.assertIn("1 stopped, 2 not started", f.read())
 
-    def kill_midway(self, tag, stubs, ready, *args):
-        """Run these stub files, SIGKILL the runner (no handler runs) once `ready(d)`, -> (dir, rows, part.json)."""
+    def kill_midway(self, tag, stubs, ready, *args, start=None):
+        """START: python code that starts the runner instead of the plain command. Run these stub files, SIGKILL the runner (no handler runs) once `ready(d)`, -> (dir, rows, part.json)."""
         d = self.tree(0, tag)
         for name, body in stubs.items():
             with open(os.path.join(d, "test", name), "w") as f:
                 f.write(body.replace("$D", d))
         env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"), FLEET_STATE=os.path.join(d, "state"))
         with open(os.path.join(d, "runner.log"), "wb") as log:
-            p = subprocess.Popen([sys.executable, os.path.join(d, "test", "run_all.py"), "-o", os.path.join(d, "out"),
+            runner = ["-c", start, os.path.join(d, "test")] if start else [os.path.join(d, "test", "run_all.py")]
+            p = subprocess.Popen([sys.executable, *runner, "-o", os.path.join(d, "out"),
                                   *args], cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         self.runners.append(p)
         ok = wait_for(lambda: ready(d), 30)
@@ -317,6 +318,22 @@ class RunAllSignal(unittest.TestCase):
             "retry", {"test_a.sh": "true\n", "test_b.sh": "[ -e $D/again ] || { touch $D/again; exit 1; }\n" + self.HANG},
             lambda d: self.recorded(d), "-j", "1", "--retry-failed")
         self.assertEqual((rows, part["finished"]), ({"test_a.sh": "PASS", "test_b.sh": "FAIL"}, False))
+
+    def test_a_kill_while_it_waits_for_a_quiet_mac_names_every_file_as_not_run(self):
+        # the real program, on a Mac that is never quiet; the stub slot is what makes it share the machine
+        slot = "state_dir = default_holder = lambda: ''\ninherited_slot = lambda *_a: (None, {'jobs': 8})\n"
+        start = ("import os, runpy, sys; os.environ.pop('GITHUB_ACTIONS', None); os.environ.pop('FLEET_TEST_SLOT_JOBS', None)\n"
+                 "os.getloadavg = lambda: (1e6, 1e6, 1e6)\ntest = sys.argv.pop(1)\nos.mkdir('bin')\n"
+                 f"open('bin/fleet-test-slot', 'w').write({slot!r})\n"
+                 "runpy.run_path(os.path.join(test, 'run_all.py'), run_name='__main__')")
+
+        def waiting(d):
+            with open(os.path.join(d, "runner.log")) as f:
+                return "waiting for a quiet Mac" in f.read()
+        d, rows, part = self.kill_midway("waits", {"test_a.sh": "true\n", "test_b.sh": "true\n"}, waiting, "-j", "8",
+                                         start=start)
+        self.assertEqual(rows, {"test_a.sh": "NOT-RUN", "test_b.sh": "NOT-RUN"})
+        self.assertEqual((part["finished"], part["results"], part["not_run"]), (False, [], ["test_a.sh", "test_b.sh"]))
 
     def test_a_split_file_with_a_piece_missing_never_reads_as_passed(self):
         d, rows, part = self.kill_midway(
