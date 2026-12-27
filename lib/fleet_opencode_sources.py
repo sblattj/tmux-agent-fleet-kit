@@ -143,11 +143,11 @@ def front(path):
     m = re.match(r"\s*---[ \t]*\r?\n([\s\S]*?)\r?\n---", _text(path) or "")
     out = {}
     for line in (m.group(1).splitlines() if m else ()):
-        k = re.match(r"""["']?([A-Za-z_]+)["']?\s*:\s*(.*?)\s*$""", line)
+        k = re.match(r"""["']?([A-Za-z_]+)["']?\s*:(.*)""", line)
         if k:
-            v = k.group(2)
+            v = k.group(2).strip()
             q = re.match(r"""(["'])(.*?)\1""", v)
-            out[k.group(1)] = q.group(2) if q else re.sub(r"\s+#.*$", "", v)
+            out[k.group(1)] = q.group(2) if q else re.sub(r"(?<!\s)\s+#.*$", "", v)
     return out
 
 
@@ -180,18 +180,22 @@ def maybe_names(path, name):
         return [name], False  # another language than YAML
     head = re.split(r"(?m)^---", text[m.end():], maxsplit=1)[0]
     lines = [x for x in re.split(r"\r\n|\n|\r", head) if x.strip(" \t") and x[0] != "#"]
-    names, sure, plain = [], True, True
+    names, sure, plain, first = [], True, True, True
     for n, x in enumerate(lines):
         note = x.lstrip(" \t")[0] == "#"
-        if HIDDEN.match(x) or n == 0 and x[0] in " \t" and not note:
+        if x[0] == "\t":
+            x = x.lstrip(" \t")  # a tab is no indent in YAML: the key is a top-level one
+        if HIDDEN.match(x) or first and x[0] == " " and not note:
             sure = False
+        first = first and note
         k = NAME.match(x)
         if not k:
             plain = plain and (bool(names) or note or PLAIN.fullmatch(x) is not None)
             continue
         plain = plain and k.group(2)[:1] in ("", " ", "\t")  # no key without a blank, unless OpenCode reads it again
         got = _scalar(k.group(2))
-        below = next((y for y in lines[n + 1:] if ":" in k.group(2) or y.lstrip(" \t")[0] != "#"), "-")
+        rest = (lines[i] for i in range(n + 1, len(lines)))
+        below = next((y for y in rest if ":" in k.group(2) or y.lstrip(" \t")[0] != "#"), "-")
         if not got or below[0] in " \t":
             sure = False
         names += got
