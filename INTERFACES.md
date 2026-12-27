@@ -6059,12 +6059,12 @@ Parts 4 to 6 below are how a launch uses the first two.
 - `fleet tools [LANE]`: the answer at launch, what was approved, what is left out, the asks. Without a lane, outside one:
   every open ask.
 - **An add is an answer, not a tool.** A CLI reads its tools when it starts, so the tool comes with the lane's next reopen.
-  Until then no text says the lane has it. A name in both `adds` and `out` waits for that reopen; `out` is worked out anew at each start.
+  No text says the lane has it, at most that its last start didn't leave it out. A name in both `adds` and `out` waits for that reopen; `out` is worked out anew at each start.
   For a Claude lane without an answer it holds the kit's own block, and `tool:Artifact` when that start left it out.
   A name of the answer or an add that the start couldn't give, such as a server that is gone or switched off, is in it too.
-  So a name of the answer or the adds that isn't in it is one that start gave. Not covered: a lane that got `all` and asked
-  for a server by name beside it, after a reopen that finds that server switched off still (`all` is what the box has then), and Kiro, agy
-  and OpenCode 2, which start with everything and have an empty `out`. The "approved, but" lines also look at the CLI, the
+  So a name of the answer or the adds that isn't in it is one that start gave. Not covered: a lane whose
+  answer at launch was `all` with a server's name beside it, after a reopen that doesn't find that server on (the saved answer
+  is `all`, which is what the box has then), and Kiro, agy and OpenCode 2, which start with everything and have an empty `out`. The "approved, but" lines also look at the CLI, the
   role file and the lane's own `--env`.
   Null is an imported lane that has not started here yet.
   For a lane without an answer an add also goes into the row's `keepTools`.

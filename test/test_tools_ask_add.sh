@@ -447,7 +447,7 @@ print()
 text = a.approved_text(["T7"], ["web"], "", {"cli": "claude"}, "route", ["web"])
 print("fleet-goal" in text, "end your turn" in text)
 mixed = a.approved_text(["T7"], ["web", "tool:Artifact"], "", {"cli": "claude"}, "route", ["web"])
-print("mixed", "approved: web, tool:Artifact. You have tool:Artifact already. A tool only" in mixed, "already" in text)
+print("mixed", "approved: web, tool:Artifact. Your last start didn't leave out tool:Artifact, so that needs no reopen. A tool only" in mixed, "didn't leave out" in text)
 line = a.wait_line({"goalFile": "/my goals/x.json"}, "T1")
 print("fleet-goal wait '/my goals/x.json' --on ROUTE" in line)
 opened = " This message opened it again"
@@ -459,7 +459,7 @@ E
 eq "OpenCode and ACP lanes, which nothing arms again, hear to go on with the goal" 11110000 "$(sed -n 1p "$T/unit.out")"
 eq "a lane without a goal ends its turn" "False True" "$(sed -n 2p "$T/unit.out")"
 eq "a goal path with a space is quoted" True "$(sed -n 4p "$T/unit.out")"
-eq "a yes to one it has and one it hasn't: the text to the lane says which it has" "mixed True False" "$(sed -n 3p "$T/unit.out")"
+eq "a yes to one it has and one it hasn't: the text to the lane says which one needs no reopen" "mixed True False" "$(sed -n 3p "$T/unit.out")"
 cat > "$T/odd.py" <<'E'
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
@@ -587,7 +587,8 @@ has "a CLI that leaves nothing out: no claim about an add" "$(part "on kiro")" "
 hasnt "and none about its last start" "$(part "on kiro")" "didn't leave it out"
 has "an answer's name the start couldn't give waits" "$(part "answer waits")" "comes with the next reopen: mcp:usersrv"
 hasnt "and isn't said to be there" "$(part "answer waits")" "didn't leave it out"
-has "an ask still open when a setting gives Artifact: a yes sends nobody to a reopen" "$(part "yes to what it has")" "didn't leave it out, so it has it"
+has "an ask still open when a setting gives Artifact: a yes sends nobody to a reopen" "$(part "yes to what it has")" "didn't leave it out, so it needs no reopen"
+hasnt "nothing says that the lane has it: no check has seen it" "$(part "yes to what it has")" "has it"
 eq "and stays" "$(part "it stays" | tail -1)" 'saved ["tool:Artifact"] [] approved'
 has "a yes to one it has and one it hasn't names both" "$(part "mixed yes")" "Approved for L: web, tool:Artifact (T"
 has "and which one waits" "$(part "mixed yes")" "doesn't have web yet"

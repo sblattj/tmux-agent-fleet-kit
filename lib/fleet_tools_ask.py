@@ -6,8 +6,8 @@
   fleet tools deny ID --why TEXT             ROUTE, or the human in their own shell
 
 The records are in the lane's roster row, `tools.asks` and `tools.adds`, written in one locked update each. An add is an
-answer, not a tool: a CLI reads its tool set when it starts, so the tool comes with the lane's next reopen, and until
-then nothing here says that the lane has it. INTERFACES.md, "Lean tools", 7.
+answer, not a tool: a CLI reads its tool set when it starts, so the tool comes with the lane's next reopen, and nothing
+here says that a lane has it: at most that its last start didn't leave it out. INTERFACES.md, "Lean tools", 7.
 """
 import argparse
 import json
@@ -408,7 +408,7 @@ def approved_text(ids, names, why, row, kind, later):
         "as it says \"comes with the next reopen\" you don't have it. Then go on with the rest, and when nothing is left, " \
         "%s. After that reopen, the \"Left out here\" line from your first start no longer counts for it, even if you still " \
         "read it there. %s" % (what, _who(kind), ": " + _s(names) if ids else "", " Why: %s." % why.rstrip(".") if why else "",
-                               " You have %s already." % _s(have) if have else "", wait_line(row, " ".join(ids) or "reopen"), _tail(row, what))
+                               " Your last start didn't leave out %s, so that needs no reopen." % _s(have) if have else "", wait_line(row, " ".join(ids) or "reopen"), _tail(row, what))
 
 
 def denied_text(ask, row, kind):
@@ -525,7 +525,7 @@ def add(lane, given, why):
         done += "It isn't running."
         opened = " This message opened it again. What that start left out: fleet tools %s." % lane
     elif not later:
-        done += "Its last start didn't leave it out, so it has it."
+        done += "Its last start didn't leave it out, so it needs no reopen."
     else:
         done += "%s doesn't have %s yet: it comes with its next reopen. Once it waits: fleet park %s, then fleet reopen %s." % (
             lane, "it" if len(later) == len(new) else _s(later), lane, lane)
