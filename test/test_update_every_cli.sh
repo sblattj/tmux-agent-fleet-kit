@@ -282,7 +282,7 @@ fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
 eq "halfway: the same command finishes the move" "$? $(fleet rules scope) $(rules) $(inlanes)" "0 global 1 1 gone"
 fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
 fleet rules refresh --cli codex --rules-scope global > "$tmp/scope.log" 2>&1
-has "halfway, --cli codex: names OpenCode with its command" '^WARN: opencode was left out of this move.*fleet install opencode --no-desks$' "$tmp/scope.log"
+has "halfway, --cli codex: names OpenCode with its command" '^WARN: opencode was left out of this move.*no fleet rules until.*fleet install opencode --no-desks$' "$tmp/scope.log"
 fleet install opencode --no-desks > "$tmp/scope.log" 2>&1
 eq "halfway, --cli codex: that command gives it the rules" "$(rules)" "1 1"
 fleet uninstall --cli opencode > "$tmp/scope.log" 2>&1
@@ -318,6 +318,28 @@ if [ "$(id -u)" != 0 ]; then
   fleet rules refresh > "$tmp/scope.log" 2>&1
   eq "a link to nowhere: exits 4, the marker stays old" "$? $(marker opencode)" "4 v0.0.1"
 fi
+
+# 10h. no kit files where the kit looks: not called up to date, and named
+new_home elsewhere
+CODEX_HOME=$H/other inst codex
+update
+eq "elsewhere: the marker stays old" "$(marker codex)" "v$A"
+has "elsewhere: says so, with both ways out" '^WARN: no kit files for codex in .*set CODEX_HOME to it.*fleet install codex --no-desks$' "$tmp/update.log"
+eq "elsewhere: doctor says it too" "$(doc codex)" "stale fleet install codex --no-desks"
+CODEX_HOME=$H/other fleet rules refresh > "$tmp/scope.log" 2>&1
+eq "elsewhere: with CODEX_HOME set, a refresh updates them" "$? $(marker codex) $(state "$H/other/rules/fleet-outbox.rules")" "0 v$B fresh"
+
+# 10i. a removed OpenCode whose opencode.json can't be edited: a note, and the other CLIs still move
+all goneoc; OC=$H/.config/opencode/opencode.json
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+{ echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+export FLEET_OPENCODE_BIN=$tmp/no-opencode
+update
+eq "removed, broken opencode.json: update exits 0" "$rc" 0
+has "removed, broken opencode.json: a note" '^note: the opencode command was not found' "$tmp/update.log"
+fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
+eq "removed, broken opencode.json: the others move, its prompts stay" "$? $(fleet rules scope) $(grep -c 'fleet-rules:end' "$H/.codex/AGENTS.md") $([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" "0 global 1 there"
+unset FLEET_OPENCODE_BIN
 
 # 10g. linked agy skills: the command keeps them linked
 new_home linked; inst agy --link

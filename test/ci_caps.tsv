@@ -5,4 +5,5 @@ test_desks_restart.sh	1500
 test_bootstrap_windows.sh	1800
 # test_outbox_last_word_kept.py plays every order on two apps: 664 s on a Mac beside another file, too close to 900 s.
 test_outbox_last_word_kept.py	1500
+# test_update_every_cli.sh runs some 60 installs and updates: 447 s to 552 s on a busy Mac (#542).
 test_update_every_cli.sh	1800
