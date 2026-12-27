@@ -63,6 +63,7 @@ while :; do
   sleep 0.05
 done &
 trap 'kill \$!' EXIT
+stty -icanon  # a terminal in line mode cuts a long /goal at about 1000 characters
 while printf '\n\xe2\x9d\xaf ' && IFS= read -r l; do printf '%s\n' "\$l" >> "\$d/typed"; done
 STUB
 chmod +x "$T/bin/cli"
