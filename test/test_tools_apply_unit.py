@@ -238,6 +238,25 @@ class OpenCode(Case):
         self.config["tools"] = {"webfetch": False}
         self.assertFalse(self.can("web"), "a switch in the server's config is never the kit's")
 
+    def test_agents_brings_web_in_the_running_session_too(self):
+        for asked in (True, False):
+            with self.subTest(asked):
+                self.patches.clear()
+                self.told.clear()
+                self.session["permission"] = []
+                r = self.row(names=("agents",), ids=("T7",), adds=(), more=self.oc)
+                r["tools"]["out"], r["toolsPending"] = ["agents", "web"], None
+                r["tools"]["asks"][0].update(name="web", state="open")
+                if not asked:
+                    r["tools"]["asks"] = []
+                self.config["permission"] = {p: "deny" for p in ["task"] + WEB}
+                self.put(A=r)
+                asks.add("A", "agents", "")
+                ap.run("A")
+                self.assertEqual(sorted(x["permission"] for x in self.patches[0]["permission"]), sorted(["task"] + WEB))
+                self.assertEqual((self.get()["tools"]["out"], self.states()), ([], {"T7": "approved"} if asked else {}))
+                self.assertIsNone(ap._held("A", self.get(), "web"))
+
     def test_a_block_that_came_after_a_kill_wins(self):
         self.put(A=self.row(names=("mcp:docs",), adds=("mcp:docs",), more=self.oc))
         r = self.get()
@@ -440,36 +459,69 @@ class Lanes(Case):
         self.up["A"] = True
         self.put(A=r)
 
-    def test_a_deny_of_the_wider_name_opens_what_it_answered(self):
+    def test_a_deny_of_the_wider_name_leaves_what_it_answered(self):
         self.wider()
         asks.add("A", "agents", "")
-        self.assertEqual(self.states(), {"T1": "coming", "T2": "coming"})
+        self.assertEqual((self.states(), self.get()["tools"]["adds"], self.get()["toolsPending"]["names"]),
+                         ({"T1": "coming", "T2": "coming"}, ["agents", "web"], ["agents", "web"]))
         asks.deny("T1", "no")
-        self.assertEqual((self.states(), self.get()["toolsPending"]), ({"T1": "denied", "T2": "open"}, None))
-        self.assertNotIn("answer", self.get()["tools"]["asks"][1])
-        asks.add("A", "web", "")
-        self.assertEqual(self.states(), {"T1": "denied", "T2": "coming"})
-        asks.add("A", "agents", "")
-        self.assertEqual(self.get()["toolsPending"]["names"], ["web", "agents"])
+        m = self.get()["toolsPending"]
+        self.assertEqual((self.states(), self.get()["tools"]["adds"], m["names"], m["ids"]), ({"T1": "denied", "T2": "coming"}, ["web"], ["web"], ["T2"]))
+        asks.deny("T2", "no")
+        self.assertEqual((self.states(), self.get()["toolsPending"]), ({"T1": "denied", "T2": "denied"}, None))
 
-    def test_what_a_wider_name_brings_is_not_told_after_that_was_denied(self):
-        for cli in ("claude", "codex"):
-            with self.subTest(cli):
-                self.told.clear()
-                self.wider(cli)
-                r = self.get()
-                r["tools"]["asks"].pop()
-                self.put(A=r)
-                asks.add("A", "agents", "")
-                try:
-                    asks.add("A", "web", "")
-                except asks.Nothing as e:
-                    self.assertIn("on its way", str(e))
-                asks.deny("T1", "no")
-                with mock.patch.object(ap, "_script", lambda lane: ""):
-                    ap.run("A")
-                self.assertNotIn("Added", str(self.told))
-                self.assertEqual((self.get()["toolsPending"], self.get()["tools"]["adds"]), (None, []))
+    def test_a_yes_said_after_the_wider_one_outlasts_its_deny(self):
+        self.wider()
+        asks.add("A", "agents", "")
+        with self.assertRaises(asks.Nothing):  # by its own name already
+            asks.add("A", "web", "")
+        asks.deny("T1", "no")
+        self.assertEqual(self.get()["toolsPending"]["names"], ["web"])
+        self.wider()  # and without an ask for it
+        r = self.get()
+        r["tools"]["asks"].pop()
+        self.put(A=r)
+        asks.add("A", "agents", "")
+        self.assertEqual(self.get()["tools"]["adds"], ["agents"])
+        asks.add("A", "web", "")
+        asks.deny("T1", "no")
+        self.assertEqual((self.get()["tools"]["adds"], self.get()["toolsPending"]["names"]), (["web"], ["web"]))
+
+    def test_a_deny_after_another_start_brought_both(self):
+        self.wider()
+        asks.add("A", "agents", "")
+        r = self.get()
+        r["tools"]["out"] = []
+        self.put(A=r)
+        asks.deny("T1", "no")
+        with mock.patch.object(ap, "_script", lambda lane: ""):
+            ap.run("A")
+        self.assertEqual((self.states(), self.get()["tools"]["adds"], self.get()["toolsPending"]), ({"T1": "denied", "T2": "approved"}, ["web"], None))
+        self.assertIn("T2 approved: web. Added: web.", self.to("A")[-1])
+
+    def test_only_the_wider_name_does_not_come(self):
+        self.wider()
+        asks.add("A", "agents", "")
+        r = self.get()
+        r["tools"]["out"] = ["agents"]
+        r["toolsPending"].update(step="opening", snap=["agents", "web"], start=["2025-01-01T00:00:00Z", None])
+        self.put(A=r)
+        with mock.patch.object(ap, "_script", lambda lane: ""):
+            ap.run("A")
+        self.assertEqual((self.states(), self.get()["tools"]["adds"]), ({"T1": "open", "T2": "approved"}, ["web"]))
+        self.assertIn("Not added: agents", self.to("ROUTE")[0])
+
+    def test_an_ask_that_got_blocked_is_not_answered_by_a_wider_name(self):
+        self.wider()
+        real = asks.Box.check
+
+        def check(box, names, strict):
+            if "web" in names:
+                raise asks.Refused("web: blocked since")
+            return real(box, names, strict)
+        with mock.patch.object(asks.Box, "check", check):
+            asks.add("A", "agents", "")
+        self.assertEqual((self.states(), self.get()["tools"]["adds"]), ({"T1": "coming", "T2": "open"}, ["agents"]))
 
     def again(self, out, names, ids, adds, **mark):
         r = self.row("telling", names=names, ids=ids, adds=adds, seen=["2025-01-01T00:00:00Z", None], **mark)

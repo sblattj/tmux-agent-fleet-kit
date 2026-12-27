@@ -310,6 +310,8 @@ eq "restore, and no start works: a failure, not a success" "0 none" "$(grep -c "
 has "it says which lane" "$(cat "$T/restore.out")" "FAIL $A not restored"; has "ROUTE hears it" "$(lastmsg ROUTE)" "It is NOT RUNNING"
 rm -f "${T:?}/fail"; restore_
 eq "a second restore opens it, though its add is over" "0 live $S yes" "$? $(row "$A" .status | tr -d '"') $(sid "$A") $(python3 "$APPLY" up "$A" && echo yes)" || cat "$T/restore.out"
+edit --arg n "$A" '.[$n].restorePending = true'; tmux -L "$SOCK" kill-pane -t "$(row "$A" .pane | tr -d '"')"
+"$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; eq "opened by hand after a failed restore: no later restore owes it a start" "null yes" "$(row "$A" .restorePending) $(python3 "$APPLY" up "$A" && echo yes)"
 again "$A"; ask_ "$A" web; add_ "$A" web; "$FLEET" park "$A" --no-compact --force >/dev/null 2>&1
 OUT=$("$FLEET" retire "$A" --why "not needed" --force 2>&1); eq "a lane is retired with an add on its way" 0 "$?" || printf '%s\n' "$OUT"
 job; eq "the 2-minute job ends that add: its ask is over, nothing is opened" "none approved 0 0" "$(step "$A") $(state_ "$A" "$ID") $(windows) $(said ROUTE "Not added")"

@@ -3538,6 +3538,7 @@ cmd_reopen() {
   fi
   [ "$rebuild" = 0 ] || FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_pr_lanes.py" rebuilt "$name" || flog "$name rebuilt, but its session mark was not written"
   roster_merge "$name" "$live"
+  [ "$(roster_get "$name" restorePending)" != true ] || roster_merge "$name" '{"restorePending":null}'  # it is open: no later restore owes it a start
   flog "$name reopened fresh=$fresh"
 }
 

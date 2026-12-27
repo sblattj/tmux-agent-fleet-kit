@@ -748,11 +748,13 @@ def _run(lane, fd, no_proof):
                 raise Wait("it isn't running and doesn't wait for this; its next start brings it")
             _begin(lane, "opening", row)
             continue
-        if not m.get("sent") and live_can(row, m["names"], box):
-            def begin(now, tools, mark, names=m["names"], start=_start_of(row)):
+        # what a start would bring with these names (agents: web too) is given now as well, else nothing would bring it later
+        whole = m["names"] + [n for n in tools["out"] if n not in m["names"] and box.covers(m["names"], n)]
+        if not m.get("sent") and not _refused(box, whole) and live_can(row, whole, box):
+            def begin(now, tools, mark, names=m["names"], whole=whole, start=_start_of(row)):
                 if mark["step"] != "waiting" or mark["names"] != names:
                     raise Wait("the add changed a moment ago")
-                mark.update(step="live", sent=mark["names"], start=start, snap=mark["names"])
+                mark.update(step="live", sent=whole, start=start, snap=whole)
                 mark.pop("waits", None)
             _edit(lane, begin)  # before anything is sent: from here on a deny is refused
             _die("live")
@@ -785,13 +787,7 @@ def _run(lane, fd, no_proof):
 
 def _refused(box, names):
     """{name: why} of those that can't be given (any more)."""
-    bad = {}
-    for n in names:
-        try:
-            box.check([n], True)
-        except asks.Refused as e:
-            bad[n] = str(e).splitlines()[0]
-    return bad
+    return {n: why for n in names for why in [asks._why_not(box, n)] if why}
 
 
 def _begin(lane, step, row):
