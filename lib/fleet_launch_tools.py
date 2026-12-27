@@ -483,7 +483,7 @@ def make(o):
     if not a["given"]:
         if a["source"] == "none":
             out["record"] = dict(fresh, by=_caller(), at=_now())
-        denied = json.loads(o.deny)
+        denied = _denied(o)
         if o.cli in other_clis.CLIS and denied:
             b = _box(o)
             if b.unread:
@@ -495,7 +495,7 @@ def make(o):
     if o.role == "probe":
         raise ToolsError("a probe's tools are fixed: it takes no --tools yet")
     lane_env = dict(e.split("=", 1) for e in o.env if "=" in e)
-    denied, unread = json.loads(o.deny), []
+    denied, unread = _denied(o), []
     b = None
     if o.cli in other_clis.CLIS:
         try:
@@ -568,6 +568,15 @@ def _box(o):
     return other_clis.box(o.cli, o.dir, env, o.role, o.gen, sys.stdin.read() if o.config_stdin else "")
 
 
+def _denied(o):
+    """[mcp_deny]'s names. Claude calls a plugin's server plugin:PLUGIN:SERVER; the others know it as SERVER."""
+    names = json.loads(o.deny)
+    if o.cli in other_clis.CLIS:
+        more = [n.rsplit(":", 1)[1] for n in names if n.startswith("plugin:")]
+        names += [n for n in more if fleet_roles.norm_server(n) not in map(fleet_roles.norm_server, fleet_tools.OWN_SERVERS)]
+    return names
+
+
 def _denied_here(b, o, denied):
     """The lane's servers the human switched off, as this lane spells them."""
     no = {fleet_roles.norm_server(n) for n in denied}
@@ -601,8 +610,12 @@ def _other_cut(o, r, b, off, blocked, left, out):
             out["notes"].append("skills: names only; add `skills` for the descriptions")
     out["record"]["out"] = left
     out["line"] = line(left)
-    out["cut"] = other_clis.cut(o.cli, b, [n for n in off if n in have], blocked, _csv(o.mcp_attached), got,
-                                out["line"], skills)
+    cut = out["cut"] = other_clis.cut(o.cli, b, [n for n in off if n in have], blocked, _csv(o.mcp_attached), got,
+                                      out["line"], skills)
+    back = [n for n in off if n in b.managed] if o.cli == "codex" else b.back(cut["deny"])
+    if back:
+        out["notes"].append("this Mac's managed %s config may bring these back, since it goes over everything a launch can "
+                            "set: %s" % (o.cli, ", ".join(back)))
 
 
 def _direct_only(cli, cwd, lane_env, b=None):

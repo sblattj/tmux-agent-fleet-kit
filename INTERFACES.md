@@ -6003,6 +6003,10 @@ Parts 4 and 5 below are how a launch uses the first two.
 - **OpenCode, no `skills` and no `all`, workers only:** `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1`, and the names this hides
   (3,000 characters at most, with the folder of each) go in the lane's own file, `launch/NAME.tools.md`, next to the line. A
   setting of the person's own that hides skills stays, and then there is no list. A dry run prints the file as `## tools text`.
-- `[mcp_deny]` holds without an answer too, for a worker that has such a server. A desk doesn't read it here.
+- `[mcp_deny]` holds without an answer too, for a worker that has such a server. A desk doesn't read it here. A name in
+  Claude's spelling for a plugin's server (`plugin:PLUGIN:SERVER`) also means `SERVER` here.
+- A managed config goes over everything a launch can set. If it switches a denied server on, the start is refused; if it may
+  bring a left-out tool back, a note names it.
+- `fleet acp handoff` writes `launch/NAME.tools.md` for the TUI it starts, since the script it runs comes from a dry run.
 - A config that can't be read refuses a start that would need it: an answer other than `all`, or any denied server.
 - Not seen: servers and agents that an OpenCode plugin or an organization's remote config adds while it runs.

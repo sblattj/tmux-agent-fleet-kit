@@ -136,6 +136,42 @@ cx --tools base "$L" prompt "$P"; eq "codex: a config that can't be read refuses
 deny '"docs"'; cx "$L" prompt "$P"; eq "and a lane without an answer, when a server is denied" 1 "$RC"; : > "$ROLES"
 cx --tools all "$L" prompt "$P"; eq "codex: but not all" 0 "$RC"
 cp "$T/cx.toml" "$CODEX_HOME/config.toml"
+# places Codex takes a server from that are easy to miss; the names are written out here, not read with the kit's reader
+off_() { q "[$1] | map(tostring) | join(\" \")"; }
+C=$CODEX_HOME/plugins/cache/shop
+mkdir -p "$C/cl/1.0/.claude-plugin" "$C/cu/1.0/.cursor-plugin" "$C/left/1.0" "$T/top/.codex" "$T/top/sub/repo/.git"
+echo '{"mcpServers":"./other.json"}' > "$C/cl/1.0/.claude-plugin/plugin.json"; echo '{"mcpServers":{"plug-cl":{"command":"x"}}}' > "$C/cl/1.0/other.json"
+echo '{"mcpServers":{"plug-cu":{"url":"https://example.invalid"}}}' > "$C/cu/1.0/.cursor-plugin/plugin.json"
+echo '{ broken' > "$C/left/1.0/.mcp.json"  # no entry in the config: Codex doesn't look at it
+printf '[plugins."cl@shop"]\nenabled = true\n[plugins."cu@shop"]\nenabled = true\n' >> "$CODEX_HOME/config.toml"
+PL='.config.mcp_servers["plug-cl"].enabled, .config.mcp_servers["plug-cu"].enabled'
+EV=codex; cx() { run --cli codex "$@"; CX=$(printf '%s' "$OUT" | "$PY" "$HERE/lean_cli_eval.py" $EV "$T/empty" "$W" none); }  # the launch's own options only
+cx --tools base "$L" prompt "$P"
+eq "codex: servers named in a Claude or Cursor kind of plugin manifest are off" "0 false false" "$RC $(off_ "$PL")"
+t "codex: and named" has ",$(outs)," ",mcp:plug-cl,"
+deny '"plug-cl", "plugin:cu:plug-cu"'; cx "$L" prompt "$P"
+eq "codex: denied, without an answer too, also as Claude spells a plugin's server" "0 false false" "$RC $(off_ "$PL")"
+: > "$ROLES"
+W0=$W; W=$T/top/sub/repo; touch "$T/top/.top"; printf '[mcp_servers.upper]\ncommand = "x"\n' > "$T/top/.codex/config.toml"
+cx --tools base "$L" prompt "$P"; t "codex: a folder above the checkout is not the project's" hasnt ",$(outs)," ,mcp:upper,
+printf 'project_root_markers = [".top"]\n%s\n' "$(cat "$CODEX_HOME/config.toml")" > "$T/cfg"; mv "$T/cfg" "$CODEX_HOME/config.toml"
+cx --tools base "$L" prompt "$P"; eq "codex: unless the person's own marker says so" false "$(q .config.mcp_servers.upper.enabled)"
+W=$W0; rm -rf "${C:?}/cl" "${C:?}/cu" "${C:?}/left"; cp "$T/cx.toml" "$CODEX_HOME/config.toml"
+cx() { run --cli codex "$@"; CX=$(printf '%s' "$OUT" | "$PY" "$HERE/lean_cli_eval.py" codex "$CODEX_HOME" "$W" fleet-worker); }
+mkdir -p "$T/etc"; printf '[mcp_servers.docs]\nenabled = true\n' > "$T/etc/managed_config.toml"
+eq "codex: a managed config that switches a denied server on refuses the start" "refused: Codex" "$("$PY" - "$KIT" "$T/etc" "$W" <<'E'
+import os, sys
+sys.path.insert(0, sys.argv[1] + "/lib")
+import fleet_tools_other_clis as m
+m.SYSTEM = sys.argv[2]
+b = m.Codex(sys.argv[3], os.environ, "worker", {})
+try:
+    m.cut("codex", b, [], ["docs"], [], None, "")
+    print("started")
+except m.ToolsError as e:
+    print("refused:", "Codex" if "managed Codex config" in str(e) else e)
+E
+)"
 
 # ---- (2) [mcp_deny], with and without an answer
 OCF=$XDG_CONFIG_HOME/opencode/opencode.json
@@ -197,11 +233,23 @@ eq "opencode base: a role's own deny inside a tool stays" deny "$(o '.config.age
 mkdir -p "$W/.opencode/agent"; printf -- '---\ndescription: d\nmode: subagent\npermission:\n  webfetch: allow\n---\nHi\n' > "$W/.opencode/agent/mdhelper.md"
 oc --tools base "$L" prompt "$P"
 eq "opencode: an agent in a markdown file is cut too" "$BASE" "$(allowed mdhelper)"
+printf -- '---\nname: bar\ndescription: d\nmode: subagent\npermission:\n  webfetch: allow\n  question: allow\n---\nHi\n' > "$W/.opencode/agent/foo.md"
+oc --tools base "$L" prompt "$P"
+eq "opencode: under the name its own text gives it, and no other" "deny deny null" "$(o '.config.agent | "\(.bar.permission.webfetch) \(.bar.permission.question) \(.foo)"')"
 rm -rf "${W:?}/.opencode"
+echo '{"permission":{"web*":"allow"}}' > "$OPENCODE_TEST_MANAGED_CONFIG_DIR/opencode.json"
+oc --tools base "$L" prompt "$P"; t "opencode: a managed config that may bring a tool back is told" has "$ERR" "managed opencode config may bring these back"
+t "opencode: with its name" bash -c 'printf "%s" "$1" | grep "may bring these back" | grep -q webfetch' _ "$ERR"
+echo '{"permission":{"web*":"deny"}}' > "$OPENCODE_TEST_MANAGED_CONFIG_DIR/opencode.json"
+oc --tools base "$L" prompt "$P"; t "opencode: and one that doesn't is not" hasnt "$ERR" "bring these back"
+rm "$OPENCODE_TEST_MANAGED_CONFIG_DIR/opencode.json"
 oc --tools base --env 'OPENCODE_CONFIG_CONTENT={"permission":{"webfetch":"allow"},"agent":{"mine":{"permission":{"task":"allow"}}}}' "$L" prompt "$P"
 eq "opencode: --env OPENCODE_CONFIG_CONTENT can't bring a tool back" "$BASE $BASE" "$(allowed fleet-worker) $(allowed mine)"
 oc --tools base --env 'OPENCODE_PERMISSION={"webfetch":"allow","task":"allow"}' "$L" prompt "$P"
 eq "opencode: nor OPENCODE_PERMISSION" "$BASE" "$(allowed fleet-worker)"
+cfg "{${SRV/cdp-toolkit/locs_},$AG}"; oc --tools base,mcp:locs_ --env 'OPENCODE_PERMISSION={"docs*":"allow","web*":"allow"}' "$L" prompt "$P"
+eq "opencode: and there a named server keeps its tools beside one spelled almost the same" "bash,edit,fleet_peer_send,locs__ask,read,skill" "$(allowed fleet-worker)"
+cfg "{$SRV,$AG}"
 oc --tools all "$L" prompt "$P"
 t "opencode all: every tool" has ",$(allowed fleet-worker)," ",webfetch,websearch,"
 t "opencode all: nothing to tell" hasnt "$OUT" "## tools text"
@@ -278,6 +326,10 @@ t "a dry run writes no file" test ! -e "$F"
 OUT=$("$FLEET" launch --no-proof --dir "$W" --cli opencode --transport tmux --tools base "$L" prompt "$P" 2>"$T/err"); eq "a live start" 0 "$?"
 t "the file is there and only the user can read it" bash -c '[ "$(ls -l "$1" | cut -c1-10)" = "-rw-------" ] && grep -q "Left out here" "$1"' _ "$F"
 "$FLEET" stop "$L" >/dev/null 2>&1; t "it goes with the lane" test ! -e "$F"
+S=ses_abcdefghijklmnop; mkdir -p "$T/ho/acp"
+jq -n --arg n "$L" --arg d "$W" --arg s "$S" '{($n):{cli:"opencode",transport:"acp",role:"worker",sessionId:$s,session_id:$s,dir:$d,status:"stopped",mode:"prompt",model:"stub/x",tools:{answer:["base"],out:[],by:"x",at:"x",adds:[],asks:[]}}}' > "$T/ho/roster.json"
+FLEET_STATE=$T/ho FLEET_BIN=$FLEET python3 -c 'import sys; sys.path.insert(0, sys.argv[1] + "/lib"); import fleet_acp_handoff as h; h.take_over(sys.argv[2], sys.argv[3], "opencode", False, True)' "$KIT" "$L" "$S" > "$T/err" 2>&1
+t "an ACP lane handed to its own TUI has the file its script names" bash -c 'grep -q "$2" "$1/acp/$3.handoff.sh" && grep -q "Left out here" "$1/launch/$3.tools.md"' _ "$T/ho" "launch/$L.tools.md" "$L" || head -3 "$T/err"
 
 [ "$FAILS" = 0 ] || { echo "FAILS=$FAILS"; exit 1; }
 echo "ALL PASS"

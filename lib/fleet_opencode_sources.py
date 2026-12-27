@@ -151,6 +151,14 @@ def front(path):
     return out
 
 
+def agent_names(name, head, gen=""):
+    """What OpenCode calls the agent of a markdown file. v1 lets its front matter (head) name it, v2 always uses the path
+    (name). A generation nobody knows: both."""
+    if not head.get("name"):
+        return [name]
+    return {"v1": [head["name"]], "v2": [name]}.get(gen, [name, head["name"]])
+
+
 def _managed(env):
     test = env.get("OPENCODE_TEST_MANAGED_CONFIG_DIR")  # v1's own override; the kit's tests use it for v2 too
     d = test or ("/Library/Application Support/opencode" if sys.platform == "darwin" else "/etc/opencode")

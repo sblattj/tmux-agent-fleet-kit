@@ -288,10 +288,7 @@ def user_agents(src, gen=""):
                 out[kind][name] = off[-1] if off else out[kind].get(name, False)
     for kind, name, path in src.agents:
         head = fleet_opencode_sources.front(path)
-        names = [name]
-        if head.get("name"):  # v1 lets the front matter name the agent; v2 always uses the path
-            names = {"v1": [head["name"]], "v2": [name]}.get(gen, [name, head["name"]])
-        for n in names:
+        for n in fleet_opencode_sources.agent_names(name, head, gen):
             off = head.get("disable", head.get("disabled"))
             out[kind][n] = off in ("true", "True", "TRUE") if off else out[kind].get(n, False)
     return out

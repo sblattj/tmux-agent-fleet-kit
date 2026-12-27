@@ -77,22 +77,30 @@ class Codex:
         self.toml, self.error = tomllib.load, tomllib.TOMLDecodeError
         home = env.get("CODEX_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".codex")
         mine = os.path.realpath(os.path.join(home, "config.toml"))
-        layers = [os.path.join(SYSTEM, "config.toml"), mine, os.path.join(home, "fleet-%s.config.toml" % role)]
-        # the launcher trusts the lane's folder, so Codex reads the project's own config, from the checkout's top down
+        docs = [self.read(p) for p in (os.path.join(SYSTEM, "config.toml"), mine,
+                                       os.path.join(home, "fleet-%s.config.toml" % role))]
+        # the launcher trusts the lane's folder, so Codex reads the project's own config, from the checkout's top down.
+        # What marks that top is the person's to say.
+        marks = [m for m in (d.get("project_root_markers") for d in docs + [given]) if isinstance(m, list)]
+        marks = [m for m in (marks[-1] if marks else [".git"]) if isinstance(m, str) and m]
         ups = _ups(cwd)
-        top = next((i for i in range(len(ups) - 1, -1, -1) if os.path.exists(os.path.join(ups[i], ".git"))), len(ups) - 1)
-        layers += [p for p in (os.path.join(d, ".codex", "config.toml") for d in ups[top:]) if os.path.realpath(p) != mine]
+        top = next((i for i in range(len(ups) - 1, -1, -1)
+                    if any(os.path.exists(os.path.join(ups[i], m)) for m in marks)), len(ups) - 1)
+        docs += [self.read(p) for p in (os.path.join(d, ".codex", "config.toml") for d in ups[top:])
+                 if os.path.realpath(p) != mine]
+        managed = self.read(os.path.join(SYSTEM, "managed_config.toml"))
         plugins = {}
-        for p in layers + [os.path.join(SYSTEM, "managed_config.toml")]:
-            doc = self.read(p)
+        for doc in docs + [managed, given]:
             self.add(obj(doc.get("mcp_servers")))
-            plugins.update(obj(doc.get("plugins")))
-            if isinstance(doc.get("developer_instructions"), str):
+            for name, spec in obj(doc.get("plugins")).items():
+                plugins.setdefault(name, {}).update(obj(spec))
+            if doc is not given and isinstance(doc.get("developer_instructions"), str):
                 self.text = doc["developer_instructions"]
-        self.add(obj(given.get("mcp_servers")))
+        # that file goes over whatever a launch says, so nothing here could switch these off
+        self.managed = [n for n, s in obj(managed.get("mcp_servers")).items() if obj(s).get("enabled") is True]
         for root in glob.glob(os.path.join(glob.escape(home), "plugins", "cache", "*", "*", "*")):
             shop, name = root.split(os.sep)[-3:-1]
-            if obj(plugins.get("%s@%s" % (name, shop))).get("enabled") is False:
+            if plugins.get("%s@%s" % (name, shop), {"enabled": False}).get("enabled") is False:  # no entry: a leftover
                 continue
             for s, spec in self.plugin(root).items():
                 if s not in self.servers:
@@ -115,7 +123,7 @@ class Codex:
             self.servers[name] = {"kind": kind, "on": spec.get("enabled", was["on"]) is not False}
 
     def plugin(self, root):
-        """{name: entry} of a plugin's servers: .mcp.json, and what its manifest says."""
+        """{name: entry} of a plugin's servers: .mcp.json, and what its manifest says (Codex takes three CLIs' kinds)."""
         def load(rel):
             path = os.path.join(root, rel)
             try:
@@ -126,8 +134,11 @@ class Codex:
             except (OSError, ValueError, RecursionError):
                 self.unread.append(path)
                 return {}
-        given, out = load(os.path.join(".codex-plugin", "plugin.json")).get("mcpServers"), {}
-        for doc in [load(".mcp.json"), load(given) if isinstance(given, str) else {"mcpServers": obj(given)}]:
+        docs, out = [load(".mcp.json")], {}
+        for kind in (".cursor-plugin", ".claude-plugin", ".codex-plugin"):
+            given = load(os.path.join(kind, "plugin.json")).get("mcpServers")
+            docs.append(load(given) if isinstance(given, str) else {"mcpServers": obj(given)})
+        for doc in docs:
             out.update(obj(doc.get("mcpServers", doc)))
         return out
 
@@ -143,7 +154,13 @@ class OpenCode:
         self.env, self.cwd = env, cwd
         self.servers, self.unread = {}, []
         self.docs = [d for _, d in self.src.docs] + [given]
-        self.agents = [n for _, n, _ in self.src.agents]
+        self.agents = []
+        for _, name, path in self.src.agents:
+            try:
+                head = oc.front(path)
+            except oc.SourceError:
+                head = {}  # OpenCode can't read that one either
+            self.agents += oc.agent_names(name, head, gen)
         for doc in self.docs + [d for _, d in self.src.managed]:
             for name, spec in oc.servers(doc).items():
                 was = self.servers.get(name, {"on": True})
@@ -153,6 +170,14 @@ class OpenCode:
         # what an organization manages is read after the lane's own config, so nothing here could switch it off
         self.managed = [n for _, d in self.src.managed for n, s in oc.servers(d).items()
                         if obj(s).get("enabled") is not False]
+
+    def back(self, deny):
+        """What the managed config may bring back: its rules come after everything a launch can set."""
+        rules = [r for _, d in self.src.managed
+                 for r in [d.get("permission")] + [obj(a).get("permission") for k in ("agent", "mode")
+                                                   for a in obj(d.get(k)).values()]]
+        allowed = [p for r in rules for p, v in ({"*": r} if isinstance(r, str) else obj(r)).items() if v != "deny"]
+        return [k for k in deny if any(fnmatch.fnmatchcase(k, p) or fnmatch.fnmatchcase(p, k) for p in allowed)]
 
     # ---- the skills OPENCODE_DISABLE_CLAUDE_CODE_SKILLS hides
 
@@ -271,6 +296,11 @@ def cut(cli, b, off, blocked, attached, got, line, skills=None):
     the names this lane has), attached: the direct ones, got: the resolver's set, None for a lane without an answer.
     skills: OpenCode.skills()."""
     got = got or {}
+    stuck = [n for n in blocked if n in b.managed]
+    if stuck:
+        raise ToolsError("%s is switched off in roles.toml [mcp_deny], and this Mac's managed %s config switches it "
+                         "on after everything a launch can set; take it out there"
+                         % (", ".join(stuck), "Codex" if cli == "codex" else "OpenCode"))
     if cli == "codex":
         config = dict(obj(got.get("config")))
         own = {n: {k: v for k, v in spec.items() if k != "enabled"}
@@ -282,10 +312,6 @@ def cut(cli, b, off, blocked, attached, got, line, skills=None):
         # the fleet's own: over tmux only when Codex has it, since a tool list alone would be a server with no command
         return {"config": config, "off": servers, "own": own, "here": [n for n in own if n in b.servers],
                 "line": line, "text": b.text}
-    stuck = [n for n in blocked if n in b.managed]
-    if stuck:
-        raise ToolsError("%s is switched off in roles.toml [mcp_deny], and this Mac's managed OpenCode config switches it "
-                         "on after everything a launch can set; take it out there" % ", ".join(stuck))
     deny = [k for k, v in obj(got.get("permission")).items() if v == "deny"]
     # a blocked one is switched off, and a rule for `docs` as well would take the tools of a named `docs_two`
     deny += [x for x in (tools_of(n) for n in off if n not in blocked) if deny and x not in deny]
@@ -400,7 +426,7 @@ def opencode_permission(c, doc):
     rules = {"*": doc} if isinstance(doc, str) else obj(doc)
     for k in c["deny"]:
         rules.pop(k, None)
-        rules["?" + k[1:]] = "deny"
+        rules[k + "*" if k.endswith("*") else k[:-2] + "?" + k[-1]] = "deny"  # a third spelling: _late's is taken
     return rules
 
 
