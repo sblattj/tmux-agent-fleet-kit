@@ -1285,17 +1285,24 @@ publish_lane_launch() {
   if [ "$toolssrc" = row ] || [ "$toolssrc" = old ]; then
     # Lean tools, part 5: an ask or an add (fleet tools) can be saved at any moment of a start, and it stays. An add this
     # start didn't have goes into `out`: it comes with the next one. A lane without an answer had what its keepTools says,
-    # which its reopen reads before the record, so it is measured by that.
+    # which its reopen reads before the record, so it is measured by that, with the names --keep-tools takes; only on
+    # Claude is anything left out of such a lane. A record this start couldn't read stays as it is.
     roster_update --arg n "$lane" --argjson p "$payload" '
       def names: if type == "array" then map(select(type == "string")) else [] end;
-      .[$n] as $old | .[$n] = (($old // {}) + $p)
+      def whole: type == "array" and all(.[]; type == "string");
+      ["Workflow", "ScheduleWakeup", "ReportFindings", "Artifact"] as $can
+      | .[$n] as $old | .[$n] = (($old // {}) + $p)
       | ($p.keepTools | if type == "string" then split(",") | map(select(. != "")) else [] end) as $kept
       | if ($old.tools | type) != "object" then .
         elif ($p.tools // $old.tools).answer == "unanswered" then
-          (($old.tools.adds | names) - ($kept | map("tool:" + .))) as $new
-          | if $p.tools then .[$n].tools += {adds: ($old.tools.adds // []), asks: ($old.tools.asks // [])} else . end
-          | (.[$n].tools.out | names) as $out | .[$n].tools.out = $out + ($new - $out)
-          | if $new != [] then .[$n].keepTools = ($kept + ($new | map(ltrimstr("tool:"))) | join(",")) else . end
+          (if $p.cli == "claude" then $can - ($can - ($old.tools.adds | names | map(ltrimstr("tool:")))) - $kept
+           else [] end) as $new
+          | if $p.tools then .[$n].tools += {adds: ($old.tools.adds // []), asks: ($old.tools.asks // []),
+                out: (if $p.cli == "claude" then (.[$n].tools.out | names) else [] end)} else . end
+          | if $new != [] and (.[$n].tools | (.out | whole) and (.adds | whole)) and
+               ($p.tools or (($old.tools.adds | map(ltrimstr("tool:"))) - $can == [] and ($old.tools.asks | type) == "array"))
+            then .[$n].tools.out |= . + (($new | map("tool:" + .)) - .) | .[$n].keepTools = ($kept + $new | join(","))
+            else . end
         elif $p.tools then
           (($old.tools.adds | names) - ($p.tools.adds | names)) as $new | ($p.tools.out | names) as $out
           | .[$n].tools += {adds: ($old.tools.adds // []), asks: ($old.tools.asks // []), out: ($out + ($new - $out))}

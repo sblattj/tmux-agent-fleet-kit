@@ -340,8 +340,30 @@ early() { # TOOL label: add it to N in that moment, then start N once more
 early ScheduleWakeup "added before the row is read"
 edit --arg n "$N" 'del(.[$n].tools)'
 early ReportFindings "the same for a lane from before the answers"
-OUT=$("$FLEET" park "$N" --no-compact --force 2>&1); edit --arg n "$N" '.[$n].tools.out = "web"'
-OUT=$("$FLEET" reopen "$N" --no-proof 2>&1); eq "an odd list of what is left out stops no start" 0 "$?" || printf '%s\n' "$OUT"
+start --cli codex "${C}b" prompt "$T/p.txt"; eq "a Codex lane without an answer" 0 "$RC"
+OUT=$("$FLEET" park "${C}b" --no-compact --force 2>&1)  # its own start leaves `out` as it is; a stub has no session to come back to
+edit --arg n "${C}b" '.[$n].tools.out = "web" | .[$n].session_id = "0198a1b2-0000-7000-8000-000000000001"'
+OUT=$("$FLEET" reopen "${C}b" --no-proof 2>&1); eq "an odd list of what is left out stops no start" 0 "$?" || printf '%s\n' "$OUT"
+eq "and it is a list again" '"live" []' "$(row "${C}b" .status) $(row "${C}b" .tools.out)"
+again() { # LANE label TOOLS-JSON: start LANE twice from a row with these tools
+  local i
+  for i in 1 2; do
+    OUT=$("$FLEET" park "$1" --no-compact --force 2>&1); rm -f "$T/run/$1/up"
+    [ "$i" = 2 ] || edit --arg n "$1" --argjson t "$3" '.[$n].tools = $t | .[$n].keepTools = ""'
+    OUT=$("$FLEET" reopen "$1" --no-proof 2>&1); eq "$2: start $i" 0 "$?" || printf '%s\n' "$OUT"
+  done
+}
+again "${C}b" "a Codex lane with an add from its time on Claude" \
+  '{"answer":"unanswered","out":["tool:Workflow"],"by":null,"at":null,"adds":["tool:Workflow"],"asks":[]}'
+eq "nothing is left out there" '[] ["tool:Workflow"] ""' "$(row "${C}b" .tools.out) $(row "${C}b" .tools.adds) $(row "${C}b" .keepTools)"
+hasnt "and nothing is promised" "$("$FLEET" tools "${C}b" 2>&1)" "next reopen"
+again "$N" "an add --keep-tools has no name for" '{"answer":"unanswered","out":[],"by":null,"at":null,"adds":["web"],"asks":[]}'
+eq "it stays, and is not taken for a kept tool" '["web"] ""' "$(row "$N" .tools.adds) $(row "$N" .keepTools)"
+for bad in '{"answer":"unanswered","out":"web","adds":"web","asks":[]}' '{"answer":"unanswered","adds":[7,"tool:Workflow"]}' \
+           '{"answer":"unanswered","out":["tool:Workflow"],"adds":["nope"],"asks":"x"}'; do
+  again "$N" "a record that can't be read" "$bad"
+  eq "and it stays as it was" "$(jq -Sc . <<< "$bad") \"\"" "$(row "$N" .tools | jq -Sc .) $(row "$N" .keepTools)"
+done
 start --cli kiro --tools base "$K" prompt "$T/p.txt"; eq "a Kiro lane" 0 "$RC"
 in_ ROUTE "fleet tools add $K web"; eq "it has everything: nothing to add" 0 "$RC"; has "says so" "$OUT" "nothing to add"
 python3 -u - "$KIT/lib" > "$T/unit.out" 2>&1 <<'E'
