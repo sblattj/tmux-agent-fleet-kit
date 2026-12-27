@@ -80,9 +80,21 @@ out=$("$FLEET" acp handoff 2>&1); rc=$?
 t "handoff with no NAME: usage, exit 2" bash -c '[ "$2" = 2 ] && printf "%s" "$1" | grep -q "usage: fleet acp handoff NAME"' _ "$out" "$rc"
 out=$("$FLEET" acp handoff nosuch 2>&1); rc=$?
 t "handoff of an unknown lane: refused" bash -c '[ "$2" = 1 ] && printf "%s" "$1" | grep -q "no lane named nosuch"' _ "$out" "$rc"
-out=$("$FLEET" launch --no-proof --cli claude --dir "$T" --transport acp L1 prompt "$T/first.txt" 2>&1); rc=$?
+out=$("$FLEET" launch --no-proof --cli claude --dir "$T" --transport acp --tools base L1 prompt "$T/first.txt" 2>&1); rc=$?
 t "launch claude ACP lane L1" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -q "^OK L1 .*transport=acp"' _ "$out" "$rc" || printf '%s\n' "$out" >&2
 SID=$(sid_of L1)
+# issue #1135: L1 has a saved tool answer and an addition; the TUI and the reopened host must both keep them
+host_off() { jq -c '[.. | .disallowedTools? // empty][0] | sort' "$A/L1.config.json"; }
+tui_off() { last_argv | jq -c '[.[] | select(startswith("--disallowed-tools=")) | ltrimstr("--disallowed-tools=") | split(",")[]] | sort'; }
+saved() { jq -c '.L1.tools | [.answer, .adds]' "$FLEET_STATE/roster.json"; }
+OFF0=$(host_off)
+t "L1: the host starts without what the answer leaves out" jq -en --argjson o "$OFF0" '($o | index("Agent")) != null and ($o | index("WebFetch")) != null'
+jq '.L1.tools.adds = ["web"]' "$FLEET_STATE/roster.json" > "$T/roster.new" && mv "$T/roster.new" "$FLEET_STATE/roster.json"
+OFF1=$(jq -cn --argjson o "$OFF0" '$o - ["WebFetch", "WebSearch"]')
+FULL=$("$FLEET" launch --dry-run --cli claude --dir "$T" L0 prompt "$T/first.txt" 2>&1 | grep -oE -- '--disallowed-tools=[^ ]*' | head -1 | tr -d "'\\\\" |
+  jq -Rc 'ltrimstr("--disallowed-tools=") | split(",") | sort')
+t "control: a lane with no answer leaves out something else" jq -en --argjson f "$FULL" --argjson o "$OFF1" '($f | length) > 0 and $f != $o and ($f | index("Agent")) == null' ||
+  echo "a full start leaves out: ${FULL:-nothing read}, L1: $OFF0, with the addition: $OFF1" >&2
 t "L1: the host turn remembered N-1" agent_said L1 "OK remembered"
 t "L1: the host holds the writer lock (kind host)" bash -c '[ "$(python3 "$1" writer "$2" | jq -r "select(.held) | .kind")" = host ]' _ "$HO" "$SID"
 out=$(FLEET_ROLE=worker "$FLEET" acp handoff L1 2>&1); rc=$?
@@ -125,6 +137,8 @@ t "  the script exports CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1" gr
 files_named() { for f in $(grep -oE -- '--(settings|append-system-prompt-file) [^ ]+' "$1" | awk '{print $2}'); do [ -f "$f" ] || return 1; done; grep -q -- '--append-system-prompt-file' "$1"; }
 t "  every file the script names (--settings, the role prompt) exists" files_named "$A/L1.handoff.sh"
 t "  the role flags come along (--disallowed-tools, --settings)" bash -c 'tail -1 "$1" | jq -e "any(.[]; startswith(\"--disallowed-tools=\")) and index(\"--settings\") != null"' _ "$STUB_ACP_STORE/tui.argv"
+[ "$(tui_off)" = "$OFF1" ] || echo "the TUI: $(tui_off), expected: $OFF1" >&2
+t "  so does the saved tool answer, its addition included (#1135)" test "$(tui_off)|$(saved)" = "$OFF1|[[\"base\"],[\"web\"]]"
 # one writer: while the TUI runs, every other writer is refused
 t "while the TUI runs: the lock is kind tui" bash -c '[ "$(python3 "$1" writer "$2" | jq -r "select(.held) | .kind")" = tui ]' _ "$HO" "$SID"
 t "while the TUI runs: a second writer is refused by the lock" not take_lock "$SID"
@@ -143,6 +157,8 @@ t "  and the TUI still holds the lock" bash -c '[ "$(python3 "$1" writer "$2" | 
 printf 'exit\n' >> "$T/in.txt"
 t "TUI exit: the handoff ends done, the host reopened" until_ok 30 state_is L1 done
 t "  the host answers again" host_alive L1
+[ "$(host_off)" = "$OFF1" ] || echo "the reopened host: $(host_off), expected: $OFF1" >&2
+t "  the reopened host keeps the tool answer and its addition (#1135)" test "$(host_off)|$(saved)" = "$OFF1|[[\"base\"],[\"web\"]]"
 t "  the host holds the writer lock again (kind host)" bash -c '[ "$(python3 "$1" writer "$2" | jq -r "select(.held) | .kind")" = host ]' _ "$HO" "$SID"
 t "  the TUI window is gone" until_ok 5 bash -c '! tmux -L "$1" list-windows -a -F "#{window_name}" 2>/dev/null | grep -qx L1-tui' _ "$FLEET_TMUX_SOCKET"
 "$FLEET" acp L1 prompt recall >/dev/null 2>&1
