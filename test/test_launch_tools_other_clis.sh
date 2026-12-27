@@ -282,8 +282,27 @@ done <<E
 ---\nname: bar\n$B---\ncaf\351\n|bar
 ---\ndescription: "Reviews code: use it after\n  a change"\nname: bar\n$B---\n|bar
 ---\n\nUse the tools.\n|foo
+---\r\r\nname: bar\n$B---\n|bar
+---\noptions: {\n"a": {"b": "c"},\n"name": "x"\n}\n$B---\n|foo
+---\nname: "Triage #1"\n$B---\n|Triage #1
+---\nname: 2fa\n$B---\n|2fa
+---\nname:"bar: y"\n$B---\n|foo
 E
-eq "opencode: and no other when the reading is plain" "null" "$(printf -- "---\ndescription: \"a: b\n  c\"\nname: bar\n$B---\n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"; o .config.agent.foo)"
+rm "$W/.opencode/agent/foo.md"; printf -- "---\n$B---\n" > "$W/.opencode/agent/Up.MD"; oc --tools base "$L" prompt "$P"
+eq "opencode: an agent file named .MD is cut too" deny "$(o .config.agent.Up.permission.webfetch)"; rm "$W/.opencode/agent/Up.MD"
+for n in 'name: bar # a: b\n  # more\nx: a: b' 'name: bar\n  \302\240' '!!map\n  name: bar'; do
+  printf -- "---\n$n\n$B---\n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"
+  t "opencode: refused, the name goes on or hides: $n" has "$ERR" "write its name on one line"
+done
+"$PY" -c 'import sys; n = sys.argv[1]
+for f, s in ("a", "- a: " * 2000), ("b", "\n" * 60000), ("c", "x: a" + " " * 60000 + "b"), ("d", ("a" + " " * 300 + ": ") * 3):
+    open("%s/%s.md" % (n, f), "w").write("---\nname: %s\n%s\n---\n" % (f, s))' "$W/.opencode/agent"
+rm "$W/.opencode/agent/foo.md"
+t "opencode: odd agent files don't hold the reading up" "$PY" -c 'import glob, signal, sys; signal.alarm(10); sys.path.insert(0, sys.argv[1] + "/lib")
+import fleet_opencode_sources as oc
+for p in glob.glob(sys.argv[2] + "/*.md"): oc.maybe_names(p, "f")' "$KIT" "$W/.opencode/agent"
+rm "$W"/.opencode/agent/[abcd].md
+eq "opencode: and no other when the reading is plain" "null" "$(printf -- "---\ndescription: a b\nmodel: x/y:z\nname: bar\n$B---\n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"; o .config.agent.foo)"
 for n in 3d-artist 'Docs & Tests' "Bob's helper" 'Reviewer (fast)' c++-expert 123 '"a: b"'; do
   printf -- "---\n\"name\": $n\n$B---\n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"
   eq "opencode: a common name is read: $n" "0 deny" "$RC $(o ".config.agent[\"$(printf %s "$n" | tr -d '"')\"].permission.webfetch")"

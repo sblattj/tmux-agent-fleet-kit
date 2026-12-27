@@ -131,8 +131,8 @@ def _markdown(d, tops, deep):
             if os.path.isdir(p):
                 if deep:
                     yield from walk(p, rel + n + "/", above | {real})
-            elif n.endswith(".md"):
-                yield rel + n[:-3], p
+            elif n.lower().endswith(".md"):  # a Mac's disk doesn't tell .MD from .md, nor does OpenCode there
+                yield rel + (n[:-3] or n), p
 
     for top in tops:
         yield from walk(os.path.join(d, top), "", frozenset())
@@ -153,72 +153,67 @@ def front(path):
 
 NAME = re.compile(r"""(["']?)name\1[ \t]*:(.*)""")
 # what else a line of YAML can start with that may turn out to be the key `name`
-HIDDEN = re.compile(r"""\?|\{|<<|&\S|!(?!\[)\S*\s|\*\S+\s*:|\[.*\]\s*:|"[^"]*\\""")
+HIDDEN = re.compile(r"""\?|\{|<<|&\S|!(?!\[)\S*(?:\s|$)|\*\S+\s*:|\[.*\]\s*:|"[^"]*\\""")
+# lines that end with no quote, bracket or tag open, so a `name:` line below them is a key of its own. Every other line
+# only costs one more name, so this list stays short.
+_VALUE = r"""(?:[|>][+-]?|"[^"\\]*"|'[^']*'|\[[^][{}"'#]*\]|\{[^][{}"'#]*\})[ \t]*(?:[ \t]\#.*)?"""
+_KEY = r"""(?:[\w.][\w./*-]*|"[\w./* -]+"|'[\w./* -]+')[ \t]*:"""
+_WORD = r"""[^][\s"'{}&!*|>?%@`#,:-]"""
+PLAIN = re.compile(r"""%s(?:[ \t]+(?:%s|%s.*)?)?|[ \t]+(?:-[ \t]+)?(?:%s(?:[ \t]+|$))?(?:%s|%s(?:[^:]|:(?![ \t]|$))*)?"""
+                   % (_KEY, _VALUE, _WORD, _KEY, _VALUE, _WORD))
 
 
 def maybe_names(path, name):
     """(names, sure): every name OpenCode 1 may give the agent of a markdown file, for a rule on each. Python has no YAML
-    reader, so this doesn't try to be one: any line that could be the name counts, and the path's own name (name) too when
-    the reading isn't plain. Not sure: a name can be written there in a way this doesn't see, and the file may have rules."""
+    reader, so this doesn't try to be one: any line that could be the name counts, and the path's own name (name) too,
+    unless there is one such line and all above it are PLAIN. Not sure: a name can be written there in a way this doesn't
+    see, and the file may have rules."""
     try:
         with open(path, "rb") as f:
             text = f.read().decode("utf-8", "replace").lstrip("\ufeff")
     except OSError:
         return [name], True  # OpenCode can't read it either
-    m = re.match(r"\s*---(?!-)[ \t]*([^\r\n]*)(?:\r?\n|$)", text)
+    m = re.match(r"\s*---(?!-)([^\n]*)(?:\n|$)", text)
     if not m:
         return [name], True
-    rules = bool(m.group(1)) or re.search(r"permission|tools|\\[uxU\r\n]|!!|(?m:^\s*\?)", text) is not None
-    if m.group(1):
+    if m.group(1).strip():
         return [name], False  # another language than YAML
-    lines = [x for x in re.split(r"\r\n|\n|\r", re.split(r"(?m)^---", text[m.end():])[0])
-             if x.strip() and not x.lstrip().startswith("#")]
-    names, sure = [], not (lines and lines[0][0] in " \t")
+    head = re.split(r"(?m)^---", text[m.end():], maxsplit=1)[0]
+    lines = [x for x in re.split(r"\r\n|\n|\r", head) if x.strip(" \t") and x[0] != "#"]
+    names, sure, plain = [], True, True
     for n, x in enumerate(lines):
-        if HIDDEN.match(x):
+        note = x.lstrip(" \t")[0] == "#"
+        if HIDDEN.match(x) or n == 0 and x[0] in " \t" and not note:
             sure = False
         k = NAME.match(x)
         if not k:
+            plain = plain and (bool(names) or note or PLAIN.fullmatch(x) is not None)
             continue
+        plain = plain and k.group(2)[:1] in ("", " ", "\t")  # no key without a blank, unless OpenCode reads it again
         got = _scalar(k.group(2))
-        if not got or n + 1 < len(lines) and lines[n + 1][0] in " \t":
+        below = next((y for y in lines[n + 1:] if ":" in k.group(2) or y.lstrip(" \t")[0] != "#"), "-")
+        if not got or below[0] in " \t":
             sure = False
         names += got
-    if len(names) != 1 or _open(lines):
+    if len(names) != 1 or not plain:
         names.append(name)
+    rules = re.search(r"permission|tools|\\[uxU\r\n]|!!|(?m:^[ \t]*\?)", head)
     return list(dict.fromkeys(names)), sure or not rules
-
-
-def _open(lines):
-    """Whether a `name:` line may be a part of a quoted or bracketed value that began above it."""
-    until = None
-    for x in lines:
-        if NAME.match(x) and until:
-            return True
-        if until:
-            at = re.search(until, x)
-            until = None if at else until
-            continue
-        v = re.match(r"""\s*(?:-\s+|(?:"[^"]*"|'[^']*'|[^"':\s][^:]*?)\s*:\s+)*(?:[!&]\S*\s+)*(["'{\[])(.*)""", x)
-        if v and not re.search({'"': r'^(?:[^"\\]|\\.)*"', "'": r"^(?:[^']|'')*'(?!')", "{": r"\}\s*(#.*)?$",
-                                "[": r"\]\s*(#.*)?$"}[v.group(1)], v.group(2)):
-            until = {'"': r'(?<!\\)(?:\\\\)*"', "'": r"(?<!')(?:'')*'(?!')", "{": r"\}", "[": r"\]"}[v.group(1)]
-    return False
 
 
 def _scalar(v):
     """What a one-line YAML value may be read as: none when that takes a YAML reader. OpenCode reads a file that is no valid
     YAML a second time, with every value that has a colon in it as it stands, its comment included."""
     raw = v.strip(" \t")
-    v = re.sub(r"[ \t]+#.*$", "", raw)
-    q = re.fullmatch(r""""([^"\\]+)"|'((?:[^']|'')+)'""", v)
+    q = re.fullmatch(r"""(?:"([^"\\]+)"|'((?:[^']|'')+)')(?:[ \t]+#.*)?""", raw)
     if q:
         return [q.group(1) or q.group(2).replace("''", "'")]
+    v = re.sub(r"(?<![ \t])[ \t]+#.*$", "", raw)
     if any(c.isspace() and c != " " for c in raw) or not v or v[0] in "-?:,[]{}#&*!|>'\"%@`.~+" or re.search(r":( |$)", v):
         return []
-    if v.lower() in ("null", "true", "false", "yes", "no", "on", "off", "y", "n"):
+    if v.lower() in ("null", "true", "false"):
         return []
-    if re.fullmatch(r"\d[\d_.,:eExXoObBa-fA-FTZ+ -]*", v) and not re.fullmatch(r"[1-9]\d{0,14}", v):
+    if re.fullmatch(r"0[xXoObB][\da-fA-F_]*|\d[\d_.,:eETZtz+ -]*", v) and not re.fullmatch(r"[1-9]\d{0,14}", v):
         return []  # a number or a date, which YAML writes in its own way
     return [v] + ([raw] if raw != v and ":" in raw else [])
 
