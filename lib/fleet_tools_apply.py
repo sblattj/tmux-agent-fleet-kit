@@ -634,8 +634,8 @@ def _tell(lane):
                         "`fleet reopen %s`. The message waits in its inbox." % (lane, asks._s(m["names"]), TRIES, lane), "down")
         asks._log("added", lane, ids=m["ids"], names=m["names"])
     if down and not m["names"] and not m.get("missing"):  # all of it waits for the next reopen
-        _tell_desks(lane, m, "%s went down and doesn't start, %d tries. It is NOT RUNNING: look at `fleet reopen %s`. Its next start "
-                    "brings %s." % (lane, TRIES, lane, asks._s(m.get("more") or [])), "down")
+        _tell_desks(lane, m, "%s went down and doesn't start, %d tries. It is NOT RUNNING: look at `fleet reopen %s`.%s"
+                    % (lane, TRIES, lane, " Its next start brings %s." % asks._s(m["more"]) if m.get("more") else ""), "down")
     if m.get("missing"):
         what = "%s for %s%s" % (asks._s(m["missing"]), lane, " (%s)" % ", ".join(m["missingIds"]) if m.get("missingIds") else "")
         text = "Not added: %s. Why: %s. %s%s" % (
@@ -647,7 +647,7 @@ def _tell(lane):
         if set(m.get("sent") or []) & set(m["missing"]):  # a rule given to a session stays in it
             text += " Its session may still allow it."
         more = "again%d" % m["looks"] if m.get("looks") else ""
-        _tell_desks(lane, m, text, more)
+        _tell_desks(lane, m, text, more + "lost-down" if down else more)  # said before while it ran: this is news
         if m.get("closed") and not down:  # from the fleet, not from ROUTE: its wait is not answered by this
             text = "Your session was closed and opened again for %s, but it didn't come: %s. ROUTE knows. Go on without it; a " \
                 "wait for it still stands." % (asks._s(m["missing"]), str(m.get("failed") or "").rstrip("."))
@@ -720,14 +720,15 @@ def _run(lane, fd, no_proof):
             # it went down before it heard; a message can't open it while this run has its lock
             if not up and not m.get("down") and (m["names"] or m.get("closed")):
                 if m["tries"] >= TRIES:
-                    if m["names"] and m.get("seen") != _start_of(row):
-                        _look_again(lane, box, up=False)
                     _set(lane, final=True, down=True)
                     continue
                 _set(lane, tries=m["tries"] + 1)
                 ok, why = _start_it(lane, fd, no_proof)
                 if not ok:
                     raise Wait("it is down and didn't start: %s" % why)
+                continue
+            if not up and m.get("down") and m["names"] and m.get("seen") != _start_of(row):  # down is written first: a kill here loses nothing
+                _look_again(lane, box, up=False)
                 continue
             down = _tell(lane)
             told = True

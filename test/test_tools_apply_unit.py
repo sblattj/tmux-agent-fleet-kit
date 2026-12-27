@@ -771,6 +771,36 @@ class Lanes(Case):
                     self.assertIn("NOT RUNNING", self.to(desk)[0])
                     self.assertEqual("Not added: web" in self.to(desk)[0], not again)
 
+    def test_a_start_after_it_was_given_up_is_looked_at_too(self):
+        for kill in (False, True):
+            with self.subTest(kill=kill):
+                self.told.clear()
+                r = self.again(["web", "agents"], ("web",), ("T7",), ("web",))
+                self.up["A"] = self.starts = False
+                r["tools"]["asks"][0]["state"] = "approved"
+                r["toolsPending"].update(down=True, final=True, tries=3)  # then somebody opened it, and it died again
+                self.put(A=r)
+                with mock.patch.object(ap, "_script", lambda lane: ""):
+                    if kill:
+                        with mock.patch.object(ap, "_look_again", side_effect=Killed), self.assertRaises(Killed):
+                            ap.run("A")
+                    ap.run("A")
+                self.assertNotIn("has web now", str(self.told))
+                self.assertEqual((self.states(), self.opened), ({"T7": "open"}, []))
+                for desk in ("ROUTE", "DECIDE"):
+                    self.assertEqual(len(self.to(desk)), 1, self.told)
+                    self.assertIn("NOT RUNNING", self.to(desk)[0])
+
+    def test_a_tool_reported_while_the_lane_ran_is_said_again_once_it_is_down(self):
+        keys = []
+        with mock.patch.object(ap, "_tell_desks", lambda lane, m, text, kind="": keys.append(kind)):
+            for down in (None, True):
+                self.put(A=self.row("telling", names=(), ids=(), missing=["web"], missingIds=[], failed="x", down=down, tries=3))
+                ap._tell("A")
+            self.put(A=self.row("telling", names=(), ids=(), more=None, down=True, tries=3))
+            ap._tell("A")
+        self.assertEqual(keys, ["", "lost-down", "down"])
+
     def test_an_opening_that_was_cut_off_once_is_one_try(self):
         self.put(A=self.row(status="parked"))
         ap._begin("A", "opening", self.get())
