@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.join(ROOT, "test"))
 import fleet_lean_probe as L  # noqa: E402
 import fleet_probe_contract  # noqa: E402
 import loopback_httpd  # noqa: E402
+import own_tmux  # noqa: E402
 
 OWN = "OWN-RULE-7731: never read the attic folder."
 END = "<!-- end of probe rules -->"
@@ -245,7 +246,8 @@ class Claude(Lean):
         if not shutil.which("tmux"):
             self.skipTest("no tmux")
         tm = ["tmux", "-L", self.env["FLEET_TMUX_SOCKET"]]
-        self.addCleanup(subprocess.run, tm + ["kill-server"], env=self.env, capture_output=True)
+        own_tmux.guard_own_tmux(tm[2])
+        self.addCleanup(own_tmux.kill_own_tmux, tm[2])
         subprocess.run(tm + ["-f", os.devnull, "new-session", "-d", "-s", "leanprobe", "sleep 300"], env=self.env,
                        check=True, timeout=60)
         self.env["CLAUDE_CONFIG_DIR"] = self.p("shell-cc")  # the running server, and so the lane, doesn't have it

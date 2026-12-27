@@ -115,7 +115,9 @@ rm -f "$US"
 cfg=$(acpcfg "$(dry --cli claude --transport acp --role probe A3 prompt "$T/prompt.txt")")
 eq "acp probe: unchanged, its own fleet mesh" "$(jq '[.mcpServers[] | tostring | select(test("fleet_mesh.py"))] | length' <<< "$cfg")" 1
 
-eq "no tmux call from any launch above" "$(cat "$T/tmux.calls" 2>/dev/null | wc -l | tr -d ' ')" 0
+# a probe's launch reads the lane's environment, for the home files it leaves out (issue #1130); nothing else
+eq "no tmux call from any launch above, but a probe's reads of the environment" \
+  "$(cat "$T/tmux.calls" 2>/dev/null | grep -cvE '^-uL [^ ]+ show-environment -g$')" 0
 
 # ---- (4) doctor: launch records that load the mesh twice
 mkdir -p "$FLEET_STATE/launch" "$FLEET_STATE/acp"
