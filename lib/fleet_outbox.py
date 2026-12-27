@@ -154,6 +154,9 @@ never counts.
   fleet outbox tick                 run by fleet tick: reminders, snoozed drafts whose time came, unclear deliveries, damaged rows, the landed question
                                     for an unverified send and its answer (#778)
   fleet outbox repair-approvals   discard damaged records and revoke affected pending sends
+  fleet outbox backups [--json]     the copies kept of the ledger, the approvals and the holds, one from before each change
+  fleet outbox restore COPY [--apply]   DECIDE or the human: show (or do) what joining a copy into the live list changes;
+                                    nothing it brings back can be sent without a new card and a new send N
   fleet outbox log [--json]         the append-only log: ids and hashes, never bodies
   fleet outbox config               the resolved config (send on or off, adapter commands)
 
@@ -182,7 +185,7 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
   drafts added here by staging them with whosaid drafts stage-file on send N, then send --snapshot (issue #629);
   docs/outbox.whosaid-ledger.example.json sends drafts added here, both through whosaid.
 State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md, and the files of
-lib/fleet_outbox_living.py: living.json, parts/<sha256>.md).
+lib/fleet_outbox_living.py: living.json, parts/<sha256>.md; backups/ of lib/fleet_outbox_backup.py).
 Env: FLEET_STATE, FLEET_ROLE (can refuse, never grants), FLEET_NAME,
 FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
 """
@@ -228,6 +231,7 @@ import fleet_outbox_text as fulltext  # noqa: E402  one draft in full, for the p
 import fleet_outbox_surface as surface  # noqa: E402  the Teams app first, the agent's tab as the fallback (#843)
 import fleet_outbox_hand as hand  # noqa: E402  a press by hand, and the hold on a text that may be posted
 import fleet_outbox_snooze as snooze  # noqa: E402  a draft put away until a time (issue #1054)
+import fleet_outbox_backup as backup  # noqa: E402  copies of the three lists, and joining one back in
 import fleet_outbox_lint as lint  # noqa: E402  a bare link in parentheses breaks in a chat app (issue #949)
 import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
 from fleet_caller import (  # noqa: E402,F401  who really started this command, shared with decision answers (#165, #1034)
@@ -508,6 +512,7 @@ def save_ledger(d):
     try:
         with open(tmp, "w") as f:
             json.dump({**d, **d.damaged}, f, indent=1, sort_keys=True)
+        backup.before(LEDGER, Path(tmp).read_bytes)
         os.replace(tmp, LEDGER)
     except BaseException:  # a stop too
         Path(tmp).unlink(missing_ok=True)
@@ -2685,7 +2690,7 @@ def preview_card(mid, cfg, card, caller):
     return [], (result, m, way, reason)
 
 
-def card_caller(verb):
+def card_caller(verb, does="shows numbered cards"):
     """#835: the live DECIDE desk or the human's own shell, as for mark-unsent (fleet_decide_send.recorder)."""
     role = caller_role()
     try:
@@ -2693,8 +2698,8 @@ def card_caller(verb):
     except (OSError, subprocess.SubprocessError):
         raise Fail("%s: could not resolve the caller" % verb)
     if kind not in ("decide", "human") or (role and (role != "decide" or kind != "decide")):
-        raise Fail("%s: only the live DECIDE desk or the human's own shell shows numbered cards (%s)"
-                   % (verb, why if kind not in ("decide", "human") else "FLEET_ROLE is " + role))
+        raise Fail("%s: only the live DECIDE desk or the human's own shell %s (%s)"
+                   % (verb, does, why if kind not in ("decide", "human") else "FLEET_ROLE is " + role))
     return kind
 
 
@@ -2818,6 +2823,7 @@ def approval_record(row):
 
 
 def record_approval(row):
+    backup.before(APPROVALS)
     try:
         fd = os.open(APPROVALS, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a+b") as f:
@@ -2849,9 +2855,11 @@ def record_approvals(rows):
             old = b""
         if old and not old.endswith(b"\n"):
             old += b"!\n"  # as in record_approval
+        new = old + b"".join(map(approval_record, rows))
+        backup.before(APPROVALS, new)
         with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".approval-line-", delete=False) as tmp:
             try:
-                tmp.write(old + b"".join(map(approval_record, rows)))
+                tmp.write(new)
                 tmp.flush()
                 os.fsync(tmp.fileno())
                 os.replace(tmp.name, path)
@@ -2887,6 +2895,7 @@ def cmd_repair_approvals(a):
         # Save the conservative ledger first. A crash before the replace
         # leaves the damaged journal blocking each affected draft.
         save_ledger(d)
+        backup.before(APPROVALS)
         try:
             with tempfile.NamedTemporaryFile(dir=ODIR, prefix=".approval-repair-", delete=False) as tmp:
                 try:
@@ -2944,6 +2953,7 @@ def void_for_takeover(name):
             out.append(approval_record(row))
         save_ledger(d)
         if lines:
+            backup.before(APPROVALS, b"".join(out))
             with tempfile.NamedTemporaryFile(dir=ODIR, prefix=".approval-takeover-", delete=False) as tmp:
                 try:
                     tmp.writelines(out)
@@ -4337,6 +4347,7 @@ def main(argv=None):
     more.update(fulltext.add_parsers(sp))
     more.update(hand.add_parsers(sp))
     more.update(snooze.add_parsers(sp))
+    more.update(backup.add_parsers(sp))
     a = p.parse_args(argv)
     for out in (sys.stdout, sys.stderr):
         if hasattr(out, "reconfigure"):
@@ -4373,6 +4384,7 @@ dispatch.bind(globals())
 fulltext.bind(globals())
 hand.bind(globals())
 snooze.bind(globals())
+backup.bind(globals())
 
 if __name__ == "__main__":
     sys.exit(main())

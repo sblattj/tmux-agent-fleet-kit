@@ -232,7 +232,9 @@ def save(rows, d, journal, keep=None):
                                  or m.get("state") == "sent" and (age < KEEP or m.get("sentBy") in ob.BY_WORD)):
             continue
         kept.append({k: v for k, v in r.items() if k != "derived"})
-    ob.living.write_private(path(), json.dumps(kept, indent=1, sort_keys=True).encode("utf-8"))
+    data = json.dumps(kept, indent=1, sort_keys=True).encode("utf-8")
+    ob.backup.before(path(), data)
+    ob.living.write_private(path(), data)
 
 
 def journal_rows():

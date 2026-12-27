@@ -433,7 +433,7 @@ class Living(LivingBase):
         self.assertEqual(sorted(table), verbs)
         usage = self.fleet("--help")
         commands = set(re.search(r"\{([a-z,-]+)\}", usage).group(1).split(","))
-        reads = {"ll", "show", "log", "config", "switches", "status", "cards", "text", "jira-check"}  # cards (#835), text (#997), jira-check: no state change
+        reads = {"ll", "show", "log", "config", "switches", "status", "cards", "text", "jira-check", "backups"}  # cards (#835), text (#997), jira-check: no state change
         # a new verb must be put in one of the lists. refresh (#557) stays out of the torn-ledger table: claims, override and
         # plan write only refresh.json, while check and event hand moved drafts to the dispatcher, which writes the ledger
         # under its own lock (test_outbox_dispatch covers that half). mark-staged (#711) is the stage verb: the same
@@ -443,9 +443,11 @@ class Living(LivingBase):
         # delivery check, and check that themselves (test_outbox_send_delivered covers them). tell (#891) and read-check
         # (#890) change no state (test_outbox_current_draft_number and test_outbox_new_reply_stops_send cover them).
         # unsnooze (#1054) acts only on a snoozed draft and checks that itself (test_outbox_snooze covers it)
+        # restore brings back only drafts the ledger doesn't have (test_outbox_restore covers it)
         self.assertEqual(commands - set(table),
                          reads | {"sync", "tick", "refresh", "refresh-dispatch", "mark-staged", "jira-body", "jira-posted",
-                                  "check-delivery", "delivery-answer", "read-check", "unsnooze", "hand-cancel", "hold-answer"})
+                                  "check-delivery", "delivery-answer", "read-check", "unsnooze", "hand-cancel", "hold-answer",
+                                  "restore"})
         # hand-cancel and hold-answer end an open press or a hold and check that themselves (test_outbox_hand_press)
         self.assertEqual({n.rstrip("+").split("-")[0] for n in names}, set(states) | {"unclear"})
         self.assertEqual(len(names), len(set(names)))  # the generated method of each state is in the class
@@ -541,12 +543,14 @@ class Living(LivingBase):
         shutil.rmtree(str(kept))
 
     def only_a_hold_is_new(self, before, mid):
-        """A refused hand-sent reports a press that was made: one hold for that text, at most one number, no other byte."""
+        """A refused hand-sent reports a press that was made: one hold for that text, at most one number, no other byte but copies of the holds."""
         after, holds, numbers = self.tree(), str(self.odir / "holds.json"), str(self.odir / "preview-sequence")
         self.assertNotIn(holds, before)
         row, = json.loads(after.pop(holds))
         self.assertEqual((row["id"], row["sha"], row["reason"]), (mid, self.row(mid)["sha"], "reported"))
         self.assertIn(int(after.pop(numbers, b"0")) - int(before.get(numbers, b"0")), (0, 1))
+        copies = str(self.odir / "backups" / "holds-")  # the record is written twice, so its first state is copied
+        after = {k: v for k, v in after.items() if k in before or not k.startswith(copies)}
         self.assertEqual(after, {k: v for k, v in before.items() if k != numbers})
 
     def test_a_merged_away_id_follows_the_state_of_the_draft_that_holds_its_text(self):

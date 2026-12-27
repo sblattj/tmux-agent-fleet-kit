@@ -9,6 +9,10 @@
   - `FLEET_REAL_RECORDS=read` lets such code read the real records, never write them.
   - Installs, updates, their preview and their rollback work as before. When the kit can't tell which copy is installed, it goes on and says so once.
   - It stops accidents; it is no sandbox. README, "A work copy never uses the real fleet", says what it doesn't see.
+- The kit keeps copies of the outbox lists: drafts, approvals and held texts (refs #1140).
+  - One copy is made before each change. A burst of quick writes never pushes out what stood before it.
+  - `fleet outbox backups` lists them. `fleet outbox restore COPY` shows what one would bring back; `--apply` does it.
+  - A restore joins a copy into the live list, and the live row wins. Nothing it brings back can be sent without a new card and a new typed send.
 
 ## v1.0.49 (2026-12-26)
 

@@ -2014,6 +2014,7 @@ snooze draft 3 [WHEN]          # in DECIDE: the draft whose card shows number 3 
 unsnooze draft 3               # back now
 fleet outbox snooze ID [WHEN]  # the same from your shell
 fleet outbox unsnooze ID
+fleet outbox backups           # copies of the outbox lists; fleet outbox restore COPY shows what one brings back
 ```
 
 - `snooze 3` always means call 3, also when a draft has the number 3.
