@@ -107,9 +107,11 @@ def parse_flags(rest, allowed):
 def validate(path, keep=None):
     """Return None when valid, else a one-line reason. A dict passed as keep gets the parsed file."""
     try:
-        return _validate(path, keep)
+        why = _validate(path, keep)
     except RecursionError:  # from the parser or from walk(), depending on the Python version
         return TOO_DEEP
+    # a reason can quote the file's own text, and a lone surrogate there can't be printed
+    return why and why.encode('utf-8', 'backslashreplace').decode('utf-8')
 
 
 def _validate(path, keep):
@@ -157,6 +159,10 @@ def _validate(path, keep):
         if miss:
             return '%s[%d]: missing %s' % (ok, i, ', '.join(miss))
         if 'blocks' in q:  # issue #259: the phase and gate ids this call holds up (fleet-goal wait reads them)
+            gl = d.get('gates')
+            for j, x in enumerate(gl if isinstance(gl, list) else []):
+                if isinstance(x, dict) and x.get('id') and isinstance(x['id'], (list, dict)):
+                    return 'gates[%d].id: must be text, not a list or object' % j
             known = set(str(p['id']) for p in ph) | set(gate_ids(d) if isinstance(d.get('gates', {}), (dict, list)) else [])
             bl = q['blocks']
             if not isinstance(bl, list) or not all(isinstance(x, str) and x for x in bl):

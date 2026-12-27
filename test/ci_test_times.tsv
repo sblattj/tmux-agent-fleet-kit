@@ -682,6 +682,10 @@ test.test_goal_fields_docs.Fields.test_both_documents_have_the_same_table	0.05
 test.test_goal_fields_docs.Fields.test_every_documented_field_is_what_check_does	0.05
 test.test_goal_fields_docs.Fields.test_every_field_check_refuses_over_is_documented	0.05
 test.test_goal_fields_docs.Fields.test_time_stamps_are_checked_at_any_depth	0.05
+test.test_goal_fields_docs.Malformed.test_a_gate_id_that_is_a_list_or_object	0.30
+test.test_goal_fields_docs.Malformed.test_files_that_passed_still_pass	0.30
+test.test_goal_fields_docs.Malformed.test_no_wrong_type_raises	0.30
+test.test_goal_fields_docs.Malformed.test_text_that_cannot_be_printed	0.30
 test.test_http_origin.TestClients.test_active_repos	0.56
 test.test_http_origin.TestClients.test_ado_builds_redirect_is_unknown	0.55
 test.test_http_origin.TestClients.test_ado_statuses_redirect_is_an_error	0.56

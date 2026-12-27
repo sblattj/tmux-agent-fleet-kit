@@ -6,6 +6,10 @@
 
 - A goal file from another tool: README and INTERFACES now table every field `fleet-goal check` can refuse a file over (README listed only the needed ones, INTERFACES few of them), `docs/goal.example.json` is an example to copy, and a test fails when the tables and the checker disagree on which fields there are, which are needed or their types; the Rules column is not tested, nor are types on rows marked `any` (fixes #1153).
 
+### Fixed
+
+- `fleet-goal check` prints a `FAIL` line with the place where malformed input made it crash with a traceback: a gate `id` that is a non-empty list or object while a call has `blocks`, and a lone surrogate quoted in the reason (fixes #1158).
+
 ## v1.0.49 (2026-12-26)
 
 ### Added

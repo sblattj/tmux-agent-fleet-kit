@@ -12,7 +12,9 @@ Limit: a new rule is seen when `validate` reads its key through get, [] or `in` 
 its broken copies. A rule that walks items(), refuses unknown keys, needs a value SAMPLE lacks (an entry in
 `done`, say) or lives outside `validate` goes unseen.
 """
+import contextlib
 import copy
+import io
 import json
 import os
 import re
@@ -283,6 +285,76 @@ class Fields(unittest.TestCase):
 
     def test_both_documents_have_the_same_table(self):
         self.assertEqual(documented(DOCS[0]), documented(DOCS[1]))
+
+
+class Malformed(unittest.TestCase):
+    """Wrong types anywhere get a FAIL line with the place, never a traceback."""
+    BAD = [["a"], [["a"]], [{}], [], {"a": 1}, {}, 7, 0, None, True, "x", "\ud800", ["\ud800"]]
+    LIST_GATES = dict(SAMPLE, gates=[{"id": "G1"}])
+
+    def check(self, goal):
+        with tempfile.TemporaryDirectory(prefix="goal-bad-") as tmp:
+            path = os.path.join(tmp, "g.goal.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(goal, fh)
+            return subprocess.run(["bash", FLEET_GOAL, "check", path], capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120)
+
+    def refused(self, goal, place):
+        r = self.check(goal)
+        self.assertEqual((r.returncode, r.stderr), (1, ""), r.stderr[-300:])
+        self.assertTrue(r.stdout.startswith("FAIL "), r.stdout)
+        self.assertIn(": %s" % place, r.stdout)
+
+    def test_a_gate_id_that_is_a_list_or_object(self):
+        for bad in (["a"], [["a"]], {"a": 1}):
+            with self.subTest(bad=bad):
+                self.refused(dict(SAMPLE, gates=[{"id": "G1"}, {"id": bad}]), "gates[1].id: ")
+
+    def test_text_that_cannot_be_printed(self):
+        call = dict(SAMPLE["openCalls"][0], blocks=["\ud800"])
+        self.refused(dict(SAMPLE, openCalls=[call]), "openCalls[0].blocks: \\ud800 is not")
+        self.refused(dict(SAMPLE, desktop={"apps": ["a"], "\ud800": 1}), "desktop: unknown key \\ud800")
+
+    def test_files_that_passed_still_pass(self):
+        quiet = dict(SAMPLE["openCalls"][0])
+        del quiet["blocks"]
+        for goal in (self.LIST_GATES,
+                     dict(SAMPLE, gates=[{"id": []}, {"id": {}}, {"id": 7}, {}, 1]),
+                     dict(SAMPLE, gates=[{"id": ["a"]}], openCalls=[quiet])):
+            with self.subTest(gates=goal["gates"]):
+                r = self.check(goal)
+                self.assertEqual((r.returncode, r.stdout.split("\n")[0], r.stderr), (0, "OK", ""))
+
+    def test_no_wrong_type_raises(self):
+        checker = Checker()
+        self.addCleanup(checker.tmp.cleanup)
+
+        def paths(node, at=()):
+            items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+            for key, value in items:
+                yield at + (key,)
+                yield from paths(value, at + (key,))
+
+        for base in (SAMPLE, self.LIST_GATES, dict(SAMPLE, goal="g")):
+            for path in paths(base):
+                for bad in self.BAD:
+                    goal = copy.deepcopy(base)
+                    node = goal
+                    for key in path[:-1]:
+                        node = node[key]
+                    node[path[-1]] = bad
+                    with self.subTest(path=path, bad=bad):
+                        # cmd_check, not only validate: it goes on to read the calls after OK
+                        with open(checker.path, "w", encoding="utf-8") as fh:
+                            json.dump(goal, fh)
+                        out = io.StringIO()
+                        with contextlib.redirect_stdout(out):
+                            try:
+                                checker.mod.cmd_check([checker.path])
+                            except SystemExit as e:
+                                self.assertEqual(e.code, 1)
+                        out.getvalue().encode("utf-8")
 
 
 class Example(unittest.TestCase):
