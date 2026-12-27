@@ -295,8 +295,10 @@ def judge(leg, sha, rc, line, timed_out, stopped):
     return "PASS", ""
 
 
-def leg_env(leg, count):
-    """Divide the inherited slot between concurrent legs on the same host (#867)."""
+def leg_env(leg, legs):
+    """Divide the inherited slot between the legs that run on this host (#867): mac and linux do, a leg that only
+    watches another machine does not."""
+    count = max(1, len({"mac", "linux"} & set(legs)))
     env = os.environ.copy()
     share = env.get("FLEET_TEST_SLOT_JOBS", "")
     budget = int(share) if share.isdigit() and int(share) else min(os.cpu_count() or 1, 16)
@@ -308,7 +310,7 @@ def leg_env(leg, count):
     env.pop("FLEET_TEST_SLOT_OTHER_LEG", None)
     if leg == "mac":
         env["FLEET_TEST_SLOT_JOBS"] = str(min(8, (budget + count - 1) // count))  # never over 8, alone too (#611)
-        if count > 1:  # what runs beside it, so run_all.py doesn't take the gate's own load for someone else's (#611)
+        if "linux" in legs:  # what runs beside it, so run_all.py doesn't take the gate's own load for someone else's (#611)
             env["FLEET_TEST_SLOT_OTHER_LEG"] = str(per_part * (int(parts) if parts.isdigit() else 1))
     else:
         env["TAFK_GATE_JOBS"], env["TAFK_GATE_CONCURRENCY"] = jobs, parts
@@ -327,14 +329,14 @@ class Leg:
         self.ended = self.t1 = None
         self.error = ""
 
-    def start(self, count):
+    def start(self, legs):
         self.started, self.t0 = now_iso(), time.monotonic()
         cmd = leg_command(self.leg)
         self.logf = open(self.log, "wb")
         try:
             self.proc = subprocess.Popen(slot_wrap(self.leg, self.sha, self.timeout) + cmd + [self.sha, self.logdir], cwd=self.cwd, stdout=self.logf,
                                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
-                                         env=dict(leg_env(self.leg, count), TAFK_GATE_REPO=self.repo))
+                                         env=dict(leg_env(self.leg, legs), TAFK_GATE_REPO=self.repo))
         except OSError as e:
             self.error = f"could not start {cmd[-1]}: {e}"
             self.logf.write((self.error + "\n").encode())
@@ -457,7 +459,7 @@ def cmd_run(a):
             if stop:
                 r.stopped = True
             else:
-                r.start(len(runs))
+                r.start(legs)
         done = {}
         lock_print = threading.Lock()
 

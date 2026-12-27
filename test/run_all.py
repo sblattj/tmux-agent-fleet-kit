@@ -13,7 +13,10 @@
              counted as TIMEOUT. After every file, whatever is left of its group and every process whose argv or
              environment names its TMPDIR (scratch tmux servers and the CLIs in their panes) is stopped too.
 - -o DIR     where each file's output goes (DIR/<file>.log) plus results.tsv (file, status, rc, seconds). Default: a
-             new temp dir, printed at the start. part.json in it says what was discovered, assigned and run.
+             new temp dir, printed at the start. part.json in it says what was discovered, assigned and run. Both are
+             saved after every file, whole or not at all, so a run that is cut off, even by a kill, shows what passed
+             and failed, what was running (UNFINISHED) and what never ran (NOT-RUN); part.json then says
+             "finished": false and check_parts.py fails it (issue #611).
 - NAME       run only these files (test_fleet.sh, test/test_fleet.sh or test_fleet all work).
 - --part I/N run only part I of N: a fixed split of all files by the committed times (test/ci_times.tsv; on Linux test/ci_times_linux.tsv when present; never the local cache),
              the same on every machine for one commit. A file without a time there gets PART_DEFAULT_SECS and still
@@ -55,10 +58,11 @@ Ends with one line per failed or timed-out file and a PASS/FAIL summary; exits 1
 
 On SIGTERM, SIGINT or SIGHUP (one or a burst) no new file starts, every running file's process group gets TERM, then
 KILL after 5 s, whatever still names a file's TMPDIR is reaped, results.tsv and the summary are written for what
-finished (killed files show as STOPPED), and the runner exits 128+signal. A watchdog exits it after STOP_SECS (20 s)
+finished (killed files show as STOPPED, files that never ran as NOT-RUN), and the runner exits 128+signal. A watchdog exits it after STOP_SECS (20 s)
 whatever happens (issue #251).
 """
 import argparse
+import collections
 import json
 import math
 import re
@@ -548,22 +552,25 @@ def linux_leg_up(commit):
 class Width:
     """How many tests may run now (#611). Only load that someone else makes counts: the run's own tests, and the
     gate's other leg while it runs, are taken off the one-minute load average first. The load average trails what runs
-    by about a minute, so what is taken off trails it the same way. load, clock and leg_up are parameters for tests."""
+    by about a minute, so what is taken off trails it the same way. Tests that mostly wait make less load than
+    LOAD_PER_TEST and hide some of the other work, but not much: 8 at once needs load - 12 <= 10 on 18 cores, so 22 at
+    the most. load, clock and leg_up are parameters for tests."""
 
     def __init__(self, ceiling, cores=None, load=None, clock=time.monotonic, leg_workers=0, leg_up=lambda: False):
         self.ceiling, self.cores, self.clock = ceiling, cores or os.cpu_count() or 1, clock
         self.load = load or (lambda: os.getloadavg()[0])
         self.leg_workers, self.leg_up = leg_workers, leg_up
         self.running, self.leg = 0, 0  # now: this run's tests, the other leg's workers
-        self.ours = 0.0  # both, averaged the way the load average is
+        self.mine, self.legs = 0.0, 0.0  # each averaged the way the load average is
         self.at, self.leg_at = clock(), None
-        self.last = None  # the last load read
+        self.why = "no load reading"  # the numbers behind the last answer
         self.lock, self.looking = threading.Lock(), threading.Lock()
 
     def _step(self):
         now = self.clock()
         k = math.exp(-max(0.0, now - self.at) / 60)
-        self.ours = self.ours * k + (self.running + self.leg) * (1 - k)
+        self.mine = self.mine * k + self.running * (1 - k)
+        self.legs = self.legs * k + self.leg * (1 - k)
         self.at = now
 
     def begin(self):
@@ -596,8 +603,11 @@ class Width:
             return self.ceiling
         with self.lock:
             self._step()
-            self.last = load
-            return load_cap(self.ceiling, self.cores, max(0.0, load - LOAD_PER_TEST * self.ours))
+            mine, leg = LOAD_PER_TEST * self.mine, LOAD_PER_TEST * self.legs
+            other = max(0.0, load - mine - leg)
+            self.why = (f"load {load:.1f}, own tests {mine:.1f}, " + (f"Linux leg {leg:.1f}, " if self.leg_workers else "")
+                        + f"other work {other:.1f}")
+            return load_cap(self.ceiling, self.cores, other)
 
 
 def wait_quiet(width, say, sleep=time.sleep, clock=time.monotonic):
@@ -606,12 +616,12 @@ def wait_quiet(width, say, sleep=time.sleep, clock=time.monotonic):
     if room >= width.ceiling:
         return
     say(f"run_all: waiting for a quiet Mac before the first test, at most {QUIET_SECS / 60:g} min "
-        f"(load {width.last:.1f}, room for {room} of {width.ceiling} at once)")
+        f"({width.why}; room for {room} of {width.ceiling} at once)")
     while room < width.ceiling and clock() - t0 < QUIET_SECS:
         sleep(0.25)
         room = width.allowed()
     say(f"run_all: {'quiet' if room >= width.ceiling else 'still busy'} after {clock() - t0:.0f}s "
-        f"(load {width.last:.1f}), starting with {room} at once")
+        f"({width.why}), starting with {room} at once")
 
 
 def shares_the_machine():
@@ -707,50 +717,95 @@ def main():
           + f", -j {jobs}, timeout {a.t:g}s, logs in {outdir}", flush=True)
 
     lock = threading.Lock()
-    results = []
+    results, retries = [], {}
+    taken = set()  # files a worker has started
     t0 = time.monotonic()
+
+    save_lock = threading.Lock()
+
+    def judge(rows, retries):
+        """-> ({file: {status, rc, secs}} for every file with a row, [files that failed and passed their retry]).
+        A split file is the sum of its shards, and it fails, times out or stops if any shard did. One with a shard
+        that has no row, and no bad one, is UNFINISHED."""
+        files, runs = {}, collections.Counter(u[0] for u in units)
+        for label, s, rc, secs, log, tests in rows:
+            n = label.split("#")[0]
+            f = files.setdefault(n, {"status": "PASS", "rc": 0, "secs": 0.0})
+            runs[n] -= 1
+            f["secs"] += secs
+            if s != "PASS" and f["status"] not in ("TIMEOUT", "STOPPED"):
+                f["status"], f["rc"] = s, rc
+        for n, f in files.items():
+            if runs[n] > 0 and f["status"] == "PASS":
+                f["status"], f["rc"] = "UNFINISHED", "-"
+        flaky = []
+        for n, r in sorted(retries.items()):
+            if r[1] == "PASS" and files[n]["status"] in ("FAIL", "TIMEOUT"):
+                files[n]["status"], files[n]["rc"] = "FLAKY", 0
+                flaky.append(n)
+        return files, flaky
+
+    def write_whole(name, text):
+        """Replace DIR/name in one step: a reader, or a kill at any moment, finds the old file or the new one."""
+        fd, tmp = tempfile.mkstemp(prefix=f".{name}.tmp", dir=outdir)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, os.path.join(outdir, name))
+
+    def save(rows, retries, finished):
+        """Write results.tsv and part.json. finished=False (after every file, and in a stopped run) also lists the
+        files that were running and those that never ran; check_parts.py never counts such a record as passed (#611)."""
+        files, flaky = judge(rows, retries)
+        ended = {n: f for n, f in files.items() if f["status"] != "UNFINISHED"}
+        begun = [n for n in names if n not in ended and (n in files or n in taken)]
+        never = [n for n in names if n not in ended and n not in begun]
+        out = {n: (f["status"], f["rc"], f["secs"]) for n, f in ended.items()}
+        out.update({n: ("UNFINISHED", "-", files.get(n, {"secs": 0.0})["secs"]) for n in begun})
+        out.update({n: ("NOT-RUN", "-", 0.0) for n in never})
+        write_whole("results.tsv", "".join(f"{n}\t{s}\t{rc}\t{secs:.1f}\n" for n, (s, rc, secs) in sorted(out.items())))
+        write_whole("part.json", json.dumps({
+            "system": platform.system(), "part": part, "parts": parts, "commit": commit,
+            "finished": finished, "unfinished": sorted(begun), "not_run": sorted(never),
+            "discovered": found, "assigned": names,
+            "units": [{"file": label.split("#")[0], "shard": label.split("#")[1] if "#" in label else None,
+                       "status": s, "secs": round(secs, 1)} for label, s, rc, secs, log, tests in sorted(rows)],
+            "tests": {i: round(x, 2) for r in sorted(rows) for i, x in sorted(r[5].items())},
+            "results": [{"file": n, "status": ended[n]["status"], "secs": round(ended[n]["secs"], 1)} for n in sorted(ended)],
+            "flaky": flaky,
+            "retries": [{"file": n, "status": r[1], "secs": round(r[3], 1)} for n, r in sorted(retries.items())]},
+            indent=1 if finished else None))
+        return ended, flaky
+
+    def save_so_far():
+        """After every start and end of a file, from its worker. Never over a stopped run's own, last save."""
+        with save_lock:
+            if not STOPPING:
+                with lock:
+                    rows, again = list(results), dict(retries)
+                try:
+                    save(rows, again, False)
+                except OSError as e:  # a full disk must not end a worker; the last save says it again, loudly
+                    print(f"run_all: could not save the results so far: {e}", flush=True)
 
     def report(rows, stopped_by=None, not_started=0, retries=None):
         """Write results.tsv and print the failures and the verdict line; -> exit code. retries: {file: row} of the
         --retry-failed runs; a file whose retry passed is FLAKY, one whose retry did not keeps its first status."""
         wall = time.monotonic() - t0
         retries = retries or {}
-        # one row per file: a split file is the sum of its shards, and it fails, times out or stops if any shard did
-        files = {}
-        for label, s, rc, secs, log, tests in rows:
-            n = label.split("#")[0]
-            f = files.setdefault(n, {"status": "PASS", "rc": 0, "secs": 0.0})
-            f["secs"] += secs
-            if s != "PASS" and f["status"] not in ("TIMEOUT", "STOPPED"):
-                f["status"], f["rc"] = s, rc
+        got = save_lock.acquire(timeout=3)  # bounded: a signal can land while this thread holds it (#251)
+        try:
+            files, flaky = save(rows, retries, stopped_by is None)
+        finally:
+            if got:
+                save_lock.release()
         if stopped_by is None:
             # first-pass seconds only, and none of a file that failed or timed out: a failure's time is no estimate
             save_times({n: f["secs"] for n, f in files.items() if f["status"] == "PASS"})
-        flaky = []
-        for n, r in sorted(retries.items()):
-            if r[1] == "PASS" and files[n]["status"] in ("FAIL", "TIMEOUT"):
-                files[n]["status"], files[n]["rc"] = "FLAKY", 0
-                flaky.append(n)
         if flaky:
-            with open(os.path.join(outdir, "flaky.txt"), "w") as f:
-                f.write("".join(n + "\n" for n in flaky))
-        with open(os.path.join(outdir, "results.tsv"), "w") as f:
-            for n in sorted(files):
-                f.write(f"{n}\t{files[n]['status']}\t{files[n]['rc']}\t{files[n]['secs']:.1f}\n")
-        with open(os.path.join(outdir, "part.json"), "w") as f:
-            json.dump({"system": platform.system(), "part": part, "parts": parts, "commit": commit,
-                       "discovered": found, "assigned": names,
-                       "units": [{"file": label.split("#")[0], "shard": label.split("#")[1] if "#" in label else None,
-                                  "status": s, "secs": round(secs, 1)} for label, s, rc, secs, log, tests in sorted(rows)],
-                       "tests": {i: round(x, 2) for r in sorted(rows) for i, x in sorted(r[5].items())},
-                       "results": [{"file": n, "status": files[n]["status"], "secs": round(files[n]["secs"], 1)}
-                                   for n in sorted(files)],
-                       "flaky": flaky,
-                       "retries": [{"file": n, "status": r[1], "secs": round(r[3], 1)} for n, r in sorted(retries.items())]},
-                      f, indent=1)
+            write_whole("flaky.txt", "".join(n + "\n" for n in flaky))
         print("")
         for label, s, rc, secs, log, tests in sorted(rows):
-            if s != "PASS" and files[label.split("#")[0]]["status"] != "FLAKY":
+            if s != "PASS" and files.get(label.split("#")[0], {}).get("status") != "FLAKY":
                 print(f"{s} {label} (rc={rc}, {secs:.1f}s): {log}")
         for n, r in sorted(retries.items()):
             if n not in flaky:
@@ -826,6 +881,7 @@ def main():
     def worker():
         while True:
             room = width.allowed() if width else jobs  # looked at again before each new test
+            why = width.why if width else ""
             with lock:
                 if STOPPING or not queue:
                     return
@@ -833,14 +889,16 @@ def main():
                 if not width or width.running < room:
                     n = queue.pop(0)
                     started[0] += 1
+                    taken.add(n[0])
                     if width:
                         width.begin()
                         if room != said[0]:
                             said[0] = room
-                            print(f"run_all: {room} at once now (load {width.last or 0:.1f})", flush=True)
+                            print(f"run_all: {room} at once now ({why})", flush=True)
             if n is None:
                 time.sleep(0.25)  # short, so a stop never waits for it
                 continue
+            save_so_far()
             try:
                 r = run_one(n, outdir, file_cap(n[0], a.t, caps), env)
             finally:
@@ -851,6 +909,7 @@ def main():
             with lock:
                 results.append(r)
                 print(f"{r[1]:7} {r[0]} ({r[3]:.1f}s)", flush=True)
+            save_so_far()
 
     for s in STOP_SIGNALS:
         signal.signal(s, on_signal)
@@ -869,7 +928,6 @@ def main():
         for th in batch:
             while th.is_alive():  # #961: an untimed join parks the main thread in C, and a stop signal the kernel gave
                 th.join(0.25)  # a worker thread then only marks the handler pending; a timed one wakes to run it
-    retries = {}
     if a.retry_failed and not STOPPING:
         failed = sorted({r[0].split("#")[0] for r in results if r[1] in ("FAIL", "TIMEOUT")}
                         - {r[0].split("#")[0] for r in results if r[1] == "STOPPED"})
@@ -888,6 +946,7 @@ def main():
                     with lock:
                         retries[n] = r
                         print(f"{r[1]:7} {n} (retry, {r[3]:.1f}s)", flush=True)
+                    save_so_far()
 
             th = threading.Thread(target=retrier, daemon=True)
             th.start()

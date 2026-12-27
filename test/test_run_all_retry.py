@@ -158,7 +158,7 @@ class Retry(unittest.TestCase):
 
 
 def record(system, part, results, files, commit="c0"):
-    return {"system": system, "part": part, "parts": 2, "commit": commit, "discovered": files,
+    return {"system": system, "part": part, "parts": 2, "commit": commit, "discovered": files, "finished": True,
             "assigned": [x[0] for x in results], "results": [{"file": f, "status": s, "secs": 1.0} for f, s in results]}
 
 

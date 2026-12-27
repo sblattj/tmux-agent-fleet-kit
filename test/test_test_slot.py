@@ -566,6 +566,19 @@ class LoadWidth(unittest.TestCase):
         self.assertEqual(set(mac.run(1200)), {8})
         self.assertEqual(set(mac.run(1200)[20:]), {4})
 
+    def test_tests_that_mostly_wait_never_hide_much_other_work(self):
+        # 1.5 a test is too much for these, so some of the other work passes for the run's own; the cost is bounded
+        for per_test in (0, 0.5, 1.0):
+            for other in range(0, 41, 2):
+                mac = Mac(self.run_all, start=other, other=lambda t: other, per_test=lambda t: per_test)
+                seen = mac.run(3600)[120:]
+                with self.subTest(per_test=per_test, other=other):
+                    if max(seen) > 4:
+                        self.assertLess(other + per_test * max(seen), 22.5)
+        mac = Mac(self.run_all, start=6, other=lambda t: 20 if t > 900 else 0, per_test=lambda t: 0.5)
+        self.assertEqual(set(mac.run(900)), {8})
+        self.assertEqual(set(mac.run(1800)[40:]), {4}, "20 of other work beside 8 waiting tests brings it down to 4")
+
     def test_never_more_than_eight_nor_the_share_nor_less_than_four(self):
         for jobs, start, want in ((8, 0, 8), (6, 0, 6), (8, 500, 4), (5, 500, 4)):
             with self.subTest(jobs=jobs, start=start):
@@ -665,7 +678,7 @@ exec(code, main.__dict__)
         self.assertTrue(wait_for(lambda: up() >= 8), "no test ended, and there is room again\n" + log.read_text())
         time.sleep(1)
         self.assertEqual(up(), 8, "-j 16 still means 8\n" + log.read_text())
-        self.assertIn("8 at once", log.read_text())
+        self.assertRegex(log.read_text(), r"run_all: 8 at once now \(load 3\.0, own tests [0-9.]+, other work [0-9.]+\)")
         (root / "up" / "go").touch()
         self.assertEqual(p.wait(timeout=60), 0, log.read_text())
         self.assertIn("20/20 files passed", log.read_text())

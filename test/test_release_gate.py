@@ -153,20 +153,24 @@ class GateBudget(unittest.TestCase):
 
     def test_worker_split(self):
         gate = runpy.run_path(GATE)
+        both = ["mac", "linux"]
         with mock.patch.dict(os.environ, FLEET_TEST_SLOT_JOBS="16", TAFK_GATE_JOBS="", TAFK_GATE_CONCURRENCY=""):
             for share, mac, jobs, parts in [(16, 8, 4, 2), (8, 4, 4, 1), (5, 3, 2, 1), (1, 1, 1, 1)]:
                 os.environ["FLEET_TEST_SLOT_JOBS"] = str(share)
-                env = gate["leg_env"]("linux", 2)
+                env = gate["leg_env"]("linux", both)
                 self.assertEqual((env["TAFK_GATE_JOBS"], env["TAFK_GATE_CONCURRENCY"]), (str(jobs), str(parts)))
-                self.assertEqual(gate["leg_env"]("mac", 2)["FLEET_TEST_SLOT_JOBS"], str(mac))
-                self.assertEqual(gate["leg_env"]("mac", 1)["FLEET_TEST_SLOT_JOBS"], str(min(8, share)), "never over 8 (#611)")
+                self.assertEqual(gate["leg_env"]("mac", both)["FLEET_TEST_SLOT_JOBS"], str(mac))
+                # alone, or beside a leg that only watches GitHub: the whole share, never over 8, and no other leg (#611)
+                for legs in (["mac"], ["mac", "github"]):
+                    env = gate["leg_env"]("mac", legs)
+                    self.assertEqual(env["FLEET_TEST_SLOT_JOBS"], str(min(8, share)), legs)
+                    self.assertNotIn("FLEET_TEST_SLOT_OTHER_LEG", env, legs)
                 # the mac leg is told what the linux leg runs, so it doesn't take that load for someone else's (#611)
-                self.assertEqual(gate["leg_env"]("mac", 2)["FLEET_TEST_SLOT_OTHER_LEG"], str(jobs * parts))
-                self.assertNotIn("FLEET_TEST_SLOT_OTHER_LEG", gate["leg_env"]("mac", 1))
+                self.assertEqual(gate["leg_env"]("mac", both)["FLEET_TEST_SLOT_OTHER_LEG"], str(jobs * parts))
             os.environ.update(TAFK_GATE_JOBS="3", TAFK_GATE_CONCURRENCY="5")
-            env = gate["leg_env"]("linux", 2)
+            env = gate["leg_env"]("linux", both)
             self.assertEqual((env["TAFK_GATE_JOBS"], env["TAFK_GATE_CONCURRENCY"]), ("3", "5"))
-            self.assertEqual(gate["leg_env"]("mac", 2)["FLEET_TEST_SLOT_OTHER_LEG"], "15")
+            self.assertEqual(gate["leg_env"]("mac", both)["FLEET_TEST_SLOT_OTHER_LEG"], "15")
 
 
 class ReleaseGate(unittest.TestCase):

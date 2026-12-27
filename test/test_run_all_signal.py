@@ -24,6 +24,7 @@ RUN_ALL_UNDER_TEST=path/to/run_all.py runs the cases against another copy (to sh
 
 Run: python3 -m unittest test/test_run_all_signal.py
 """
+import json
 import os
 import shutil
 import signal
@@ -122,8 +123,9 @@ class RunAllSignal(unittest.TestCase):
         self.assertEqual(p.returncode, 128 + signal.SIGTERM, f"{label}: exit code\n{log}")
         self.assertLess(time.monotonic() - t0, EXIT_BOUND)
 
-    def assert_summary(self, d, label):
-        """The partial summary: the STOPPED verdict line and a results.tsv row per stopped file."""
+    def assert_summary(self, d, label, never=0):
+        """The partial summary: the STOPPED verdict line and a results.tsv row per stopped file and per file that never
+        ran (`never` of them). -> the stopped rows."""
         with open(os.path.join(d, "runner.log")) as f:
             log = f.read()
         self.assertIn("run_all: STOPPED by signal 15:", log, f"{label}: no partial summary\n{log}")
@@ -131,8 +133,12 @@ class RunAllSignal(unittest.TestCase):
         self.assertTrue(os.path.exists(tsv), f"{label}: no results.tsv\n{log}")
         with open(tsv) as f:
             rows = [line.split("\t") for line in f.read().splitlines()]
-        self.assertTrue(rows and all(r[1] == "STOPPED" for r in rows), f"{label}: results.tsv rows {rows}")
-        return rows
+        stopped = [r for r in rows if r[1] == "STOPPED"]
+        self.assertTrue(stopped, f"{label}: results.tsv rows {rows}")
+        self.assertEqual([r[1] for r in rows if r not in stopped], ["NOT-RUN"] * never, f"{label}: results.tsv rows {rows}")
+        with open(os.path.join(d, "out", "part.json")) as f:
+            self.assertIs(json.load(f)["finished"], False, f"{label}: a stopped run's record says it finished")
+        return stopped
 
     def test_burst_of_terms_exits_and_stops_every_child(self):
         for r in range(BURST_ROUNDS):
@@ -251,11 +257,78 @@ class RunAllSignal(unittest.TestCase):
         self.assertTrue(wait_for(lambda: len(self.recorded(d)) == 1, 30), "first stub never started")
         os.kill(p.pid, signal.SIGTERM)
         self.assert_exited_clean(d, p, "queued")
-        rows = self.assert_summary(d, "queued")
+        rows = self.assert_summary(d, "queued", never=2)
         self.assertEqual(len(rows), 1, rows)
         self.assertEqual(len(self.recorded(d)), 1, "a queued file started after SIGTERM")
         with open(os.path.join(d, "runner.log")) as f:
             self.assertIn("1 stopped, 2 not started", f.read())
+
+    def kill_midway(self, tag, stubs, ready, *args):
+        """Run these stub files, SIGKILL the runner (no handler runs) once `ready(d)`, -> (dir, rows, part.json)."""
+        d = self.tree(0, tag)
+        for name, body in stubs.items():
+            with open(os.path.join(d, "test", name), "w") as f:
+                f.write(body.replace("$D", d))
+        env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"), FLEET_STATE=os.path.join(d, "state"))
+        with open(os.path.join(d, "runner.log"), "wb") as log:
+            p = subprocess.Popen([sys.executable, os.path.join(d, "test", "run_all.py"), "-o", os.path.join(d, "out"),
+                                  *args], cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        self.runners.append(p)
+        ok = wait_for(lambda: ready(d), 30)
+        p.kill()
+        p.wait(10)
+        self.recorded(d)
+        with open(os.path.join(d, "runner.log")) as f:
+            self.assertTrue(ok, f.read())
+        with open(os.path.join(d, "out", "results.tsv")) as f:
+            rows = {x.split("\t")[0]: x.split("\t")[1] for x in f.read().splitlines()}
+        with open(os.path.join(d, "out", "part.json")) as f:
+            part = json.load(f)
+        self.assertEqual([n for n in os.listdir(os.path.join(d, "out")) if ".tmp" in n], [])
+        return d, rows, part
+
+    HANG = "sleep 300 &\necho $! > $D/pid.hang\necho hanging\nwait\n"
+
+    def saved(self, d):
+        try:
+            with open(os.path.join(d, "out", "results.tsv")) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def test_a_killed_run_leaves_what_passed_what_failed_and_what_never_ran(self):
+        """#611: GitHub's Mac parts were cut off with no results at all. Results are saved after every file."""
+        d, rows, part = self.kill_midway(
+            "killed", {"test_a_ok.sh": "true\n", "test_b_bad.sh": "exit 3\n", "test_c_hang.sh": self.HANG,
+                       "test_d_never.sh": "true\n"},
+            lambda d: "test_b_bad.sh\tFAIL" in self.saved(d) and self.recorded(d), "-j", "1")
+        self.assertEqual(rows, {"test_a_ok.sh": "PASS", "test_b_bad.sh": "FAIL", "test_c_hang.sh": "UNFINISHED",
+                                "test_d_never.sh": "NOT-RUN"})
+        self.assertIs(part["finished"], False)
+        self.assertEqual({x["file"]: x["status"] for x in part["results"]}, {"test_a_ok.sh": "PASS", "test_b_bad.sh": "FAIL"})
+        self.assertEqual((part["unfinished"], part["not_run"]), (["test_c_hang.sh"], ["test_d_never.sh"]))
+        with open(os.path.join(d, "out", "test_c_hang.sh.log")) as f:
+            self.assertEqual(f.read(), "hanging\n", "the log of the file that was running")
+
+    def test_a_kill_in_the_first_file_or_in_a_retry_is_not_a_finished_run(self):
+        d, rows, part = self.kill_midway("first", {"test_a_hang.sh": self.HANG, "test_b.sh": "true\n"},
+                                         lambda d: self.recorded(d) and "UNFINISHED" in self.saved(d), "-j", "1")
+        self.assertEqual((rows, part["finished"]), ({"test_a_hang.sh": "UNFINISHED", "test_b.sh": "NOT-RUN"}, False))
+        d, rows, part = self.kill_midway(
+            "retry", {"test_a.sh": "true\n", "test_b.sh": "[ -e $D/again ] || { touch $D/again; exit 1; }\n" + self.HANG},
+            lambda d: self.recorded(d), "-j", "1", "--retry-failed")
+        self.assertEqual((rows, part["finished"]), ({"test_a.sh": "PASS", "test_b.sh": "FAIL"}, False))
+
+    def test_a_split_file_with_a_piece_missing_never_reads_as_passed(self):
+        d, rows, part = self.kill_midway(
+            "split", {"__init__.py": "", "ci_times.tsv": "test_big.py\t40\n", "ci_times_linux.tsv": "test_big.py\t40\n",
+                      "test_big.py": "import subprocess, unittest\nclass T(unittest.TestCase):\n"
+                                     "    def test_a(self): pass\n    def test_b(self):\n"
+                                     "        p = subprocess.Popen(['sleep', '300'])\n"
+                                     "        open('$D/pid.big', 'w').write(str(p.pid))\n        p.wait()\n"},
+            lambda d: self.recorded(d) and "PASS    test_big.py#" in open(os.path.join(d, "runner.log")).read(), "-j", "2")
+        self.assertEqual(rows, {"test_big.py": "UNFINISHED"})
+        self.assertEqual((part["finished"], part["results"], part["unfinished"]), (False, [], ["test_big.py"]))
 
 
 if __name__ == "__main__":

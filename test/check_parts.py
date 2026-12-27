@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Check that the parts of a split CI run add up to the whole suite, on every system.
 
-    python3 test/check_parts.py DIR --expect Darwin=5 --expect Linux=26 [--result success] [--write-times DIR]
+    python3 test/check_parts.py DIR --expect Darwin=10 --expect Linux=26 [--result success] [--write-times DIR]
 
 DIR holds the part.json files that `run_all.py --part I/N` wrote, at any depth. Exits 0 only if, for every --expect
 SYSTEM=N, there is exactly one record for each part 1..N, every record is from this checkout's commit and discovered
-the files this checkout discovers, and each of those files ran exactly once and passed. --result is the parts' job
+the files this checkout discovers, and each of those files ran exactly once and passed. A record of a part that was
+cut off (run_all.py saves one after every file, with "finished": false) is a problem of its own, whatever passed. --result is the parts' job
 result from GitHub (needs.<job>.result): anything but success fails, so a failed, cancelled or skipped part is red even
 if its record looks fine. The list of files comes from this checkout, never from the records.
 --expect SYSTEM=N:FILE means that system's files are the names listed in FILE (one per line, # comments allowed), the
@@ -89,7 +90,11 @@ def problems(records, expect, files, commit, result="success", sets=None):
             if sorted(r["discovered"]) != sorted(files):
                 diff = sorted(set(r["discovered"]) ^ set(files))
                 out.append(f"{who}: discovered other files than this checkout: {', '.join(diff) or 'duplicates'}")
-            if sorted(r["assigned"]) != sorted(x["file"] for x in r["results"]):
+            if r.get("finished") is not True:  # saved after a file, not at the end: the part was cut off (#611)
+                lists = [f"{what}: {', '.join(r[k])}" for what, k in (("still running", "unfinished"), ("never ran", "not_run"))
+                         if r.get(k)]
+                out.append("; ".join([f"{who}: was cut off after {len(r['results'])} of {len(r['assigned'])} files"] + lists))
+            elif sorted(r["assigned"]) != sorted(x["file"] for x in r["results"]):
                 diff = sorted(set(r["assigned"]) ^ {x["file"] for x in r["results"]})
                 out.append(f"{who}: ran other files than it was given: {', '.join(diff) or 'duplicates'}")
         ran = collections.Counter(x["file"] for r in mine for x in r["results"])
