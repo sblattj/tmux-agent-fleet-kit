@@ -391,6 +391,8 @@ run_ "$C"; eq "woken since: it has not (Codex)" "1 2" "$RC $(windows)"; has "for
 cat > "$T/bin/ocserver.py" <<'E'
 import http.server, json, sys
 d = sys.argv[1]
+sys.path.insert(0, sys.argv[2])
+import loopback_httpd
 cfg = {"permission": {"bash": "deny", "webfetch": "deny", "websearch": "deny", "codesearch": "deny", "task": "deny", "usersrv_*": "deny"}}
 mcp, session = {"usersrv": {"status": "connected"}}, {"id": "ses_1", "permission": [{"permission": "edit", "pattern": "*", "action": "ask"}]}
 class H(http.server.BaseHTTPRequestHandler):
@@ -405,12 +407,12 @@ class H(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         open(d + "/patches", "a").write(json.dumps(body) + "\n")
         session["permission"] = body["permission"]; self.out(session)
-s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+s = loopback_httpd.ThreadingServer(("127.0.0.1", 0), H)
 open(d + "/port.new", "w").write(str(s.server_port))
 import os; os.rename(d + "/port.new", d + "/port")
 s.serve_forever()
 E
-python3 "$T/bin/ocserver.py" "$T" & OCPID=$!
+python3 "$T/bin/ocserver.py" "$T" "$HERE" & OCPID=$!
 t "the stub server runs" waitfor test -s "$T/port"
 start --cli opencode --tools base "$O" prompt "$T/p.txt"; eq "an OpenCode lane runs" 0 "$RC" || printf '%s\n' "$OUT"
 edit --arg n "$O" --argjson p "$(cat "$T/port")" '.[$n].port = $p | .[$n].session_id = "ses_1" | .[$n].opencodeApi = null'
