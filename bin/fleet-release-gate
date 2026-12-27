@@ -167,10 +167,12 @@ def write_record(sha, legs, tag=None):
 
 
 def proof_text(legs):
-    """'Linux proof: ...' for the GATE line."""
+    """' (Linux proof: ...)' for the GATE line, or "" when GitHub's result was never asked for."""
+    if not legs.get("github"):
+        return ""
     p = (legs.get("github") or {}).get("proof") or {}
     names = {"github": f"GitHub run {p.get('run')} attempt {p.get('attempt')}", "vm": "VM leg"}
-    return "Linux proof: " + (" and ".join(names[n] for n in linux_proof(legs).split("+") if n in names) or "none")
+    return " (Linux proof: " + (" and ".join(names[n] for n in linux_proof(legs).split("+") if n in names) or "none") + ")"
 
 
 def vm_failed_after_tag(rec):
@@ -547,7 +549,7 @@ def cmd_run(a, tag=None):
         tail = f" (no result for {', '.join(missing)})" if missing else ""
         if vm_failed_after_tag(rec):
             print(vm_failed_after_tag(rec), flush=True)
-        print(f"GATE {rec['overall']} {sha} {record_path(sha)}{tail} ({proof_text(merged)}){flaky_tail(merged)}", flush=True)
+        print(f"GATE {rec['overall']} {sha} {record_path(sha)}{tail}{proof_text(merged)}{flaky_tail(merged)}", flush=True)
         return 0 if all(done[l]["verdict"] == "PASS" for l in legs) else 1
     finally:
         for s, h in old.items():
@@ -600,7 +602,7 @@ def cmd_status(a):
                 print(f"GATE-LEG {l} MISSING {name}")
         if vm_failed_after_tag(rec):
             print(vm_failed_after_tag(rec))
-        print(f"GATE {rec['overall']} {name} {record_path(name)} ({proof_text(legs)}){flaky_tail(legs)}")
+        print(f"GATE {rec['overall']} {name} {record_path(name)}{proof_text(legs)}{flaky_tail(legs)}")
         if a.install:
             print(f"INSTALL {'OK' if rec['install_ok'] else 'NOT YET'} {name}: needs the mac leg and the VM's linux leg")
     return 0 if (rec["install_ok"] if a.install else rec["overall"] == "PASS") else 1
