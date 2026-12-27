@@ -706,4 +706,5 @@ test_tools_sets.py	90.0
 test_launch_tools_answer.sh	300.0
 test_launch_tools_other_clis.sh	300.0
 test_tools_ask_add.sh	213.0
+test_tools_apply.sh	350.0
 test_tools_carried.sh	415.0

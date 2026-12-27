@@ -5,3 +5,5 @@ test_desks_restart.sh	1500
 test_bootstrap_windows.sh	1800
 # test_outbox_last_word_kept.py plays every order on two apps: 664 s on a Mac beside another file, too close to 900 s.
 test_outbox_last_word_kept.py	1500
+# test_tools_apply.sh closes and reopens lanes some 30 times: 742 s on a busy Mac beside other files (#1161).
+test_tools_apply.sh	1500
