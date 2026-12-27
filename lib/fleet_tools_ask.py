@@ -526,7 +526,8 @@ def _answerer():
 
 def _only_by_all(tools, names):
     """Of these, the ones that by the asks alone stand on a yes to `all` and on none of their own (a lane without an answer)."""
-    asks = [a for a in tools.get("asks") or [] if isinstance(a, dict)] if isinstance(tools, dict) else []
+    asks = tools.get("asks") if isinstance(tools, dict) else None
+    asks = [a for a in asks if isinstance(a, dict)] if isinstance(asks, list) else []
     if not any(a.get("name") == "all" and a.get("state") in (COMING, OPEN) for a in asks) or tools.get("answer") != launch.UNANSWERED:
         return []
     return [n for n in names if n not in [a.get("name") for a in asks if a.get("state") in (COMING, APPROVED)]]
@@ -557,7 +558,10 @@ def _record(row):
             m[k] = m[k] + [n for n in left if n not in m[k] + (m.get(other) or [])]
     if "names" in bad and m["step"] == "waiting" and not m["names"]:
         return None
-    asks = [a for a in tools.get("asks") or [] if _good_ask(a) and a["state"] == COMING] if tools else []
+    every = [a for a in tools["asks"] if _good_ask(a)] if isinstance(tools.get("asks"), list) else []
+    asks = [a for a in every if a["state"] == COMING]
+    if "names" in bad and m["step"] == "telling":  # seen already, so the lane still hears of what it asked for
+        m["names"] += [n for n in dict.fromkeys(a["name"] for a in every if a["id"] in m["ids"] and a["state"] == APPROVED) if n not in m["names"]]
     for k, ids in (("names", "ids"), ("more", "moreIds")):
         carried = [i for x in ("ids", "moreIds", "missingIds") for i in m.get(x) or []]
         lost = [a["id"] for a in asks if a["id"] not in carried and _needs(tools, a, m.get(k) or [])]

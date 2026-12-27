@@ -1808,10 +1808,13 @@ def tools_run(args, lib, script, verb, limit):
 
 
 def tools_of(e):
-    """What the lane was started without, and each name it ever asked for (issue #1163)."""
+    """What the lane was started without, and each name it ever asked for or that is on its way to it (issue #1163)."""
     rec = e.get("tools") if isinstance(e.get("tools"), dict) else {}
     asks = rec.get("asks") if isinstance(rec.get("asks"), list) else []
-    return {"out": rec.get("out"), "asked": [a.get("name") for a in asks if isinstance(a, dict)]}
+    if os.environ["FLEET_KIT_LIB"] not in sys.path:
+        sys.path.insert(0, os.environ["FLEET_KIT_LIB"])
+    import fleet_tools_watch
+    return {"out": rec.get("out"), "asked": [a.get("name") for a in asks if isinstance(a, dict)] + fleet_tools_watch.waits(e)[1]}
 
 
 def compact_loop_tick(args):

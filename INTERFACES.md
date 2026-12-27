@@ -6146,7 +6146,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   | What | First | Again | Who |
   |---|---|---|---|
   | `TOOL-ASK`: an ask nobody has answered | 10 minutes after it | every 10 minutes | ROUTE; with the third DECIDE gets one line, also when no ROUTE runs or its mailbox can't be written |
-  | `TOOL-ADD`: an approved tool that isn't there | 30 minutes after the yes | every 30 minutes | ROUTE, with what holds it up, looked at then, and the `--now` command |
+  | `TOOL-ADD`: an approved tool that isn't there | 30 minutes after the yes, the first one when more came since | every 30 minutes | ROUTE, with what holds it up, looked at then, and the `--now` command unless that is said already |
   | `ROLES-BROKEN`: no lane starts because of roles.toml | the launcher's own notice | every 30 minutes | ROUTE and DECIDE, with the line to mend and the lanes that wait |
 
   A damaged part of a record is read from the rest of the row: an add that is still in `out` is on its way, and so is an ask that is
@@ -6155,13 +6155,14 @@ Parts 4 to 6 below are how a launch uses the first two.
   again when its yes is gone from the row too (`add-reopened`).
   Finding out what holds the adds up takes 12 s each and 30 s in all at most; an add past that is said without it. One whose
   record is gone or damaged, so that nothing brings the tool, is said as that.
-  An ask that is on its way counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
+  A record from an earlier lane of the same name counts for nothing here, and the next run drops it. An add that is there, but that the lane
+  could not be told of yet, is said as that. An ask that is on its way counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
   `FLEET_TICK_READONLY=1` send none.
 - `$FLEET_STATE/tools-remind.json` (`{KEY: {last, n, decide}}`) says what was sent. It is written before the message, under
   `tools-remind.lock`, so two ticks at once send one. A time in the future or one that can't be read starts the wait anew,
   and a file that can't be read counts as empty: one reminder too many at most, and never none for good.
 - **`TOOL-MISSING LANE NAME`** to ROUTE, once for each name of a lane's start: the lane, or a subagent of it, called a tool it was started
-  without and has no ask for it, in any state. It goes by the CLI's own answer to that very call: on Claude an error result
+  without and has no ask for it, in any state, and that isn't on its way to it. It goes by the CLI's own answer to that very call: on Claude an error result
   whose call has the name of the missing tool (also in the subagents' files), on Codex the same in the main session, on
   OpenCode 1 a call to its tool `invalid` (also in the child sessions). The same words in a page, a file or a command's output are none of these.
   What Claude keeps from every subagent (`... is not available inside subagents`) isn't one either. Codex's row has not been seen in a real session. It runs in the compaction-loop step, for the lanes that step

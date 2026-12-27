@@ -159,11 +159,12 @@ later 30; s=$(date +%s); python3 "$T/slow/lib/fleet_tools_watch.py" remind >/dev
 inn "a look that hangs: the reminder goes out without the reason" "$(last ROUTE TOOL-ADD)" "its state could not be read in 12 s"
 t "well inside the minute it gets" test "$s" -lt 40
 edit 'del(.b1.toolsPending.ids)'; printf '{}' > "$FLEET_STATE/tools-remind.json"; hooks
-inn "an add whose record is damaged is said, not waited for in silence" "$(last ROUTE TOOL-ADD)" "gone or damaged, so nothing brings it"
+inn "a damaged part of its record is read from the row" "$(last ROUTE TOOL-ADD)" "no empty prompt"
 edit '.b1.toolsPending = {step:"telling",names:[],ids:[],more:[],moreIds:[],missing:["browser"],missingIds:[],at:"2026-01-01T00:00:00Z"}'; printf '{}' > "$FLEET_STATE/tools-remind.json"; hooks
 inn "an add that was tried and ROUTE never heard of names its tool" "$(last ROUTE TOOL-ADD)" "TOOL-ADD b1: browser is approved"
 n=$(msgs ROUTE TOOL-ADD); edit 'del(.b1.toolsPending)'; printf '{}' > "$FLEET_STATE/tools-remind.json"; hooks
 eq "and so is an ask on its way with no record of its add at all" $((n+1)) "$(msgs ROUTE TOOL-ADD)"
+inn "with why nothing brings it" "$(last ROUTE TOOL-ADD)" "gone or damaged, so nothing brings it"
 eq "an ask on its way is never called unanswered" "0 0" "$(msgs ROUTE 'TOOL-ASK') $(msgs DECIDE 'TOOL-ASK')"
 
 # ---- (4) a broken roles.toml
@@ -292,6 +293,10 @@ sub=${f%.jsonl}/subagents; mkdir -p "$sub/workflows/wf_1"
 hooks; eq "what no subagent has is no missing tool" 0 "$(msgs ROUTE 'TOOL-MISSING m1 agents')"
 use z2 Agent >> "$sub/workflows/wf_1/agent-b.jsonl"; hooks; res z2 "$(no Agent)" >> "$sub/workflows/wf_1/agent-b.jsonl"; hooks
 eq "a subagent's call, its answer written a look later" 1 "$(msgs ROUTE 'TOOL-MISSING m1 agents')"
+edit '.m1.tools.out += ["tool:Cron"] | .m1.toolsPending = {laneId:"L1",id:"p1",step:"waiting",names:["tool:Cron"],ids:[],more:[],yes:{},nowFor:[],tries:0}'
+{ use y8 Cron; res y8 "$(no Cron)"; } >> "$f"; hooks
+eq "one that is on its way to it already is no missing tool" 0 "$(msgs ROUTE 'TOOL-MISSING m1 tool:Cron')"
+edit '.m1.tools.out -= ["tool:Cron"] | .m1.toolsPending = null'
 edit '.m1.tools.out += ["tool:Monitor"]'
 use y6 Monitor >> "$f"  # its answer comes 300 KB and a look later
 python3 -c 'import json,sys; print(json.dumps({"type":"user","timestamp":sys.argv[1],"message":{"role":"user","content":"x"*300000}}))' "$NOW_" >> "$f"

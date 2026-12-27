@@ -903,7 +903,11 @@ def tick():
         return
     todo = []
     for lane, row in asks._load().items():
-        m = _mark(row) if isinstance(row, dict) and asks._is_worker(row) else None
+        try:
+            m = _mark(row) if isinstance(row, dict) and asks._is_worker(row) else None
+        except Exception as e:  # noqa: BLE001  one lane's damaged record is not the others'
+            mesh.log("tools-apply %s: tick could not read its add: %s: %s" % (lane, type(e).__name__, e))
+            continue
         if m:
             todo.append((m.get("last") or 0, m["step"] == "waiting", str(m.get("at")), lane, row, m))
     for _, _, _, lane, row, m in sorted(todo, key=lambda x: x[:4]):

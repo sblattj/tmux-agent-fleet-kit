@@ -2,7 +2,9 @@
 its messages are replaced; test_tools_apply.sh runs those with a real tmux. Here: a deny that comes in while the tool is being
 given, what an allow may cover and whose rule it is, what a failure takes back, whose turn it is in the tick, a lane that was retired or parked for the night meanwhile, and an
 add that comes in while a start fails."""
+import contextlib
 import http.server
+import io
 import json
 import os
 import shutil
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -21,6 +24,7 @@ from loopback_httpd import Server  # noqa: E402
 from no_host_tick import no_host_tick  # noqa: E402
 import fleet_tools_apply as ap  # noqa: E402
 import fleet_tools_ask as asks  # noqa: E402
+import fleet_tools_watch as watch  # noqa: E402
 
 WEB = ["webfetch", "websearch", "codesearch"]
 
@@ -1281,6 +1285,93 @@ class Lanes(Case):
                 except Killed:
                     pass
         self.assertEqual(self.spawned, ["C"])
+
+    def remind(self, lanes, held="it is in a turn"):
+        """What the reminders say 2 hours after the yes, the first time."""
+        for r in lanes.values():
+            if isinstance(r.get("toolsPending"), dict):
+                r["toolsPending"]["at"] = ap.asks.launch._now()
+        self.put(**lanes)
+        self.told.clear()
+        note = os.path.join(os.environ["FLEET_STATE"], "tools-remind.json")
+        if os.path.exists(note):
+            os.unlink(note)
+        with mock.patch.object(ap, "closeable", lambda *a: (held, None)), contextlib.redirect_stdout(io.StringIO()):
+            watch._remind(os.environ["FLEET_STATE"], time.time() + 7200)
+        return "\n".join(self.to("ROUTE"))
+
+    def test_an_earlier_lanes_add_is_not_this_ones(self):
+        self.up["A"] = True
+        old, now = self.row(adds=("browser",), names=("browser",)), time.time()
+        old["tools"].update(adds=[], asks=[])
+        old["laneId"] = "L2"
+        self.assertEqual(self.remind({"A": old}), "")
+        self.assertEqual((watch.waits(old), watch.wants_browser(old)), (([], []), False))
+        self.assertEqual(watch.column(old, lambda rec: False, now), "tools=base")
+        old["laneId"] = "L1"  # the control: its own
+        self.assertIn("TOOL-ADD A: browser is approved", self.remind({"A": old}))
+        self.assertEqual((watch.waits(old)[1], watch.wants_browser(old)), (["browser"], True))
+
+    def test_one_lanes_damaged_asks_hold_nobody_up(self):
+        for bad in (5, True, 1.5, "x", {"a": 1}):
+            with self.subTest(bad=bad):
+                a, c = self.row(), self.row()
+                a["tools"]["asks"] = bad
+                self.up.update(A=True, C=True)
+                self.spawned.clear()
+                said = self.remind({"A": a, "C": c})
+                self.assertIn("TOOL-ADD A: web", said)
+                self.assertIn("TOOL-ADD C: web", said)
+                with mock.patch.object(ap, "closeable", lambda lane, row, m: (None, True) if lane == "C" else (_ for _ in ()).throw(asks.Refused("bad"))):
+                    ap.tick()
+                self.assertEqual(self.spawned, ["C"])
+
+    def test_a_record_that_cannot_be_read_at_all_holds_nobody_up(self):
+        self.up.update(A=True, C=True)
+        real = ap._mark
+
+        def mark(row):
+            if row.get("dir") == "bad":
+                raise TypeError("damaged")
+            return real(row)
+        bad = self.row(more={"dir": "bad"})
+        bad["tools"]["asks"][0]["answeredAt"] = asks.launch._now()
+        with mock.patch.object(ap, "_mark", mark):
+            said = self.remind({"A": bad, "C": self.row()})
+            with mock.patch.object(ap, "closeable", lambda *a: (None, True)):
+                ap.tick()
+        self.assertIn("TOOL-ADD A: web", said)
+        self.assertIn("gone or damaged", said)
+        self.assertIn("TOOL-ADD C: web", said)
+        self.assertEqual(self.spawned, ["C"])
+
+    def test_the_reminder_gives_no_command_that_changes_nothing(self):
+        self.up["A"] = True
+        self.assertIn("fleet tools add A web --now", self.remind({"A": self.row()}))
+        said = self.remind({"A": self.row(now=True, nowFor=["web"], yes={"web": ["web"]})})
+        self.assertIn("--now is said for it already", said)
+        self.assertNotIn("fleet tools add", said)
+        with self.assertRaises(asks.Nothing):  # the control: it would have changed nothing
+            asks.add("A", "web", "", True)
+        row = self.row("telling", closed=True)
+        row["tools"]["out"], row["tools"]["asks"][0]["state"] = ["agents"], "approved"
+        said = self.remind({"A": row})
+        self.assertIn("web is there, and the lane was not told yet", said)
+        self.assertNotIn("fleet tools add", said)
+        self.assertEqual(watch.column(row, lambda rec: False, time.time()), "tools=base+web")
+
+    def test_a_lane_hears_of_its_tool_when_the_records_names_are_damaged(self):
+        for bad in (None, 5, [], ["web", 3]):
+            with self.subTest(bad=bad):
+                row = self.row("telling", closed=True, seen=["2026-01-01T00:00:00Z", None], snap=["web"])
+                row["tools"]["out"], row["tools"]["asks"][0]["state"] = ["agents"], "approved"
+                row["toolsPending"]["names"] = bad
+                self.up["A"] = True
+                self.put(A=row)
+                self.told.clear()
+                ap.run("A")
+                self.assertEqual(self.get()["toolsPending"] or None, None)
+                self.assertEqual(sum("T7" in t for t in self.to("A")), 0 if bad == [] else 1)
 
     def test_only_claude_shows_a_background_command(self):
         for cli in ("codex", "opencode"):

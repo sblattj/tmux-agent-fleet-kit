@@ -47,7 +47,9 @@ def _names(*lists):
 def _mark(row):
     """Its add, as far as it can be read: lib/fleet_tools_apply.py is stricter, see _add."""
     m = row.get("toolsPending")
-    return m if isinstance(m, dict) else None
+    if not isinstance(m, dict) or m.get("laneId") and row.get("laneId") and m["laneId"] != row["laneId"]:
+        return None  # none, or an earlier lane's of this name: nobody approved that one for this lane
+    return m
 
 
 def waits(row):
@@ -66,7 +68,10 @@ def _add(row):
     if not names and not _mark(row):
         return None
     import fleet_tools_apply as apply
-    m = apply._mark(row) if _worker(row) else None
+    try:
+        m = apply._mark(row) if _worker(row) and _mark(row) else None
+    except Exception:  # noqa: BLE001  one lane's damaged record never keeps the others' reminders back
+        m = None
     if m or not names:
         return m
     times = [a.get("answeredAt") or a.get("at") for a in _asks(row) if a.get("state") == COMING]
@@ -123,7 +128,9 @@ def column(row, damaged, now):
     else:
         adds, out = _names(rec.get("adds")), rec.get("out")
         late = adds if out is None else [n for n in adds if n in out]  # `out` None: it hasn't started here yet
-        coming = _names(coming, late)
+        m = _mark(row) or {}
+        told = _names(m.get("names")) if m.get("step") == "telling" else []  # these were seen, only the lane wasn't told yet
+        coming = [n for n in _names(coming, late) if n not in told or n in (out or [])]
         text = "all(unanswered)" if rec["answer"] == "unanswered" else _csv(rec["answer"])
         text += "".join("+" + _word(n) for n in adds if n not in late)
         if (row.get("cli") in ("kiro", "agy") or row.get("opencodeApi") == "v2") and not text.startswith("all"):
@@ -293,7 +300,7 @@ def _held_up(lane):
     import fleet_tools_apply as apply
     try:
         row = apply._row(lane)
-        m = apply._mark(row)
+        m = apply._mark(row) if _mark(row) else None
         if not m:
             return None  # it went through a moment ago, or was dropped
         if m["step"] != "waiting":
@@ -309,6 +316,11 @@ def _held_up(lane):
 def add_line(lane, m, now, look):
     """What holds an add up, looked at now for at most LOOK seconds, not what its record says. None: nobody waits for it."""
     names, do = _names(m.get("names"), m.get("more")) or _names(m.get("missing")), "--now closes it once its turn is over: "
+    state, seen = "is approved and still not there", _names(m.get("names")) if m.get("step") == "telling" else []
+    if seen:
+        names, state = seen, "is there, and the lane was not told yet"
+    yes = m.get("yes") if isinstance(m.get("yes"), dict) else {}
+    said = not m.get("lost") and all(set(_names(yes.get(n)) or [n]) & set(_names(m.get("nowFor"))) for n in names)
     why = "it wasn't looked at this time"
     if not names:
         return None
@@ -339,8 +351,12 @@ def add_line(lane, m, now, look):
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, was)
     why = _word(" ".join(why.split(": fleet tools add ")[0].splitlines()))
-    return "TOOL-ADD %s: %s is approved and still not there (%s). What holds it up: %s. Next: %sfleet tools add %s %s --now" % (
-        lane, _csv(names).replace(",", ", "), _age(epoch(m.get("at")), now), why, do, shlex.quote(lane), shlex.quote(",".join(names)))
+    if seen or said:  # the command would change nothing
+        todo = "nothing to add: %s" % ("the next tick tells it" if seen else "--now is said for it already")
+    else:
+        todo = "%sfleet tools add %s %s --now" % (do, shlex.quote(lane), shlex.quote(",".join(names)))
+    return "TOOL-ADD %s: %s %s (%s). What holds it up: %s. Next: %s" % (
+        lane, _csv(names).replace(",", ", "), state, _age(epoch(m.get("at")), now), why, todo)
 
 
 def roles_broken(state, seen, keep, now):
