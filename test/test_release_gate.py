@@ -607,7 +607,7 @@ class ReleaseGate(unittest.TestCase):
         sec = m.group(1)
         self.assertIn("fleet release-gate run", sec)
         self.assertIn("fleet release-gate status", sec)
-        self.assertLess(sec.index("fleet release-gate status"), sec.index("git push"))
+        self.assertLess(sec.index("fleet release-gate status \"$(git rev-parse vX.Y.Z^{commit})\""), sec.index("git push origin vX.Y.Z"))
         self.assertIn("GitHub Actions", sec)
 
 

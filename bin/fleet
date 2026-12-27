@@ -161,7 +161,7 @@
 #                                                       AUTH engine: hand-offs, one sign-in at a time, heads-up to DECIDE,
 #                                                       append-only auth log (bin/fleet-auth)
 #   fleet probe <verb>|stats|nuked|resume ...           DECIDE read-only probes (bin/fleet-probe)
-#   fleet release-gate run [--commit SHA] [--legs mac,linux] | status SHA
+#   fleet release-gate run [--commit SHA] [--legs mac,linux|mac,github] | after-tag TAG | status SHA [--install]
 #                                                       local release gate: full suite on this Mac and in OrbStack Linux (bin/fleet-release-gate)
 #   fleet test-slot take|done|lock|unlock|status|run ...
 #                                                       N test slots with a -j share each, plus exclusive locks for shared

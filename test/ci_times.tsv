@@ -429,6 +429,7 @@ test_relay_start_running.py	12.0
 test_relay_tick_restart.py	41.9
 test_relay_trust_ca.py	5.7
 test_release_gate.py	9.0
+test_release_gate_github.py	25.0
 test_release_gate_linux_leg.sh	8.5
 test_remote.sh	4.8
 test_replay_accounts.py	86.5
