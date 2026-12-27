@@ -608,6 +608,23 @@ exit $rc
         self.assertEqual(failed, 2, "the case never came up")
         self.assertEqual(len(self.git("worktree", "list").splitlines()), 2, "the gate's own worktree is gone")
 
+    def test_a_stop_during_the_cleanup_leaves_nothing_behind(self):
+        bin_dir, tmp = os.path.join(self.tmp, "gitbin"), os.path.join(self.tmp, "tmpdir")
+        os.makedirs(bin_dir)
+        os.makedirs(tmp)
+        with open(os.path.join(bin_dir, "git"), "w") as f:
+            f.write(f"""#!/bin/bash
+[ "$3 $4" = "worktree remove" ] && {{ echo x >> "{self.tmp}/stopped"; kill -TERM $PPID; }}
+exec "{shutil.which('git')}" "$@"
+""")
+        os.chmod(os.path.join(bin_dir, "git"), 0o755)
+        p = self.gate("run", "--legs", "linux", PATH=bin_dir + os.pathsep + os.environ["PATH"], TMPDIR=tmp)
+        self.assertEqual(slurp(os.path.join(self.tmp, "stopped")), "x\n", "the case never came up")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual([n for n in os.listdir(tmp) if n.startswith("release-gate.")], [])
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1, "the gate's worktree is still there")
+        self.assertEqual([n for n in os.listdir(os.path.join(self.state, "release-gate")) if n == f"{self.sha}.lock"], [])
+
     def test_a_worktree_that_stays_half_made_ends_the_gate_with_gits_words(self):
         p, failed = self.half_made_worktree(heals=False)
         self.assertNotEqual(p.returncode, 0, p.stdout)

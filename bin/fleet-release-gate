@@ -500,8 +500,7 @@ def cmd_run(a):
         print(f"GATE {rec['overall']} {sha} {record_path(sha)}{tail}{flaky_tail(merged)}", flush=True)
         return 0 if all(done[l]["verdict"] == "PASS" for l in legs) else 1
     finally:
-        for s, h in old.items():
-            signal.signal(s, h)
+        runs = []  # a signal from here on stops no leg and does not cut the cleanup short
         if os.path.isdir(wt):
             git(repo, "worktree", "remove", "--force", wt, check=False)
         git(repo, "worktree", "prune", check=False)
@@ -512,6 +511,8 @@ def cmd_run(a):
             os.unlink(lockp)
         except OSError:
             pass
+        for s, h in old.items():
+            signal.signal(s, h)
 
 
 def cmd_status(a):
