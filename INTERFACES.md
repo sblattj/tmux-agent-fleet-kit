@@ -6053,13 +6053,13 @@ Parts 4 to 6 below are how a launch uses the first two.
 - `fleet tools ask NAME --why TEXT`: a worker lane, for itself only, one name at a time. The lane is found by the process
   ancestry (`fleet_caller.resolve_caller_lane()`), never by its settings. ROUTE gets one message with both commands. What
   the last start didn't leave out, an open ask and an approved one say so and send nothing.
-- `fleet tools add LANE NAME[,NAME] [--why TEXT]` and `fleet tools deny ID --why TEXT`: ROUTE, or the human in their own
+- `fleet tools add LANE NAME[,NAME] [--why TEXT] [--now]` and `fleet tools deny ID --why TEXT`: ROUTE, or the human in their own
   shell (3). Every other role and a lane without `FLEET_ROLE` are refused there; the role files refuse the two verbs too,
   as an accident guard (not on Codex, whose rules hold for every role at once). Not sure means add. `add` answers every open ask it covers, and works without one.
 - `fleet tools [LANE]`: the answer at launch, what was approved, what is left out, the asks. Without a lane, outside one:
   every open ask.
-- **An add is an answer, not a tool.** A CLI reads its tools when it starts, so the tool comes with the lane's next reopen.
-  No text says the lane has it, at most that its last start didn't leave it out. A name in both `adds` and `out` waits for that reopen; `out` is worked out anew at each start.
+- **An add is an answer, not a tool.** A CLI reads its tools when it starts, so the tool comes with a reopen, which the kit does (8).
+  No text says the lane has it before a check has seen it, at most that its last start didn't leave it out. A name in both `adds` and `out` waits for that reopen; `out` is worked out anew at each start.
   For a Claude lane without an answer it holds the kit's own block, and `tool:Artifact` when that start left it out.
   A name of the answer or an add that the start couldn't give, such as a server that is gone or switched off, is in it too.
   So a name of the answer or the adds that isn't in it is one that start gave. Not covered: a lane whose
@@ -6071,8 +6071,9 @@ Parts 4 to 6 below are how a launch uses the first two.
 - Refused, with the reason: a server in `[mcp_deny]` or a `[mcp_deny]` that can't be read, a tool the worker role blocks,
   a name this lane's CLI doesn't have, a server its own config switches off (an add only), a desk, a lane that is done,
   archived, forgotten or being moved to another CLI, and a lane of another fleet. An add with one refused name saves none of them.
-- **`tools.asks`:** `[{id, name, why, state, at, by, answeredAt, answeredBy, answer}]`, `state` one of `open`, `approved`,
-  `denied`. `answeredBy` is `route:LANE`, `human:terminal` or `human:fleet-pane`. An answered ask is never changed again.
+- **`tools.asks`:** `[{id, name, why, state, at, by, answeredAt, answeredBy, answer}]`, `state` one of `open`, `coming` (a yes
+  whose tool isn't there yet: nothing to answer, and not done), `approved`, `denied`. `answeredBy` is `route:LANE`, `human:terminal` or `human:fleet-pane`. An answered ask is never changed again,
+  but `coming` becomes `approved`, `open` (the tool didn't come) or `denied` (8).
 - Ids are `T1`, `T2`, ... for the whole fleet. The counter (`$FLEET_STATE/tools-asks.seq`) is written under the roster lock
   before the row, so two asks at once never share a number and a crash in between only skips one.
 - Every change is one `fleet_roster.update`. A `tools` field that can't be read, `asks` included, refuses all three
@@ -6082,6 +6083,40 @@ Parts 4 to 6 below are how a launch uses the first two.
   answers and that any other ROUTE hold still stands; the lane closes its own hold. OpenCode and ACP lanes, whose
   goal nothing arms again, are told to go on with the goal file. If the message can't be delivered, the record stays, the
   command exits 1 and prints the text to send.
-- `tools-log.jsonl` gets `{at, event: "ask"|"add"|"deny", lane, ...}` for each. Exit codes: 0 done or nothing to do, 1
+- `tools-log.jsonl` gets `{at, event: "ask"|"add"|"deny"|"added"|"add-failed"|"add-dropped", lane, ...}` for each. Exit codes: 0 done or nothing to do, 1
   refused or not told, 2 usage.
 - Kiro, agy and OpenCode 2 lanes start with everything, so there is nothing to add.
+
+**8. How an added tool reaches a running lane** (`lib/fleet_tools_apply.py`, issue #1161)
+
+- The lane is closed at a safe moment (`park --no-compact`) and opened again on its own session and goal, also in cost mode
+  and past the spend guard. A check looks, and only then the lane hears `Added: NAME`, once, in ROUTE's name. Until then ROUTE,
+  the lane's `fleet tools` and a second ask say `approved, on its way, not there yet`.
+- **When.** Never in a turn, with a dialog open, with an unread message, with text in its input box, or when any of it can't be read;
+  `--now` changes none of that. Then a lane that **agreed** is closed, background commands and all: its `fleet-goal wait` is
+  live, a ROUTE hold of it names the ask (`tools T7`) or `tools reopen`, and no turn began since that wait. A lane woken for
+  something else has not agreed. Any other Claude or OpenCode 1 lane is closed when it has no background command and no side run;
+  Codex, Kiro and agy don't show such a command, so there ROUTE says `--now`. The park looks once more right before it closes.
+- A parked lane is opened for it when it waits for this ask, or asked and has no goal file; any other gets it at its next start.
+- **Refused before anything is changed:** a lane with the desktop (it needs a fresh lane), a paused fleet, a lane without a session id,
+  and all that 7 refuses. A pause, a lane lock somebody holds or a roles.toml that breaks later only holds it up.
+- **Who starts it:** the add itself, then `fleet tick`, with and without `--hooks-only`: one lane per run, detached, what was cut off
+  first. `fleet restore` finishes a lane that was closed for it; after `fleet prepare-restart` the tick does, once the pause is over.
+- **`toolsPending`** in the roster row: `{id, laneId, step, names, ids, why, by, now, tries, at, start, snap, ...}`, `step` one of
+  `waiting`, `closing`, `opening`, `back`, `telling`. It is written before each step. No roster lock is held over a park or a
+  reopen; the run holds the lane's own lifecycle lock. A run that was killed is finished by the next one, by what it sees: a
+  lane that still runs from its old start was not closed, a pane that a cut-off start left is closed, and the message has a key,
+  so it is written once. Several adds go into one reopen; an add that comes while the lane is being opened gets the next one.
+- **The check** goes by what the start did: the lane runs since then, `out` doesn't hold the name, and (Claude, a Codex
+  server) the launch script doesn't switch it off. OpenCode 1 is asked itself (`/config`, the session's rules, `/mcp`). It
+  doesn't prove that a server answers on Claude or Codex, so the message says to tell ROUTE if the tool isn't there. No
+  transcript is read for it.
+- **When it isn't there** or the lane doesn't open with it: the name leaves `adds`, the lane runs on the set it had, the ask is
+  `open` again and ROUTE hears why. After three tries ROUTE and DECIDE hear it once.
+- `fleet tools deny ID` takes back a yes until the lane is being closed; from then on it is refused.
+- **OpenCode 1, held back by a permission only:** the tool is allowed in the running session (`PATCH /session/ID`), without a
+  reopen and also in a turn. Such a rule wins over every config, so none is ever sent for a permission the worker's role file
+  sets (`bash`, `question`, ...). Its subagents may not get it. A server OpenCode has not started needs the reopen.
+- Codex keeps its first instructions when a session is resumed, so the message says that their "Left out here" line no longer
+  counts for this tool, also after a compaction.
+- `FLEET_TOOLS_APPLY_SPAWN=0` only logs a start; `FLEET_TOOLS_APPLY_DIE=POINT` kills a run at that point (both for tests).

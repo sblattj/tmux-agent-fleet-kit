@@ -23,7 +23,7 @@ export FLEET_TMUX_SOCKET=$SOCK FLEET_TMUX_SESSION=toolsask
 export FLEET_STATE=$T/state FLEET_CONFIG_DIR=$T/config FLEET_CLAUDE_HOME=$T/claude-home FLEET_CLAUDE_MANAGED_DIRS=$T/managed
 export FLEET_ROLES_FILE=$T/config/roles.toml FLEET_CLAUDE_JSON=$T/claude.json
 export CODEX_HOME=$T/codex KIRO_HOME=$T/kiro XDG_CONFIG_HOME=$T/xdg FLEET_AGY_HOME=$T/agy
-export FLEET_NO_DESKS=1 FLEET_SIDE_WATCH_SPAWN=0 FLEET_STOP_WAIT=0 FLEET_GOAL_REARM_SPAWN=0
+export FLEET_NO_DESKS=1 FLEET_SIDE_WATCH_SPAWN=0 FLEET_STOP_WAIT=0 FLEET_GOAL_REARM_SPAWN=0 FLEET_TOOLS_APPLY_SPAWN=0
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$FLEET_CLAUDE_HOME/projects/slug" "$T/managed" "$CODEX_HOME" "$KIRO_HOME" \
   "$XDG_CONFIG_HOME" "$T/work" "$T/bin" "$T/run"
 . "$HERE/reap_run_procs.sh"
@@ -75,7 +75,7 @@ chmod +x "$T/bin/fleet-noproof"; export FLEET_BIN=$T/bin/fleet-noproof
 
 hand() { # LANE command: hand it over without waiting
   mkdir -p "$T/run/$1"; rm -f "$T/run/$1/out"
-  printf 'export FLEET_GOAL_REARM_SPAWN=0 FLEET_BIN="%s"\nfleet() { "%s" "$@"; }\ncd "%s"\n%s\n' "$FLEET_BIN" "$FLEET" "$W" "$2" > "$T/run/$1/cmd.new"
+  printf 'export FLEET_GOAL_REARM_SPAWN=0 FLEET_TOOLS_APPLY_SPAWN=0 FLEET_BIN="%s"\nfleet() { "%s" "$@"; }\ncd "%s"\n%s\n' "$FLEET_BIN" "$FLEET" "$W" "$2" > "$T/run/$1/cmd.new"
   mv "$T/run/$1/cmd.new" "$T/run/$1/cmd"
 }
 take() { waitfor test -f "$T/run/$1/out" || { OUT="no answer from $1"; RC=timeout; return; }
@@ -105,7 +105,7 @@ start --cli claude --tools base "$A" goal "$T/$A.cond"; eq "a Claude lane with b
 start --cli codex --tools base "$C" prompt "$T/p.txt"; eq "a Codex lane with base runs" 0 "$RC"; [ "$RC" = 0 ] || printf '%s\n' "$OUT"
 start --cli claude --tools base "$X" goal "$T/$X.cond"; eq "a second Claude lane runs" 0 "$RC"
 start --cli claude "$N" prompt "$T/p.txt"; eq "a lane without an answer runs" 0 "$RC"
-edit --arg n "$C" --arg g "$T/$C.goal.json" '.[$n].goalFile = $g'  # a goal start types into Codex and waits for its answer
+edit --arg n "$C" --arg g "$T/$C.goal.json" '.[$n].goalFile = $g | .[$n].session_id = "stub-codex-session"'  # a goal start types into Codex and waits for its answer
 # the human: a pane of the fleet's server that is no lane's, with none of a lane's settings
 tmux -L "$SOCK" new-window -d -t "=toolsask:" -n human -e FLEET_NAME= -e FLEET_ROLE= -e FLEET_SIDE= -e RUN_AS=human \
   -e "FLEET_STATE=$FLEET_STATE" -e FLEET_GOAL_REARM_SPAWN=0 "$T/bin/cli"
@@ -212,48 +212,42 @@ eq "the record" '["denied","the docs are in the repo","route:ROUTE"]' "$(row "$A
 in_ ROUTE "fleet tools deny $T1 --why again"; eq "answered already: refused" 1 "$RC"; has "and says how" "$OUT" "is answered already: web was denied (the docs are in the repo)"
 eq "no second message" $((nA+1)) "$(count "$A")"
 in_ ROUTE "fleet tools add $C mcp:usersrv"
-eq "ROUTE adds, on Codex" 0 "$RC"; has "ROUTE reads that it isn't there yet" "$OUT" "$C doesn't have it yet: it comes with its next reopen"
-eq "one message" $((nC+1)) "$(count "$C")"; m=$(lastmsg "$C")
-has "the lane hears yes" "$m" "$T2 approved: mcp:usersrv."
-has "and how to know that it has it" "$m" "as long as it says \"comes with the next reopen\" you don't have it"
-has "its first left-out line is corrected" "$m" 'the "Left out here" line from your first start no longer counts for it'
-has "the other hold stands" "$m" "This answers $T2 only: any other hold"
-eq "its goal is armed again (Codex)" 1 "$(rearms "$C")"; eq "and no hold was closed for it (Codex)" "$hC" "$(holds "$C")"
-eq "the record" '["approved","route:ROUTE",["mcp:usersrv"]]' "$(row "$C" '.tools | [.asks[0].state,.asks[0].answeredBy,.adds]')"
-in_ ROUTE "fleet tools add $C mcp:usersrv"; has "a second add says so" "$OUT" "nothing was changed or sent"; eq "and is no second message" $((nC+1)) "$(count "$C")"
-in_ ROUTE "fleet tools deny $T2 --why no"; eq "and no deny after a yes" 1 "$RC"
+eq "ROUTE adds, on Codex" 0 "$RC"; has "ROUTE reads that it isn't there yet" "$OUT" "It is on its way, not there yet."
+eq "the lane hears nothing before a check has seen it (test_tools_apply.sh)" "$nC 0" "$(count "$C") $(rearms "$C")"
+eq "and no hold was closed for it (Codex)" "$hC" "$(holds "$C")"
+eq "the record" '["coming","route:ROUTE",["mcp:usersrv"]]' "$(row "$C" '.tools | [.asks[0].state,.asks[0].answeredBy,.adds]')"
+in_ ROUTE "fleet tools add $C mcp:usersrv"; has "a second add says so" "$OUT" "nothing was changed or sent"; eq "and sends nothing" "$nC" "$(count "$C")"
 in_ human "fleet tools add $A web,tool:Workflow --why 'needed after all'"
 eq "the human adds, two at once, one of them denied before" 0 "$RC"; eq "both are saved" '["web","tool:Workflow"]' "$(row "$A" .tools.adds)"
-m=$(lastmsg "$A"); has "the lane hears whose answer it is" "$m" "approved by the human"; has "and why" "$m" "Why: needed after all."
-eq "still in ROUTE's name, so a wait on ROUTE ends" "ROUTE 2" "$(lastfrom "$A") $(rearms "$A")"
+eq "and wait together" '["web","tool:Workflow"]' "$(row "$A" .toolsPending.names)"
 in_ "$X" 'fleet tools ask web --why x'; T3=$(idof)
 in_ human "fleet tools deny $T3 --why 'not for this'"; eq "the human denies" 0 "$RC"; has "and is named" "$(lastmsg "$X")" "$T3 denied by the human: web."
 in_ "$X" 'fleet tools ask web --why "now I need it"'; has "asked again after a no: ROUTE sees the no" "$(lastmsg ROUTE)" "It was denied before, $T3: \"not for this\""
 in_ ROUTE "fleet tools add $X all"; has "an add that covers an open ask answers it" "$OUT" "$(row "$X" '.tools.asks[-1].id' | tr -d '"')"
-eq "approved" approved "$(row "$X" '.tools.asks[-1].state' | tr -d '"')"
+eq "it is a yes whose tools aren't there yet" coming "$(row "$X" '.tools.asks[-1].state' | tr -d '"')"
 
 # ---- (5) a reopen brings it, and nothing says so before
 off() { grep -o -- '--disallowed-tools=[^ ]*' "$FLEET_STATE/launch/$1.sh" | head -1 | tr -d "'\\\\"; }
 has "before the reopen the lane is started without the web" "$(off "$A")," ",WebSearch,"
-in_ "$A" "fleet tools"; has "and its list says when it comes" "$OUT" "approved, comes with the next reopen: web, tool:Workflow"
+in_ "$A" "fleet tools"; has "and its list says when it comes" "$OUT" "approved, on its way, not there yet: web, tool:Workflow"
 hasnt "not that the last start had it" "$OUT" "the last start didn't leave it out"
-in_ "$A" 'fleet tools ask web --why x'; has "an ask for it: it is approved already" "$OUT" "is approved already"
+in_ "$A" 'fleet tools ask web --why x'; has "an ask for it: it is approved already" "$OUT" "is approved, on its way, not there yet"
 OUT=$("$FLEET" park "$A" --no-compact --force 2>&1); rm -f "$T/run/$A/up"
 OUT=$("$FLEET" reopen "$A" --no-proof 2>&1); eq "the lane is reopened" 0 "$?"; t "and runs" waitfor test -s "$T/run/$A/up"
 hasnt "now its start has the web" "$(off "$A")," ",WebSearch,"; hasnt "and the other one" "$(off "$A")," ",Workflow,"
 has "and not the agents" "$(off "$A")," ",Agent,"
 eq "adds and asks are kept, out is new" '["web","tool:Workflow"] 2 false' "$(row "$A" .tools.adds) $(row "$A" '.tools.asks | length') $(row "$A" '.tools.out | index("web") != null')"
 in_ "$A" "fleet tools"; has "the list goes by that start" "$OUT" "approved, and the last start didn't leave it out: web, tool:Workflow"
-hasnt "and nothing waits" "$OUT" "comes with the next reopen"
+hasnt "and nothing waits" "$OUT" "comes with the next reopen"; hasnt "nor is on its way" "$OUT" "not there yet: "
 has "the new line leaves it out no more" "$(tail -1 "$FLEET_STATE/launch/$A.role.md" | sed 's/, and.*//;s/^[^:]*: //')" "agents"
 hasnt "the web is not in it" "$(tail -1 "$FLEET_STATE/launch/$A.role.md")" " web,"
-# a parked lane: the message itself opens it, with the tool
+# a parked lane that isn't waiting for it: no message opens it, its next start brings it
 start --cli claude --tools base "${X}b" prompt "$T/p.txt"; t "a fresh lane runs" waitfor test -s "$T/run/${X}b/up"
 OUT=$("$FLEET" park "${X}b" --no-compact --force 2>&1); eq "it is parked" '"parked"' "$(row "${X}b" .status)"; rm -f "$T/run/${X}b/up"
 in_ ROUTE "fleet tools add ${X}b web"
-eq "a parked lane: added" 0 "$RC" || printf '%s\n' "$OUT"; has "ROUTE reads that the message opens it" "$OUT" "This message opened it again"
-hasnt "and not that it waits for one" "$OUT" "doesn't have it yet"
-t "and it runs" waitfor test -s "$T/run/${X}b/up"
+eq "a parked lane: added" 0 "$RC" || printf '%s\n' "$OUT"; has "ROUTE reads that it isn't running" "$OUT" "${X}b isn't running"
+eq "and it stays parked" '"parked"' "$(row "${X}b" .status)"
+OUT=$("$FLEET" reopen "${X}b" --no-proof 2>&1); t "a reopen: it runs" waitfor test -s "$T/run/${X}b/up"
 hasnt "with the tool" "$(row "${X}b" .tools.out)" '"web"'
 
 # ---- (6) at the same moment
@@ -309,7 +303,7 @@ eq "the late add is kept" '["web","tool:Workflow","agents"]' "$(row "$A" .tools.
 eq "the late ask too" '["mcp:usersrv","open"]' "$(row "$A" '.tools.asks[-1] | [.name,.state]')"
 has "this start had no agents" "$(off "$A")," ",Agent,"
 t "runs" waitfor test -s "$T/run/$A/up"; in_ "$A" "fleet tools"
-has "and the list doesn't claim them" "$OUT" "approved, comes with the next reopen: agents"
+has "and the list doesn't claim them" "$OUT" "approved, on its way, not there yet: agents"
 OUT=$("$FLEET" park "$N" --no-compact --force 2>&1); rm -f "$T/run/$N/up"
 echo "python3 '$T/late.py' '$KIT/lib' '$N' tool:Workflow tool:ScheduleWakeup" > "$T/hook"
 OUT=$("$FLEET" reopen "$N" --no-proof 2>&1); eq "the same for a lane without an answer" 0 "$?"
@@ -333,7 +327,7 @@ early() { # TOOL label: add it to N in that moment, then start N once more
   t "$2: control, the hook ran" grep -q "Approved for $N: tool:$1" "$T/hook2.out"
   has "$2: this start still had the block" "$(off "$N")," ",$1,"
   has "$2: what the next start goes by" ",$(row "$N" .keepTools | tr -d '"')," ",$1,"
-  has "$2: it reads as waiting" "$("$FLEET" tools "$N" 2>&1 | grep 'next reopen')" "tool:$1"
+  has "$2: it reads as waiting" "$("$FLEET" tools "$N" 2>&1 | grep 'not there yet')" "tool:$1"
   OUT=$("$FLEET" park "$N" --no-compact --force 2>&1); OUT=$("$FLEET" reopen "$N" --no-proof 2>&1); eq "$2: once more" 0 "$?"
   hasnt "$2: now it has it" "$(off "$N")," ",$1,"
 }
@@ -389,10 +383,10 @@ cp "$FLEET_CLAUDE_JSON" "$T/claude.json.all"
 in_ ROUTE "fleet tools add ${N}v0 mcp:usersrv"; eq "a server is added" 0 "$RC"
 jq 'del(.mcpServers.usersrv)' "$T/claude.json.all" > "$FLEET_CLAUDE_JSON"
 OUT=$("$FLEET" park "${N}v0" --no-compact --force 2>&1); OUT=$("$FLEET" reopen "${N}v0" --no-proof 2>&1); eq "it starts without that server" 0 "$?"
-OUT=$("$FLEET" tools "${N}v0"); has "the list says it wasn't given" "$OUT" "comes with the next reopen: mcp:usersrv (a server only if this box can give it then)"
+OUT=$("$FLEET" tools "${N}v0"); has "the list says it wasn't given" "$OUT" "on its way, not there yet: mcp:usersrv"
 hasnt "not that it was given" "$OUT" "the last start didn't leave it out"
 cp "$T/claude.json.all" "$FLEET_CLAUDE_JSON"
-OUT=$("$FLEET" tools "${N}v0"); has "the server is back: it comes with the next reopen" "$OUT" "comes with the next reopen: mcp:usersrv"
+OUT=$("$FLEET" tools "${N}v0"); has "the server is back: still on its way" "$OUT" "on its way, not there yet: mcp:usersrv"
 hasnt "and still wasn't given" "$OUT" "the last start didn't leave it out"
 # `all` next to other names: the lane has them, so none is said to be left out
 start --cli claude --tools all,web,mcp:usersrv "${N}all" prompt "$T/p.txt"; eq "all and two names" 0 "$RC"
@@ -410,27 +404,29 @@ in_ ROUTE "fleet tools add ${N}a tool:Workflow"; eq "Workflow is added" 0 "$RC"
 OUT=$("$FLEET" park "${N}a" --no-compact --force 2>&1); OUT=$(FLEET_BIN=$T/kit2/bin/fleet "$T/kit2/bin/fleet" reopen "${N}a" --no-proof 2>&1); eq "a start with that role file" 0 "$?"
 has "the block is told" "$("$T/kit2/bin/fleet" tools "${N}a")" "tool:Workflow is blocked for a worker"
 eq "and recorded, each name once" true "$(row "${N}a" '.tools.out | (index("tool:Workflow") != null and length == (unique | length))')"
-OUT=$("$FLEET" tools "${N}a"); has "the block is gone again: the next reopen brings it" "$OUT" "comes with the next reopen: tool:Workflow"
+OUT=$("$FLEET" tools "${N}a"); has "the block is gone again: the next reopen brings it" "$OUT" "on its way, not there yet: tool:Workflow"
 OUT=$("$FLEET" park "${N}a" --no-compact --force 2>&1); OUT=$("$FLEET" reopen "${N}a" --no-proof 2>&1); eq "that reopen" 0 "$?"
 hasnt "and so it does" "$(row "${N}a" .tools.out)" "Workflow"
 # the same on Codex, for a server that is switched off, from an add and from the answer
 cp "$CODEX_HOME/config.toml" "$T/codex.toml.all"; printf '[mcp_servers.cdp-toolkit]\ncommand = "x"\n' >> "$CODEX_HOME/config.toml"
 start --cli codex --tools base "${C}s" prompt "$T/p.txt"; eq "a Codex lane" 0 "$RC"
 start --cli codex --tools base,mcp:usersrv "${C}t" prompt "$T/p.txt"; eq "a Codex lane with the server in its answer" 0 "$RC"
+edit --arg n "${C}s" '.[$n].session_id = "stub-codex-session-s"'  # the stub CLI has none, and an add needs one
 in_ ROUTE "fleet tools add ${C}s mcp:usersrv,browser"; eq "a server and the browser are added" 0 "$RC" || printf '%s\n' "$OUT"
 printf '[mcp_servers.usersrv]\ncommand = "x"\nenabled = false\n' > "$CODEX_HOME/config.toml"
 for n in "${C}s" "${C}t"; do
   OUT=$("$FLEET" park "$n" --no-compact --force 2>&1); edit --arg n "$n" '.[$n].session_id = "0198a1b2-0000-7000-8000-00000000000" + ($n[-1:] | if . == "s" then "2" else "3" end)'
   OUT=$("$FLEET" reopen "$n" --no-proof 2>&1); eq "$n starts without them" 0 "$?" || printf '%s\n' "$OUT"
-  OUT=$("$FLEET" tools "$n"); has "$n: the list says they wait" "$OUT" "comes with the next reopen: mcp:usersrv"; hasnt "$n: not that it has them" "$OUT" "didn't leave it out"
+  OUT=$("$FLEET" tools "$n"); has "$n: the list says they wait" "$(printf '%s' "$OUT" | grep -E 'comes with the next reopen|not there yet: ')" ": mcp:usersrv"; hasnt "$n: not that it has them" "$OUT" "didn't leave it out"
 done
-has "the browser too" "$("$FLEET" tools "${C}s")" "comes with the next reopen: mcp:usersrv, browser"
+has "the browser too" "$("$FLEET" tools "${C}s")" "on its way, not there yet: mcp:usersrv, browser"
 start --cli codex --tools all,mcp:usersrv "${C}u" prompt "$T/p.txt"; eq "all and a server that is switched off" 0 "$RC"
+edit --arg n "${C}u" '.[$n].session_id = "stub-codex-session-u"'
 has "it waits" "$("$FLEET" tools "${C}u")" "comes with the next reopen: mcp:usersrv"
 in_ "${C}u" "fleet tools ask mcp:usersrv --why x"; has "an ask says so" "$OUT" "approved already"
 hasnt "not that it has it" "$OUT" "didn't leave it out"
 printf '[mcp_servers.usersrv]\ncommand = "x"\n' > "$CODEX_HOME/config.toml"
-in_ ROUTE "fleet tools add ${C}u mcp:usersrv"; has "so does an add, once it is on again" "$OUT" "comes with its next reopen"
+in_ ROUTE "fleet tools add ${C}u mcp:usersrv"; has "so does an add, once it is on again" "$OUT" "on its way, not there yet"
 cp "$T/codex.toml.all" "$CODEX_HOME/config.toml"
 start --cli kiro --tools base "$K" prompt "$T/p.txt"; eq "a Kiro lane" 0 "$RC"
 in_ ROUTE "fleet tools add $K web"; eq "it has everything: nothing to add" 0 "$RC"; has "says so" "$OUT" "nothing to add"
@@ -440,26 +436,22 @@ sys.path.insert(0, sys.argv[1])
 import fleet_tools_ask as a
 for row in ({"cli": "opencode"}, {"cli": "claude", "transport": "acp"}, {"cli": "claude"}, {"cli": "codex"}):
     row = dict(row, goalFile="/g.json")
-    for text in (a.approved_text(["T7"], ["web"], "", row, "route", ["web"]),
+    for text in (a.approved_text(["T7"], ["web"], "", row, "route"),
                  a.denied_text({"id": "T7", "name": "web", "answer": "no"}, row, "route")):
         print(int("Go on with /g.json, but not with a step ROUTE still holds." in text), end="")
 print()
-text = a.approved_text(["T7"], ["web"], "", {"cli": "claude"}, "route", ["web"])
-print("fleet-goal" in text, "end your turn" in text)
-mixed = a.approved_text(["T7"], ["web", "tool:Artifact"], "", {"cli": "claude"}, "route", ["web"])
-print("mixed", "approved: web, tool:Artifact. Your last start didn't leave out tool:Artifact, so that needs no reopen. A tool only" in mixed, "didn't leave out" in text)
+text = a.approved_text(["T7"], ["web"], "", {"cli": "claude"}, "route")
+print("fleet-goal" in text, a.wait_line({}, "T7") == "end your turn")
+print("had", "didn't leave it out, so there is no reopen to wait for" in a.approved_text(["T7"], ["web"], "", {"cli": "claude"}, "route", had=True), "Added: web." in text)
 line = a.wait_line({"goalFile": "/my goals/x.json"}, "T1")
 print("fleet-goal wait '/my goals/x.json' --on ROUTE" in line)
-opened = " This message opened it again"
-a._deliver = lambda *x: (True, "delivered R -> L (inbox written; the fleet is paused)")
-a._tell_lane("L", "the text", "Approved", opened)
 a._deliver = lambda *x: (False, "reopen FAILED: no pane")
-print(a._tell_lane("L", "the text", "Approved", opened))
+print(a._tell_lane("L", "the text", "Approved"))
 E
 eq "OpenCode and ACP lanes, which nothing arms again, hear to go on with the goal" 11110000 "$(sed -n 1p "$T/unit.out")"
 eq "a lane without a goal ends its turn" "False True" "$(sed -n 2p "$T/unit.out")"
 eq "a goal path with a space is quoted" True "$(sed -n 4p "$T/unit.out")"
-eq "a yes to one it has and one it hasn't: the text to the lane says which one needs no reopen" "mixed True False" "$(sed -n 3p "$T/unit.out")"
+eq "what it had needs no reopen; Added is for what a check has seen" "had True True" "$(sed -n 3p "$T/unit.out")"
 cat > "$T/odd.py" <<'E'
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
@@ -469,7 +461,7 @@ a._answerer, a._asker = lambda: ("route", "ROUTE"), lambda: "L"
 a._deliver = lambda frm, to, text: (told.append(text), (True, "test"))[1]
 R = os.path.join(os.environ["FLEET_STATE"], "roster.json")
 BLOCK = ["Workflow", "ScheduleWakeup", "ReportFindings"]
-row = {"name": "L", "cli": "claude", "role": "worker", "status": "live", "dir": sys.argv[2], "keepTools": "",
+row = {"name": "L", "cli": "claude", "role": "worker", "status": "live", "dir": sys.argv[2], "keepTools": "", "session_id": "0198a1b2-0000-7000-8000-000000000009",
        "blockedTools": ",".join(BLOCK),
        "tools": {"answer": "unanswered", "out": ["tool:" + b for b in BLOCK], "adds": [], "asks": []}}
 
@@ -552,10 +544,10 @@ run("imported, has it", "add", "L", "base")
 E
 mkdir -p "$T/odd"; FLEET_STATE=$T/odd python3 -u "$T/odd.py" "$KIT/lib" "$T/oddwork" > "$T/odd.out" 2>&1
 part() { awk -v h="== $1" '/^== /{p=($0==h);next} p' "$T/odd.out"; }
-has "adds that cover all answer an ask for all" "$(part "each of all")" "state approved"
-has "all, once each of them is approved, comes with the reopen" "$(part "all again")" "comes with its next reopen"
-has "and sends nothing more" "$(part "all again")" "rc 0 told 2"
-has "an ask for all then says the same" "$(part "ask all again")" "approved already"
+has "adds that cover all answer an ask for all" "$(part "each of all")" "state coming"
+has "all, once each of them is approved, is on its way" "$(part "all again")" "on its way, not there yet"
+has "and sends nothing more" "$(part "all again")" "rc 0 told 1"
+has "an ask for all then says the same" "$(part "ask all again")" "on its way, not there yet"
 has "a server name with a line break is refused" "$(part "evil name")" "rc 1 told 0"
 has "control: the list of what can be asked for names it" "$(part "evil list")" "evil"
 hasnt "without its raw characters" "$(cat "$T/odd.out")" "$(printf '\033')"
@@ -579,8 +571,8 @@ for k in "imported" "imported, answered"; do
   has "$k: what its first start leaves out is not known" "$(part "$k")" "left out: known once it has started here"
 done
 has "imported: an add is taken" "$(part "imported add")" "Approved for L: tool:Artifact"
-has "and waits" "$(part "imported add again")" "comes with its next reopen"
-has "and is listed so" "$(part "imported then")" "comes with the next reopen: tool:Artifact"
+has "and waits" "$(part "imported add again")" "on its way, not there yet"
+has "and is listed so" "$(part "imported then")" "not there yet: tool:Artifact"
 has "a start that gave Artifact by the box's setting: nothing to ask" "$(part "artifact on")" "didn't leave it out"
 has "an add its new CLI can't give says so" "$(part "moved to codex")" "approved, but codex can't give it: tool:Workflow"
 has "a CLI that leaves nothing out: no claim about an add" "$(part "on kiro")" "left out: nothing, kiro starts with everything it has"
@@ -591,7 +583,7 @@ has "an ask still open when a setting gives Artifact: a yes sends nobody to a re
 hasnt "nothing says that the lane has it: no check has seen it" "$(part "yes to what it has")" "has it"
 eq "and stays" "$(part "it stays" | tail -1)" 'saved ["tool:Artifact"] [] approved'
 has "a yes to one it has and one it hasn't names both" "$(part "mixed yes")" "Approved for L: web, tool:Artifact (T"
-has "and which one waits" "$(part "mixed yes")" "doesn't have web yet"
+has "and that it is on its way" "$(part "mixed yes")" "not there yet"
 eq "a name this kit doesn't know isn't promised" "approved, comes with the next reopen: web" "$(part "newer kit" | grep 'comes with')"
 has "it says why not" "$(part "newer kit")" "approved, but unknown name 'newgroup'"
 has "still no start here" "$(part "imported out")" "out None"
@@ -600,7 +592,6 @@ has "no last start is made up" "$(part "imported, has it")" "at its first start 
 has "a counter beyond any id starts anew" "$(part "huge counter")" "rc 0"
 has "and its row can be read" "$(part "its row")" "rc 0"
 has "a message that doesn't get through: the text, to send by hand" "$(cat "$T/unit.out")" "was not told (reopen FAILED: no pane). Send it with peer_send:"
-hasnt "without a reopen nothing says that the message opened it" "$(cat "$T/unit.out")" "This message opened it"
 eq "and it is no success" 1 "$(tail -1 "$T/unit.out")"
 
 echo "FAILS=$FAILS"

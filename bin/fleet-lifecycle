@@ -1378,6 +1378,7 @@ def cmd_all_facts(args):
             f["paneAlive"] = state in (po.OWN, po.PANELESS)
         fs.append(f)
         f["shell"] = bool(f["paneAlive"] and f["cli"] == "claude" and claude_bg_shell(f.get("session_id")))
+        f["goalWait"] = bool(goal_wait(name))  # issue #1161
         if args == ["files"]:  # issue #1062: for fleet idle-compact only, which reads the transcripts
             find = {"claude": claude_file, "codex": codex_file, "kiro": kiro_msgs, "agy": agy_file}.get(f["cli"])
             f["file"] = find(f["session_id"]) if find and f.get("session_id") else None
@@ -1757,6 +1758,27 @@ def rearm_tick(args):
             print(ln, file=sys.stderr if "--json" in args else sys.stdout)
 
 
+def tools_tick(args):
+    """Issue #1161: go on with an add of a tool that was cut off, else start the next one whose lane can be closed now
+    (lib/fleet_tools_apply.py tick): one per run, detached. Skipped with FLEET_TICK_READONLY=1; its lines go to stderr
+    under --json. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or os.environ.get("FLEET_TICK_READONLY") == "1" \
+            or not any(isinstance(e, dict) and e.get("toolsPending") for e in load_roster().values()):
+        return
+    try:
+        p = subprocess.run([sys.executable, os.path.join(lib, "fleet_tools_apply.py"), "tick"], capture_output=True, text=True,
+                           timeout=110, env=dict(os.environ, FLEET_STATE=STATE))
+    except (OSError, subprocess.SubprocessError) as e:
+        print("WARN tools tick: %s" % e, file=sys.stderr)
+        return
+    if p.returncode:
+        print("WARN tools tick: %s" % ((p.stderr.strip().splitlines() or ["rc=%d" % p.returncode])[-1]), file=sys.stderr)
+    for ln in p.stdout.splitlines():
+        if ln.startswith("TOOLS "):
+            print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+
+
 def compact_loop_tick(args):
     """Issue #975: the live worker lanes that compact again and again with no progress (lib/fleet_compact_loop.py): an
     OpenCode lane's goal loop is stopped, the row marked stalled, ROUTE and DECIDE told once. Skipped with
@@ -1800,6 +1822,7 @@ def cmd_tick(args):
         return
     compact_loop_tick(args)
     rearm_tick(args)
+    tools_tick(args)
     tick_hooks(args)
     pr_ledger_tick(args)
     relay_tick(args)
@@ -1818,6 +1841,7 @@ def cmd_tick_hooks(args):
         print(ln)
     compact_loop_tick(args)  # issue #975: a compaction loop ran 2 hours while ROUTE did not tick
     rearm_tick(args)  # issue #902: ROUTE may not tick for a long time; this job runs every 2 minutes
+    tools_tick(args)  # issue #1161
     relay_tick(args)
     after_turn(args)
 
@@ -2622,6 +2646,9 @@ def cmd_restoreplan(args):
                 action, why = "skip", "not a standing desk; fleet tick looks after its jobs and starts it when one needs it"
             else:
                 action, why = "desk", "desk pane dead"
+        elif role == "worker" and isinstance(e.get("toolsPending"), dict) and e["toolsPending"].get("step") not in (None, "waiting") \
+                and not e.get("nightParked"):  # issue #1161: that code knows how far it is, and tells the lane
+            action, why = "tools", "a new tool was on its way when this stopped (step %s)" % e["toolsPending"]["step"]
         elif alive:
             action, why = ("clear", "live again; restore marker cleared") if pend else ("skip", "live")
         elif pend and status in ("parked", "done"):
@@ -2964,8 +2991,10 @@ cmd_park() {
   fi
   # side runs follow the parent (issue #18); a failure here warns and never blocks the park
   # issue #505: the move to 1.0 may give up below because the lane is busy, so there they end after the pane
-  [ "${FLEET_PARK_IF_IDLE:-}" = 1 ] || park_sides "$name" $keep
+  # issue #1161: so may a park that brings a lane a new tool
+  [ "${FLEET_PARK_IF_IDLE:-}${FLEET_PARK_TOOLS_ADD:-}" != "" ] || park_sides "$name" $keep
   if [ "$(roster_get "$name" transport)" = acp ]; then  # issue #291: no pane (and no /compact to type); the host ends it
+    tools_add_may_close "$name"
     local arc=0  # issue #494: 0 ended, 3 nothing was running, else something still runs or can't be confirmed
     res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name" --tree $keep) || arc=$?
     case $arc in 0|3) ;; *)
@@ -2993,6 +3022,7 @@ cmd_park() {
       echo "FAIL $name is busy (${v:-no reason given}); not parked" >&2
       exit 75
     fi
+    tools_add_may_close "$name"
     tm send-keys -t "$pane" C-c 2>/dev/null || true
     sleep "$PARK_CC_GAP"
     tm send-keys -t "$pane" C-c 2>/dev/null || true
@@ -3009,7 +3039,7 @@ cmd_park() {
   elif lane_alive "$name" "$pane"; then
     die "can't tell whether pane $pane is still $name's, so it was not closed; not parked"
   fi
-  [ "${FLEET_PARK_IF_IDLE:-}" != 1 ] || park_sides "$name" $keep
+  [ "${FLEET_PARK_IF_IDLE:-}${FLEET_PARK_TOOLS_ADD:-}" = "" ] || park_sides "$name" $keep
   if [ -n "$keep" ]; then  # and a side run kept since the first read
     kept=$(kept_sides "$name") || die "can't tell which side runs of $name to keep, so its leftover processes were not ended; not parked"
     skip="$skip $kept"
@@ -3048,6 +3078,16 @@ $(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($3, 1, 1
   park_unmet_notice "$name" "$gs" "$night"
   # issue #84: a parked lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the park
   python3 "$HERE/../lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
+}
+
+tools_add_may_close() { # name -> issue #1161: a park for a new tool looks once more right before it closes the lane, since all
+  # of the above takes seconds; a lane that got busy stays as it is (exit 75)
+  local why
+  [ "${FLEET_PARK_TOOLS_ADD:-}" = 1 ] || return 0
+  why=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_tools_apply.py" closeable "$1" 2>/dev/null) && return 0
+  rm -f "${STATE:?}/parking/${1:?}"
+  echo "FAIL $1: ${why:-it could not be checked}; not parked" >&2
+  exit 75
 }
 
 park_unmet_notice() { # name goal-state night -> issue #975: one passive line to DECIDE when a worker that a call of the
@@ -3331,6 +3371,10 @@ cmd_reopen() {
           and (.begun == [$e.at, $e.resumedAt] or ($e.launchPending == true and .session_id == $e.session_id))' "$STATE/restart/rolling.json" >/dev/null 2>&1; then
     export FLEET_REOPEN_SAME_SESSION=1
   fi
+  # issue #1161: a lane that is opened for a new tool, whoever opens it, keeps its conversation, and nobody is there for --yes
+  if [ "$fresh" = 0 ] && jq -e --arg n "$name" '.[$n].toolsPending.step | . != null and . != "waiting"' "$STATE/roster.json" >/dev/null 2>&1; then
+    export FLEET_REOPEN_SAME_SESSION=1 FLEET_REOPEN_NO_SPEND_GUARD=1
+  fi
   # issue #827: nor a desk while a fleet desks up holds the desks layout lock (#228). This reopen would hold the desk's
   # lane lock while its own desks up waits on the layout lock, and the running desks up needs that lane lock to start
   # the desk: it fails. The message waits in the inbox; that desks up, or the next wake, brings the desk back.
@@ -3593,7 +3637,7 @@ cmd_restore() {
   fi
 
   echo "== lanes (live worker, goal active or live before fleet tmux-socket restart, pane dead: park, then reopen on its own session id)"
-  for n in $(printf '%s\n' "$plan" | jq -r 'select(.action == "restore" or .action == "reopen" or .action == "clear") | .name'); do
+  for n in $(printf '%s\n' "$plan" | jq -r 'select(.action == "restore" or .action == "reopen" or .action == "clear" or .action == "tools") | .name'); do
     case $(printf '%s\n' "$plan" | jq -r --arg n "$n" 'select(.name == $n) | .action') in
       restore)
         if [ "$dry" = 1 ]; then echo "would run: fleet park $n --no-compact; fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
@@ -3607,6 +3651,14 @@ cmd_restore() {
         if [ "$dry" = 1 ]; then echo "would run: fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
         if FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
           roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
+        else echo "FAIL $n not restored"; failed="$failed $n"
+        fi ;;
+      tools)  # issue #1161
+        if [ "$dry" = 1 ]; then echo "would go on with the new tool for $n: reopen it if it is down, look, tell it  (session $(roster_get "$n" session_id))"; continue; fi
+        if FLEET_ROLE= FLEET_STATE=$STATE FLEET_BIN=$fb python3 "$HERE/../lib/fleet_tools_apply.py" run "$n" $np; then
+          roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
+        elif FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_tools_apply.py" up "$n"; then  # only its tool waits, for the reason above
+          roster_merge "$n" '{"restorePending":null}'; echo "OK $n runs; its new tool comes later (fleet tick)"
         else echo "FAIL $n not restored"; failed="$failed $n"
         fi ;;
       clear)

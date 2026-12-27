@@ -2,12 +2,13 @@
 
   fleet tools [LANE]                         what a lane was given, what its last start left out, what it asked for
   fleet tools ask NAME --why TEXT            a worker lane, for itself only
-  fleet tools add LANE NAME[,NAME] [--why TEXT]
+  fleet tools add LANE NAME[,NAME] [--why TEXT] [--now]
   fleet tools deny ID --why TEXT             ROUTE, or the human in their own shell
 
 The records are in the lane's roster row, `tools.asks` and `tools.adds`, written in one locked update each. An add is an
-answer, not a tool: a CLI reads its tool set when it starts, so the tool comes with the lane's next reopen, and nothing
-here says that a lane has it: at most that its last start didn't leave it out. INTERFACES.md, "Lean tools", 7.
+answer, not a tool: a CLI reads its tool set when it starts, so lib/fleet_tools_apply.py closes the lane at a safe moment
+and opens it again on its own session. Until that has seen the tool, the ask is `coming` and nothing says that the lane
+has it. INTERFACES.md, "Lean tools", 7 and 8.
 """
 import argparse
 import json
@@ -25,16 +26,19 @@ import fleet_compact_cap  # noqa: E402
 import fleet_launch_tools as launch  # noqa: E402
 import fleet_mcp_direct  # noqa: E402
 import fleet_mesh  # noqa: E402
+import fleet_pause  # noqa: E402
 import fleet_roles  # noqa: E402
 import fleet_roster  # noqa: E402
 import fleet_tools  # noqa: E402
 from fleet_tools import BROWSER, ToolsError  # noqa: E402
 
-OPEN, APPROVED, DENIED = "open", "approved", "denied"
+OPEN, COMING, APPROVED, DENIED = "open", "coming", "approved", "denied"  # coming: a yes whose tool isn't there yet
+MARK = "toolsPending"  # the row's record of an add that is on its way (lib/fleet_tools_apply.py)
+ON_ITS_WAY = "approved, on its way, not there yet"
 ID = re.compile(r"T([1-9][0-9]{0,8})")
 WHY_MAX = 300
 USAGE = "usage: fleet tools [LANE] | fleet tools ask NAME --why TEXT\n" \
-        "       fleet tools add LANE NAME[,NAME] [--why TEXT] | fleet tools deny ID --why TEXT   (ROUTE or the human)"
+        "       fleet tools add LANE NAME[,NAME] [--why TEXT] [--now] | fleet tools deny ID --why TEXT   (ROUTE or the human)"
 
 
 class Refused(Exception):
@@ -54,7 +58,7 @@ class _Moved(Exception):
 def _good_ask(a):
     return isinstance(a, dict) and all(isinstance(a.get(k), str) for k in ("id", "name", "state", "why", "by")) \
         and isinstance(a.get("answer"), (str, type(None))) and bool(ID.fullmatch(a["id"])) \
-        and a["state"] in (OPEN, APPROVED, DENIED)
+        and a["state"] in (OPEN, COMING, APPROVED, DENIED)
 
 
 def _tools(name, row):
@@ -396,19 +400,20 @@ def _who(kind):
     return "" if kind == "route" else " by the human"
 
 
-def approved_text(ids, names, why, row, kind, later):
-    """later: those of the names that come with a reopen."""
+def approved_text(ids, names, why, row, kind, had=False, live=False):
+    """What the lane hears, once, after a check has seen the tools. had: its last start didn't leave them out. live: given
+    in the running session (OpenCode 1), without a reopen."""
     what = " and ".join(ids) or _s(names)
-    if not later:
-        return "%s approved%s: %s.%s Your last start didn't leave it out, so there is no reopen to wait for: go on. %s" % (
-            what, _who(kind), _s(names), " Why: %s." % why.rstrip(".") if why else "", _tail(row, what))
-    # It must hold for a lane that runs (no tool before a reopen) and for a parked one, which this message opens again.
-    have = [n for n in names if n not in later]
-    return "%s approved%s%s.%s%s A tool only comes when a session is closed and opened again. `fleet tools` tells you: as long " \
-        "as it says \"comes with the next reopen\" you don't have it. Then go on with the rest, and when nothing is left, " \
-        "%s. After that reopen, the \"Left out here\" line from your first start no longer counts for it, even if you still " \
-        "read it there. %s" % (what, _who(kind), ": " + _s(names) if ids else "", " Why: %s." % why.rstrip(".") if why else "",
-                               " Your last start didn't leave out %s, so that needs no reopen." % _s(have) if have else "", wait_line(row, " ".join(ids) or "reopen"), _tail(row, what))
+    text = "%s approved%s: %s.%s" % (what, _who(kind), _s(names), " Why: %s." % why.rstrip(".") if why else "")
+    if had:
+        return "%s Your last start didn't leave it out, so there is no reopen to wait for: go on. %s" % (text, _tail(row, what))
+    text += " Added: %s. Try it now, even if it failed before; if it isn't there, tell ROUTE what you see (peer_send)." % _s(names)
+    if live:
+        text += " You have it in this session; your subagents may not."
+    else:
+        text += " Your session was closed and opened again for it. The \"Left out here\" line from your first start no longer counts " \
+            "for %s, even if you still read it there, also after a compaction." % _s(names)
+    return "%s %s" % (text, _tail(row, what))
 
 
 def denied_text(ask, row, kind):
@@ -446,6 +451,9 @@ def ask(name, why):
             if a["state"] == OPEN:
                 raise Nothing("asked already, %s: ROUTE has not answered yet" % a["id"])
         if not _still_out(box, row, tools, [one]):
+            if isinstance(row.get(MARK), dict) and any(a["state"] == COMING for a in same) or _coming(row, one):
+                raise Nothing("%s is %s. You hear it when it is there. Keep working on the rest; when nothing else is left, %s" % (
+                    launch._shown(one), ON_ITS_WAY, wait_line(row, "reopen")))
             if _waits(box, row, tools, one):
                 raise Nothing("%s is approved already. It comes when this session is closed and opened again: when nothing "
                               "else is left, %s" % (launch._shown(one), wait_line(row, "reopen")))
@@ -475,10 +483,18 @@ def _answerer():
         raise Refused("only ROUTE, or the human in their own shell, can add or deny a tool: %s" % e)
 
 
-def _tell_lane(lane, text, done, opened=""):
-    """opened: what is only true when the message opened the lane again (a paused fleet, for one, holds that back)."""
+def _on_its_way(row):
+    mark = row.get(MARK) if isinstance(row.get(MARK), dict) else {}
+    return (mark.get("names") or []) + (mark.get("more") or [])
+
+
+def _coming(row, name):
+    return name in _on_its_way(row)
+
+
+def _tell_lane(lane, text, done):
     ok, said = _deliver(fleet_mesh.orch_name(), lane, text)  # in ROUTE's name, whoever answers: a wait on ROUTE goes by it
-    print(done + (opened if ok and said.startswith("reopened ") else ""))
+    print(done)
     if ok:
         print("Told %s: %s" % (lane, said))
         return 0
@@ -486,7 +502,19 @@ def _tell_lane(lane, text, done, opened=""):
     return 1
 
 
-def add(lane, given, why):
+def _can_reopen(lane, row):
+    """An add that needs a reopen is refused at once when no reopen can bring it."""
+    if "desktop" in _csv(row.get("needs")):
+        raise Refused("%s has the desktop, and such a lane is never closed and opened again. For another tool it needs a fresh "
+                      "lane" % lane)
+    if fleet_pause.on():
+        raise Refused("the fleet is paused, so no lane is closed or opened now. Add it after fleet resume")
+    if not row.get("session_id") and not _unstarted(row):
+        raise Refused("%s has no session id in its row, so it could not come back on its own session" % lane)
+
+
+def add(lane, given, why, now=False):
+    import fleet_tools_apply as apply
     kind, name = _answerer()
     names, why = [n.strip() for n in given.split(",")], one_line(why)
 
@@ -505,33 +533,58 @@ def add(lane, given, why):
                                        or a["name"] in tools["adds"]
                                        or a["name"] == "all" and tools["answer"] == launch.UNANSWERED and not _blocked(row)):
                 a.update(state=APPROVED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
-                done.append(a["id"])
+                done.append(a)
                 if a["name"] == "tool:Artifact" and a["name"] not in tools["adds"]:
                     _add(row, tools, [a["name"]], has=True)  # a setting gave it since the ask; the yes outlasts that setting
                     had.append(a["name"])
-        if new or done:
-            said = new + had or good
-            return said, done, row, [n for n in said if _waits(box, row, tools, n)]
+        mark = row.get(MARK) if isinstance(row.get(MARK), dict) else None
+        if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
+            mark = None  # an earlier lane's of this name
         wait = [n for n in good if _waits(box, row, tools, n)]
-        raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
-            "%s is approved for %s already, and comes with its next reopen" % (_s(wait), lane) if wait else
-            "%s gets %s at its first start here anyway" % (lane, _s(good)) if _unstarted(row) else
-            "the last start of %s didn't leave out %s" % (lane, _s(good))))
+        if not (new or done or wait and (not mark or now and not mark.get("now"))):
+            raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
+                "%s is %s, for %s" % (_s(wait), ON_ITS_WAY, lane) if wait else
+                "%s gets %s at its first start here anyway" % (lane, _s(good)) if _unstarted(row) else
+                "the last start of %s didn't leave out %s" % (lane, _s(good))))
+        said, ids = new + had or good, [a["id"] for a in done]
+        if any(_waits(box, row, tools, n) for n in said + [a["name"] for a in done]):
+            _can_reopen(lane, row)
+            for a in done:
+                a["state"] = COMING
+            if mark:  # one reopen brings them all
+                # past the check, `names` is what was seen and is told as added: a new one waits for the next reopen
+                to = ("more", "moreIds") if mark.get("step") in ("back", "telling") else ("names", "ids")
+                mark = dict(mark, **{k: list(dict.fromkeys((mark.get(k) or []) + v)) for k, v in zip(to, (said, ids))})
+                if to[0] == "names":
+                    mark.update(now=bool(mark.get("now") or now), why=why or mark.get("why") or "")
+                else:
+                    mark.update(moreNow=bool(mark.get("moreNow") or now), moreWhy=why or mark.get("moreWhy") or "")
+                mark.pop("waits", None)
+            else:
+                mark = apply.new_mark(said, ids, why, "%s:%s" % (kind, name), now, row.get("laneId"))
+            row[MARK] = mark
+            return said, ids, row, True
+        return said, ids, row, False
 
     new, ids, row, later = _change(lane, look, edit)
     _log("add", lane, ids=ids, names=new, why=why, by="%s:%s" % (kind, name))
-    opened, done = "", "Approved for %s: %s%s. " % (lane, _s(new), " (%s)" % ", ".join(ids) if ids else "")
+    done = "Approved for %s: %s%s. " % (lane, _s(new), " (%s)" % ", ".join(ids) if ids else "")
+    move = " From then on it can't move to a CLI without cdp-toolkit." if "browser" in new else ""
+    if not later:
+        return _tell_lane(lane, approved_text(ids, new, why, row, kind, had=True), done + "Its last start didn't leave it out, so it "
+                          "needs no reopen." + move)
+    done += "It is on its way, not there yet. "
     if row.get("status") == "parked" or fleet_mesh.stopped(row, lane):
-        done += "It isn't running."
-        opened = " This message opened it again. What that start left out: fleet tools %s." % lane
-    elif not later:
-        done += "Its last start didn't leave it out, so it needs no reopen."
+        done += "%s isn't running: it is opened for this if it waits for it, else its next start brings it." % lane
     else:
-        done += "%s doesn't have %s yet: it comes with its next reopen. Once it waits: fleet park %s, then fleet reopen %s." % (
-            lane, "it" if len(later) == len(new) else _s(later), lane, lane)
-    if "browser" in new:
-        done += " From then on it can't move to a CLI without cdp-toolkit."
-    return _tell_lane(lane, approved_text(ids, new, why, row, kind, later), done, opened)
+        done += "The kit closes %s and opens it again on its own session once its turn is over and nothing runs in it, or it waits " \
+            "for this." % lane
+        if not now and row.get("cli") not in (None, "claude") and not (row["cli"] == "opencode" and row.get("opencodeApi") != "v2"):
+            done += " %s doesn't show whether a background command runs, so if it doesn't wait for this: fleet tools add %s %s --now " \
+                "(that ends such a command, never a turn)." % (row["cli"], shlex.quote(lane), shlex.quote(",".join(new)))
+    print("%s%s\n%s hears it once a check has seen it. How far it is: fleet tools %s" % (done, move, lane, lane))
+    apply.spawn(lane)
+    return 0
 
 
 def deny(which, why):
@@ -546,7 +599,9 @@ def deny(which, why):
     def edit(roster, row, tools, seen):
         for a in tools["asks"]:
             if a["id"] == which:
-                if a["state"] != OPEN:
+                if a["state"] == COMING:
+                    _cancel(lane, row, tools, a)
+                elif a["state"] != OPEN:
                     raise Refused("%s is answered already: %s was %s%s. Nothing was changed or sent" % (
                         which, launch._shown(a["name"]), a["state"], " (%s)" % a["answer"] if a.get("answer") else ""))
                 a.update(state=DENIED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
@@ -557,6 +612,23 @@ def deny(which, why):
     _log("deny", lane, id=which, name=found["name"], why=why, by="%s:%s" % (kind, name))
     return _tell_lane(lane, denied_text(found, row, kind), "Denied, %s: %s for %s." % (
         which, launch._shown(found["name"]), lane))
+
+
+def _cancel(lane, row, tools, ask):
+    """Take back a yes whose tool is still on its way, as long as nothing was closed for it."""
+    mark, name = row.get(MARK), ask["name"]
+    if isinstance(mark, dict) and mark.get("step") != "waiting":
+        raise Refused("%s was closed for %s a moment ago and comes back with it, so it can't be denied any more. Nothing was "
+                      "changed or sent" % (lane, launch._shown(name)))
+    if name not in tools["adds"]:
+        raise Refused("%s was added to %s as part of %s, so it can't be taken back alone. Nothing was changed or sent" % (
+            launch._shown(name), lane, _s(tools["adds"])))
+    tools["adds"].remove(name)
+    if tools["answer"] == launch.UNANSWERED:
+        row["keepTools"] = ",".join(n for n in _csv(row.get("keepTools")) if "tool:" + n != name)
+    if isinstance(mark, dict):
+        mark = dict(mark, names=[n for n in mark["names"] if n != name], ids=[i for i in mark["ids"] if i != ask["id"]])
+        row[MARK] = mark if mark["names"] else None
 
 
 def _find(which):
@@ -604,6 +676,11 @@ def show(lane):
         left = ["nothing, %s it has" % full]
     if since:
         print("approved, and the last start didn't leave it out: %s" % _s(since))
+    mark = row.get(MARK) if isinstance(row.get(MARK), dict) else {}
+    coming = [n for n in waiting if n in _on_its_way(row)]
+    waiting = [n for n in waiting if n not in coming]
+    if coming:
+        print("%s: %s%s" % (ON_ITS_WAY, _s(coming), " (now: %s)" % one_line(str(mark["waits"])) if mark.get("waits") else ""))
     if waiting:
         print("approved, comes with the next reopen: %s%s" % (_s(waiting), " (a server only if this box can give it then)" if any(
             n == "browser" or n.startswith("mcp:") for n in waiting) else ""))
@@ -611,7 +688,7 @@ def show(lane):
         print("approved, but %s: %s" % (why, launch._shown(n)))
     print("left out: %s" % ("known once it has started here" if _unstarted(row) else _s(left) or "nothing"))
     for a in tools["asks"]:
-        print("asked: %s %s, %s%s" % (a["id"], launch._shown(a["name"]), a["state"],
+        print("asked: %s %s, %s%s" % (a["id"], launch._shown(a["name"]), ON_ITS_WAY if a["state"] == COMING else a["state"],
                                       ": " + one_line(a["answer"]) if a.get("answer") else ""))
     return 0
 
@@ -653,10 +730,12 @@ def main(argv):
         for k in {"ask": ("name",), "add": ("lane", "names"), "deny": ("id",)}[argv[0]]:
             p.add_argument(k)
         p.add_argument("--why", default="")
+        if argv[0] == "add":
+            p.add_argument("--now", action="store_true")
         o = p.parse_args(argv[1:])
         if argv[0] == "ask":
             return ask(o.name, o.why)
-        return add(o.lane, o.names, o.why) if argv[0] == "add" else deny(o.id, o.why)
+        return add(o.lane, o.names, o.why, o.now) if argv[0] == "add" else deny(o.id, o.why)
     except Nothing as e:
         print(e)
         return 0

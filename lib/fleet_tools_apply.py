@@ -1,0 +1,723 @@
+"""Brings a tool that ROUTE or the human added to the lane that waits for it (issue #1161). INTERFACES.md, "Lean tools", 8.
+
+  fleet_tools_apply.py run LANE [--no-proof]   go on with this lane's add from where it is, under the lane's own lock
+  fleet_tools_apply.py tick                    one add, detached (fleet tick, with and without --hooks-only)
+  fleet_tools_apply.py closeable LANE          exit 0 when the lane may be closed for it right now; else the reason
+  fleet_tools_apply.py up LANE                 exit 0 when the lane runs (for `fleet restore`)
+
+A CLI reads its tool set when it starts, so the lane is closed and opened again on its own session. `toolsPending` in its
+roster row says how far that is, and is written before each step, so a run that is killed is finished by the next one:
+
+  waiting  nothing is closed yet; the add can still be denied
+  closing  the lane is being parked
+  opening  it is being opened with the tool
+  back     that failed: it is being opened with the set it had
+  telling  a check has looked; the lane, or ROUTE, is being told, and then `toolsPending` goes
+
+A run goes by what it sees, not by the step alone: a lane that still runs was not closed, so it is asked again whether it
+may be. An OpenCode 1 lane whose tool is only held back by a permission gets it in its running session.
+"""
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import fleet_launch_tools as launch  # noqa: E402
+import fleet_mesh as mesh  # noqa: E402
+import fleet_move as move  # noqa: E402
+import fleet_opencode_idle as oc  # noqa: E402
+import fleet_pane_owner as panes  # noqa: E402
+import fleet_pause  # noqa: E402
+import fleet_roles  # noqa: E402
+import fleet_roster  # noqa: E402
+import fleet_tools  # noqa: E402
+import fleet_tools_ask as asks  # noqa: E402
+
+MARK = asks.MARK
+TRIES = 3
+HTTP_WAIT = 20  # seconds an OpenCode server gets to connect its MCP servers after a start
+
+
+class Wait(Exception):
+    """Nothing can be done now, and why. It uses up no try."""
+
+
+def _die(point):
+    """Tests: a run that is killed at this point."""
+    if os.environ.get("FLEET_TOOLS_APPLY_DIE") == point:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def new_mark(names, ids, why, by, now, lane_id=None):
+    return {"laneId": lane_id, "id": uuid.uuid4().hex[:12], "step": "waiting", "names": list(names), "ids": list(ids), "why": why, "by": by,
+            "now": bool(now), "tries": 0, "at": launch._now()}
+
+
+# ---- the row -----------------------------------------------------------------------------------------------------
+
+def _row(lane):
+    row = asks._load().get(lane)
+    return row if isinstance(row, dict) else {}
+
+
+def _mark(row):
+    m = row.get(MARK)
+    ok = isinstance(m, dict) and isinstance(m.get("step"), str) and all(isinstance(m.get(k), list) for k in ("names", "ids"))
+    return m if ok else None
+
+
+def _edit(lane, fn):
+    """fn(row, tools, mark) under the roster lock, on copies; what it changed is written. -> what fn returns"""
+    got = []
+
+    def apply(roster):
+        row = roster.get(lane)
+        m = _mark(row) if isinstance(row, dict) else None
+        if not m:
+            raise Wait("the add is gone from its row")
+        row, tools, m = dict(row), asks._tools(lane, row), json.loads(json.dumps(m))
+        unstarted = asks._unstarted(row)
+        got.append(fn(row, tools, m))
+        if unstarted:
+            tools["out"] = None
+        if row.get("tools") is not None:
+            row["tools"] = tools
+        row[MARK] = m if m.get("step") else None
+        roster[lane] = row
+        return roster
+    fleet_roster.update(apply, launch.state_dir())
+    return got[-1]
+
+
+def _set(lane, **patch):
+    return _edit(lane, lambda row, tools, m: m.update(patch))
+
+
+def _start_of(row):
+    return [row.get("at"), row.get("resumedAt")]
+
+
+def _alive(lane, row):
+    if row.get("transport") == "acp":
+        return bool(mesh.acp_alive(lane))
+    snap = panes.snapshot()
+    st = panes.UNKNOWN if snap is None else panes.state(lane, row.get("pane"), snap, no_dead=True, entry=row)
+    if st == panes.UNKNOWN:
+        raise Wait("can't tell whether its pane is still its own")
+    return row.get("status", "live") == "live" and st in (panes.OWN, panes.PANELESS)
+
+
+# ---- may it be closed --------------------------------------------------------------------------------------------
+
+def _facts(lane):
+    p = subprocess.run([os.path.join(ROOT, "bin", "fleet-lifecycle"), "all-facts", "--names", lane], capture_output=True,
+                       text=True, timeout=60, stdin=subprocess.DEVNULL)
+    try:
+        return json.loads(p.stdout)[0]
+    except (ValueError, IndexError):
+        raise Wait("its state can't be read: %s" % (p.stderr.strip()[-200:] or "no answer")) from None
+
+
+def _rows(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict):
+                yield r
+
+
+def _claude_turn(r):
+    """Does this transcript row begin a turn, or hand a running one something new? A compaction does neither."""
+    if r.get("isSidechain") or r.get("isCompactSummary"):
+        return False
+    att = r.get("attachment")
+    if isinstance(att, dict):
+        return att.get("type") == "queued_command"
+    if r.get("type") != "user":
+        return False
+    c = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+    if isinstance(c, list):
+        return not (c and all(isinstance(x, dict) and x.get("type") == "tool_result" for x in c))
+    return not (isinstance(c, str) and c.lstrip().startswith(
+        ("<command-name>/compact", "<local-command-caveat>", "<local-command-stdout>Compacted")))
+
+
+def newer_turn(row, at):
+    """Why the lane's wait no longer speaks for it, or None: something began a turn since. What can't be read is a reason."""
+    since, cli, sid = mesh._iso_epoch(at), row.get("cli") or "claude", row.get("session_id")
+    if since is None or not sid:
+        return "when its wait began can't be read"
+    try:
+        if cli == "claude":
+            path = mesh._claude_transcript(sid)
+            if not path:
+                return "its transcript can't be found"
+            times = [r.get("timestamp") for r in _rows(path) if _claude_turn(r)]
+        elif cli == "codex":
+            home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+            files = glob.glob(os.path.join(glob.escape(home), "sessions", "**", "rollout-*%s.jsonl" % glob.escape(sid)), recursive=True)
+            if not files:
+                return "its transcript can't be found"
+            times = [r.get("timestamp") for f in files for r in _rows(f)
+                     if isinstance(r.get("payload"), dict) and r["payload"].get("type") in ("task_started", "turn_started")]
+        elif cli == "opencode" and row.get("opencodeApi") != "v2":
+            got = oc._ask(row.get("port"), "/session/%s/message" % sid, time.monotonic() + 10)
+            times = [m["info"]["time"]["created"] / 1000 for m in got if m["info"]["role"] == "user"]
+        else:
+            return "%s doesn't show whether it has worked since its wait began" % cli
+    except (OSError, oc.ServerError, KeyError, TypeError, AttributeError) as e:
+        return "its transcript can't be read (%s)" % type(e).__name__
+    for t in times:
+        t = t if isinstance(t, (int, float)) else mesh._iso_epoch(t)
+        if t is None or t >= since:
+            return "it has had a new turn since its wait began"
+    return None
+
+
+def agreed(lane, row, m, facts):
+    """None when the lane waits for this add, by its own `fleet-goal wait` that still holds; else why not."""
+    w = mesh.read_goal_wait(lane) if facts.get("goalWait") else None
+    if not isinstance(w, dict):
+        return "it isn't on a wait"
+    try:
+        with open(w["goal"], encoding="utf-8") as f:
+            calls = json.load(f).get("openCalls") or []
+        held = [c for c in calls if (w.get("holds") or {}).get(c.get("id")) == "ROUTE" and c.get("status") == "open"]
+        said = " ".join(str(c.get("question") or "") for c in held)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "what it waits for can't be read in its goal file"
+    words = re.findall(r"[A-Za-z0-9]+", said)
+    if not (set(words) & set(m["ids"]) or re.search(r"\btools reopen\b", said)):
+        return "it waits for something else"
+    return newer_turn(row, w.get("at"))
+
+
+def closeable(lane, row, m):
+    """(None, may its background commands end) or (why not now, None). An open turn always holds it, also with --now."""
+    f = _facts(lane)
+    if f.get("turn") != "idle":
+        return {"open": "it is in a turn", "dialog": "a dialog is open in it"}.get(f.get("turn"), "can't tell whether it is in a turn"), None
+    if f.get("unreadYoung"):
+        return "it has a message it hasn't read yet", None
+    if row.get("transport") != "acp":
+        idle, why = mesh.restart_idle(row.get("pane"), lane, touch=False)
+        if not idle:
+            return why, None
+    why = agreed(lane, row, m, f)
+    if why is None or m.get("now"):
+        return None, True
+    cli = row.get("cli") or "claude"
+    if cli != "claude" and not (cli == "opencode" and row.get("opencodeApi") != "v2"):
+        return "%s, and %s doesn't show whether a background command runs: fleet tools add %s %s --now closes it once its turn " \
+            "is over" % (why, cli, lane, ",".join(m["names"])), None
+    if f.get("shell") or f.get("bgShell"):
+        return "%s, and it has a background command running" % why, None
+    if f.get("sides"):
+        return "%s, and it has a side run" % why, None
+    p = subprocess.run([sys.executable, os.path.join(HERE, "fleet_pr_loop.py"), "lane-state", lane], capture_output=True, text=True, timeout=60)
+    if p.stdout.strip() and not f.get("goalWait"):
+        return "its PR waits on us", None
+    return None, False
+
+
+# ---- is the tool there -------------------------------------------------------------------------------------------
+
+def _script(lane):
+    try:
+        with open(os.path.join(launch.state_dir(), "launch", lane + ".sh"), encoding="utf-8") as f:
+            return f.read().replace("\\", "")
+    except OSError:
+        return None
+
+
+def _server(name):
+    return fleet_tools.BROWSER if name == "browser" else name[4:] if name.startswith("mcp:") else None
+
+
+def _held(lane, row, name):
+    """Why the running session doesn't have it, by what it was started with (OpenCode 1: by what its server says); or None."""
+    cli, server = row.get("cli") or "claude", _server(name)
+    if cli == "opencode" and row.get("opencodeApi") != "v2":
+        return _opencode_lacks(row, name)
+    body = _script(lane)
+    if body is None:
+        return "its launch script can't be read"
+    if cli == "claude":
+        deny = [x for part in re.findall(r"--disallowed-tools=([^\s'\"]+)", body) for x in part.split(",")]
+        if server:
+            own = "mcp__" + re.sub(r"[^A-Za-z0-9_-]", "_", server)
+            return "it was started with %s switched off" % server if any(d == own or d.startswith(own + "__") for d in deny) else None
+        off = [t for t in fleet_tools.CLAUDE.get(name, ()) if t in deny]
+        return "it was started without %s" % ", ".join(off) if off else None
+    if cli == "codex" and server and re.search(r"mcp_servers\.[\"']*%s[\"']*\.enabled=false" % re.escape(server), body):
+        return "it was started with %s switched off" % server
+    return None
+
+
+# ---- OpenCode 1, in the running session ----------------------------------------------------------------------------
+
+def _patterns(name):
+    server = _server(name)
+    return [fleet_tools.opencode_prefix(server) + "*"] if server else list(fleet_tools.OPENCODE.get(name, ()))
+
+
+def _role_rules():
+    """The permissions the worker's role file sets. No add may ever send an allow for one: the session's rule would win."""
+    with open(os.path.join(ROOT, "roles", "worker.opencode.json"), encoding="utf-8") as f:
+        return set(json.load(f)["permission"])
+
+
+def _denied(rules, pattern):
+    rule = rules.get(pattern) if isinstance(rules, dict) else None
+    return rule == "deny" or isinstance(rule, dict) and rule.get("*") == "deny"
+
+
+def _session_rules(row, end):
+    got = oc._ask(row.get("port"), "/session/%s" % row.get("session_id"), end)
+    rules = got.get("permission") if isinstance(got, dict) else None
+    return [r for r in rules if isinstance(r, dict)] if isinstance(rules, list) else []
+
+
+def _allowed(rules, pattern):
+    last = [r for r in rules if r.get("permission") == pattern and r.get("pattern") == "*"]
+    return bool(last) and last[-1].get("action") == "allow"
+
+
+def _opencode_lacks(row, name):
+    end = time.monotonic() + HTTP_WAIT
+    server, wanted, last = _server(name), _patterns(name), "its server doesn't answer"
+    while True:
+        try:
+            config, mine = oc._ask(row.get("port"), "/config", end), _session_rules(row, end)
+            shut = [p for p in wanted if _denied(config.get("permission"), p) and not _allowed(mine, p)]
+            if shut:
+                return "its server still denies %s" % ", ".join(shut)
+            if not server:
+                return None
+            state = oc._ask(row.get("port"), "/mcp", end).get(server)
+            state = state.get("status") if isinstance(state, dict) else "missing"
+            if state == "connected":
+                return None
+            last = "OpenCode says %s is %s" % (server, state)
+            if state in ("disabled", "failed", "needs_auth", "needs_client_registration"):
+                return last
+        except oc.ServerError as e:
+            last = str(e)
+        except AttributeError:
+            last = "its server gave an unexpected answer"
+        if time.monotonic() + 1 > end:
+            return last
+        time.sleep(0.5)
+
+
+def live_add(row, names):
+    """Give an OpenCode 1 lane these tools in its running session. True when a look afterwards finds them all; False when
+    one of them needs a reopen, and then nothing was sent."""
+    if row.get("cli") != "opencode" or row.get("opencodeApi") == "v2" or row.get("transport") == "acp":
+        return False
+    end = time.monotonic() + 15
+    try:
+        config, own = oc._ask(row.get("port"), "/config", end), _role_rules()
+        wanted = []
+        for n in names:
+            server, pats = _server(n), _patterns(n)
+            if not pats or own & set(pats) or not all(_denied(config.get("permission"), p) for p in pats):
+                return False
+            if server:
+                state = oc._ask(row.get("port"), "/mcp", end).get(server)
+                if not isinstance(state, dict) or state.get("status") != "connected":
+                    return False
+            wanted += pats
+        mine = _session_rules(row, end)
+        more = [{"permission": p, "pattern": "*", "action": "allow"} for p in wanted if not _allowed(mine, p)]
+        if more:
+            oc._ask(row.get("port"), "/session/%s" % row.get("session_id"), end, body={"permission": mine + more}, method="PATCH")
+        _die("live-sent")
+        mine = _session_rules(row, end)
+        return all(_allowed(mine, p) for p in wanted)
+    except (oc.ServerError, AttributeError, OSError, ValueError, KeyError):
+        return False
+
+
+# ---- the steps ---------------------------------------------------------------------------------------------------
+
+def _gates(lane, row, m):
+    """What stops every step, and uses up no try. -> the lane's box"""
+    if fleet_pause.on():
+        raise Wait("the fleet is paused")
+    if move.pending(lane):
+        raise Wait("it is being moved to another CLI")
+    try:
+        fleet_roles.mcp_deny_strict("worker")
+        return asks.Box(lane, row, m["names"])
+    except (fleet_roles.McpDenyError, asks.Refused) as e:
+        raise Wait(str(e)) from None
+
+
+def _call(lane, fd, argv, **env):
+    p = subprocess.run(argv, env=dict(move.locked_env(lane, fd), FLEET_ROLE="", FLEET_NAME="", FLEET_STATE=launch.state_dir(), **env),
+                       pass_fds=(fd,), stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True)
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+def _last(text):
+    lines = [ln for ln in text.splitlines() if ln.startswith(("FAIL", "die"))] or text.splitlines()
+    return asks.one_line(lines[-1]) if lines else "no reason given"
+
+
+def _reopen(lane, fd, no_proof):
+    row = _row(lane)
+    if row.get("transport") != "acp":  # a start that was cut off before it wrote the row leaves a pane nobody knows
+        for pane in move.owned_panes(lane):
+            subprocess.run(panes.tmux_argv("kill-pane", "-t", pane), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    argv = [os.environ.get("FLEET_BIN") or os.path.join(ROOT, "bin", "fleet"), "reopen", lane] + (["--no-proof"] if no_proof else [])
+    rc, text = _call(lane, fd, argv, FLEET_REOPEN_SAME_SESSION="1", FLEET_REOPEN_NO_SPEND_GUARD="1")
+    return rc == 0, _last(text)
+
+
+def _undo(row, tools, names):
+    """The names are no longer added: the next start leaves them out again."""
+    tools["adds"] = [n for n in tools["adds"] if n not in names]
+    if tools["answer"] == launch.UNANSWERED:
+        gone = [n[len("tool:"):] for n in names if n.startswith("tool:")]
+        row["keepTools"] = ",".join(n for n in asks._csv(row.get("keepTools")) if n not in gone)
+
+
+def _open_again(tools, ids):
+    for a in tools["asks"]:
+        if a["id"] in ids and a["state"] == asks.COMING:
+            a["state"] = asks.OPEN
+            for k in ("answer", "answeredAt", "answeredBy"):
+                a.pop(k, None)
+
+
+def _give_back(lane, why, step, final=False):
+    """The add didn't work: take it out of the row and leave its asks open."""
+    def edit(row, tools, m):
+        _undo(row, tools, m["names"])
+        _open_again(tools, m["ids"])
+        m.update(step=step, missing=m["names"], missingIds=m["ids"], names=[], ids=[], failed=why, final=final, tries=0)
+    _edit(lane, edit)
+
+
+def _look(lane, box):
+    """The check, on a lane that runs since the reopen: which of the names are there. The rest goes back, but for what was
+    added after the reopen had begun, which waits for the next one."""
+    row = _row(lane)
+    m, tools = _mark(row), asks._tools(lane, row)
+    bad = {}
+    for n in m["names"]:
+        why = "its last start left it out" if asks._waits(box, row, tools, n) else _held(lane, row, n)
+        if why:
+            bad[n] = why
+    snap = m.get("snap") or m["names"]
+    seen, gone = [n for n in m["names"] if n not in bad], [n for n in bad if n in snap]
+
+    def edit(row, tools, m):
+        more = [n for n in m["names"] if n not in seen and n not in gone]  # also one added while this looked
+        ids = {"seen": [], "gone": [], "more": []}
+        for a in tools["asks"]:
+            if a["id"] in m["ids"]:  # an ask can also be answered by a wider name than its own
+                n = a["name"]
+                kind = "gone" if n in gone else "more" if n in more else "seen" if n in seen or not asks._waits(box, row, tools, n) \
+                    else "more" if more else "gone"
+                ids[kind].append(a["id"])
+                if kind == "seen":
+                    a["state"] = asks.APPROVED
+        _undo(row, tools, gone)
+        tools["out"] += [n for n in gone if n not in tools["out"]]
+        _open_again(tools, ids["gone"])
+        m.update(step="telling", names=seen, ids=ids["seen"], missing=gone, missingIds=ids["gone"], more=more, moreIds=ids["more"],
+                 moreWhy=m.get("why") if more else "", moreNow=bool(m.get("now")) if more else False,
+                 failed="; ".join(dict.fromkeys(bad[n] for n in gone)), tries=0)
+        row["launchPending"] = False
+    _edit(lane, edit)
+
+
+def _deliver(sender, to, text, key, **more):
+    try:
+        said = mesh.deliver(sender, to, text, message_key=key, **more)
+    except Exception as e:  # noqa: BLE001  the step stays, and the next run tells it
+        return False, "%s: %s" % (type(e).__name__, e)
+    return re.match(r"(reopened \S+; )?(delivered|queued)", said) is not None and "reopen FAILED" not in said, said
+
+
+def _tell(lane):
+    """Step telling: each message once, whoever finishes it, and only then the mark goes."""
+    row = _row(lane)
+    m = _mark(row)
+    if m["names"]:
+        by = str(m.get("by") or "route:").split(":", 1)[0]
+        text = asks.approved_text(m["ids"], m["names"], m.get("why") or "", row, by, live=bool(m.get("live")))
+        # wake_existing: a run that was killed after it wrote the message may not have woken the lane or its goal yet
+        ok, said = _deliver(mesh.orch_name(), lane, text, "tools-add-%s-lane" % m["id"], wake_existing=True, reopen=False)
+        if not ok:
+            raise Wait("the tool is there, but the lane could not be told yet: %s" % said)
+        asks._log("added", lane, ids=m["ids"], names=m["names"])
+    if m.get("missing"):
+        what = "%s for %s%s" % (asks._s(m["missing"]), lane, " (%s)" % ", ".join(m["missingIds"]) if m.get("missingIds") else "")
+        text = "Not added: %s. Why: %s. %s%s" % (
+            what, str(m.get("failed") or "").rstrip("."),
+            "It is NOT RUNNING: look at `fleet reopen %s`. " % lane if m.get("down") else "It runs with the tools it had. ",
+            "The ask is open again: fleet tools add tries once more, fleet tools deny ends it." if m.get("missingIds") else
+            "fleet tools add tries once more.")
+        for to in [mesh.orch_name()] + ([mesh.desk_name()] if m.get("final") else []):
+            ok, said = _deliver("fleet", to, text, "tools-add-%s-%s" % (m["id"], to), wake_existing=True)
+            if not ok:
+                raise Wait("%s could not be told yet: %s" % (to, said))
+        if m.get("closed") and not m.get("down"):  # from the fleet, not from ROUTE: its wait is not answered by this
+            text = "Your session was closed and opened again for %s, but it didn't come: %s. ROUTE knows. Go on without it; a " \
+                "wait for it still stands." % (asks._s(m["missing"]), str(m.get("failed") or "").rstrip("."))
+            _deliver("fleet", lane, text, "tools-add-%s-lane-no" % m["id"], reopen=False, record_only=bool(mesh.read_goal_wait(lane)))
+        asks._log("add-failed", lane, ids=m.get("missingIds"), names=m["missing"], why=m.get("failed"))
+    _die("told")
+
+    def edit(row, tools, m):
+        more, ids, why, now = m.get("more") or [], m.get("moreIds") or [], m.get("moreWhy") or "", m.get("moreNow")
+        by = m.get("by") or "route:"
+        m.clear()
+        if more:
+            m.update(new_mark(more, ids, why, by, now, row.get("laneId")))
+    _edit(lane, edit)
+
+
+def _wanted(lane, row, m):
+    """Does a lane that isn't running get opened for this add? Only one that waits for it; any other gets it at its next start."""
+    if row.get("nightParked") or row.get("retiredAt") or row.get("status") not in (None, "live", "parked"):
+        return False
+    if not agreed(lane, row, m, _facts(lane)):
+        return True
+    return bool(m["ids"]) and not row.get("goalFile")
+
+
+def _run(lane, fd, no_proof):
+    told = False
+    for _ in range(12):  # each turn of it does one step
+        row = _row(lane)
+        m = _mark(row)
+        if not m:
+            return "OK %s: %s" % (lane, "its tools are done" if told else "no add is waiting")
+        if m.get("laneId") and row.get("laneId") and m["laneId"] != row["laneId"]:
+            _set(lane, step=None)  # another lane was started under this name since
+            asks._log("add-dropped", lane, ids=m["ids"], names=m["names"], why="a new lane has this name")
+            continue
+        step = m["step"]
+        box = _gates(lane, row, m)
+        up = _alive(lane, row)
+        if step == "telling":
+            if m["names"] and not up:  # it went down before it heard; a message can't open it while this run has its lock
+                if m["tries"] >= TRIES:
+                    raise Wait("the tool was there, but the lane is down and doesn't start: fleet reopen %s" % lane)
+                _set(lane, tries=m["tries"] + 1)
+                ok, why = _reopen(lane, fd, no_proof)
+                if not ok:
+                    raise Wait("it is down and didn't start: %s" % why)
+                continue
+            _tell(lane)
+            told = True
+            continue
+        if step == "back":
+            if not up:
+                if m["tries"] >= TRIES:
+                    _set(lane, step="telling", final=True, down=True)
+                    continue
+                _set(lane, tries=m["tries"] + 1)
+                ok, why = _reopen(lane, fd, no_proof)
+                if not ok:
+                    _gates(lane, row, m)
+                    _set(lane, failed="%s; and it didn't start again: %s" % (str(m["failed"]).split("; and it didn't", 1)[0], why))
+                continue
+            _set(lane, step="telling")
+            continue
+        if step in ("closing", "opening"):
+            if up and _start_of(row) != m.get("start"):
+                _look(lane, box)
+                _die("looked")
+                continue
+            if up:  # it was never closed; whether it may be is asked again
+                _set(lane, step="waiting")
+                continue
+            if m["tries"] >= TRIES and step == "opening":
+                _give_back(lane, "%d tries to open it with the tool were cut off" % TRIES, "back", final=True)
+                continue
+            _open(lane, fd, m, no_proof)
+            continue
+        # waiting
+        tools = asks._tools(lane, row)
+        if not any(asks._waits(box, row, tools, n) for n in m["names"]) and not asks._unstarted(row):
+            if not up:
+                raise Wait("its next start brings it, and it isn't running")
+            _look(lane, box)  # another start brought it
+            continue
+        try:
+            box.check(m["names"], True)
+        except asks.Refused as e:
+            _give_back(lane, str(e).splitlines()[0], "telling")
+            continue
+        if not up:
+            if not _wanted(lane, row, m):
+                raise Wait("it isn't running and doesn't wait for this; its next start brings it")
+            _begin(lane, "opening", row)
+            continue
+        if live_add(row, m["names"]):
+            def edit(row, tools, m):
+                tools["out"] = [n for n in tools["out"] if n not in m["names"]]
+                m["live"] = True
+            _edit(lane, edit)
+            _die("live-seen")
+            _look(lane, box)
+            continue
+        why, force = closeable(lane, row, m)
+        if why:
+            if m.get("waits") != why:
+                _set(lane, waits=why)
+            raise Wait(why)
+        if m["tries"] >= TRIES:
+            _give_back(lane, "%d tries to close it failed: %s" % (TRIES, m.get("failed") or "each was cut off"), "telling", final=True)
+            continue
+        _begin(lane, "closing", row)
+        _die("closing")
+        rc, text = _call(lane, fd, [os.path.join(ROOT, "bin", "fleet-lifecycle"), "park", lane, "--no-compact"] + (["--force"] if force else []),
+                         FLEET_PARK_TOOLS_ADD="1", FLEET_PARK_REOPENS="1")
+        _die("parked")
+        if rc == 0:
+            continue
+        if rc == 75:  # it got busy at the last moment: this was no try
+            _set(lane, step="waiting", tries=m["tries"], waits=_last(text))
+            raise Wait(_last(text))
+        _set(lane, failed=_last(text))
+        if _alive(lane, _row(lane)):
+            _set(lane, step="waiting")
+            if m["tries"] + 1 < TRIES:
+                raise Wait("it could not be closed: %s" % _last(text))
+    raise Wait("it needs another run")
+
+
+def _begin(lane, step, row):
+    def edit(now, tools, m):
+        if m["step"] != "waiting" or not m["names"]:
+            raise Wait("the add changed a moment ago")
+        m.update(step=step, start=_start_of(row), tries=m["tries"] + 1)
+        m.pop("waits", None)
+    _edit(lane, edit)
+
+
+def _open(lane, fd, m, no_proof):
+    def edit(row, tools, m):
+        # a run that was cut off here before is another try; the first one was counted when the close began
+        m.update(tries=m["tries"] + (m["step"] == "opening" and bool(m.get("snap"))), step="opening", closed=True, snap=m["names"], snapIds=m["ids"])
+    _edit(lane, edit)
+    _die("opening")
+    ok, why = _reopen(lane, fd, no_proof)
+    _die("reopened")
+    if ok:
+        return
+    row = _row(lane)
+    _gates(lane, row, m)  # a pause or a broken roles.toml: the step stays, and it goes on once that is over
+    if not (_alive(lane, row) and _start_of(row) != m.get("start")):
+        _give_back(lane, "it could not be opened with the tool: %s" % why, "back")
+
+
+def run(lane, no_proof=False):
+    try:
+        with move.lane_lock(lane) as fd:
+            print(_run(lane, fd, no_proof))
+            return 0
+    except (Wait, move.Refused, asks.Refused) as e:
+        print("WAIT %s: %s" % (lane, e))
+        return 1
+
+
+# ---- who starts it -----------------------------------------------------------------------------------------------
+
+def spawn(lane):
+    """Start a run that outlives this command. FLEET_TOOLS_APPLY_SPAWN=0 only logs it (tests)."""
+    if os.environ.get("FLEET_TOOLS_APPLY_SPAWN", "1") == "0":
+        mesh.log("tools-apply %s: would start; FLEET_TOOLS_APPLY_SPAWN=0" % lane)
+        return
+    d = os.path.join(launch.state_dir(), "log")
+    os.makedirs(d, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME", "FLEET_LIFECYCLE_LOCK")}
+    with open(os.path.join(d, "tools-apply.log"), "a") as f:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "run", lane, "--state", launch.state_dir()], stdin=subprocess.DEVNULL,
+                         stdout=f, stderr=f, start_new_session=True, close_fds=True, env=dict(env, FLEET_STATE=launch.state_dir()))
+
+
+def _ready(lane, row, m):
+    if fleet_pause._flocked(os.path.join(launch.state_dir(), "move-locks", lane + ".lock")):
+        return False
+    if m["step"] != "waiting":
+        return True
+    try:
+        tools = asks._tools(lane, row)
+        up = _alive(lane, row)
+        if not any(n in tools["out"] for n in m["names"]) and not asks._unstarted(row):
+            return up
+        if not up:
+            return _wanted(lane, row, m)
+        if row.get("cli") == "opencode" and row.get("opencodeApi") != "v2" and not m.get("waits"):
+            return True  # it may not have to be closed at all
+        return closeable(lane, row, m)[0] is None
+    except (Wait, asks.Refused):
+        return False
+
+
+def tick():
+    """One add per run: those that were cut off first, then the oldest one that can go now."""
+    if os.environ.get("FLEET_TICK_READONLY") == "1" or fleet_pause.on():
+        return
+    todo = []
+    for lane, row in asks._load().items():
+        m = _mark(row) if isinstance(row, dict) and asks._is_worker(row) else None
+        if m:
+            todo.append((m["step"] == "waiting", str(m.get("at")), lane, row, m))
+    for _, _, lane, row, m in sorted(todo, key=lambda x: x[:3]):
+        if _ready(lane, row, m):
+            spawn(lane)
+            print("TOOLS %s: %s" % (lane, "going on with its add" if m["step"] != "waiting" else "bringing it %s" % asks._s(m["names"])))
+            return
+
+
+def main(argv):
+    if argv[:1] == ["tick"]:
+        tick()
+        return 0
+    if argv[:1] == ["closeable"] and len(argv) == 2:
+        row = _row(argv[1])
+        m = _mark(row)
+        try:
+            why = closeable(argv[1], row, m)[0] if m else "no add is waiting"
+        except Wait as e:
+            why = str(e)
+        if why:
+            print(why)
+        return 1 if why else 0
+    if argv[:1] == ["up"] and len(argv) == 2:
+        try:
+            return 0 if _alive(argv[1], _row(argv[1])) else 1
+        except Wait:
+            return 1
+    if argv[:1] == ["run"] and len(argv) > 1:
+        return run(argv[1], "--no-proof" in argv[2:])
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except asks.Refused as e:
+        print("WAIT %s" % e)
+        sys.exit(1)
