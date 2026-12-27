@@ -560,6 +560,12 @@ class Installed(Base):
         self.refused(self.run_in(self.work, named, **dict(test, FLEET_PREFIX=None)), "the same with --prefix")
         named[-1] = os.path.basename(prefix)
         self.refused(self.run_in(self.work, named, cwd=self.tmp, **dict(test, FLEET_PREFIX=None)), "a relative --prefix")
+        os.makedirs(self.tmp + "/deep/er")
+        os.symlink(self.tmp + "/deep/er", self.tmp + "/lnk")
+        os.symlink(prefix, self.tmp + "/deep/opt")
+        for form in ("lnk/../opt", self.tmp + "/lnk/../opt"):
+            named[-1] = form
+            self.refused(self.run_in(self.work, named, cwd=self.tmp, **dict(test, FLEET_PREFIX=None)), form)
         self.assertEqual(os.path.realpath(prefix + "/bin/fleet"), self.installed + "/bin/fleet")
         os.unlink(prefix + "/bin/fleet")
         os.symlink(self.work + "/bin/fleet", prefix + "/bin/fleet")
@@ -696,6 +702,13 @@ class Unit(Base):
         with mock.patch.object(self.g, "_temp", return_value=False):
             self.assertFalse(self.g.mark(lane, self.installed))
         self.assertEqual(os.listdir(lane), [])
+
+    def test_a_marker_a_plain_command_wrote_names_the_home(self):
+        """Without it, an install with its own records folder could not be uninstalled once another copy took the link."""
+        own = tempfile.mkdtemp(dir=self.tmp)
+        with mock.patch.object(self.g, "_temp", return_value=False), mock.patch.object(self.g, "login_homes", return_value=[self.home]):
+            self.assertTrue(self.g.mark(own, self.installed))
+        self.assertEqual((self.g._marker_roots(own), self.g._marker_home(own)), ([self.installed], os.path.realpath(self.home)))
 
     def test_an_installed_kit_gets_no_hook(self):
         for homes, wants in (([self.home], 0), ([self.home, self.tmp], 1)):

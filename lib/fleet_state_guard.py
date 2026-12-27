@@ -192,10 +192,12 @@ def _plugin_copy(root, homes):
 
 def _prefix_root(homes):
     """The kit root the `fleet` link under FLEET_PREFIX points to, or None. A git worktree there is still a work copy."""
-    try:
-        prefix = os.path.abspath(os.environ["FLEET_PREFIX"]) if os.environ.get("FLEET_PREFIX") else None
-    except OSError:  # a relative one, in a folder that is gone
-        prefix = None
+    prefix = os.environ.get("FLEET_PREFIX")
+    if prefix and not os.path.isabs(prefix):
+        try:
+            prefix = os.path.join(os.getcwd(), prefix)  # not abspath: it reads link/.. as text, the installer follows the link
+        except OSError:  # that folder is gone
+            return None
     # A prefix in a temp folder is a test's, unless the login home is made up too
     if not prefix or (_temp(prefix) and not all(_temp(h) for h in homes)):
         return None
@@ -504,7 +506,8 @@ def mark(folder, root=None):
     """An installed kit marks a state folder that is not the default one. Never fails, never marks a temp folder."""
     root = os.path.realpath(root or ROOT)
     folder = os.path.realpath(folder)
-    if not os.path.isdir(folder) or root not in [r for r in map(_linked_root, login_homes()) if r]:
+    home = next((h for h in login_homes() if _linked_root(h) == root), None)
+    if not home or not os.path.isdir(folder):
         return False
     if any(_same(folder, default_state(h)) for h in login_homes()):
         return False
@@ -514,7 +517,7 @@ def mark(folder, root=None):
     roots = _marker_roots(folder)
     if root in (roots or []) or (roots is None and _temp(folder)):
         return False
-    return _write_marker(folder, [r for r in roots or [] if os.path.isdir(r)] + [root])
+    return _write_marker(folder, [r for r in roots or [] if os.path.isdir(r)] + [root], _marker_home(folder) or os.path.realpath(home))
 
 
 def check_home(home, root=None, every=False):
