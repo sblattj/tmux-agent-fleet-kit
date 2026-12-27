@@ -62,7 +62,7 @@ struct Line: Equatable {
 }
 
 let countdownSeconds = 5
-let handsOff = 5.0      // the click needs this much quiet: hands off for the length of the countdown
+let handsOff = 4.0      // the click needs this much quiet; the first second or so after the press is for letting go
 let settle = 2.0        // wait between click and letter, so the letter's idle time starts from a known value
 let letterQuiet = 1.5   // quiet needed before the letter: the click itself may have set the clock back
 

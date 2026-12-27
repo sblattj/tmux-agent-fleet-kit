@@ -136,6 +136,9 @@ import Foundation
         (mac, lines, line) = await press { $0.front = false; $0.frontNeedsHelp = true }
         check("brought forward first", line("Click")?.outcome == .worked, lines)
 
+        (mac, lines, line) = await press { $0.humanAt = 1 }
+        check("letting go of the mouse after the press is fine", line("Click")?.outcome == .worked, lines)
+
         // between click and letter
         (mac, lines, line) = await press { $0.coveredAfterClick = true }
         check("covered after the click: no letter", !mac.did.contains("letter") && line("Letter")?.outcome == .notTried, lines)

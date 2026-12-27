@@ -206,7 +206,7 @@ class Built(Mac):
         self.assertEqual(os.listdir(out), [APP])
 
     def test_stopped_half_way_puts_the_old_app_back(self):
-        """A copy of the script that gets Ctrl-C's signal between moving the old app aside and placing the new one."""
+        """A copy of the script that is stopped between moving the old app aside and placing the new one."""
         out = os.path.join(self.tmp, "stopped")
         os.mkdir(out)
         app = os.path.join(out, APP)
@@ -219,7 +219,7 @@ class Built(Mac):
         place = '/bin/mv "$new" "$old" ||'
         self.assertEqual(text.count(place), 1)
         with open(os.path.join(hands, "build.sh"), "w") as f:
-            f.write(text.replace(place, "[ ! -e \"$old\" ] && echo half way; kill -INT $$\n" + place))
+            f.write(text.replace(place, "[ ! -e \"$old\" ] && echo half way; kill -TERM $$\n" + place))
         r = run("/bin/bash", os.path.join(hands, "build.sh"), "adhoc", out, env=self.env)
         self.assertEqual(r.returncode, 130, r.stderr)
         self.assertIn("half way", r.stdout)
