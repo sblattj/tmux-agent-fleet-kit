@@ -246,11 +246,16 @@ for user in '' '"permission":{"webfetch":"allow","docs_*":"allow"},' '"permissio
     oc --transport "$tr" --tools base,web,mcp:docs_two "$L" prompt "$P"
     eq "opencode $tr, config $n: a server left out whose name begins a named one's is off, by its entry" "false null" "$(o '"\(.config.mcp.docs.enabled) \(.config.mcp.docs_two.enabled)"')"
     t "and is in the record" has ",$(rec | jq -r '.out | join(",")')," ",mcp:docs,"
-    t "and in the line" has "$(printf '%s\n' "$OUT" | grep '^Left out here')" "docs"
+    t "and in the line" has "$(printf '%s\n' "$OUT" | grep '^Left out here' | tr -c 'A-Za-z0-9_\n' ' ') " " docs "
   done
   oc --tools base,web,mcp:docs_two "$L" prompt "$P"
   eq "opencode, config $n: what is named is there" "bash,codesearch,docs_two_ask,edit,fleet_peer_send,read,skill,webfetch,websearch" "$(allowed fleet-worker)"
 done
+cfg '{"mcp":{"cdp_toolkit":{"type":"local","command":["x"]},"cdp_toolkit_two":{"type":"local","command":["x"]}},'"$AG}"
+oc --tools base,mcp:cdp_toolkit_two "$L" prompt "$P"
+eq "opencode: the browser under another name goes the same way, and doesn't take the named server's tools" "false $BASE" \
+  "$(o .config.mcp.cdp_toolkit.enabled) $(allowed fleet-worker | sed 's/cdp_toolkit_two_ask,//')"
+t "which is there" has ",$(allowed fleet-worker)," ,cdp_toolkit_two_ask,
 cfg "{$SRV,$AG}"
 oc --tools base "$L" prompt "$P"
 eq "opencode base: what is out" "agents,browser,mcp:dirsrv,mcp:docs,mcp:docs_two,mcp:rolesrv,web" "$(rec | jq -r '.out | sort | join(",")')"

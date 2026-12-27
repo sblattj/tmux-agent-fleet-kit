@@ -5908,7 +5908,7 @@ Parts 4 and 5 below are how a launch uses the first two.
 |---|---|---|
 | Claude | `deny`: tool names. `tools`: a probe's allow list, `null` for a worker. `env`: the skills cap, or empty | `--disallowed-tools`; `--tools`; `env` of the lane's settings file. `servers_off` as `deniedMcpServers` |
 | Codex | `config`: nested keys, the denied and left-out servers and the profile's own blocks included. Unless the answer is `all`, `features.apps` is off (the account's connectors, which no config file lists) | `-c` or `CODEX_CONFIG`, after anything the user passes in |
-| OpenCode | `permission` in rule order (the last match wins), `tools`, and `mcp`: servers to switch off by their entry | the top level and the lane's agent, both. A left-out server is a `NAME_*` rule there. One whose rule would also take the tools of a server that stays (`docs` next to `docs_two`) is in `mcp` instead |
+| OpenCode | `permission` in rule order (the last match wins), `tools`, and `mcp`: servers to switch off by their entry | the top level and the lane's agent, both. A left-out server is a `NAME_*` rule there. One whose rule could also take a tool of a server that stays (`docs` next to `docs_two`, either way round) is in `mcp` instead |
 | Kiro | `tools`, `rules` | the agent file. Leave `servers_off` out of it (UNPROVEN) |
 | agy | `deny` | its settings. A rule for a whole server is UNPROVEN, so none is made: the launcher must handle `servers_off` |
 
@@ -5999,8 +5999,8 @@ Parts 4 and 5 below are how a launch uses the first two.
   in `developer_instructions`: over tmux a trusted project's own text replaces the role's, as before.
 - **OpenCode:** a deny for each left-out tool, at the top and on every agent in the config. Each comes twice: as itself, and
   in a spelling no config uses (`webfetc?`, `docs_?*`), since the last matching rule wins and a key keeps the place it
-  first had. A denied server is switched off by its entry, and so is a left-out one whose rule would also take the tools of
-  a server that stays (`docs` next to `docs_two`). OpenCode 2 starts with everything, and a note says so.
+  first had. A denied server is switched off by its entry, and so is a left-out one whose rule could also take a tool of a
+  server that stays (`docs` next to `docs_two`, either way round). OpenCode 2 starts with everything, and a note says so.
 - **OpenCode, no `skills` and no `all`, workers only:** `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1`, and the names this hides
   (3,000 characters at most, with the folder of each) go in the lane's own file, `launch/NAME.tools.md`, next to the line. A
   setting of the person's own that hides skills stays, and then there is no list. A dry run prints the file as `## tools text`.

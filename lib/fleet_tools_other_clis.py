@@ -39,6 +39,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_opencode_sources as oc  # noqa: E402
 import fleet_roles  # noqa: E402
+import fleet_tools  # noqa: E402
 from fleet_tools import OWN_SERVERS, ToolsError  # noqa: E402
 
 CLIS = ("codex", "opencode")
@@ -377,8 +378,9 @@ def cut(cli, b, off, blocked, attached, got, line, skills=None):
         return {"config": config, "off": servers, "own": own, "here": [n for n in own if n in b.servers],
                 "line": line, "text": b.text}
     deny = [k for k, v in obj(got.get("permission")).items() if v == "deny"]
-    # one that is switched off gets no rule: a rule for `docs` would take the tools of a named `docs_two`
-    switched = blocked + [n for n in off if n in obj(got.get("mcp")) and n not in blocked]
+    # one that is switched off gets no rule. Asked again here, since the resolver knows the browser by one name only
+    stay = [n for n in list(b.servers) + attached if n not in off + blocked]
+    switched = blocked + [n for n in off if n not in blocked and (n in obj(got.get("mcp")) or fleet_tools.opencode_clash(n, stay))]
     deny += [x for x in (tools_of(n) for n in off if n not in switched) if deny and x not in deny]
     return {"deny": deny, "agents": b.agents if deny else [], "off": switched, "env": {SKILLS_OFF: "1"} if skills else {},
             "text": "\n\n".join(x for x in (line, skills_text(skills)) if x)}
@@ -386,7 +388,7 @@ def cut(cli, b, off, blocked, attached, got, line, skills=None):
 
 def tools_of(server):
     """The pattern of its tools on OpenCode, as lib/fleet_tools.py spells it."""
-    return re.sub(r"[^A-Za-z0-9_-]", "_", server) + "_*"
+    return fleet_tools.opencode_prefix(server) + "*"
 
 
 def _toml(v):

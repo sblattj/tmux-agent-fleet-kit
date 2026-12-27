@@ -151,6 +151,18 @@ def _drop_skills_note(r):
     r["notes"] = [n for n in r["notes"] if not n.startswith("skills")]
 
 
+def opencode_prefix(server):
+    """How the names of its tools begin on OpenCode."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", server) + "_"
+
+
+def opencode_clash(server, stay):
+    """True when a rule for its tools could take one of a server that stays, or of the fleet's own: `docs` has a tool
+    `two_x`, `docs_two` a tool `x`, and OpenCode calls both docs_two_x."""
+    own = opencode_prefix(server)
+    return any(p.startswith(own) or own.startswith(p) for p in ["fleet_"] + [opencode_prefix(s) for s in stay])
+
+
 def _put_blocks_last(result, role, cli, servers, denied):
     """Every block, on the finished result. Nothing may change the result after this."""
     r, got = result, result["set"]
@@ -322,14 +334,12 @@ def _worker_set(r, cli, have, box, wanted, own_env):
         r["set"] = {"config": config}
     elif cli == "opencode":
         rules = {t: "deny" for n, ts in OPENCODE.items() if not have(n) for t in ts}
-        prefix = {s: re.sub(r"[^A-Za-z0-9_-]", "_", s) + "_" for s in box}
-        by_entry = {}  # a rule for `docs` would also take the tools of a wanted `docs_two`
+        by_entry = {}
         for s in off:
-            if any(p.startswith(prefix[s]) or (p == "fleet_" and prefix[s].startswith(p))
-                   for p in [prefix[w] for w in wanted] + ["fleet_"]):
+            if opencode_clash(s, wanted):
                 by_entry[s] = {"enabled": False}
             else:
-                rules[prefix[s] + "*"] = "deny"
+                rules[opencode_prefix(s) + "*"] = "deny"
         r["set"] = {"permission": rules, "tools": {}, "mcp": by_entry}
     if cli == "codex":
         if not have("skills"):

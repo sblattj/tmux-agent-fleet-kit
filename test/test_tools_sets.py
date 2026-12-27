@@ -473,6 +473,10 @@ class Sets(unittest.TestCase):
         self.assertFalse([k for k in r["set"]["permission"] if k.startswith("docs")])
         self.assertEqual(r["set"]["mcp"], {"docs": {"enabled": False}})  # so it goes by its entry
         self.assertIn("mcp:docs", r["out"])
+        # and the other way round: `docs` may have a tool called two_x
+        r = resolve("worker", "opencode", "mcp:docs", servers=["docs", "docs_two"])
+        self.assertFalse([k for k in r["set"]["permission"] if k.startswith("docs")])
+        self.assertEqual(r["set"]["mcp"], {"docs_two": {"enabled": False}})
         self.assertEqual(resolve("worker", "opencode", "base", servers=["docs", "docs_two"])["set"]["mcp"], {})
 
     def test_opencode_never_allows_what_the_role_file_does_not(self):
