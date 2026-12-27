@@ -52,9 +52,8 @@ APPLIED = ("claude",) + other_clis.CLIS  # the CLIs whose launch puts the set in
 BLOCK = ("Workflow", "ScheduleWakeup", "ReportFindings")  # bin/fleet WORKER_BLOCK, for the row's keepTools
 CLAUDE_AI_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
 CLAUDE_AI = "claude.ai "  # how Claude Code names the servers of the account's connectors
-# The one place that tells a lane how to get a tool it lacks. `fleet tools ask` goes here once that verb exists
-# (test/test_launch_tools_answer.sh fails until the two agree).
-HOW_TO_ASK = "Need one: tell ROUTE which one and why (peer_send)."
+# The one place that tells a lane how to get a tool it lacks (lib/fleet_tools_ask.py).
+HOW_TO_ASK = "Need one: `fleet tools ask NAME --why TEXT`. A rule that names a skill: read its SKILL.md."
 
 
 def state_dir():
@@ -418,8 +417,9 @@ def check_kept(cli, given, cwd):
     return names
 
 
-def _box_here(cli, cwd, denied, names):
-    """_box for a lane nobody has launched yet: what this shell's own env says. None when only the launch can tell."""
+def _box_here(cli, cwd, denied, names, lane_env=None):
+    """_box for a lane nobody has launched yet: what this shell's own env says. None when only the launch can tell.
+    lane_env: for a lane that runs, its own --env set. It goes over this shell's, whose config may be another lane's."""
     if cli not in other_clis.CLIS:
         return None
     if cli == "codex":
@@ -429,8 +429,12 @@ def _box_here(cli, cwd, denied, names):
             return None
     env = {k: v for k, v in os.environ.items() if v and (k in ("HOME", "CODEX_HOME", "XDG_CONFIG_HOME")
                                                          or k.startswith("OPENCODE_") and k not in NOT_PASSED)}
+    given = os.environ.get("OPENCODE_CONFIG_CONTENT", "") if cli == "opencode" else ""
+    if lane_env is not None:
+        env = {k: v for k, v in dict(env, **lane_env).items() if v and (k != "OPENCODE_CONFIG_CONTENT" or k in lane_env)}
+        given = lane_env.get("CODEX_CONFIG" if cli == "codex" else "OPENCODE_CONFIG_CONTENT", "")
     try:
-        return other_clis.box(cli, cwd, env, "worker", "", os.environ.get("OPENCODE_CONFIG_CONTENT", "") if cli == "opencode" else "")
+        return other_clis.box(cli, cwd, env, "worker", "", given)
     except ToolsError as e:
         if denied or "all" not in names:
             raise ToolsError("%s\nmend it%s" % (e, "" if denied else ", or give --tools all"))
@@ -512,7 +516,7 @@ def _caller():
 
 def pick(o):
     a = read_answer(o)
-    names = fleet_tools._split(a["answer"]) if a["given"] else []
+    names = fleet_tools._split(a["answer"]) + ((a["record"] or {}).get("adds") or []) if a["given"] else []
     names = ["browser" if n == "mcp:" + BROWSER else n for n in names]
     needs = [n for n in ("browser", "desktop") if n in names]
     saved = a["saved"] or getattr(o, "tools_saved", False)

@@ -31,6 +31,8 @@ def commands():
     for prefix in PREFIXES:
         for verb in OUTBOX_VERBS:
             yield "%s outbox %s d1 -h" % (prefix, verb)
+        for verb in ("", " ask web --why x", " add W1 web", " deny T1 --why x"):
+            yield "%s tools%s" % (prefix, verb)
     for prefix in ("whosaid", "/opt/bin/whosaid"):
         for verb in ("send", "stage", "list"):
             yield "%s drafts %s d1" % (prefix, verb)

@@ -166,6 +166,9 @@
 #   fleet test-slot take|done|lock|unlock|status|run ...
 #                                                       N test slots with a -j share each, plus exclusive locks for shared
 #                                                       test resources (orbstack, browser, port:N), with who holds each (bin/fleet-test-slot)
+#   fleet tools [LANE] | ask NAME --why TEXT            what a lane was started with; a worker asks ROUTE for a tool it lacks (#1135)
+#   fleet tools add LANE NAME[,NAME] | deny ID --why TEXT
+#                                                       ROUTE or the human answers; the tool comes with the lane's next reopen
 #   fleet browse claim|release|leases|sweep|reap|relaunch|fg|wake-tab|port ...
 #                                                       BROWSE desk tools: advisory tab-lease records on top of cdp-toolkit
 #                                                       claim_page/release_page (never a gate), lease loss on park/stop,
@@ -1279,7 +1282,22 @@ publish_lane_launch() {
          browseStopped:false, startFromGoal:null, goalState:null, goalStoppedAt:null, goalSnapshot:false,
          goalSnapshotRetry:null, goalLaunchAt:$goalLaunchAt}
   ' <<< "$payload")
-  roster_merge "$lane" "$payload"
+  if [ -n "$toolsrec" ] && [ "$toolssrc" = row ]; then
+    # Lean tools, part 5: this record was read when the start began. An ask or an add saved since (fleet tools) stays, and an
+    # add this start didn't know of goes into `out`: it comes with the next one.
+    roster_update --arg n "$lane" --argjson p "$payload" '
+      .[$n] as $old | .[$n] = (($old // {}) + $p)
+      | if ($old.tools | type) == "object" then
+          (($old.tools.adds // []) - ($p.tools.adds // [])) as $new
+          | .[$n].tools += {adds: ($old.tools.adds // []), asks: ($old.tools.asks // []),
+                            out: (($p.tools.out // []) + ($new - ($p.tools.out // [])))}
+          | if $p.tools.answer == "unanswered" and $new != [] then
+              .[$n].keepTools = (([($p.keepTools // "") | split(",")[] | select(. != "")] + ($new | map(ltrimstr("tool:")))) | join(","))
+            else . end
+        else . end'
+  else
+    roster_merge "$lane" "$payload"
+  fi
 }
 
 SETTINGS_KEYS='["cli","session_id","model","modelSource","effort","effortSource"]'
@@ -4465,6 +4483,7 @@ case $sub in
   listen) exec python3 "$ROOT/lib/fleet_listen.py" "$@" ;;
   release-gate) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-release-gate" "$@" ;;  # issue #646: run|status, records $FLEET_STATE/release-gate/<sha>.json
   test-slot) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-test-slot" "$@" ;;  # issue #675: take|done|lock|unlock|status|run, $FLEET_STATE/test-slots/
+  tools) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-tools" "$@" ;;  # issue #1135: a lane asks for a tool, ROUTE or the human answers
   signin-view) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-signin-view" "$@" ;;  # issue #858: watch AUTH's sign-in, read-only
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
   start) case ${1:-} in -h|--help) ;; *) role_guard start ;; esac; exec bash "$BINDIR/fleet-start" "$@" ;;  # first start for a person: Claude's sign-in and consent by hand, then desks up in ~/fleet (issue #917)

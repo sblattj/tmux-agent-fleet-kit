@@ -5974,7 +5974,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   connector the box hasn't connected yet has no name to deny: `ENABLE_CLAUDEAI_MCP_SERVERS=false` keeps those out unless
   one is named. A server that only an agent file's front matter starts isn't seen.
 - **Row field `tools`:** `{answer, out, by, at, adds, asks}`. `answer` is a list, or `"unanswered"`. `adds` and `asks` are
-  empty until something writes them; names in `adds` count at the next start. A row without the field is a lane from
+  empty until `fleet tools` writes them (7); names in `adds` count at the next start. A row without the field is a lane from
   before: it starts as it did, and no field is written. A desk has none (`null` when the name was a worker's).
 - The flag and the goal file count at the first launch only. Every later start (resume, a fresh start from the handoff,
   a move) reads the row: a goal file that differs is a note, `--tools` that differs is refused. So does a failed first
@@ -6047,3 +6047,34 @@ Parts 4 to 6 below are how a launch uses the first two.
   else the current folder; a PR taken back from a stopped goal lane starts in that lane's folder, so give `--dir` there.
   A PR's own lane that is live or parked keeps what it has, and a note says `--tools` is not used. **A shared lane never
   gets the answer of a PR**: it is kept for the day the PR has its own lane.
+
+**7. Asking for a tool later** (`bin/fleet-tools`, `lib/fleet_tools_ask.py`, issue #1135)
+
+- `fleet tools ask NAME --why TEXT`: a worker lane, for itself only, one name at a time. The lane is found by the process
+  ancestry (`fleet_caller.resolve_caller_lane()`), never by its settings. ROUTE gets one message with both commands. What
+  the last start didn't leave out, an open ask and an approved one say so and send nothing.
+- `fleet tools add LANE NAME[,NAME] [--why TEXT]` and `fleet tools deny ID --why TEXT`: ROUTE, or the human in their own
+  shell (3). Every other role and a lane without `FLEET_ROLE` are refused there; the role files refuse the two verbs too,
+  as an accident guard. Not sure means add. `add` answers every open ask it covers, and works without one.
+- `fleet tools [LANE]`: the answer at launch, what was approved, what is left out, the asks. Without a lane, outside one:
+  every open ask.
+- **An add is an answer, not a tool.** A CLI reads its tools when it starts, so the tool comes with the lane's next reopen.
+  No text says the lane has it. A name in both `adds` and `out` waits for that reopen; `out` is worked out anew at each start.
+  For a lane without an answer an add also goes into the row's `keepTools`.
+- Refused, with the reason: a server in `[mcp_deny]` or a `[mcp_deny]` that can't be read, a tool the worker role blocks,
+  a name this lane's CLI doesn't have, a server its own config switches off (an add only), a desk, a lane that is done,
+  archived, forgotten or being moved to another CLI, and a lane of another fleet. An add with one refused name saves none of them.
+- **`tools.asks`:** `[{id, name, why, state, at, by, answeredAt, answeredBy, answer}]`, `state` one of `open`, `approved`,
+  `denied`. `answeredBy` is `route:LANE`, `human:terminal` or `human:fleet-pane`. An answered ask is never changed again.
+- Ids are `T1`, `T2`, ... for the whole fleet. The counter (`$FLEET_STATE/tools-asks.seq`) is written under the roster lock
+  before the row, so two asks at once never share a number and a crash in between only skips one.
+- Every change is one `fleet_roster.update`. A `tools` field that can't be read, `asks` included, refuses all three
+  verbs and stays as it is. A start writes its row over what is there then: an ask or an add saved while the lane was being
+  started stays, and that add waits for the next start.
+- The answer comes in ROUTE's name, whoever gave it, so it wakes a lane on `fleet-goal wait --on ROUTE`. It says which ask it
+  answers and that any other ROUTE hold still stands; the lane closes its own hold. OpenCode and ACP lanes, whose
+  goal nothing arms again, are told to go on with the goal file. If the message can't be delivered, the record stays, the
+  command exits 1 and prints the text to send.
+- `tools-log.jsonl` gets `{at, event: "ask"|"add"|"deny", lane, ...}` for each. Exit codes: 0 done or nothing to do, 1
+  refused or not told, 2 usage.
+- Kiro, agy and OpenCode 2 lanes start with everything, so there is nothing to add.

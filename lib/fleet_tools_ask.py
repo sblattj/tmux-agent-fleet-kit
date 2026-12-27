@@ -1,0 +1,577 @@
+"""A lane asks for a tool it was started without, and ROUTE or the human answers (issue #1135).
+
+  fleet tools [LANE]                         what a lane was given, what its last start left out, what it asked for
+  fleet tools ask NAME --why TEXT            a worker lane, for itself only
+  fleet tools add LANE NAME[,NAME] [--why TEXT]
+  fleet tools deny ID --why TEXT             ROUTE, or the human in their own shell
+
+The records are in the lane's roster row, `tools.asks` and `tools.adds`, written in one locked update each. An add is an
+answer, not a tool: a CLI reads its tool set when it starts, so the tool comes with the lane's next reopen, and nothing
+here says that a lane has it. INTERFACES.md, "Lean tools", 7.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import fleet_artifact_tool  # noqa: E402
+import fleet_caller  # noqa: E402
+import fleet_launch_tools as launch  # noqa: E402
+import fleet_mcp_direct  # noqa: E402
+import fleet_mesh  # noqa: E402
+import fleet_roles  # noqa: E402
+import fleet_roster  # noqa: E402
+import fleet_tools  # noqa: E402
+from fleet_tools import BROWSER, ToolsError  # noqa: E402
+
+OPEN, APPROVED, DENIED = "open", "approved", "denied"
+ID = re.compile(r"T([1-9][0-9]{0,8})")
+WHY_MAX = 300
+USAGE = "usage: fleet tools [LANE] | fleet tools ask NAME --why TEXT\n" \
+        "       fleet tools add LANE NAME[,NAME] [--why TEXT] | fleet tools deny ID --why TEXT   (ROUTE or the human)"
+
+
+class Refused(Exception):
+    """Nothing was changed, and why."""
+
+
+class Nothing(Exception):
+    """Nothing to change: it is already so."""
+
+
+class _Moved(Exception):
+    """The row is another lane's by now, or on another CLI: look again."""
+
+
+# ---- the row -----------------------------------------------------------------------------------------------------
+
+def _good_ask(a):
+    return isinstance(a, dict) and all(isinstance(a.get(k), str) for k in ("id", "name", "state", "why", "by")) \
+        and isinstance(a.get("answer"), (str, type(None))) and bool(ID.fullmatch(a["id"])) \
+        and a["state"] in (OPEN, APPROVED, DENIED)
+
+
+def _tools(name, row):
+    """The row's `tools`, whole, or Refused: a record that can't be read is a human's to mend, never overwritten."""
+    rec = row.get("tools")
+    if rec is None:  # a lane from before the answers: only the kit's own block can be out
+        return {"answer": launch.UNANSWERED, "out": _blocked(row), "by": None, "at": None, "adds": [], "asks": []}
+    asks, out = (rec.get("asks"), rec.get("out")) if isinstance(rec, dict) else (None, None)
+    if launch.damaged(rec) or not (asks is None or isinstance(asks, list) and all(map(_good_ask, asks))) \
+            or not (out is None or isinstance(out, list) and all(isinstance(n, str) for n in out)):
+        raise Refused("the saved tools of %s can't be read in its roster row, so nothing is changed there. Look at "
+                      "`tools` of %s in %s and mend it" % (name, name, fleet_roster.roster_path(launch.state_dir())))
+    return dict(rec, adds=list(rec.get("adds") or []), asks=[dict(a) for a in asks or []], out=list(out or []))
+
+
+def _blocked(row):
+    """The launcher's own block in a Claude lane without an answer."""
+    kept = launch._csv(row.get("keepTools"))
+    return ["tool:" + t for t in launch._csv(row.get("blockedTools")) if t in launch.BLOCK and t not in kept] \
+        if row.get("cli") in (None, "claude") else []
+
+
+def _is_worker(row):
+    return row.get("role") in (None, "", "worker")
+
+
+def _lane(roster, name):
+    """The row of a worker lane that can still get a tool, or Refused."""
+    if "@" in name:
+        raise Refused("%s is a lane of another fleet: its own ROUTE answers there" % ascii(name))
+    row = roster.get(name)
+    if not isinstance(row, dict):
+        raise Refused("no lane %s in the roster" % ascii(name))
+    if not _is_worker(row):
+        raise Refused("%s is a %s: its tools are its role's, only a worker's can change" % (name, one_line(str(row["role"]))))
+    if row.get("status") in ("done", "archived"):
+        raise Refused("%s is %s, so nothing was changed or sent. A new lane gets its tools at its launch" % (
+            name, row["status"]))
+    if fleet_mesh.move_pending(name):
+        raise Refused("%s is being moved to another CLI right now. Try again when that is done" % name)
+    return row
+
+
+def _load():
+    """The roster, only to look at. A damaged one is said, not read as empty."""
+    path = fleet_roster.roster_path(launch.state_dir())
+    try:
+        with open(path, encoding="utf-8") as f:
+            roster = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise Refused("can't read %s: %s" % (path, e))
+    if not isinstance(roster, dict):
+        raise Refused("%s is not a JSON object" % path)
+    return roster
+
+
+def _next_id(roster):
+    """Under the roster lock. The counter is written before the row, so a crash in between skips a number and never
+    gives one twice. A counter that is gone or damaged starts above every id in the roster and the log."""
+    path = os.path.join(launch.state_dir(), "tools-asks.seq")
+    seen = [0]
+    for row in roster.values():
+        rec = row.get("tools") if isinstance(row, dict) else None
+        asks = rec.get("asks") if isinstance(rec, dict) else None
+        for a in asks if isinstance(asks, list) else []:
+            m = ID.fullmatch(str(a.get("id"))) if isinstance(a, dict) else None
+            seen += [int(m.group(1))] if m else []
+    try:
+        with open(path, encoding="utf-8") as f:
+            seen.append(int(f.read()))
+    except (OSError, ValueError):
+        try:
+            with open(os.path.join(launch.state_dir(), "tools-log.jsonl"), encoding="utf-8", errors="replace") as f:
+                seen += [int(m) for ln in f for m in re.findall(r'"event": "ask".*"id": "T([1-9][0-9]{0,8})"', ln)]
+        except OSError:
+            pass
+    n, tmp = max(seen) + 1, "%s.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("%d\n" % n)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return "T%d" % n
+
+
+def _change(name, look, edit):
+    """look(row) -> what this box has, outside the lock; edit(roster, row, tools, seen) -> a result, under it. The row's
+    `tools` is written whole with what edit changed; an exception writes nothing."""
+    def key(row):
+        return [row.get(k) for k in ("laneId", "cli", "dir", "opencodeApi")]
+
+    for _ in range(5):
+        row = _lane(_load(), name)
+        _tools(name, row)  # a damaged record is said before anything else
+        before, seen, got = key(row), look(row), []
+
+        def apply(roster):
+            now = dict(_lane(roster, name))
+            if key(now) != before:
+                raise _Moved()
+            tools = _tools(name, now)
+            got.append(edit(roster, now, tools, seen))
+            roster[name] = dict(now, tools=tools)
+            return roster
+        try:
+            fleet_roster.update(apply, launch.state_dir())
+            return got[-1]
+        except _Moved:
+            continue
+        except (OSError, fleet_roster.RosterLockTimeout, fleet_roster.RosterUnreadable) as e:
+            raise Refused("nothing was saved: %s" % e)
+    raise Refused("%s keeps changing. Try again in a moment" % name)
+
+
+def _log(event, lane, **more):
+    try:
+        with open(os.path.join(launch.state_dir(), "tools-log.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict({"at": launch._now(), "event": event, "lane": lane}, **more)) + "\n")
+    except OSError as e:
+        sys.stderr.write("WARN could not write tools-log.jsonl: %s\n" % e)
+
+
+# ---- what can be given -------------------------------------------------------------------------------------------
+
+def _lane_env(name):
+    """The env the lane was launched with (--env), which its next start gets again."""
+    env = launch._load(os.path.join(launch.state_dir(), "launch", name + ".launch.json"), []).get("env")
+    return {k: v for k, v in env.items() if isinstance(v, str)} if isinstance(env, dict) else {}
+
+
+class Box:
+    """What the lane's CLI has on this box, and what may be given of it."""
+
+    def __init__(self, name, row, names):
+        self.name, self.cli, self.unread = name, row.get("cli") or "claude", []
+        self.full = "%s starts with everything" % self.cli if self.cli in ("kiro", "agy") else \
+            "OpenCode 2 starts with everything" if row.get("opencodeApi") == "v2" else ""
+        env, cwd = _lane_env(name), row.get("dir") or os.getcwd()
+        try:
+            denied = launch._denied(self.cli, fleet_roles.mcp_deny_strict("worker"))
+            self.b = launch._box_here(self.cli, cwd, denied, names, env)
+            box, deny, _, _ = launch._servers(self.cli, cwd, env, denied, self.unread, self.b)
+        except (fleet_roles.McpDenyError, ToolsError) as e:
+            raise Refused(str(e))
+        self.known = fleet_tools._Names("worker", self.cli, box, deny, {})
+        self.choices = ["all"] + [n for n in self.known.choices if n not in ("desktop", "base", "tool:Monitor")
+                                  and not self.known.elsewhere(n)]
+
+    def covers(self, have, name):
+        """Does a lane with these names have this one already?"""
+        if name in ("base", "tool:Monitor") or (name == "skills" and self.cli == "codex"):  # as they are, whatever the answer
+            return True
+        have = [_plain(n) for n in have]
+        return self.known.order(have + [name]) == self.known.order(have)
+
+    def check(self, names, strict):
+        """The names as the row spells them, or Refused with the reason. strict: an add, which also has to work at the
+        next start. An ask runs inside the lane, whose own config hides what is left out."""
+        for n in names:
+            why = self.known.why_not(n, True) if n else "the name is empty"
+            if not why and self.known.elsewhere(n):
+                why = "%s can't give a lane %s" % (self.cli, n)
+            elif not why and strict:
+                why = self._off(_plain(n))
+                if why:
+                    raise Refused(why)
+            if why:
+                raise Refused(self._explain(n, why))
+        return list(dict.fromkeys(map(_plain, names)))
+
+    def _off(self, name):
+        if name == "tool:Artifact":
+            files = [x["file"] for x in fleet_artifact_tool.blocked_by()[0]]
+            return "tool:Artifact is switched off in the human's own Claude settings (%s)" % ", ".join(files) if files else None
+        if not self.b:
+            return None
+        here = [s["on"] for n, s in self.b.servers.items()
+                if (launch._is_browser(n) if name == "browser" else "mcp:" + n == name)]
+        if here and not any(here):
+            return "%s is switched off in the lane's own %s config" % (name, self.cli)
+        if name == "browser" and not here and not any(map(launch._is_browser, fleet_mcp_direct.load()["servers"])):
+            return "browser: the lane's %s config has no cdp-toolkit server" % self.cli
+        return None
+
+    def _explain(self, name, why):
+        if "[mcp_deny]" in why:
+            return why + ". If the work can't go on without it, ROUTE opens a call for the human in DECIDE"
+        if "is blocked for a" in why or "only at launch" in why or "never named" in why:
+            return why
+        if self.unread:
+            why += "\ncan't read %s, so what is in it is not known" % ", ".join(dict.fromkeys(self.unread))
+        close = [c for c in ("tool:" + name, "mcp:" + name) if c in self.choices]
+        return "%s\ntake: %s" % (why, _s(close or self.choices))
+
+
+def _plain(name):
+    return "browser" if name == "mcp:" + BROWSER else name
+
+
+def _still_out(box, row, tools, names):
+    """Those of the names that neither the answer nor an add gives. For a lane without an answer only the launcher's own
+    block is out, and `all` means that block."""
+    if box.full:
+        raise Nothing("nothing to add: %s, whatever the answer" % box.full)
+    if tools["answer"] != launch.UNANSWERED:
+        have = fleet_tools._split(tools["answer"]) + tools["adds"]
+        return [n for n in names if not box.covers(have, n)]
+    if box.cli != "claude":
+        raise Nothing("nothing to add: %s was started without an answer, so with everything" % box.name)
+    out = _blocked(row)
+    if "Artifact" not in launch._csv(row.get("keepTools")) and fleet_artifact_tool.lane() == "off":
+        out.append("tool:Artifact")
+    if "all" in names:
+        names = names + [n for n in out if n != "tool:Artifact"]
+    return [n for n in dict.fromkeys(names) if n in out and n not in tools["adds"]]
+
+
+def _waits(box, tools, name):
+    """Approved, and no start has put it in yet: a name in both adds and out (see _add), or one that such a name brings."""
+    waiting = [n for n in tools["adds"] if n in tools["out"]]
+    if tools["answer"] == launch.UNANSWERED:
+        return name in waiting
+    return bool(waiting) and not box.covers(fleet_tools._split(tools["answer"]) + [
+        n for n in tools["adds"] if n not in waiting], name) and box.covers(waiting, name)
+
+
+def _add(row, tools, names):
+    """Put them in the row. A name the last start knew nothing of goes into `out` too: `out` is worked out anew at every
+    start, so a name in both adds and out is one that waits for a reopen."""
+    tools["adds"] += [n for n in names if n not in tools["adds"]]
+    tools["out"] += [n for n in names if n not in tools["out"]]
+    if tools["answer"] == launch.UNANSWERED:  # what its reopen goes by
+        row["keepTools"] = ",".join(dict.fromkeys(launch._csv(row.get("keepTools")) + [n[len("tool:"):] for n in names]))
+
+
+# ---- the text ----------------------------------------------------------------------------------------------------
+
+def one_line(text):
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return text if len(text) <= WHY_MAX else text[:WHY_MAX - 3] + "..."
+
+
+def _s(names):
+    return ", ".join(launch._shown(n) for n in names)
+
+
+def _deliver(sender, to, text):
+    """(did it arrive, what the mailbox says)"""
+    try:
+        said = fleet_mesh.deliver(sender, to, text)
+    except Exception as e:  # noqa: BLE001  the record stands, and the caller hears that nobody was told
+        return False, "%s: %s" % (type(e).__name__, e)
+    return re.match(r"(reopened \S+; )?(delivered|queued)", said) is not None and "reopen FAILED" not in said, said
+
+
+def asked_text(ask, before):
+    text = '%s: %s asks for %s. Its words: "%s"' % (ask["id"], ask["by"], launch._shown(ask["name"]), ask["why"])
+    if before:
+        text += ' It was denied before, %s: "%s"' % (before["id"], before.get("answer") or "")
+    return text + "\nYes: fleet tools add %s %s\nNo: fleet tools deny %s --why TEXT\nUnsure means add." % (
+        shlex.quote(ask["by"]), shlex.quote(ask["name"]), ask["id"])
+
+
+def wait_line(row, what):
+    if not row.get("goalFile"):
+        return "end your turn"
+    return 'run `fleet-goal wait %s --on ROUTE --reason "tools %s"`' % (row["goalFile"], what)
+
+
+def _tail(row, what):
+    text = "This answers %s only: any other hold ROUTE set, such as a PUBLISH GO, still stands." % what
+    if row.get("goalFile") and (row.get("cli") == "opencode" or row.get("transport") == "acp"):  # nothing re-arms their goal
+        text += " Go on with %s, but not with a step ROUTE still holds." % row["goalFile"]
+    return text
+
+
+def _who(kind):
+    return "" if kind == "route" else " by the human"
+
+
+def approved_text(ids, names, why, row, kind):
+    what = " and ".join(ids) or _s(names)
+    # It must hold for a lane that runs (no tool before a reopen) and for a parked one, which this message opens again.
+    return "%s approved%s%s.%s A tool only comes when a session is closed and opened again. `fleet tools` tells you: as long " \
+        "as it says \"comes with the next reopen\" you don't have it. Then go on with the rest, and when nothing is left, " \
+        "%s. After that reopen, the \"Left out here\" line from your first start no longer counts for it, even if you still " \
+        "read it there. %s" % (what, _who(kind), ": " + _s(names) if ids else "", " Why: %s." % why.rstrip(".") if why else "",
+                               wait_line(row, " ".join(ids) or "reopen"), _tail(row, what))
+
+
+def denied_text(ask, row, kind):
+    return "%s denied%s: %s. Why: %s. Go on without it. %s" % (
+        ask["id"], _who(kind), launch._shown(ask["name"]), ask["answer"].rstrip("."), _tail(row, ask["id"]))
+
+
+# ---- the verbs ---------------------------------------------------------------------------------------------------
+
+def _asker():
+    """The lane above this process, by what the roster knows of it, never by its settings."""
+    _, why, name = fleet_caller.resolve_caller_lane()
+    if not name:
+        raise Refused("only a lane can ask, for itself, and none was found here: %s. If you are one, tell ROUTE which tool "
+                      "and why (peer_send)" % why)
+    return name
+
+
+def ask(name, why):
+    why = one_line(why)
+    if not why:
+        raise Refused("say what you need it for: fleet tools ask NAME --why TEXT")
+    if "," in name:
+        raise Refused("one tool per ask, so that ROUTE can say yes to one and no to another")
+    lane = _asker()
+
+    def look(row):
+        box = Box(lane, row, [name])
+        return box, box.check([name], False)[0]
+
+    def edit(roster, row, tools, seen):
+        box, one = seen
+        same = [a for a in tools["asks"] if a["name"] == one]
+        for a in same:
+            if a["state"] == OPEN:
+                raise Nothing("asked already, %s: ROUTE has not answered yet" % a["id"])
+        if not _still_out(box, row, tools, [one]):
+            if _waits(box, tools, one):
+                raise Nothing("%s is approved already. It comes when this session is closed and opened again: when nothing "
+                              "else is left, %s" % (launch._shown(one), wait_line(row, "reopen")))
+            raise Nothing("%s: your last start didn't leave it out. If it doesn't work, tell ROUTE what you see (peer_send)"
+                          % launch._shown(one))
+        new = {"id": _next_id(roster), "name": one, "why": why, "state": OPEN, "at": launch._now(), "by": lane}
+        tools["asks"].append(new)
+        return new, ([a for a in same if a["state"] == DENIED] or [None])[-1], row
+
+    new, before, row = _change(lane, look, edit)
+    _log("ask", lane, id=new["id"], name=new["name"], why=why)
+    ok, said = _deliver(lane, fleet_mesh.orch_name(), asked_text(new, before))
+    print("Asked, %s. Keep working on the rest. When nothing is left, or at a good stopping point, %s." % (
+        new["id"], wait_line(row, new["id"])))
+    if row.get("goalFile"):
+        print("That tells the kit it may close and reopen you in this session; background commands and monitors will end.")
+    if ok:
+        return 0
+    print("ROUTE may not have heard it (%s). Send it with peer_send:\n%s" % (said, asked_text(new, before)), file=sys.stderr)
+    return 1
+
+
+def _answerer():
+    try:
+        return fleet_caller.tools_caller()
+    except fleet_caller.NotAllowed as e:
+        raise Refused("only ROUTE, or the human in their own shell, can add or deny a tool: %s" % e)
+
+
+def _tell_lane(lane, text, done, opened=""):
+    """opened: what is only true when the message opened the lane again (a paused fleet, for one, holds that back)."""
+    ok, said = _deliver(fleet_mesh.orch_name(), lane, text)  # in ROUTE's name, whoever answers: a wait on ROUTE goes by it
+    print(done + (opened if ok and said.startswith("reopened ") else ""))
+    if ok:
+        print("Told %s: %s" % (lane, said))
+        return 0
+    print("It is saved, but %s was not told (%s). Send it with peer_send:\n%s" % (lane, said, text), file=sys.stderr)
+    return 1
+
+
+def add(lane, given, why):
+    kind, name = _answerer()
+    names, why = [n.strip() for n in given.split(",")], one_line(why)
+
+    def look(row):
+        box = Box(lane, row, names)
+        return box, box.check(names, True)
+
+    def edit(roster, row, tools, seen):
+        box, good = seen
+        new = _still_out(box, row, tools, good)
+        _add(row, tools, new)
+        have = fleet_tools._split(tools["answer"]) + tools["adds"]
+        done = []
+        for a in tools["asks"]:
+            if a["state"] == OPEN and (a["name"] in good or tools["answer"] != launch.UNANSWERED and box.covers(have, a["name"])
+                                       or a["name"] in tools["adds"]):
+                a.update(state=APPROVED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
+                done.append(a["id"])
+        if new or done:
+            return new or good, done, row
+        wait = [n for n in good if _waits(box, tools, n)]
+        raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
+            "%s is approved for %s already, and comes with its next reopen" % (_s(wait), lane) if wait else
+            "the last start of %s didn't leave out %s" % (lane, _s(good))))
+
+    new, ids, row = _change(lane, look, edit)
+    _log("add", lane, ids=ids, names=new, why=why, by="%s:%s" % (kind, name))
+    opened, done = "", "Approved for %s: %s%s. " % (lane, _s(new), " (%s)" % ", ".join(ids) if ids else "")
+    if row.get("status") == "parked" or fleet_mesh.stopped(row, lane):
+        done += "It isn't running."
+        opened = " This message opened it again. What that start left out: fleet tools %s." % lane
+    else:
+        done += "%s doesn't have it yet: it comes with its next reopen. Once it waits: fleet park %s, then fleet reopen %s." % (
+            lane, lane, lane)
+    if "browser" in new:
+        done += " From then on it can't move to a CLI without cdp-toolkit."
+    return _tell_lane(lane, approved_text(ids, new, why, row, kind), done, opened)
+
+
+def deny(which, why):
+    kind, name = _answerer()
+    why = one_line(why)
+    if not ID.fullmatch(which):
+        raise Refused("deny takes the id of an ask, such as T7: fleet tools deny ID --why TEXT")
+    if not why:
+        raise Refused("say why, the lane reads it: fleet tools deny %s --why TEXT" % which)
+    lane = _find(which)
+
+    def edit(roster, row, tools, seen):
+        for a in tools["asks"]:
+            if a["id"] == which:
+                if a["state"] != OPEN:
+                    raise Refused("%s is answered already: %s was %s%s. Nothing was changed or sent" % (
+                        which, launch._shown(a["name"]), a["state"], " (%s)" % a["answer"] if a.get("answer") else ""))
+                a.update(state=DENIED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
+                return a, row
+        raise Refused("%s has no ask %s any more" % (lane, which))
+
+    found, row = _change(lane, lambda row: None, edit)
+    _log("deny", lane, id=which, name=found["name"], why=why, by="%s:%s" % (kind, name))
+    return _tell_lane(lane, denied_text(found, row, kind), "Denied, %s: %s for %s." % (
+        which, launch._shown(found["name"]), lane))
+
+
+def _find(which):
+    bad = []
+    for n, row in _load().items():
+        if isinstance(row, dict) and row.get("tools") is not None:
+            try:
+                if any(a["id"] == which for a in _tools(n, row)["asks"]):
+                    return n
+            except Refused as e:
+                bad.append(str(e))
+    raise Refused("\n".join(["no lane in the roster has an ask %s. A lane that was forgotten took its asks along" % which] + bad))
+
+
+def show(lane):
+    roster = _load()
+    if lane is None:
+        lane = fleet_caller.resolve_caller_lane()[2]
+        if not isinstance(roster.get(lane), dict) or not _is_worker(roster[lane]):
+            return _show_open(roster)
+    row = roster.get(lane)
+    if not isinstance(row, dict):
+        raise Refused("no lane %s in the roster" % ascii(lane))
+    if not _is_worker(row):
+        raise Refused("%s is a %s: its tools are its role's" % (lane, one_line(str(row["role"]))))
+    tools, cli = _tools(lane, row), row.get("cli") or "claude"
+    print("%s (%s)" % (lane, cli))
+    print("given at launch: %s" % ("no answer, so everything but what is left out" if tools["answer"] == launch.UNANSWERED
+                                   else _s(fleet_tools._split(tools["answer"]))))
+    waiting = [n for n in tools["adds"] if n in tools["out"]]
+    since = [n for n in tools["adds"] if n not in waiting]
+    order = fleet_tools._Names("worker", cli, [], [], {}).order
+    left = [n for n in tools["out"] if not waiting or order(waiting + [n]) != order(waiting)]
+    if since:
+        print("approved, and the last start didn't leave it out: %s" % _s(since))
+    if waiting:
+        print("approved, comes with the next reopen: %s" % _s(waiting))
+    print("left out: %s" % (_s(left) or "nothing"))
+    for a in tools["asks"]:
+        print("asked: %s %s, %s%s" % (a["id"], launch._shown(a["name"]), a["state"],
+                                      ": " + one_line(a["answer"]) if a.get("answer") else ""))
+    return 0
+
+
+def _show_open(roster):
+    n = 0
+    for lane, row in roster.items():
+        if not isinstance(row, dict) or row.get("tools") is None or row.get("status") in ("done", "archived"):
+            continue
+        try:
+            asks = [a for a in _tools(lane, row)["asks"] if a["state"] == OPEN]
+        except Refused as e:
+            print("WARN %s" % e)
+            continue
+        for a in asks:
+            n += 1
+            print('%s %s: %s, "%s"' % (a["id"], lane, launch._shown(a["name"]), one_line(a["why"])))
+    if not n:
+        print("no lane waits for a tool. One lane: fleet tools LANE")
+    return 0
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "fleet tools: %s\n%s\n" % (message, USAGE))
+
+
+def main(argv):
+    if argv in (["-h"], ["--help"], ["help"]):
+        print(USAGE)
+        return 0
+    try:
+        if argv[:1] not in (["ask"], ["add"], ["deny"]):
+            if len(argv) > 1 or argv[:1] and argv[0].startswith("-"):
+                sys.stderr.write(USAGE + "\n")
+                return 2
+            return show(argv[0] if argv else None)
+        p = _Parser(prog="fleet tools " + argv[0], usage=USAGE[len("usage: "):], allow_abbrev=False)
+        for k in {"ask": ("name",), "add": ("lane", "names"), "deny": ("id",)}[argv[0]]:
+            p.add_argument(k)
+        p.add_argument("--why", default="")
+        o = p.parse_args(argv[1:])
+        if argv[0] == "ask":
+            return ask(o.name, o.why)
+        return add(o.lane, o.names, o.why) if argv[0] == "add" else deny(o.id, o.why)
+    except Nothing as e:
+        print(e)
+        return 0
+    except Refused as e:
+        sys.stderr.write("refused: %s\n" % e)
+        return 1
