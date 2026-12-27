@@ -378,10 +378,22 @@ class Text(Lean):
 
     def test_a_damaged_line_never_starts_lean(self):
         """Up to three random edits of an "off" line, alone or among other settings. What is left out: a line that became
-        a comment, and one that now plainly says on."""
+        a comment, and one that now plainly says on. A plain "on" and "off" in the same file, first and last, show that
+        the answers come from that file."""
+        import fleet_roles
+
+        def controls():
+            own = self.p("config", "roles.toml")
+            print("roles file: " + fleet_roles.path(), file=sys.stderr)
+            self.assertEqual(fleet_roles.path(), own)
+            for v in ("on", "off"):
+                self.write("config/roles.toml", 'lean_probe = "%s"\n' % v)
+                self.assertEqual(L.setting(), (v, None))
+                self.assertEqual(self.plan()["lean"], v == "on")
         seed = int(os.environ.get("FLEET_LEAN_PROBE_SEED") or random.randrange(10 ** 9))
         rnd, done, chars = random.Random(seed), 0, "abelnoprf_-=\"' .#[]{},;:0\n\t\\\u0435\u2028\ufeff"
         with mock.patch.dict(os.environ, self.env, clear=True):
+            controls()
             for _ in range(int(os.environ.get("FLEET_LEAN_PROBE_ROUNDS") or 3000)):
                 line = rnd.choice(('lean_probe = "off"', 'lean_probe="off"  # full starts', "lean_probe = 'off'"))
                 for _ in range(rnd.randint(1, 3)):
@@ -398,6 +410,8 @@ class Text(Lean):
                 done += 1
                 self.write("config/roles.toml", before + line + after + "\n")
                 self.assertNotEqual(L.setting()[0], "on", "seed %d: %r" % (seed, before + line + after))
+            controls()
+        print("damaged lines tried: %d" % done, file=sys.stderr)
         self.assertGreater(done, 100)
 
 
