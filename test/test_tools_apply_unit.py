@@ -160,7 +160,7 @@ class OpenCode(Case):
 
     def test_a_deny_during_the_look_after_another_start(self):
         """That start gave both; the denied one is never told as added."""
-        r = self.row(names=("web", "agents"), ids=("T7", "T8"), adds=("web", "agents"))
+        r = self.row(names=("web", "mcp:docs"), ids=("T7", "T8"), adds=("web", "mcp:docs"))
         r["tools"]["out"] = []
         self.put(A=r)
         seen = []
@@ -173,7 +173,7 @@ class OpenCode(Case):
         self.assertEqual(self.states(), {"T7": "denied", "T8": "approved"})
         self.assertIn("denied", self.to("A")[0])
         self.assertNotIn("web", self.to("A")[1])
-        self.assertIn("Added: agents.", self.to("A")[1])
+        self.assertIn("Added: mcp:docs.", self.to("A")[1])
 
     def test_an_allow_covers_nothing_else(self):
         self.assertTrue(self.can("web"))
@@ -470,6 +470,33 @@ class Lanes(Case):
         asks.deny("T2", "no")
         self.assertEqual((self.states(), self.get()["toolsPending"]), ({"T1": "denied", "T2": "denied"}, None))
 
+    def test_what_a_wider_name_brings_cannot_be_denied_alone(self):
+        self.wider()
+        asks.add("A", "agents", "")
+        before = self.get()
+        with self.assertRaisesRegex(asks.Refused, "part of agents"):
+            asks.deny("T2", "no")
+        self.assertEqual(self.get(), before)
+
+    def test_all_on_a_lane_without_an_answer_goes_by_its_tools(self):
+        tools = ["tool:Workflow", "tool:ScheduleWakeup"]
+        for given in ("all", tools[1] + ",all"):
+            for denied in (["T1"], ["T1", "T3"]):
+                with self.subTest(given=given, denied=denied):
+                    r = self.row(adds=(), ids=("T1", "T2", "T3"), names=(tools[0], "all", tools[1]))
+                    r["blockedTools"], r["toolsPending"] = ",".join(t[5:] for t in tools), None
+                    r["tools"].update(answer=asks.launch.UNANSWERED, out=list(tools))
+                    for a in r["tools"]["asks"]:
+                        a["state"] = "open"
+                    self.put(A=r)
+                    asks.add("A", given, "")
+                    self.assertEqual((set(self.get()["toolsPending"]["names"]), set(self.states().values())), (set(tools), {"coming"}))
+                    for i in denied:
+                        asks.deny(i, "no")
+                    r = self.get()
+                    self.assertEqual((r["toolsPending"] or {}).get("names"), None if len(denied) == 2 else [tools[1]])
+                    self.assertEqual((self.states()["T2"], r["tools"]["adds"]), ("open", tools[1:] if len(denied) == 1 else []))
+
     def test_a_yes_said_after_the_wider_one_outlasts_its_deny(self):
         self.wider()
         asks.add("A", "agents", "")
@@ -651,10 +678,10 @@ class Lanes(Case):
         self.put(A=r)
         asks.add("A", "web", "", True)
         self.assertTrue(self.get()["toolsPending"]["now"])
-        asks.add("A", "agents", "")
+        asks.add("A", "tool:Workflow", "")
         asks.deny("T7", "no")
         m = self.get()["toolsPending"]
-        self.assertEqual((m["names"], m["now"]), (["agents"], False))
+        self.assertEqual((m["names"], m["now"]), (["tool:Workflow"], False))
 
     def test_a_name_for_the_next_reopen_can_be_denied(self):
         r = self.row("telling", more_=["agents"], moreIds=["T8"], adds=("web", "agents"))

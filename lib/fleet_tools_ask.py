@@ -565,7 +565,9 @@ def add(lane, given, why, now=False):
         mark = row.get(MARK) if isinstance(row.get(MARK), dict) else None
         if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
             mark = None  # an earlier lane's of this name
-        wait = [n for n in good if _waits(box, row, tools, n)]
+        # a lane without an answer never has `all` in its row, only the tools: the mark goes by those, or `all` would outlast them
+        single = lambda ns: [m for n in ns for m in (_waiting(tools) if n == "all" and tools["answer"] == launch.UNANSWERED else [n])]
+        wait = list(dict.fromkeys(single([n for n in good if _waits(box, row, tools, n)])))
         in_mark = [(mark or {}).get(k) or [] for k in ("names", "more", "nowFor")]
         if not (new or done or any(n not in in_mark[0] + in_mark[1] or now and n not in in_mark[2] for n in wait)):
             raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
@@ -573,7 +575,8 @@ def add(lane, given, why, now=False):
                 "%s gets %s at its first start here anyway" % (lane, _s(good)) if _unstarted(row) else
                 "the last start of %s didn't leave out %s" % (lane, _s(good))))
         # what it has already stays out of the mark, else a reopen that fails would take it away
-        said = list(dict.fromkeys(new + had + wait)) or [a["name"] for a in done if _waits(box, row, tools, a["name"])] or good
+        said = list(dict.fromkeys(new + had + wait)) or single(
+            [a["name"] for a in done if _waits(box, row, tools, a["name"])]) or good
         ids = [a["id"] for a in done]
         if any(_waits(box, row, tools, n) for n in said + [a["name"] for a in done]):
             _can_reopen(lane, row)
@@ -655,9 +658,12 @@ def _cancel(lane, row, tools, ask):
     if isinstance(mark, dict) and mark.get("step") not in ("waiting", "live") and not later:
         raise Refused("%s was closed for %s a moment ago and comes back with it, so it can't be denied any more. Nothing was "
                       "changed or sent" % (lane, launch._shown(name)))
-    if name not in tools["adds"]:
+    rest = [n for n in tools["adds"] if n != name]
+    order = fleet_tools._Names("worker", row.get("cli") or "claude", [], [], {}).order
+    wider = [n for n in rest if order([n, name]) == order([n])]
+    if wider or name not in tools["adds"]:
         raise Refused("%s was added to %s as part of %s, so it can't be taken back alone. Nothing was changed or sent" % (
-            launch._shown(name), lane, _s(tools["adds"])))
+            launch._shown(name), lane, _s(wider or tools["adds"])))
     tools["adds"].remove(name)
     if tools["answer"] == launch.UNANSWERED:
         row["keepTools"] = ",".join(n for n in _csv(row.get("keepTools")) if "tool:" + n != name)
