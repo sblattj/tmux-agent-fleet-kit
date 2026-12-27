@@ -72,7 +72,7 @@ def _add(row):
         m = apply._mark(row) if _worker(row) and _mark(row) else None
     except Exception:  # noqa: BLE001  one lane's damaged record never keeps the others' reminders back
         m = None
-    if m or not names:
+    if m or not names or isinstance(row.get("toolsPending"), dict) and not _mark(row):  # an earlier lane's: the next tick ends it
         return m
     times = [a.get("answeredAt") or a.get("at") for a in _asks(row) if a.get("state") == COMING]
     return {"id": "lost", "lost": True, "names": names, "at": max(times, key=epoch, default=None)}
@@ -318,6 +318,7 @@ def add_line(lane, m, now, look):
     names, do = _names(m.get("names"), m.get("more")) or _names(m.get("missing")), "--now closes it once its turn is over: "
     state, seen = "is approved and still not there", _names(m.get("names")) if m.get("step") == "telling" else []
     if seen:
+        more = [n for n in _names(m.get("more")) if n not in seen]
         names, state = seen, "is there, and the lane was not told yet"
     yes = m.get("yes") if isinstance(m.get("yes"), dict) else {}
     said = not m.get("lost") and all(set(_names(yes.get(n)) or [n]) & set(_names(m.get("nowFor"))) for n in names)
@@ -352,7 +353,7 @@ def add_line(lane, m, now, look):
             signal.signal(signal.SIGALRM, was)
     why = _word(" ".join(why.split(": fleet tools add ")[0].splitlines()))
     if seen or said:  # the command would change nothing
-        todo = "nothing to add: %s" % ("the next tick tells it" if seen else "--now is said for it already")
+        todo = "nothing to add: %s" % ("the next tick tells it" + (", and %s comes with the reopen after that" % _csv(more).replace(",", ", ") if more else "") if seen else "--now is said for it already")
     else:
         todo = "%sfleet tools add %s %s --now" % (do, shlex.quote(lane), shlex.quote(",".join(names)))
     return "TOOL-ADD %s: %s %s (%s). What holds it up: %s. Next: %s" % (

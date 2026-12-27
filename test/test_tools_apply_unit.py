@@ -1308,6 +1308,15 @@ class Lanes(Case):
         self.assertEqual(self.remind({"A": old}), "")
         self.assertEqual((watch.waits(old), watch.wants_browser(old)), (([], []), False))
         self.assertEqual(watch.column(old, lambda rec: False, now), "tools=base")
+        old["tools"]["asks"] = [{"id": "T7", "name": "browser", "state": "coming", "why": "w", "by": "A", "at": "2026-01-01T00:00:00Z"}]
+        self.assertEqual(self.remind({"A": old}), "")  # retired and opened again: the run ends that record, it isn't lost
+        busy = mock.Mock(side_effect=ap.Wait("it is in a turn"))
+        with mock.patch.object(ap, "closeable", busy), contextlib.redirect_stdout(io.StringIO()) as said:
+            ap.tick()  # also in a turn, since it touches nothing in the lane
+            self.assertEqual((self.spawned, said.getvalue()), (["A"], "TOOLS A: an earlier lane's add ends\n"))
+            ap.run("A")
+        self.assertEqual((self.get()["toolsPending"] or None, self.states(), self.opened), (None, {"T7": "approved"}, []))
+        old["tools"]["asks"] = []
         old["laneId"] = "L1"  # the control: its own
         self.assertIn("TOOL-ADD A: browser is approved", self.remind({"A": old}))
         self.assertEqual((watch.waits(old)[1], watch.wants_browser(old)), (["browser"], True))
@@ -1358,6 +1367,9 @@ class Lanes(Case):
         said = self.remind({"A": row})
         self.assertIn("web is there, and the lane was not told yet", said)
         self.assertNotIn("fleet tools add", said)
+        row["toolsPending"]["more"] = ["agents"]
+        self.assertIn("agents comes with the reopen after that", self.remind({"A": row}))
+        row["toolsPending"]["more"] = None
         self.assertEqual(watch.column(row, lambda rec: False, time.time()), "tools=base+web")
 
     def test_a_lane_hears_of_its_tool_when_the_records_names_are_damaged(self):

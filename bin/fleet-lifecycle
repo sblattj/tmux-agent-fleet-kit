@@ -1814,7 +1814,9 @@ def tools_of(e):
     if os.environ["FLEET_KIT_LIB"] not in sys.path:
         sys.path.insert(0, os.environ["FLEET_KIT_LIB"])
     import fleet_tools_watch
-    return {"out": rec.get("out"), "asked": [a.get("name") for a in asks if isinstance(a, dict)] + fleet_tools_watch.waits(e)[1]}
+    coming = fleet_tools_watch.waits(e)[1]
+    coming += ["web"] if "agents" in coming else []  # agents brings it
+    return {"out": rec.get("out"), "asked": [a.get("name") for a in asks if isinstance(a, dict)] + coming}
 
 
 def compact_loop_tick(args):

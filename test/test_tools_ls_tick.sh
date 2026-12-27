@@ -296,7 +296,10 @@ eq "a subagent's call, its answer written a look later" 1 "$(msgs ROUTE 'TOOL-MI
 edit '.m1.tools.out += ["tool:Cron"] | .m1.toolsPending = {laneId:"L1",id:"p1",step:"waiting",names:["tool:Cron"],ids:[],more:[],yes:{},nowFor:[],tries:0}'
 { use y8 Cron; res y8 "$(no Cron)"; } >> "$f"; hooks
 eq "one that is on its way to it already is no missing tool" 0 "$(msgs ROUTE 'TOOL-MISSING m1 tool:Cron')"
-edit '.m1.tools.out -= ["tool:Cron"] | .m1.toolsPending = null'
+edit '.m1.tools.out = ["agents","web"] | .m1.toolsPending.names = ["agents"] | .m1.laneId = "L9" | .m1.toolsPending.laneId = "L9"'; rm -f "$FLEET_STATE/compact-loop/m1.json"
+{ use y9 WebFetch; res y9 "$(no WebFetch)"; } >> "$f"; n=$(msgs ROUTE 'TOOL-MISSING'); hooks
+eq "nor is one that an add on its way brings along" "$n" "$(msgs ROUTE 'TOOL-MISSING')"
+edit '.m1.tools.out = ["agents","web","browser","tool:Workflow","mcp:docs"] | .m1.toolsPending = null | .m1.laneId = "L1"'
 edit '.m1.tools.out += ["tool:Monitor"]'
 use y6 Monitor >> "$f"  # its answer comes 300 KB and a look later
 python3 -c 'import json,sys; print(json.dumps({"type":"user","timestamp":sys.argv[1],"message":{"role":"user","content":"x"*300000}}))' "$NOW_" >> "$f"

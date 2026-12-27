@@ -696,7 +696,7 @@ def _run(lane, fd, no_proof):
             if down:
                 return "DOWN %s: it doesn't start; ROUTE knows" % lane, 3
             return "OK %s: %s" % (lane, "its tools are done" if told else "no add is waiting"), 0
-        if m.get("laneId") and row.get("laneId") and m["laneId"] != row["laneId"]:
+        if _earlier(row, m):
             _drop(lane, m, "a new lane has this name")
             continue
         if _over(row):
@@ -878,13 +878,18 @@ def spawn(lane):
                          stdout=f, stderr=f, start_new_session=True, close_fds=True, env=dict(env, FLEET_STATE=launch.state_dir()))
 
 
+def _earlier(row, m):
+    """Is it the add of an earlier lane of this name? The run ends it and touches nothing in the lane."""
+    return bool(m.get("laneId") and row.get("laneId") and m["laneId"] != row["laneId"])
+
+
 def _ready(lane, row, m):
     tools = asks._tools(lane, row)  # a damaged record is refused, so nothing is started for it
     if row.get("nightParked") and not _over(row):
         return False
     if fleet_pause._flocked(os.path.join(launch.state_dir(), "move-locks", lane + ".lock")):
         return False
-    if m["step"] != "waiting" or _over(row):
+    if m["step"] != "waiting" or _over(row) or _earlier(row, m):
         return True
     up = _alive(lane, row)
     if not any(n in tools["out"] for n in m["names"]) and not asks._unstarted(row):
@@ -921,7 +926,7 @@ def tick():
             continue
         if ready:
             spawn(lane)
-            print("TOOLS %s: %s" % (lane, "going on with its add" if m["step"] != "waiting" else "bringing it %s" % asks._s(m["names"])))
+            print("TOOLS %s: %s" % (lane, "an earlier lane's add ends" if _earlier(row, m) else "going on with its add" if m["step"] != "waiting" else "bringing it %s" % asks._s(m["names"])))
             return
 
 
