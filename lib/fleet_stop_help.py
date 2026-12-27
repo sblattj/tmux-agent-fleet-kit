@@ -222,6 +222,8 @@ NOT_LISTED_VERBS = {pair: why for why, pairs in (
     ("takes the kit's rules text out of your agent files; no session is touched", [("bin/fleet", "uninstall")]),
     ("part of `restore`: clears its own marker for a lane that is up again",
      [("bin/fleet-lifecycle:cmd_restore", "clear")]),
+    ("part of `tick`: removes the file a killed writer of the lane list left; no session is touched",
+     [("lib/fleet_roster_lock.py", "clear")]),
     ("closes one side run, probe target, sign-in step or ACP client, not a lane or the fleet",
      [("lib/fleet_side.py", "end"), ("lib/fleet_probe.py", "nuke"), ("lib/fleet_auth.py", "end"),
       ("lib/fleet_acp_host.py", "end"), ("lib/fleet_acp_attach.py", "detach"), ("lib/fleet_acp_attach.py", "quit")]),
