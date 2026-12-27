@@ -162,7 +162,7 @@ class Codex:
 # utils/plugins/src/plugin_namespace.rs (the manifest), core-plugins/src/loader.rs (the servers). It starts without the
 # servers of a plugin whose files are broken, so a broken file here is no reason to refuse a launch.
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-                    r"(?:-((?!(?:[^+]*\.)?0\d+(?:[.+]|$))[0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?")
+                    r"(?:-((?!(?:[^+]*\.)?0\d+(?:[.+]|$))[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?")
 
 
 def _version(folder):
@@ -222,11 +222,8 @@ class OpenCode:
         self.docs = [d for _, d in self.src.docs] + [given]
         self.agents, self.unnamed = [], []  # unnamed: files whose agent has a name only a full YAML reader could tell
         for _, name, path in self.src.agents:
-            try:
-                head, sure = oc.front(path), gen == "v2" or oc.plain_name(path)
-            except oc.SourceError:
-                head, sure = {}, True  # OpenCode can't read that one either
-            self.agents += oc.agent_names(name, head, gen)
+            names, sure = ([name], True) if gen == "v2" else oc.maybe_names(path, name)  # v2 always uses the path
+            self.agents += names if gen else names + [name]
             self.unnamed += [] if sure else [path]
         for doc in self.docs + [d for _, d in self.src.managed]:
             for name, spec in oc.servers(doc).items():

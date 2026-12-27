@@ -265,9 +265,25 @@ done
 oc "$L" prompt "$P"; eq "opencode: not one without an answer" 0 "$RC"
 oc --tools all "$L" prompt "$P"; t "opencode: all is refused too, the tools that ask a human stay out" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "agent/foo.md"' _ "$RC" "$ERR"
 B='mode: subagent\npermission:\n  webfetch: allow\n'
-for n in "---\nname: bar\n$B" "---yaml\nname: bar\n$B---\n" "---\ndescription: \"like\nname: this\"\n$B---\n" "---\nname: bar\302\240\n$B---\n"; do
+for n in "---yaml\nname: bar\n$B---\n" "---\nname: bar\302\240\n$B---\n" "---\n!!str name: bar\n$B---\n" "---\n? name\n: bar\n$B---\n"; do
   printf -- "$n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"; t "opencode: nor can front matter like this: $(printf %q "$n")" has "$ERR" "write its name on one line"
 done
+# each: the front matter | the name OpenCode gives the agent
+while IFS='|' read -r n real; do
+  printf -- "$n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"
+  eq "opencode: cut under the name it may have: $n" "0 deny" "$RC $(o ".config.agent[\"$real\"].permission.webfetch")"
+done <<E
+---\nname: bar\n$B|bar
+---\ndescription: "like\nname: this"\n$B---\n|foo
+---\ndescription: !!str "like\nname: this"\n$B---\n|foo
+---\nx:\n  - "a\nname: this"\n$B---\n|foo
+---\nname: bar\nname: this\n$B---\n|foo
+---\nname: bar # note: x\ndescription: Use this when: a b\n$B---\n|bar # note: x
+---\nname: bar\n$B---\ncaf\351\n|bar
+---\ndescription: "Reviews code: use it after\n  a change"\nname: bar\n$B---\n|bar
+---\n\nUse the tools.\n|foo
+E
+eq "opencode: and no other when the reading is plain" "null" "$(printf -- "---\ndescription: \"a: b\n  c\"\nname: bar\n$B---\n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"; o .config.agent.foo)"
 for n in 3d-artist 'Docs & Tests' "Bob's helper" 'Reviewer (fast)' c++-expert 123 '"a: b"'; do
   printf -- "---\n\"name\": $n\n$B---\n" > "$W/.opencode/agent/foo.md"; oc --tools base "$L" prompt "$P"
   eq "opencode: a common name is read: $n" "0 deny" "$RC $(o ".config.agent[\"$(printf %s "$n" | tr -d '"')\"].permission.webfetch")"

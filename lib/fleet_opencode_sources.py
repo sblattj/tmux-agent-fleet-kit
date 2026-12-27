@@ -151,47 +151,76 @@ def front(path):
     return out
 
 
-def plain_name(path):
-    """False when front() may miss the name OpenCode 1 reads in a markdown agent (YAML has more ways to write one) and the
-    file may have rules of its own, which only a rule for that very name goes over."""
-    text = (_text(path) or "").lstrip("\ufeff")
-    if not re.search(r"permission|tools|\\[uxU]", text) or not re.match(r"\s*---(?!-)", text):
-        return True
-    m = re.match(r"\s*---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---", text)
+NAME = re.compile(r"""(["']?)name\1[ \t]*:(.*)""")
+# what else a line of YAML can start with that may turn out to be the key `name`
+HIDDEN = re.compile(r"""\?|\{|<<|&\S|!(?!\[)\S*\s|\*\S+\s*:|\[.*\]\s*:|"[^"]*\\""")
+
+
+def maybe_names(path, name):
+    """(names, sure): every name OpenCode 1 may give the agent of a markdown file, for a rule on each. Python has no YAML
+    reader, so this doesn't try to be one: any line that could be the name counts, and the path's own name (name) too when
+    the reading isn't plain. Not sure: a name can be written there in a way this doesn't see, and the file may have rules."""
+    try:
+        with open(path, "rb") as f:
+            text = f.read().decode("utf-8", "replace").lstrip("\ufeff")
+    except OSError:
+        return [name], True  # OpenCode can't read it either
+    m = re.match(r"\s*---(?!-)[ \t]*([^\r\n]*)(?:\r?\n|$)", text)
     if not m:
-        return False  # no closing ---, or another language: OpenCode reads both
-    lines = [x for x in (m.group(1) or "").splitlines() if x.strip() and not x.lstrip().startswith("#")]
-    if lines and lines[0][0] in " \t":
-        return False
-    for i, x in enumerate(lines):
-        if re.match(r"""[?{\[&*!]|<<|"[^"]*\\""", x):
-            return False  # a key that could spell `name` in another way
-        k = re.match(r"""(["']?)([^"':]+)\1\s*:(?:\s+(.*))?$""", x)
+        return [name], True
+    rules = bool(m.group(1)) or re.search(r"permission|tools|\\[uxU\r\n]|!!|(?m:^\s*\?)", text) is not None
+    if m.group(1):
+        return [name], False  # another language than YAML
+    lines = [x for x in re.split(r"\r\n|\n|\r", re.split(r"(?m)^---", text[m.end():])[0])
+             if x.strip() and not x.lstrip().startswith("#")]
+    names, sure = [], not (lines and lines[0][0] in " \t")
+    for n, x in enumerate(lines):
+        if HIDDEN.match(x):
+            sure = False
+        k = NAME.match(x)
         if not k:
             continue
-        v = k.group(3) or ""
-        if k.group(2).strip() == "name":
-            if i + 1 < len(lines) and lines[i + 1][0] in " \t" or not _plain(v):
-                return False
-        elif v[:1] and v[0] in "\"'{[" and not re.match(
-                r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|\{.*\}|\[.*\])\s*(#.*)?$""", v):
-            if any(re.match(r"""["']?name["']?\s*:""", y) for y in lines[i + 1:]):
-                return False  # that line may still be a part of this value
-    return True
+        got = _scalar(k.group(2))
+        if not got or n + 1 < len(lines) and lines[n + 1][0] in " \t":
+            sure = False
+        names += got
+    if len(names) != 1 or _open(lines):
+        names.append(name)
+    return list(dict.fromkeys(names)), sure or not rules
 
 
-def _plain(v):
-    """A YAML value on one line that is surely the text front() reads."""
-    v = re.sub(r" +#.*$", "", v.strip(" "))
-    if any(c.isspace() and c != " " for c in v):
-        return False
-    if re.fullmatch(r""""[^"\\]+"|'[^']+'""", v):
-        return True
-    if not v or v[0] in "-?:,[]{}#&*!|>'\"%@`.~+" or re.search(r":( |$)", v):
-        return False
+def _open(lines):
+    """Whether a `name:` line may be a part of a quoted or bracketed value that began above it."""
+    until = None
+    for x in lines:
+        if NAME.match(x) and until:
+            return True
+        if until:
+            at = re.search(until, x)
+            until = None if at else until
+            continue
+        v = re.match(r"""\s*(?:-\s+|(?:"[^"]*"|'[^']*'|[^"':\s][^:]*?)\s*:\s+)*(?:[!&]\S*\s+)*(["'{\[])(.*)""", x)
+        if v and not re.search({'"': r'^(?:[^"\\]|\\.)*"', "'": r"^(?:[^']|'')*'(?!')", "{": r"\}\s*(#.*)?$",
+                                "[": r"\]\s*(#.*)?$"}[v.group(1)], v.group(2)):
+            until = {'"': r'(?<!\\)(?:\\\\)*"', "'": r"(?<!')(?:'')*'(?!')", "{": r"\}", "[": r"\]"}[v.group(1)]
+    return False
+
+
+def _scalar(v):
+    """What a one-line YAML value may be read as: none when that takes a YAML reader. OpenCode reads a file that is no valid
+    YAML a second time, with every value that has a colon in it as it stands, its comment included."""
+    raw = v.strip(" \t")
+    v = re.sub(r"[ \t]+#.*$", "", raw)
+    q = re.fullmatch(r""""([^"\\]+)"|'((?:[^']|'')+)'""", v)
+    if q:
+        return [q.group(1) or q.group(2).replace("''", "'")]
+    if any(c.isspace() and c != " " for c in raw) or not v or v[0] in "-?:,[]{}#&*!|>'\"%@`.~+" or re.search(r":( |$)", v):
+        return []
     if v.lower() in ("null", "true", "false", "yes", "no", "on", "off", "y", "n"):
-        return False
-    return not re.fullmatch(r"\d[\d_.,:eExXoObBa-fA-FTZ+ -]*", v) or bool(re.fullmatch(r"[1-9]\d{0,14}", v))
+        return []
+    if re.fullmatch(r"\d[\d_.,:eExXoObBa-fA-FTZ+ -]*", v) and not re.fullmatch(r"[1-9]\d{0,14}", v):
+        return []  # a number or a date, which YAML writes in its own way
+    return [v] + ([raw] if raw != v and ":" in raw else [])
 
 
 def agent_names(name, head, gen=""):

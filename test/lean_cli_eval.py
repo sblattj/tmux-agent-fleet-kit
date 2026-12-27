@@ -118,7 +118,7 @@ def opencode(text, path, cwd):
         merge(conf.setdefault("permission", {}), json.loads(got[1]))
     agents = {n: a.get("permission", {}) for n, a in conf.get("agent", {}).items()}
     for _, n, p in oc.Sources(cwd, os.environ).agents:
-        with open(p) as f:
+        with open(p, encoding="utf-8", errors="replace") as f:
             own = {"webfetch": "allow"} if "webfetch: allow" in f.read() else {}
         agents[n] = merge(own, agents.get(n, {}))
     agents.setdefault("general", {})
