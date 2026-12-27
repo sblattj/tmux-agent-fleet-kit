@@ -565,33 +565,38 @@ def _look(lane, box):
 
 
 def _look_again(lane, box):
-    """What was seen belongs to a start that is over: look at this one before the lane is told. What it lacks did come with
-    the reopen, so it didn't fail: ROUTE's yes stands, and the next reopen brings it, three times at most."""
+    """What was seen belongs to a start that is over: look at this one before the lane is told. What it lacks goes back."""
     row = _row(lane)
     m, tools, began = _mark(row), asks._tools(lane, row), _start_of(row)
-    bad = [n for n in m["names"] if n in tools["out"] or asks._waits(box, row, tools, n) or _held(lane, row, n)]
+    bad = {}
+    for n in m["names"]:
+        why = LEFT_OUT if n in tools["out"] or asks._waits(box, row, tools, n) else _held(lane, row, n)
+        if why:
+            bad[n] = why
 
     def edit(row, tools, m):
-        gone, had = [n for n in m["names"] if n in bad], m.get("more") or []
+        gone = [n for n in m["names"] if n in bad]
         m["names"] = [n for n in m["names"] if n not in bad]
         tools["out"] += [n for n in gone if n not in tools["out"]]
-        more = list(dict.fromkeys(had + gone))
-        mine = [a for a in tools["asks"] if a["id"] in m["ids"]]
-        lost = {i: ns for i, ns in asks._lost(tools, mine).items() if not all(box.covers(more, n) for n in ns)}
-        again = [a for a in mine if a["id"] not in lost and (asks._needs(tools, a, tools["out"]) or not m["names"])]
-        for a in mine:
-            if a in again or a["id"] in lost:
+        more, mine = m.get("more") or [], [a for a in tools["asks"] if a["id"] in m["ids"]]
+        m["more"] = more = more + [n for n in gone if n not in more and more and box.covers(more, n)]  # a wider name added since brings it
+        lost = asks._lost(tools, mine, more)
+        again = [a for a in mine if a["id"] not in lost and asks._needs(tools, a, [n for n in gone if n in more])]
+        for a in again:  # ROUTE said yes to it once more since: the next reopen brings it, so it didn't fail
+            a["state"] = asks.COMING
+        m["ids"] = [i for i in m["ids"] if i not in [a["id"] for a in again]]
+        m["moreIds"] = list(dict.fromkeys((m.get("moreIds") or []) + [a["id"] for a in again]))
+        gone = [n for n in gone if n not in more]
+        _undo(row, tools, gone)
+        ids = [i for i in m["ids"] if i in lost or gone and not m["names"]]
+        gone = list(dict.fromkeys(gone + sum(lost.values(), [])))
+        for a in tools["asks"]:
+            if a["id"] in ids:
                 a["state"] = asks.COMING
-        _open_again(tools, lost)
-        missing = list(dict.fromkeys(sum(lost.values(), [])))
-        m.update(ids=[a["id"] for a in mine if a not in again and a["id"] not in lost], more=more,
-                 moreIds=list(dict.fromkeys((m.get("moreIds") or []) + [a["id"] for a in again])),
-                 moreWhy=m.get("moreWhy") or (m.get("why") if gone else "") or "",
-                 missing=(m.get("missing") or []) + missing, missingIds=(m.get("missingIds") or []) + list(lost),
-                 failed="; ".join(dict.fromkeys([x for x in [m.get("failed")] if x] + [LEFT_OUT] * bool(lost))), seen=began, live=False,
-                 looks=(m.get("looks") or 0) + bool(lost))  # said once more, though the first text was sent already
-        if set(gone) - set(had):
-            m["spent"] = (m.get("spent") or 0) + 1
+        _open_again(tools, ids)
+        m.update(ids=[i for i in m["ids"] if i not in ids], missing=(m.get("missing") or []) + gone, missingIds=(m.get("missingIds") or []) + ids,
+                 failed="; ".join(dict.fromkeys([x for x in [m.get("failed")] if x] + [bad.get(n) or LEFT_OUT for n in gone])), seen=began, live=False,
+                 looks=(m.get("looks") or 0) + bool(gone))  # said once more, though the first text was sent already
     _edit(lane, edit)
 
 
@@ -648,12 +653,10 @@ def _tell(lane):
 
     def edit(row, tools, m):
         more, ids, why, now = m.get("more") or [], m.get("moreIds") or [], m.get("moreWhy") or "", m.get("nowFor") or []
-        by, yes, spent = m.get("by") or "route:", m.get("yes"), m.get("spent") or 0
+        by, yes = m.get("by") or "route:", m.get("yes")
         m.clear()
         if more:
             m.update(new_mark(more, ids, why, by, now, row.get("laneId"), yes))
-            if spent:  # it came, and a later start lost it before the lane was told
-                m.update(tries=spent, spent=spent, failed="it came, but a later start left it out")
     _edit(lane, edit)
     return down
 
@@ -753,7 +756,7 @@ def _run(lane, fd, no_proof):
                 _die("looked")
                 continue
             if up:  # it was never closed; whether it may be is asked again
-                _set(lane, step="waiting")
+                _set(lane, step="waiting", snap=None)
                 continue
             if m["tries"] >= TRIES and step == "opening":
                 _give_back(lane, box, "%d tries to open it with the tool were cut off" % TRIES, "back", m.get("snap") or m["names"], final=True)
@@ -803,11 +806,11 @@ def _run(lane, fd, no_proof):
         if rc == 0:
             continue
         if rc == 75:  # it got busy at the last moment: this was no try
-            _set(lane, step="waiting", tries=m["tries"], waits=_last(text))
+            _set(lane, step="waiting", tries=m["tries"], waits=_last(text), snap=None)
             raise Wait(_last(text))
         _set(lane, failed=_last(text))
         if _alive(lane, _row(lane)):
-            _set(lane, step="waiting")
+            _set(lane, step="waiting", snap=None)
             if m["tries"] + 1 < TRIES:
                 raise Wait("it could not be closed: %s" % _last(text))
     raise Wait("it needs another run")
@@ -822,7 +825,8 @@ def _begin(lane, step, row):
     def edit(now, tools, m):
         if m["step"] != "waiting" or not m["names"]:
             raise Wait("the add changed a moment ago")
-        m.update(step=step, start=_start_of(row), tries=m["tries"] + 1)
+        # snap: what this start is asked for. A name added later isn't judged by it
+        m.update(step=step, start=_start_of(row), tries=m["tries"] + 1, snap=m["names"], cut=None)
         m.pop("waits", None)
     _edit(lane, edit)
 
@@ -830,7 +834,7 @@ def _begin(lane, step, row):
 def _open(lane, fd, m, no_proof):
     def edit(row, tools, m):
         # a run that was cut off here before is another try; the first one was counted when the close began
-        m.update(tries=m["tries"] + (m["step"] == "opening" and bool(m.get("snap"))), step="opening", closed=True, snap=m["names"])
+        m.update(tries=m["tries"] + (m["step"] == "opening" and bool(m.get("cut"))), step="opening", closed=True, snap=m["names"], cut=True)
         return m["names"]
     names = _edit(lane, edit)
     _die("opening")

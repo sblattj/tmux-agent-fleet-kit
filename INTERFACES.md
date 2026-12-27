@@ -6109,7 +6109,8 @@ Parts 4 to 6 below are how a launch uses the first two.
   lane that still runs from its old start was not closed, a pane that a cut-off start left is closed, and the message has a key,
   so it is written once. Several adds go into one reopen; an add that comes while the lane is being opened gets the next one,
   also when that start fails (`more`): a start in `back` or `telling` leaves it out, so it can't break the way back. `yes` holds for each name the words of ROUTE's yes it stands on (its own, or `all` on a lane without an answer), `nowFor` the words `--now` was said with; a deny takes its word out of both, and `now` follows from them. Both end with the reopen they were said for. `sent` holds the names given in the running session,
-  `seen` the start that was looked at: a lane that was started once more before it heard is looked at again, and what that start lost waits for the next reopen with its yes and its ask, three times at most (`spent`). A retired lane's add
+  `seen` the start that was looked at: a lane that was started once more before it heard is looked at again, and what that start left out is reported as not added, unless ROUTE
+  said yes to it, or to a name that brings it, once more since. A name isn't judged by a start that began before its yes (`snap`). A retired lane's add
   ends without a word and its ask counts as `approved`; one parked for the night waits until it is opened again.
 - **The check** goes by what the start did: the lane runs since then, `out` doesn't hold the name, and (Claude, a Codex
   server) the launch script doesn't switch it off. OpenCode 1 is asked itself (`/config`, the session's rules, `/mcp`). It

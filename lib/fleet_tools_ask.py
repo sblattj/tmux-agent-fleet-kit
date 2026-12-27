@@ -605,7 +605,9 @@ def add(lane, given, why, now=False):
         stands = [n for n in good if now and n not in new + wait]
         brought = [n for n in old if stands and n not in wait and _waits(box, row, tools, n) and box.covers(stands, n)
                    and not set(old[n]) & set(mark.get("nowFor") or [])]
-        if not (new or done or brought or any(set(words(n)) - set(old.get(n) or []) or now and
+        # it was seen, but one more start left it out before the lane was told: this yes is for the next reopen
+        lost = [n for n in wait if mark and mark.get("step") == "telling" and n in mark["names"] and n not in (mark.get("more") or [])]
+        if not (new or done or brought or lost or any(set(words(n)) - set(old.get(n) or []) or now and
                                    set(words(n)) & set(good) - set(mark.get("nowFor") or []) for n in wait)):
             raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
                 "%s is %s, for %s" % (_s(wait), ON_ITS_WAY, lane) if wait else
@@ -630,7 +632,7 @@ def add(lane, given, why, now=False):
                 if to[0] == "names":
                     mark.update(why=why or mark.get("why") or "")
                 else:
-                    mark.update(moreWhy=why or mark.get("moreWhy") or "", spent=0)  # a new yes gets all its tries
+                    mark.update(moreWhy=why or mark.get("moreWhy") or "")
                 mark.pop("waits", None)
             else:
                 mark = apply.new_mark(said, ids, why, "%s:%s" % (kind, name), now_for, row.get("laneId"), yes)
@@ -689,10 +691,10 @@ def deny(which, why):
 def _settle(mark):
     """`yes` and `nowFor` hold only what a name of the mark still goes by, and `now` follows from them."""
     names, more = mark["names"], mark.get("more") or []
-    mark["yes"] = {n: _yes(mark, n) for n in names + more}
     if mark.get("step") in ("back", "telling"):  # that reopen is over, and so is the --now said for it: ROUTE may add the same once more
         names = []
-    mark["nowFor"] = [w for w in mark.get("nowFor") or [] if any(w in mark["yes"][n] for n in names + more)]
+    mark["yes"] = {n: _yes(mark, n) for n in names + more}
+    mark["nowFor"] = [w for w in mark.get("nowFor") or [] if any(w in ws for ws in mark["yes"].values())]
     mark["now"] = any(w in mark["yes"][n] for n in names or more for w in mark["nowFor"])
     return mark
 
