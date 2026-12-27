@@ -46,6 +46,7 @@ import fleet_tools_ask as asks  # noqa: E402
 import fleet_tools_other_clis as other_clis  # noqa: E402
 
 MARK = asks.MARK
+_mark = asks._record
 TRIES = 3
 LEFT_OUT = "its last start left it out"
 HTTP_WAIT = 20  # seconds an OpenCode server gets to connect its MCP servers after a start
@@ -72,13 +73,6 @@ def new_mark(names, ids, why, by, now, lane_id=None, yes=None):
 def _row(lane):
     row = asks._load().get(lane)
     return row if isinstance(row, dict) else {}
-
-
-def _mark(row):
-    m = row.get(MARK)
-    ok = isinstance(m, dict) and isinstance(m.get("step"), str) and all(isinstance(m.get(k), list) for k in ("names", "ids")) \
-        and all(isinstance(m.get(k) or [], list) for k in ("more", "moreIds"))
-    return m if ok else None
 
 
 def _edit(lane, fn):

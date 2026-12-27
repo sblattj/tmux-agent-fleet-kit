@@ -34,6 +34,7 @@ from fleet_tools import BROWSER, ToolsError  # noqa: E402
 
 OPEN, COMING, APPROVED, DENIED = "open", "coming", "approved", "denied"  # coming: a yes whose tool isn't there yet
 MARK = "toolsPending"  # the row's record of an add that is on its way (lib/fleet_tools_apply.py)
+STEPS = ("waiting", "live", "closing", "opening", "back", "telling")
 ON_ITS_WAY = "approved, on its way, not there yet"
 ID = re.compile(r"T([1-9][0-9]{0,8})")
 WHY_MAX = 300
@@ -523,8 +524,32 @@ def _answerer():
         raise Refused("only ROUTE, or the human in their own shell, can add or deny a tool: %s" % e)
 
 
+def _only_by_all(tools, names):
+    """Of these, the ones that by the asks alone stand on a yes to `all` and on none of their own (a lane without an answer)."""
+    asks = [a for a in tools.get("asks") or [] if isinstance(a, dict)] if isinstance(tools, dict) else []
+    if not any(a.get("name") == "all" and a.get("state") in (COMING, OPEN) for a in asks) or tools.get("answer") != launch.UNANSWERED:
+        return []
+    return [n for n in names if n not in [a.get("name") for a in asks if a.get("state") in (COMING, APPROVED)]]
+
+
+def _record(row):
+    """The row's record of an add. None when its step, its names or its ids can't be read, since nothing could go on with it.
+    Another damaged part of it reads as if it weren't there, so that a lane closed for its add still comes back."""
+    m = row.get(MARK)
+    words = lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)
+    if not (isinstance(m, dict) and m.get("step") in STEPS and words(m.get("names")) and words(m.get("ids"))):
+        return None
+    m = dict(m, **{k: [] for k in ("more", "moreIds", "missing", "missingIds", "sent", "nowFor") if m.get(k) and not words(m[k])})
+    if type(m.get("tries")) is not int:
+        m["tries"] = 0
+    names = (m["names"] if m["step"] not in ("back", "telling") else []) + (m.get("more") or [])  # those _settle keeps a yes for
+    if not (isinstance(m.get("yes"), dict) and all(words(m["yes"].get(n)) for n in names)):
+        m["yes"] = {n: ["all"] for n in _only_by_all(row.get("tools"), names)}
+    return m
+
+
 def _on_its_way(row):
-    mark = row.get(MARK) if isinstance(row.get(MARK), dict) else {}
+    mark = _record(row) or {}
     return (mark.get("names") or []) + (mark.get("more") or [])
 
 
@@ -553,6 +578,23 @@ def _can_reopen(lane, row):
         raise Refused("%s has no session id in its row, so it could not come back on its own session" % lane)
 
 
+def _find_lost(box, row, tools, mark):
+    """The asks with a yes that no record carries, since it was lost. -> (those whose tool is there by now: they are over,
+    those that go on with the next record). Any other is open again, as if it had not been answered."""
+    carried = [i for k in ("ids", "moreIds", "missingIds") for i in (mark or {}).get(k) or []]
+    there, on = [], []
+    for a in [a for a in tools["asks"] if a["state"] == COMING and a["id"] not in carried]:
+        out = _lost(tools, [a]).get(a["id"]) or []
+        if all(_waits(box, row, tools, n) for n in out) and (out or not _unstarted(row)):  # one that never started has nothing yet
+            a["state"] = APPROVED
+            (on if out else there).append(a)
+        else:
+            a["state"] = OPEN
+            for k in ("answer", "answeredAt", "answeredBy"):
+                a.pop(k, None)
+    return there, on
+
+
 def add(lane, given, why, now=False):
     import fleet_tools_apply as apply
     kind, name = _answerer()
@@ -563,13 +605,29 @@ def add(lane, given, why, now=False):
         return box, box.check(names, True)
 
     def edit(roster, row, tools, seen):
+        coming = [a for a in tools["asks"] if a["state"] == COMING]
+        row[MARK] = mark = _record(row)  # None too for a damaged one, which nothing would ever bring: this yes writes it anew
+        if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
+            mark = None  # an earlier lane's of this name
+        there, on = _find_lost(seen[0], row, tools, mark)
+        try:
+            got = change(row, tools, seen, mark, on)
+        except Nothing:
+            for a in on:
+                a["state"] = COMING
+            if not there and all(a["state"] == COMING for a in coming):
+                raise
+            got = [], [], row, False
+        return (*got, there, [a for a in coming if a["state"] == OPEN])
+
+    def change(row, tools, seen, mark, done):
         box, good = seen
         before = list(tools["adds"])
         new = _still_out(box, row, tools, good)
         _add(row, tools, new)
         new += _own_name(box, row, tools, [n for n in good if n not in new])
         have = fleet_tools._split(tools["answer"]) + tools["adds"]
-        done, had = [], []
+        had = []
         # agents brings web, all brings everything: an ask that such a name answers is added by its own name too, so from
         # here on each ask goes by its name alone. One that would be refused stays open,
         # too. Not one that went back while `all` stayed: that takes a yes to it, or to `all` once more
@@ -589,9 +647,6 @@ def add(lane, given, why, now=False):
                 if a["name"] == "tool:Artifact" and a["name"] not in tools["adds"]:
                     _add(row, tools, [a["name"]], has=True)  # a setting gave it since the ask; the yes outlasts that setting
                     had.append(a["name"])
-        mark = apply._mark(row)  # None too for a damaged one, which nothing would ever bring: this yes writes it anew
-        if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
-            mark = None  # an earlier lane's of this name
         # a lane without an answer never has `all` in its row, only the tools: the mark goes by those, or `all` would outlast them
         single = lambda ns: [m for n in ns for m in (_waiting(tools) if n == "all" and tools["answer"] == launch.UNANSWERED else [n])]
         wait = list(dict.fromkeys(single([n for n in good if _waits(box, row, tools, n)])))
@@ -635,20 +690,30 @@ def add(lane, given, why, now=False):
                     mark.update(moreWhy=why or mark.get("moreWhy") or "")
                 mark.pop("waits", None)
             else:
-                # an ask said to be on its way with no record that brings it, which was lost, comes with this one
-                strays = [a["id"] for a in tools["asks"] if a["state"] == COMING and a["name"] in said + good and a["id"] not in ids]
-                mark = apply.new_mark(said, ids + strays, why, "%s:%s" % (kind, name), now_for, row.get("laneId"), yes)
+                mark = apply.new_mark(said, ids, why, "%s:%s" % (kind, name), now_for, row.get("laneId"), yes)
             row[MARK] = _settle(mark)
             return said, ids, row, True
         return said, ids, row, False
 
-    new, ids, row, later = _change(lane, look, edit)
+    new, ids, row, later, there, again = _change(lane, look, edit)
+    rc = 0
+    if again:
+        print("The yes to %s of %s was lost, and its tool isn't there. It is open again: fleet tools add or fleet tools deny." % (
+            ", ".join("%s (%s)" % (a["id"], launch._shown(a["name"])) for a in again), lane))
+        _log("add-reopened", lane, ids=[a["id"] for a in again], names=[a["name"] for a in again], by="%s:%s" % (kind, name))
+    if there:  # told on its own: this yes may be for another tool
+        got, names = [a["id"] for a in there], list(dict.fromkeys(a["name"] for a in there))
+        _log("add-settled", lane, ids=got, names=names, by="%s:%s" % (kind, name))
+        rc = _tell_lane(lane, approved_text(got, names, "", row, kind, had=True), "%s has %s already (%s), though the record of that add "
+                        "was lost. That ask is over." % (lane, _s(names), ", ".join(got)))
+    if not new:
+        return rc
     _log("add", lane, ids=ids, names=new, why=why, by="%s:%s" % (kind, name))
     done = "Approved for %s: %s%s. " % (lane, _s(new), " (%s)" % ", ".join(ids) if ids else "")
     move = " From then on it can't move to a CLI without cdp-toolkit." if "browser" in new else ""
     if not later:
-        return _tell_lane(lane, approved_text(ids, new, why, row, kind, had=True), done + "Its last start didn't leave it out, so it "
-                          "needs no reopen." + move)
+        return max(rc, _tell_lane(lane, approved_text(ids, new, why, row, kind, had=True), done + "Its last start didn't leave it "
+                                  "out, so it needs no reopen." + move))
     done += "It is on its way, not there yet. "
     if row.get("status") == "parked" or fleet_mesh.stopped(row, lane):
         done += "%s isn't running: it is opened for this if it waits for it, else its next start brings it." % lane
@@ -660,7 +725,7 @@ def add(lane, given, why, now=False):
                 "(that ends such a command, never a turn)." % (row["cli"], shlex.quote(lane), shlex.quote(",".join(new)))
     print("%s%s\n%s hears it once a check has seen it. How far it is: fleet tools %s" % (done, move, lane, lane))
     apply.spawn(lane)
-    return 0
+    return rc
 
 
 def deny(which, why):
@@ -673,6 +738,7 @@ def deny(which, why):
     lane = _find(which)
 
     def edit(roster, row, tools, seen):
+        row[MARK] = _record(row)
         for a in tools["asks"]:
             if a["id"] == which:
                 if a["state"] not in (COMING, OPEN):
@@ -729,6 +795,8 @@ def _cancel(lane, row, tools, ask):
     names = [name]
     if name == "all" and tools["answer"] == launch.UNANSWERED and isinstance(mark, dict):  # its tools, but for those with a yes of their own
         names = [n for n in mark["more" if later else "names"] if _yes(mark, n) == ["all"]]
+    elif name == "all" and _only_by_all(tools, _waiting(tools)):  # its record was lost
+        names = _only_by_all(tools, _waiting(tools))
     elif wider or name not in tools["adds"]:
         raise Refused("%s was added to %s as part of %s, so it can't be taken back alone. Nothing was changed or sent" % (
             launch._shown(name), lane, _s(wider or tools["adds"])))

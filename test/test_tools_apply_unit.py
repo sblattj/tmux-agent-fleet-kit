@@ -508,20 +508,155 @@ class Lanes(Case):
                 self.assertEqual(self.get()["toolsPending"]["names"], [given])
                 self.assertEqual(self.states(), {"T2": "coming" if given == "web" else "open"}, "no yes without the tool")
 
-    def test_a_damaged_record_is_written_anew_by_the_same_yes(self):
+    def test_a_damaged_record_is_mended_by_the_same_yes(self):
         """The reminder of such an add tells ROUTE to say it again, so that has to mend it."""
-        damage = {"none": None, "no ids": {"ids": None}, "no names": {"names": None}, "no step": {"step": None},
-                  "a string": {"names": "web"}, "more is a string": {"more": "web"},
-                  "--now said before": {"ids": None, "nowFor": ["web"], "yes": {"web": ["web"]}}}
-        for what, change in damage.items():
+        lost = {"none": None, "no ids": {"ids": None}, "no names": {"names": None}, "no step": {"step": None},
+                "no such step": {"step": "bogus"}, "a string": {"names": "web"}, "no word": {"names": [{}]},
+                "--now said before": {"ids": None, "nowFor": ["web"], "yes": {"web": ["web"]}}}
+        part = {"more is a string": {"more": "web"}, "yes is a string": {"yes": "x"}, "yes holds one": {"yes": {"web": "web"}},
+                "nowFor is a string": {"nowFor": "x"}, "no tries": {"tries": None}}
+        for what, change in dict(lost, **part).items():
             with self.subTest(what):
                 r = self.row()
                 r["toolsPending"] = change and dict(r["toolsPending"], **change)
                 self.up["A"] = True
                 self.put(A=r)
                 asks.add("A", "web", "", now=True)
-                m = ap._mark(self.get())
-                self.assertEqual((m["step"], m["names"], m["ids"], m["now"]), ("waiting", ["web"], ["T7"], True))
+                m = self.get()["toolsPending"]
+                self.assertEqual((m["step"], m["names"], m["ids"], m["now"], m["tries"]), ("waiting", ["web"], ["T7"], True, 0))
+                self.assertEqual((self.states(), m == ap._mark(self.get())), ({"T7": "coming"}, True))
+
+    def test_a_lane_closed_for_its_add_comes_back_with_a_part_of_the_record_damaged(self):
+        for change in ({"more": "web"}, {"moreIds": 5}, {"yes": "x"}, {"nowFor": "x"}, {"tries": None}):
+            with self.subTest(change):
+                self.up["A"], self.opened[:] = False, []
+                r = self.row(step="opening", closed=True, snap=["web"])
+                r["toolsPending"].update(change)
+                self.put(A=r)
+
+                def reopen(lane, fd, no_proof):  # a real one writes its start and what it left out
+                    now = self.get()
+                    now["resumedAt"], now["tools"]["out"] = "2026-02-01T00:00:00Z", ["agents"]
+                    self.put(A=now)
+                    return self.reopen(lane, fd, no_proof)
+                with mock.patch.object(ap, "_script", lambda lane: ""), mock.patch.object(ap, "_reopen", reopen):
+                    ap.run("A")
+                self.assertEqual((self.opened, self.states(), self.get()["toolsPending"]), (["A"], {"T7": "approved"}, None))
+
+    def test_an_add_whose_record_is_lost_is_over_once_its_tool_is_there(self):
+        for change in (None, {"ids": None}):
+            with self.subTest(change):
+                r = self.row()
+                r["tools"]["out"], r["toolsPending"] = ["agents"], change and dict(r["toolsPending"], **change)
+                self.up["A"], self.told[:] = True, []
+                self.put(A=r)
+                asks.add("A", "web", "", now=True)
+                self.assertEqual((self.states(), self.get()["toolsPending"]), ({"T7": "approved"}, None))
+                self.assertIn("T7", self.to("A")[0])
+                with self.assertRaisesRegex(asks.Nothing, "didn't leave out web"):
+                    asks.add("A", "web", "", now=True)
+
+    def test_a_yes_to_one_of_two_asks_of_a_lost_record_brings_both(self):
+        r = self.row(names=("web", "agents"), ids=("T1", "T2"), adds=("web", "agents"))
+        r["toolsPending"] = None
+        self.up["A"] = True
+        self.put(A=r)
+        asks.add("A", "web", "", now=True)
+        m = self.get()["toolsPending"]
+        self.assertEqual((sorted(m["names"]), sorted(m["ids"])), (["agents", "web"], ["T1", "T2"]))
+        self.assertEqual(self.states(), {"T1": "coming", "T2": "coming"})
+
+    def test_a_lost_ask_whose_tool_is_there_is_told_by_its_own_name(self):
+        for out in (["agents"], []):  # agents, which this yes is for, waits; or is there too, by an earlier add
+            with self.subTest(out):
+                r = self.row(adds=("web",) if out else ("web", "agents"))
+                r["tools"]["out"], r["toolsPending"], self.told[:] = out, None, []
+                self.up["A"] = True
+                self.put(A=r)
+                asks.add("A", "agents", "")
+                self.assertEqual(self.states(), {"T7": "approved"})
+                said = [t for t in self.to("A") if "T7" in t]
+                self.assertEqual(len(said), 1)
+                self.assertIn("web", said[0])
+                self.assertNotIn("agents", said[0])
+                m = self.get()["toolsPending"]
+                self.assertEqual(m and (m["names"], m["ids"]), (["agents"], []) if "agents" in out else None)
+
+    def test_a_lost_ask_whose_tool_is_still_left_out_is_open_again(self):
+        self.unanswered("all", "tool:Workflow")
+        asks.add("A", "all,tool:Workflow", "")
+        r = self.get()
+        r["toolsPending"] = None
+        self.put(A=r)
+        asks.deny("T2", "no")
+        self.told[:] = []
+        asks.add("A", "tool:ScheduleWakeup", "")
+        self.assertEqual(self.states(), {"T1": "open", "T2": "denied"})
+        self.assertEqual(self.told, [])
+        r = self.row(names=("web",), ids=("T2",), adds=())  # its add was taken back, and its id was lost
+        r["tools"]["out"], r["toolsPending"] = ["web", "skills"], None
+        self.put(A=r)
+        asks.add("A", "skills", "")
+        self.assertEqual((self.states(), self.get()["toolsPending"]["ids"], self.told), ({"T2": "open"}, [], []))
+
+    def test_a_lost_ask_is_over_on_a_cli_that_starts_with_everything(self):
+        r = self.row(more={"cli": "kiro"})
+        r["tools"].update(out=[])
+        r["toolsPending"] = None
+        self.up["A"] = True
+        self.put(A=r)
+        asks.add("A", "web", "")
+        self.assertEqual(self.states(), {"T7": "approved"})
+        self.assertIn("T7", self.to("A")[0])
+        with self.assertRaises(asks.Nothing):
+            asks.add("A", "web", "")
+
+    def test_a_lost_ask_of_a_lane_that_has_not_started_here_is_not_over(self):
+        for adds, state in ((["web"], "coming"), ([], "open")):
+            with self.subTest(adds):
+                r = self.row(adds=adds)
+                r["tools"]["out"], r["toolsPending"], self.told[:] = None, None, []
+                self.put(A=r)
+                asks.add("A", "skills", "")
+                self.assertEqual((self.states(), self.told, self.get()["tools"]["out"]), ({"T7": state}, [], None))
+
+    def test_a_yes_said_while_the_last_add_is_told_keeps_its_own_words(self):
+        """At `back` and `telling` a record holds a yes only for what comes with the next reopen: it isn't damaged."""
+        for step in ("back", "telling"):
+            with self.subTest(step):
+                self.unanswered("all")
+                asks.add("A", "tool:Workflow", "")
+                r = self.get()
+                r["tools"]["out"] = ["tool:ScheduleWakeup"]
+                r["toolsPending"].update(step=step, snap=["tool:Workflow"])
+                self.put(A=r)
+                asks.add("A", "tool:ScheduleWakeup", "", now=True)
+                m = self.get()["toolsPending"]
+                self.assertEqual((m["yes"], m["nowFor"]), ({"tool:ScheduleWakeup": ["tool:ScheduleWakeup"]}, ["tool:ScheduleWakeup"]))
+                self.assertEqual({k: ap._mark(self.get())[k] for k in m}, m)
+
+    def test_an_add_says_so_when_the_lane_could_not_be_told_of_its_lost_ask(self):
+        r = self.row()
+        r["tools"]["out"], r["toolsPending"] = ["agents"], None
+        self.up["A"] = True
+        self.put(A=r)
+        with mock.patch.object(asks, "_deliver", lambda f, to, text: (False, "no")):
+            self.assertEqual(asks.add("A", "agents", ""), 1)
+
+    def test_a_yes_to_all_can_be_taken_back_when_its_record_is_damaged(self):
+        for change in (None, {"ids": None}, {"yes": "x"}, {"yes": None}, {"yes": {}}):
+            for own in (False, True):
+                with self.subTest((change, own)):
+                    tools = self.unanswered("all", *["tool:Workflow"] * own)
+                    asks.add("A", "all,tool:Workflow" if own else "all", "")
+                    r = self.get()
+                    r["toolsPending"] = change and dict(r["toolsPending"], **change)
+                    self.put(A=r)
+                    asks.deny("T1", "no")
+                    r = self.get()
+                    self.assertEqual((self.states()["T1"], r["tools"]["adds"]), ("denied", tools[:1] if own else []))
+                    if change and "yes" in change:
+                        self.assertEqual(r["toolsPending"] and r["toolsPending"]["names"], tools[:1] if own else None)
 
     def unanswered(self, *names):
         tools = ["tool:Workflow", "tool:ScheduleWakeup"]

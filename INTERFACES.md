@@ -6149,7 +6149,9 @@ Parts 4 to 6 below are how a launch uses the first two.
   | `TOOL-ADD`: an approved tool that isn't there | 30 minutes after the yes | every 30 minutes | ROUTE, with what holds it up, looked at then, and the `--now` command |
   | `ROLES-BROKEN`: no lane starts because of roles.toml | the launcher's own notice | every 30 minutes | ROUTE and DECIDE, with the line to mend and the lanes that wait |
 
-  `fleet tools add LANE NAME --now` writes a damaged record anew, with its asks.
+  `fleet tools add LANE NAME --now` writes a record anew whose step, names or ids are damaged. An ask that had a yes and that no
+  record carries goes on with the new one; it is over at once when its tool is there already, and open again when its yes is gone
+  from the row too. Another damaged part of a record reads as if it weren't there.
   Finding out what holds the adds up takes 12 s each and 30 s in all at most; an add past that is said without it. One whose
   record is gone or damaged, so that nothing brings the tool, is said as that.
   An ask that is on its way counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
