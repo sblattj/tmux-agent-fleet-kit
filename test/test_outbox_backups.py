@@ -141,6 +141,17 @@ class Copies(LivingBase):
         self.assertEqual(self.copies(), had)
         self.assertEqual([x for x in os.listdir(self.kept) if x.startswith(".")], [])
 
+    def test_a_nearly_full_disk_is_left_to_the_write(self):
+        self.ready("d1")
+        n = len(list((self.odir / "backups").iterdir()))
+        size = (self.odir / "ledger.json").stat().st_size
+        for short, more in ((1, 0), (0, 1)):
+            with self.subTest(short=short):
+                self.python("import types; b = o.backup; free = 2 * %d + b.SPARE - %d; "
+                            "b.os.fstatvfs = lambda fd: types.SimpleNamespace(f_bavail=free, f_frsize=1); "
+                            "b.before(o.LEDGER)" % (size, short))
+                self.assertEqual(len(list((self.odir / "backups").iterdir())), n + more)
+
     def test_a_crash_mid_copy_leaves_no_partial_copy_and_the_old_list(self):
         self.ready("d1")
         had, old = self.lists(), (self.odir / "ledger.json").read_bytes()

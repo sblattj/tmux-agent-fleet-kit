@@ -319,6 +319,7 @@ class LiveTmux(Base):
                 ("remote", ["@/bin/fleet-remote", "verify"], {}),
                 ("the scheduler", ["python3", "@/lib/fleet_schedule.py", "ensure"], {}),
                 ("the scheduler, the name given", ["python3", "@/lib/fleet_schedule.py", "ensure"], dict(FLEET_TMUX_SOCKET="fleet")),
+                ("the restart script", ["bash", "@/lib/fleet_tmux_socket_move.sh", "--restart", "--dry-run"], dict(FLEET_TMUX_SOCKET="fleet")),
                 ("a message's wake", py("import fleet_mesh; fleet_mesh._run(fleet_mesh._tmux_argv('list-panes', '-a'))"), {}),
                 ("-S", py("import fleet_rows, subprocess; subprocess.run(['tmux', '-S', %r, 'kill-server'])" % self.live), {}),
                 ("-uL", py("import fleet_rows, subprocess; subprocess.run(['env', '-u', 'TMUX', 'tmux', '-uL', 'fleet', 'kill-server'])"), {}),
@@ -436,6 +437,10 @@ class Installed(Base):
                     git_file(root)
                 with self.subTest(place, git=git):
                     self.works(root)
+        other = os.path.join(self.home, ".claude-work", "plugins", "cache", "market", "fleet", "1.0.0")
+        copy_kit(other)
+        self.addCleanup(shutil.rmtree, os.path.join(self.home, ".claude-work"), True)
+        self.works(other)  # CLAUDE_CONFIG_DIR is not set, as under a timer
 
     def test_the_hooks_and_the_message_server(self):
         first = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}\n'
@@ -479,6 +484,59 @@ class Installed(Base):
         self.refused(p, "adopt")
         self.assertNotIn("went-on", p.stdout)
         self.assertEqual(snapshot(self.state), before)
+
+    def test_a_test_folder_does_not_open_the_real_home_to_a_worktrees_installer(self):
+        """What the refusal advises, followed to the letter, must not end in a worktree taking the install over."""
+        test = {"FLEET_STATE": tempfile.mkdtemp(dir=self.tmp), "FLEET_TMUX_SOCKET": "fleet-state-guard-none"}
+        os.makedirs(self.home + "/.codex", exist_ok=True)
+        with open(self.home + "/.codex/AGENTS.md", "w") as f:
+            f.write("mine\n<!-- fleet-rules:begin -->\nrules\n<!-- fleet-rules:end -->\n")
+        before = snapshot(self.home)
+        calls = [["install/%s.sh" % c, "--no-desks"] for c in ("codex", "claude", "opencode", "kiro", "agy")]
+        calls += [["install/claude.sh", "--plugin-only", "--no-desks"], ["install/codex.sh", "--uninstall"],
+                  ["install/rules.sh", "refresh"], ["install/rules.sh", "uninstall"]]
+        for call in calls:
+            with self.subTest(call):
+                self.refused(self.run_in(self.work, ["bash", "@/" + call[0]] + call[1:], **test), " ".join(call))
+                self.assertEqual(snapshot(self.home), before)
+        self.refused(self.run_in(self.work, ["@/bin/fleet", "uninstall"], **test), "fleet uninstall")
+        if not os.path.isdir(self.second):
+            copy_kit(self.second)
+        self.refused(self.run_in(self.second, ["bash", "@/install/rules.sh", "uninstall"], **test), "a second copy's uninstall")
+        self.assertEqual(snapshot(self.home), before)
+        own = tempfile.mkdtemp(dir=self.tmp)
+        self.allowed(self.run_in(self.work, ["bash", "@/install/codex.sh", "--no-desks"], HOME=own, **test), "a test home")
+        self.assertTrue(os.path.islink(own + "/.local/bin/fleet"))
+
+    def test_an_installer_is_asked_about_the_home_also_with_a_temp_folder(self):
+        """Without FLEET_LOGIN_HOME a temp folder skips the Python check. An installer must not take that short cut."""
+        fake = tempfile.mkdtemp(dir=self.tmp)
+        with open(os.path.join(fake, "python3"), "w") as f:
+            f.write("#!/bin/sh\nexit 3\n")
+        os.chmod(os.path.join(fake, "python3"), 0o755)
+        folder = tempfile.mkdtemp(prefix="fleet-test-guard-cut.", dir="/tmp")
+        self.addCleanup(shutil.rmtree, folder, True)
+        for call, rc in (('fleet_state_guard "$1" "$2"', 0), ('fleet_state_adopt "$1" "$2" 0', 3), ('fleet_state_home "$1" "$2" home', 3)):
+            p = self.run_in(self.work, ["bash", "-c", '. "$1/lib/fleet_state_guard.sh"; ' + call, "_", "@", folder],
+                            PATH=fake + ":" + os.environ["PATH"], FLEET_LOGIN_HOME=None)
+            self.assertEqual(p.returncode, rc, call + p.stderr)
+
+    def test_an_install_with_its_own_prefix(self):
+        """The old ~/.local/bin link still points to another copy on disk."""
+        root = copy_kit(os.path.join(self.tmp, "with-prefix"))
+        prefix = os.path.join(self.tmp, "opt")
+        os.makedirs(prefix + "/bin")
+        os.symlink(root + "/bin/fleet", prefix + "/bin/fleet")
+        self.works(root, FLEET_PREFIX=prefix)
+        p = self.run_in(root, ["@/bin/fleet", "ls"])
+        self.refused(p, "without the prefix it looks like a second copy")
+        self.assertIn("run its installer once", p.stderr)
+        self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], FLEET_PREFIX=prefix), "a worktree with that prefix set")
+        # what fleet update runs marks the copy it updated, so nobody has to set the prefix afterwards
+        p = self.run_in(root, ["bash", "@/install/rules.sh", "refresh"], FLEET_UPDATE_MIGRATION_HANDLED="1")
+        self.allowed(p, "the refresh in an update")
+        self.works(root)
+        self.refused(self.run_in(self.work, ["bash", "@/install/rules.sh", "refresh"], FLEET_UPDATE_MIGRATION_HANDLED="1"), "a worktree's")
 
     def test_when_the_check_cannot_tell_the_kit_goes_on_and_says_so_once(self):
         link = os.path.join(self.home, ".local", "bin", "fleet")

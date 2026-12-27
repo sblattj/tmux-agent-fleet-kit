@@ -20,6 +20,7 @@ sendable, because each one only takes away or blocks and running it again finish
 A draft that isn't in the live ledger comes back open only when log.jsonl covers it from its first event and neither the
 log nor the approvals show a try to send it that isn't settled as not sent. Otherwise it is delivery-unclear."""
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ ob = None  # fleet_outbox, bound by it
 KEEP = 20
 HOURS, DAYS = 24, 14
 LIMIT = 20 * 1024 * 1024  # bytes per list
+SPARE = 1024 * 1024       # bytes a copy leaves free, on top of room for the write that follows
 FLOOR = 3                 # copies per list that stay whatever they weigh
 LISTS = {"ledger.json": "ledger", "approvals.jsonl": "approvals", "holds.json": "holds"}
 # list, when it was taken (microseconds), how long its content had stood (milliseconds), the start of its sha256
@@ -111,6 +113,9 @@ def _copy(path, new=None, spare=None):
         have = _entries(fd, kind)
         if have and have[-1]["sha"] == digest:
             return
+        room = os.fstatvfs(fd)
+        if room.f_bavail * room.f_frsize < 2 * len(old) + SPARE:  # what is left belongs to the write itself
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         now = time.time()
         # The newest copy was made when this content came. The file's own time is younger after a write of the same bytes.
         since = have[-1]["at"] / 1e6 if have else changed
@@ -434,6 +439,8 @@ def _ledger(copy, live, lines, back):
             m.pop("approval", None)
             if why[1]:
                 m["approval"] = why[1]
+        if state == ob.UNCLEAR and m.get("approval"):
+            m["restoredTry"] = m["approval"]  # what was settled about it since is only known to a person now
         lines.append("comes back: %s as %s%s" % (mid, state, " (%s)" % why[0] if why[0] else ""))
         if state != m["state"]:
             ob.set_state(m, state)

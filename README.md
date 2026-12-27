@@ -2561,7 +2561,8 @@ export FLEET_STATE=$(mktemp -d) FLEET_TMUX_SOCKET=fleet-test-$$
 - `test-slots/` in the records folder is open to every copy, so test runs still take turns.
 - A command that uses no tmux runs on a test folder without a test server.
 - When the kit can't tell which copy is installed, it goes on and says so once. A linked git worktree is refused then too.
-- To run a work copy as your fleet's kit, install from it first. A worktree's installer is refused while another copy is installed.
+- To run a work copy as your fleet's kit, install from it first. A git worktree's installers are refused in your login home while another copy is installed there, also with a test folder set: give them a test `HOME`. `fleet uninstall` is refused from every work copy.
+- An install with its own `FLEET_PREFIX`, next to an old `~/.local/bin/fleet` link to another copy, counts as installed once its installer has run on this version, or a `fleet update` with `FLEET_PREFIX` set. Until then its commands are refused and say so.
 
 This stops accidents; it is no sandbox. It checks the kit's own commands, not every program a lane runs, and it knows the live tmux server only when the fleet runs on the kit's standard socket. A work copy older than this change has no check in it.
 

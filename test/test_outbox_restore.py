@@ -226,6 +226,33 @@ class Restore(LivingBase):
         self.assertEqual((self.row("a")["state"], self.row("b")["state"]), ("verified", "delivery-unclear"))
         self.not_sendable("a")
 
+    def test_a_try_that_failed_then_went_out_by_hand_or_was_dropped_stays_unclear(self):
+        """The kit's own copy from the middle of the first try says unclear. The approval list proves that try sent
+        nothing, but not what happened to the draft after it."""
+        self.configure(send={"not_delivered_exit": [1]})
+        for mid, end in (("a", ("mark-sent", "a")), ("b", ("drop", "b", "--reason", "sent by phone"))):
+            self.ready(mid, thread="t-" + mid, text="Text %s.\n" % mid)
+            self.approve(mid)
+            self.answer_with(json.dumps({"ok": False, "sent": False, "result": "not_sent", "exit": 1, "error": "x"}), 1)
+            self.send(mid, rc=None)
+            self.assertEqual(self.row(mid)["state"], "verified")
+            self.fleet(*end, desk="human")
+            for approvals_too in (False, True):
+                with self.subTest(mid, approvals_too=approvals_too):
+                    mine = [b["copy"] for b in json.loads(self.fleet("backups", "--json"))["backups"] if b["list"] == "ledger"]
+                    mine = [c for c in mine if json.loads((self.odir / "backups" / c).read_text()).get(mid, {}).get("state")
+                            == "delivery-unclear"]
+                    self.assertTrue(mine, "the kit kept no copy from the middle of the try")
+                    self.lose(mid)
+                    approvals = self.plant("approvals")
+                    if approvals_too:  # the approvals are gone as well and come back after the ledger
+                        (self.odir / "approvals.jsonl").write_text("")
+                    self.restore(mine[-1], "--apply")
+                    if approvals_too:
+                        self.restore(approvals, "--apply")
+                    self.assertEqual(json.loads(self.fleet("show", mid, "--json"))["state"], "delivery-unclear")
+                    self.not_sendable(mid)
+
     def test_a_dropped_draft_stays_dropped_and_a_joined_one_is_not_opened(self):
         self.ready("a", thread="t-a")
         self.ready("b", thread="t-b", text="Two.\n")

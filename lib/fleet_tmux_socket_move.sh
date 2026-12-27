@@ -127,6 +127,7 @@ if [ "$MODE" = restart ]; then
   fi
   unset FLEET_TMUX_SOCKET_LEGACY FLEET_TMUX_SOCKET_SPLIT
   export FLEET_TMUX_SOCKET=$SOCK
+  fleet_state_server "$ROOT" "$SOCK" || exit 3  # a work copy never reaches the live server, also when started directly
   T() { env -u TMUX tmux -L "$SOCK" "$@"; }  # the fleet's own server, always named by -L
   spid() { T display-message -p -t "=$SESS" '#{pid}' 2>/dev/null; }
   check_gateway() { # issue #790: the model gateway from a pane of the new server; SKIP is no FAIL

@@ -26,7 +26,7 @@ done
 
 fc_require_python
 fc_guard_inherited  # issue #615: no write to the live config through a lane-inherited override
-[ "$action" = uninstall ] || fc_adopt_state
+if [ "$action" = uninstall ]; then fc_own_home uninstall; else fc_adopt_state; fi
 CXH=${CODEX_HOME:-$HOME/.codex}
 CFG=$CXH/config.toml
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}

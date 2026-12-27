@@ -146,6 +146,7 @@ class UiCase(unittest.TestCase):
         self.env = clean_env({"FLEET_STATE": self.state, "FLEET_UI_CLAUDE_PROJECTS": self.projects,
                               "FLEET_UI_TMUX_FIXTURE": self.panes_file, "FLEET_UI_TMUX_LOG": self.tmux_log,
                               "FLEET_WAKE_QUIET": "0", "FLEET_OPEN_CMD": "true", "HOME": self.tmp,
+                              "TMUX_TMPDIR": self.tmp,  # `-L fleet` is never the live server, which a work copy is refused (#1140)
                               "PATH": STUB + os.pathsep + os.environ.get("PATH", "")})
         self._saved = dict(os.environ)
         os.environ.clear()

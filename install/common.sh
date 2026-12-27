@@ -470,6 +470,10 @@ fc_guard_skills() {
 # worktree next to another install is refused. A dry run asks the same and writes nothing.
 fc_adopt_state() { . "$FC_REPO/lib/fleet_state_guard.sh"; fleet_state_adopt "$FC_REPO" "$(fc_state_dir)" "$FC_DRY"; }
 
+# The home these installers change is not this copy's to change while another kit is installed there: `home` stops a git
+# worktree, `uninstall` every work copy. A test folder for the records does not change that; a test HOME does.
+fc_own_home() { . "$FC_REPO/lib/fleet_state_guard.sh"; fleet_state_home "$FC_REPO" "$HOME" "$1"; }
+
 fc_state_dir() { printf '%s' "${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}"; }
 
 # fc_link_skill <kit skill dir> <dest>: issue #81 (--link). A link into this kit stays; a copied dir moves to a

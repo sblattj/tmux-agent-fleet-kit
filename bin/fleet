@@ -416,8 +416,18 @@ BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
 . "$ROOT/lib/fleet_state_guard.sh"  # only the installed kit uses the real records
 STATE_OK=1
+# These say themselves what is wrong with a missing, broken, too old or hung python3, before any write. The checks here
+# need one too, so with a bad one they are left out and nothing starts it first.
 case ${1:-} in
-  install|version|--version|help|-h|--help)  # these work from any copy; one that may not use the records leaves them alone
+  update|bootstrap|doctor|uninstall|rules)
+    if [ -f "$ROOT/bootstrap.sh" ]; then
+      _rc=0; (. "$ROOT/bootstrap.sh"; fleet_python_check) >/dev/null 2>&1 || _rc=$?
+      case $_rc in 0) ;; 1) STATE_OK=0 ;; *) exit "$_rc" ;; esac
+    fi ;;
+esac
+case $STATE_OK:${1:-} in
+  0:*) ;;
+  1:install|1:version|1:--version|1:help|1:-h|1:--help)  # these work from any copy; one that may not use the records leaves them alone
     fleet_state_may "$ROOT" "$STATE" || STATE_OK=0 ;;
   *) fleet_state_guard "$ROOT" "$STATE" ;;
 esac

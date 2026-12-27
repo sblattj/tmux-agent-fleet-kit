@@ -143,9 +143,9 @@ def real_folder(path):
     return None
 
 
-def _linked_root(home):
+def _linked_root(home, prefix=None):
     """The kit root <home>/.local/bin/fleet points to, or None. The kit may be away for a moment (an update's swap)."""
-    link = os.path.join(home, ".local", "bin", "fleet")
+    link = os.path.join(prefix or os.path.join(home, ".local"), "bin", "fleet")
     if not os.path.islink(link):
         return None
     target = os.path.realpath(link)
@@ -170,6 +170,11 @@ def _plugin_copy(root, homes):
     places = [os.path.join(h, d) for h in homes for d in (".claude",)]
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         places.append(os.environ["CLAUDE_CONFIG_DIR"])
+    for h in homes:  # another Claude home (~/.claude-work), also when a timer or a tmux server lost CLAUDE_CONFIG_DIR
+        try:
+            places += [os.path.join(h, n) for n in os.listdir(h) if n.startswith(".claude-")]
+        except OSError:
+            pass
     places = [os.path.realpath(os.path.join(p, "plugins", sub)) for p in places for sub in ("cache", "marketplaces")]
     return any(_same(up, p) for up in _parents(root) for p in places)
 
@@ -177,7 +182,13 @@ def _plugin_copy(root, homes):
 def _known(found):
     """The installed roots for a real folder: what its login home's `fleet` link points to, and what its marker lists."""
     _folder, home, marked = found
-    return [r for r in (_linked_root(h) for h in ([home] if home else login_homes())) if r] + marked
+    homes = [home] if home else login_homes()
+    linked = [_linked_root(h) for h in homes]
+    prefix = os.environ.get("FLEET_PREFIX")
+    # A prefix in a temp folder is a test's, unless the login home is made up too
+    if prefix and os.path.isabs(prefix) and (not _temp(prefix) or all(_temp(h) for h in homes)):
+        linked.append(_linked_root(None, prefix))
+    return [r for r in linked if r] + marked
 
 
 def _others(found):
@@ -207,8 +218,14 @@ def verdict(root, found):
 
 def refusal(root, path):
     return ("fleet: this copy of the kit (%s) is not the installed one, so it does not use the fleet's real records (%s).\n"
-            "Give it a test folder and tmux server first: %s   To only read the real ones: %s=read"
-            % (root, path, TEST_SETUP, READ_VAR))
+            "Give it a test folder and tmux server first: %s   To only read the real ones: %s=read%s"
+            % (root, path, TEST_SETUP, READ_VAR,
+               "" if linked_worktree(root) else "   If this is the copy you use, run its installer once."))
+
+
+def home_refusal(root, home):
+    return ("fleet: this copy of the kit (%s) is not the installed one, so its installers do not touch your real home (%s).\n"
+            "Give it a test home, folder and tmux server first: %s HOME=$(mktemp -d)" % (root, home, TEST_SETUP))
 
 
 def server_refusal(root, path):
@@ -462,9 +479,24 @@ def mark(folder, root=None):
     return _write_marker(folder, [r for r in roots or [] if os.path.isdir(r)] + [root])
 
 
+def check_home(home, root=None, every=False):
+    """May an installer of root change this home (its commands, rules and CLI settings)? Not from a git worktree while
+    another kit is installed in that login home, whatever state folder it was given. every: from no work copy at all."""
+    root = os.path.realpath(root or ROOT)
+    for h in login_homes():
+        found = (default_state(h), h, _marker_roots(default_state(h)) or [])
+        if (home and _same(os.path.realpath(home), os.path.realpath(h)) and (every or linked_worktree(root))
+                and verdict(root, found) == WORK_COPY and _others(found)):
+            _say(home_refusal(root, h))
+            return False
+    return True
+
+
 def adopt(folder, root=None, dry=False):
     """An installer names its own copy as the installed one. A git worktree is refused while another install is there."""
     root = os.path.realpath(root or ROOT)
+    if not check_home(os.environ.get("HOME"), root):
+        return False
     found = real_folder(folder)
     if found and linked_worktree(root) and verdict(root, found) == WORK_COPY and _others(found):
         _say(refusal(root, found[0]))
@@ -493,12 +525,14 @@ def arm():
 
 
 def main(argv):
-    if len(argv) != 3 or argv[0] not in ("check", "may", "adopt", "adopt-dry", "server"):
-        print("usage: fleet_state_guard.py check|may|adopt|adopt-dry|server ROOT PATH", file=sys.stderr)
+    if len(argv) != 3 or argv[0] not in ("check", "may", "adopt", "adopt-dry", "server", "home", "uninstall"):
+        print("usage: fleet_state_guard.py check|may|adopt|adopt-dry|server|home|uninstall ROOT PATH", file=sys.stderr)
         return 2
     verb, root, path = argv
     if verb.startswith("adopt"):
         return 0 if adopt(path, root, dry=verb == "adopt-dry") else REFUSED
+    if verb in ("home", "uninstall"):
+        return 0 if check_home(path, root, every=verb == "uninstall") else REFUSED
     if verb == "server":
         return 0 if check_server(path, root) else REFUSED
     if verb == "may":

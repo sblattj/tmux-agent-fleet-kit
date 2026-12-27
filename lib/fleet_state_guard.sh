@@ -15,6 +15,10 @@ fleet_state_adopt() {
   _fleet_state_ask "$verb" "$1" "$2" || exit 3
 }
 
+# fleet_state_home ROOT HOME VERB: may ROOT's installers change this home? VERB home: not a git worktree next to another
+# install. VERB uninstall: no work copy at all.
+fleet_state_home() { _fleet_state_ask "$3" "$1" "$2" || exit 3; }
+
 # fleet_state_server ROOT NAME: may the kit under ROOT talk to `tmux -L NAME`? 3 and two lines when that is the live
 # fleet's server and ROOT is not the installed kit. Only a name that can be the live one costs a Python start.
 fleet_state_server() {
@@ -27,15 +31,16 @@ fleet_state_server() {
     case $dir in /tmp|/private/tmp) ;; *) return 0 ;; esac
   fi
   [ -f "$py" ] || return 0
-  python3 -I -S -B "$py" server "$1" "$dir/tmux-$(id -u)/$2" </dev/null || rc=$?
+  python3 -I -S -B "$py" server "$1" "$dir/tmux-$UID/$2" </dev/null || rc=$?
   [ "$rc" != 3 ] || return 3
 }
 
 _fleet_state_ask() {
   local real up py=$2/lib/fleet_state_guard.py rc=0
   # A folder under the temp dirs without a marker is never a real one, so it costs no Python start. FLEET_LOGIN_HOME
-  # (tests) turns this short cut off.
-  if [ -z "${FLEET_LOGIN_HOME:-}" ] && [ -d "$3" ] && real=$(cd "$3" 2>/dev/null && pwd -P); then
+  # (tests) turns this short cut off. An installer is asked about the home too, so it never takes it.
+  case $1 in check|may) up= ;; *) up=ask ;; esac
+  if [ -z "$up" ] && [ -z "${FLEET_LOGIN_HOME:-}" ] && [ -d "$3" ] && real=$(cd "$3" 2>/dev/null && pwd -P); then
     case $real in
       /tmp/*|/private/tmp/*|/var/tmp/*|/private/var/tmp/*|/private/var/folders/*)
         up=$real
