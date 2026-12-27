@@ -107,6 +107,10 @@ sys.exit(1)' "$OC/opencode.json" "$FC_LANES_DIR"
 # #542: the file could not be edited, or --cli left OpenCode out): OpenCode refuses a config with a missing {file:}
 lanes_dir_done() {
   [ "$OLD_SCOPE" = lanes ] && [ "$FC_RULES_SCOPE" != lanes ] && [ -d "$FC_LANES_DIR" ] || return 0
+  # OpenCode was installed, but not where the kit looks now: an opencode.json in another folder may use them
+  if [ -f "$FC_FLEET_DIR/installed/opencode" ] && ! oc_agents && ! { oc_there && oc_agents_text; }; then
+    fc_warn "kept: lanes-scope prompts ($FC_LANES_DIR); OpenCode was installed, but $OC has no fleet agents, so an opencode.json in another folder may still use them. If none does, delete that folder"; return 0
+  fi
   if oc_points_at_lanes; then
     if [ "$FC_DRY" != 1 ] || ! want opencode || ! oc_agents; then  # a dry run has not re-pointed the agents
       fc_warn "kept: lanes-scope prompts ($FC_LANES_DIR); $OC/opencode.json still points at them. Once it no longer does, copy out any text of yours and delete that folder"; return 0
@@ -239,10 +243,12 @@ unlisted() { # cli
   local v
   if [ -n "${FLEET_CLIS+x}" ]; then v=$FLEET_CLIS
   else v=$(sed -n 's/^[[:space:]]*FLEET_CLIS=//p' "$FC_FLEET_DIR/rules.env" 2>/dev/null | tail -1 | tr -d "\"'"); fi
-  v=$(printf '%s' "$v" | tr ',\t' '  ')
+  v=$(printf '%s' "$v" | tr ',\t\r\n' '    ')
   [ -n "${v// /}" ] || return 1
   case " $v " in *" $1 "*) return 1 ;; esac
 }
+
+carries_rules() { grep -qs 'Fleet operating rules' "$@"; } # role files...
 
 # Everything one CLI has from the kit, in one go. It runs in a subshell of its own (refresh_every), so a problem with one
 # CLI never keeps the next one old.
@@ -280,10 +286,13 @@ refresh_one() { # cli
       agy) if some "$AGY_AGENTS"/fleet-*.md; then fc_say "note: rerun install/agy.sh to put its global rule file back"; fi ;;
     esac
   else
+    # role files still in lanes form (another CODEX_HOME or the like, away when the scope moved) lose the rules they carry
+    # below, so the home config gets them
     case $cli in
-      codex) if has_block "$CODEX_MD"; then fc_upsert_rules "$CODEX_MD"; fi ;;
-      kiro) if [ -f "$KIRO_STEER" ]; then fc_render_rules; fc_commit "$FC_TMP" "$KIRO_STEER" "fleet rules (Kiro steering)"; fi ;;
-      agy) if [ -f "$AGY_RULE" ]; then agy_render; fi ;;
+      codex) if has_block "$CODEX_MD" || carries_rules "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_upsert_rules "$CODEX_MD"; fi ;;
+      opencode) if oc_agents && oc_points_at_lanes; then fc_opencode_rules "$OC"; fi ;;
+      kiro) if [ -f "$KIRO_STEER" ] || carries_rules "$KIRO_AGENTS"/fleet-*.json; then fc_render_rules; fc_commit "$FC_TMP" "$KIRO_STEER" "fleet rules (Kiro steering)"; fi ;;
+      agy) if [ -f "$AGY_RULE" ] || carries_rules "$AGY_AGENTS"/fleet-*.md; then agy_render; fi ;;
     esac
   fi
   roles_one "$cli"
@@ -304,20 +313,21 @@ refresh_one() { # cli
 # a refresh can't render them again. Name each CLI that still has some from an older kit; for the others there is nothing
 # left to refresh, so claude's marker moves on.
 no_layer_behind() {
-  local cli v away rc=0
+  local cli v away say rc=0
   v=v$(tr -d ' \n' < "$FC_REPO/VERSION")
   for cli in claude codex opencode kiro agy; do
     want "$cli" || continue
     [ -f "$FC_FLEET_DIR/installed/$cli" ] && [ "$(cut -d' ' -f1 "$FC_FLEET_DIR/installed/$cli")" != "$v" ] || continue
+    say="STILL OLD"; if unlisted "$cli"; then say=note; fi
     if ! cli_gone "$cli" && away=$(cli_away "$cli"); then
-      printf 'STILL OLD: %s: %s can not be opened; bring it back or make it readable, then run: fleet install %s --no-desks%s\n' "$cli" "$away" "$cli" "$(install_flags "$cli")" >&2
-      unlisted "$cli" || rc=4
+      printf '%s: %s: %s can not be opened; bring it back or make it readable, then run: fleet install %s --no-desks%s\n' "$say" "$cli" "$away" "$cli" "$(install_flags "$cli")" >&2
+      [ "$say" = note ] || rc=4
       continue
     fi
     if role_files "$cli"; then
       if cli_gone "$cli"; then gone_note "$cli"; continue; fi  # nothing to bring up to date until it is back
-      printf 'STILL OLD: %s has role files from an older kit, and without the rules layer they are not refreshed; to bring both back up to date, run: fleet install %s --no-desks%s\n' "$cli" "$cli" "$(install_flags "$cli")" >&2
-      unlisted "$cli" || rc=4
+      printf '%s: %s has role files from an older kit, and without the rules layer they are not refreshed; to bring both back up to date, run: fleet install %s --no-desks%s\n' "$say" "$cli" "$cli" "$(install_flags "$cli")" >&2
+      [ "$say" = note ] || rc=4
     elif [ "$cli" = claude ]; then fc_mark_installed claude
     elif ! cli_gone "$cli"; then fc_warn "$(not_found_text "$cli")"; fi
   done
@@ -440,7 +450,7 @@ case $cmd in
         FC_RULES_SCOPE=lanes; fc_write_fleet_md
         fc_warn "the rules scope stays lanes, because not every CLI could move. Fix what is named here, then run again: fleet rules refresh --rules-scope global"
       else
-        case " $NOFILES " in *" opencode "*) ;; *) lanes_dir_done ;; esac  # an opencode.json elsewhere may use them
+        lanes_dir_done
         for cli in claude codex opencode kiro agy; do
           if want "$cli" || [ ! -f "$FC_FLEET_DIR/installed/$cli" ] || cli_gone "$cli"; then continue; fi
           fc_warn "$cli was left out of this move (--cli) and has no fleet rules until you run: fleet install $cli --no-desks$(install_flags "$cli")"

@@ -358,10 +358,26 @@ eq "block only: a scope move goes through, and still exits 4" "$? $(fleet rules 
 echo 'FLEET_CLIS="claude,kiro"' >> "$H/.config/fleet/rules.env"; fleet rules refresh > "$tmp/scope.log" 2>&1
 eq "block only, not in FLEET_CLIS: exits 0" "$? $(marker codex)" "0 v$A"
 has "block only, not in FLEET_CLIS: a note with the command" '^note: codex was not refreshed.*fleet install codex --no-desks$' "$tmp/scope.log"
+printf 'FLEET_CLIS="claude codex"\r\n' >> "$H/.config/fleet/rules.env"; fleet rules refresh > "$tmp/scope.log" 2>&1
+eq "block only, FLEET_CLIS with a Windows line ending: exits 4" "$?" 4
 FLEET_CLIS="claude codex" fleet rules refresh > "$tmp/scope.log" 2>&1
 eq "block only, in FLEET_CLIS: exits 4 (control)" "$?" 4
 rm "$H/.config/fleet/installed/codex"; fleet rules refresh > "$tmp/scope.log" 2>&1
 eq "block only: without the marker nothing is left to say" "$? $(grep -c 'STILL OLD\|no role files' "$tmp/scope.log")" "0 0"
+
+# 10m. files in another folder, away while the scope moves from lanes to global: nothing they need is deleted, and the
+# first refresh that sees them again puts the rules in the home config
+new_home movedaway
+for c in codex opencode kiro agy; do CODEX_HOME=$H/o/codex KIRO_HOME=$H/o/kiro FLEET_AGY_HOME=$H/o/agy FLEET_OC_CONFIG_DIR=$H/o/oc inst "$c"; done
+away_refresh() { CODEX_HOME=$H/o/codex KIRO_HOME=$H/o/kiro FLEET_AGY_HOME=$H/o/agy FLEET_OC_CONFIG_DIR=$H/o/oc fleet rules refresh "$@" > "$tmp/scope.log" 2>&1; }
+homes() { grep -c 'fleet-rules:end' "$H/o/codex/AGENTS.md"; ls "$H/o/kiro/steering" "$H/o/agy/config/rules" | grep -cE '^(AGENTS.fleet|fleet-rules)\.md$'; jq '.instructions // [] | length' "$H/o/oc/opencode.json"; }
+away_refresh --rules-scope lanes
+eq "moved away: lanes scope, no rules in the homes (control)" "$? $(homes 2>/dev/null | xargs)" "0 0 0 0"
+FLEET_CLIS=claude fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
+eq "moved away: the scope moves, the prompts stay" "$? $(fleet rules scope) $([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" "0 global there"
+away_refresh
+eq "moved away: seen again, the rules are in every home" "$? $(homes 2>/dev/null | xargs)" "0 1 2 1"
+eq "moved away: and the role files no longer carry them" "$(grep -l 'Fleet operating rules' "$H"/o/codex/fleet-*.toml "$H"/o/kiro/agents/fleet-*.json "$H"/o/agy/config/agents/fleet-*.md | wc -l | tr -d ' ') $(grep -c fleet/lanes "$H/o/oc/opencode.json")" "0 0"
 
 # 10l. one place inside a CLI's folder that can't be opened (the rest can) is not "nothing installed there"
 all inside; P=$H/.local/share/opencode-goal-pro-max-complete-plugin
