@@ -21,6 +21,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_artifact_tool  # noqa: E402
 import fleet_caller  # noqa: E402
+import fleet_compact_cap  # noqa: E402
 import fleet_launch_tools as launch  # noqa: E402
 import fleet_mcp_direct  # noqa: E402
 import fleet_mesh  # noqa: E402
@@ -59,8 +60,8 @@ def _good_ask(a):
 def _tools(name, row):
     """The row's `tools`, whole, or Refused: a record that can't be read is a human's to mend, never overwritten."""
     rec = row.get("tools")
-    if rec is None:  # a lane from before the answers: only the kit's own block can be out
-        return {"answer": launch.UNANSWERED, "out": _blocked(row), "by": None, "at": None, "adds": [], "asks": []}
+    if rec is None:  # a lane from before the answers: only the kit's own block and the Artifact tool can be out
+        return {"answer": launch.UNANSWERED, "out": _blocked(row) + _artifact_out(name, row), "by": None, "at": None, "adds": [], "asks": []}
     asks, out = (rec.get("asks"), rec.get("out")) if isinstance(rec, dict) else (None, None)
     if launch.damaged(rec) or not (asks is None or isinstance(asks, list) and all(map(_good_ask, asks))) \
             or not (out is None or isinstance(out, list) and all(isinstance(n, str) for n in out)):
@@ -193,12 +194,19 @@ def _lane_env(name):
     return {k: v for k, v in env.items() if isinstance(v, str)} if isinstance(env, dict) else {}
 
 
-def _artifact_out(name, row):
-    """Does a Claude lane without an answer start without the Artifact tool? The lane's own --env wins (bin/fleet)."""
+def _artifact_env(name):
+    """The lane's own --env for the Artifact tool, which has the last word at its start: True (off), False, or None."""
     own = _lane_env(name).get(fleet_artifact_tool.ENV)
-    if own in ("0", "1"):
-        return own == "1"
-    return "Artifact" not in _csv(row.get("keepTools")) and fleet_artifact_tool.lane() == "off"
+    return None if own is None else fleet_compact_cap.truthy(own)
+
+
+def _artifact_out(name, row):
+    """Is a Claude lane from before the answers without the Artifact tool? Its row doesn't say, so this goes by what its
+    next start would do. A start writes it into `out` (publish_lane_launch in bin/fleet)."""
+    off = _artifact_env(name)
+    if off is None:
+        off = "Artifact" not in _csv(row.get("keepTools")) and fleet_artifact_tool.lane() == "off"
+    return ["tool:Artifact"] if off and row.get("cli") in (None, "claude") else []
 
 
 class Box:
@@ -245,8 +253,8 @@ class Box:
 
     def _off(self, name):
         if name == "tool:Artifact":
-            if _lane_env(self.name).get(fleet_artifact_tool.ENV) == "1":
-                return "tool:Artifact is switched off by the --env %s=1 %s was started with" % (fleet_artifact_tool.ENV, self.name)
+            if _artifact_env(self.name):
+                return "tool:Artifact is switched off by the --env %s that %s was started with" % (fleet_artifact_tool.ENV, self.name)
             files = [x["file"] for x in fleet_artifact_tool.blocked_by()[0]]
             return "tool:Artifact is switched off in the human's own Claude settings (%s)" % ", ".join(files) if files else None
         if not self.b:
@@ -284,9 +292,7 @@ def _still_out(box, row, tools, names):
         return [n for n in names if not box.covers(have, n)]
     if box.cli != "claude":
         raise Nothing("nothing to add: %s was started without an answer, so with everything" % box.name)
-    out = _blocked(row)
-    if _artifact_out(box.name, row):
-        out.append("tool:Artifact")
+    out = _blocked(row) + [n for n in tools["out"] if n == "tool:Artifact"]
     if "all" in names:
         names = names + [n for n in out if n != "tool:Artifact"]
     return [n for n in dict.fromkeys(names) if n in out and n not in tools["adds"]]
@@ -537,9 +543,6 @@ def show(lane):
     since = [n for n in tools["adds"] if n not in waiting]
     order = fleet_tools._Names("worker", cli, [], [], {}).order
     left = [n for n in tools["out"] if not waiting or order(waiting + [n]) != order(waiting)]
-    if tools["answer"] == launch.UNANSWERED and cli == "claude" and "tool:Artifact" not in tools["adds"] + left \
-            and _artifact_out(lane, row):
-        left.append("tool:Artifact")
     if since:
         print("approved, and the last start didn't leave it out: %s" % _s(since))
     if waiting:

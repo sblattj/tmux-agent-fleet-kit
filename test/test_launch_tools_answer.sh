@@ -347,7 +347,7 @@ eq "nor with the folder spelled another way" '["base","web"]' "$(rec | jq -c .an
 goal '["all"]'; jq '.tools=[7]' "$T/g.json" > "$T/r" && cp "$T/r" "$T/g.json"
 cl "$L" goal "$FLEET_STATE/handoff/$L.goal.txt"; eq "nor does nonsense in it stop the lane" 0 "$RC"
 live --cli claude "${L}n" prompt "$P"
-eq "no answer: marked, with what is out" '"unanswered" ["tool:Workflow","tool:ScheduleWakeup","tool:ReportFindings"]' "$(row "${L}n" .tools.answer) $(row "${L}n" .tools.out)"
+eq "no answer: marked, with what is out" '"unanswered" ["tool:Workflow","tool:ScheduleWakeup","tool:ReportFindings","tool:Artifact"]' "$(row "${L}n" .tools.answer) $(row "${L}n" .tools.out)"
 jq --arg n "${L}n" 'del(.[$n].tools)' "$ROSTER" > "$T/r" && cp "$T/r" "$ROSTER"
 cl "${L}n" resume "$(row "${L}n" .session_id | tr -d '"')"
 t "a row from before answers: as before, not marked" hasnt "$OUT" "## tools"

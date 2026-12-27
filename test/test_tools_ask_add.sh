@@ -364,6 +364,16 @@ for bad in '{"answer":"unanswered","out":"web","adds":"web","asks":[]}' '{"answe
   again "$N" "a record that can't be read" "$bad"
   eq "and it stays as it was" "$(jq -Sc . <<< "$bad") \"\"" "$(row "$N" .tools | jq -Sc .) $(row "$N" .keepTools)"
 done
+# the Artifact tool: a start writes down what it did, so a changed setting is not taken for what the lane has
+start --cli claude "${N}a" prompt "$T/p.txt"; eq "one more lane without an answer" 0 "$RC"
+has "its start left Artifact out" "$(cat "$FLEET_STATE/launch/${N}a.sh")" "CLAUDE_CODE_DISABLE_ARTIFACT=1"
+"$FLEET" artifact-tool on >/dev/null 2>&1; eq "control: the setting is on now" on "$(python3 "$KIT/lib/fleet_artifact_tool.py" lane)"
+has "it is still listed as left out" "$("$FLEET" tools "${N}a" | grep '^left out')" "tool:Artifact"
+OUT=$("$FLEET" park "${N}a" --no-compact --force 2>&1); OUT=$("$FLEET" reopen "${N}a" --no-proof 2>&1); eq "it starts again" 0 "$?"
+hasnt "with the tool, and the list follows" "$("$FLEET" tools "${N}a")" "tool:Artifact"
+"$FLEET" artifact-tool off >/dev/null 2>&1
+start --cli claude --env CLAUDE_CODE_DISABLE_ARTIFACT=true --keep-tools Artifact "${N}e" prompt "$T/p.txt"
+has "an --env that takes it away wins over keepTools: $RC" "$("$FLEET" tools "${N}e" | grep '^left out')" "tool:Artifact"
 start --cli kiro --tools base "$K" prompt "$T/p.txt"; eq "a Kiro lane" 0 "$RC"
 in_ ROUTE "fleet tools add $K web"; eq "it has everything: nothing to add" 0 "$RC"; has "says so" "$OUT" "nothing to add"
 python3 -u - "$KIT/lib" > "$T/unit.out" 2>&1 <<'E'
@@ -437,8 +447,8 @@ open(os.path.join(os.environ["FLEET_STATE"], "tools-asks.seq"), "w").write("9999
 run("huge counter", "ask", "tool:Workflow", "--why", "x")
 run("its row", "deny", asks()[0]["id"], "--why", "no")
 os.makedirs(os.path.join(os.environ["FLEET_STATE"], "launch"), exist_ok=True)
-for own in ("none", "0", "1"):
-    put()
+for own in ("none", "0", "1", "false", "Yes"):
+    put(tools=None)
     env = {} if own == "none" else {"CLAUDE_CODE_DISABLE_ARTIFACT": own}
     json.dump({"env": env}, open(os.path.join(os.environ["FLEET_STATE"], "launch", "L.launch.json"), "w"))
     run("artifact shown " + own, "L")
@@ -460,10 +470,14 @@ for k in keepTools blockedTools dir; do
 done
 has "a lane without an answer: Artifact is listed as left out" "$(part "artifact shown none" | grep '^left out')" "tool:Artifact"
 has "and can be added" "$(part "artifact added none")" "Approved for L: tool:Artifact"
-hasnt "not when its own --env gives it" "$(part "artifact shown 0")" "tool:Artifact"
-has "and an ask says so" "$(part "artifact asked 0")" "didn't leave it out"
-has "its own --env takes it away: listed" "$(part "artifact shown 1" | grep '^left out')" "tool:Artifact"
-has "and no add promises it" "$(part "artifact added 1")" "switched off by the --env"
+for v in 0 false; do
+  hasnt "not when its own --env gives it ($v)" "$(part "artifact shown $v")" "tool:Artifact"
+  has "and an ask says so ($v)" "$(part "artifact asked $v")" "didn't leave it out"
+done
+for v in 1 Yes; do
+  has "its own --env takes it away: listed ($v)" "$(part "artifact shown $v" | grep '^left out')" "tool:Artifact"
+  has "and no add promises it ($v)" "$(part "artifact added $v")" "switched off by the --env"
+done
 has "a counter beyond any id starts anew" "$(part "huge counter")" "rc 0"
 has "and its row can be read" "$(part "its row")" "rc 0"
 has "a message that doesn't get through: the text, to send by hand" "$(cat "$T/unit.out")" "was not told (reopen FAILED: no pane). Send it with peer_send:"
