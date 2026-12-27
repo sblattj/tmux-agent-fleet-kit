@@ -68,11 +68,10 @@ roster_write() { # jq-args...: one locked rewrite, in a (sub)shell of its own: i
 
 roster_update() { # jq-args... (filter last): rewrite the roster with jq under the lock; dies on failure
   local why
-  # A command started with one of its three streams closed gets it on /dev/null: else the pipe below takes that number,
-  # what we start inherits it, and nobody can tell any more that this command was killed. (3 is only borrowed.)
+  # A command started with no stdin or stderr gets /dev/null there: else the pipe below takes that number, what we
+  # start inherits it, and nobody can tell any more that this command was killed. (3 is only borrowed.)
   true >&2 || exec 2>/dev/null
   { true 3<&0; } 2>/dev/null || exec 0</dev/null
-  { true 3>&1; } 2>/dev/null || exec 1>/dev/null
   why=$(roster_write "$@") || die "${why:-could not update $ROSTER}"
 }
 
