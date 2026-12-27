@@ -159,10 +159,14 @@ class GateBudget(unittest.TestCase):
                 env = gate["leg_env"]("linux", 2)
                 self.assertEqual((env["TAFK_GATE_JOBS"], env["TAFK_GATE_CONCURRENCY"]), (str(jobs), str(parts)))
                 self.assertEqual(gate["leg_env"]("mac", 2)["FLEET_TEST_SLOT_JOBS"], str(mac))
-                self.assertEqual(gate["leg_env"]("mac", 1)["FLEET_TEST_SLOT_JOBS"], str(share))
+                self.assertEqual(gate["leg_env"]("mac", 1)["FLEET_TEST_SLOT_JOBS"], str(min(8, share)), "never over 8 (#611)")
+                # the mac leg is told what the linux leg runs, so it doesn't take that load for someone else's (#611)
+                self.assertEqual(gate["leg_env"]("mac", 2)["FLEET_TEST_SLOT_OTHER_LEG"], str(jobs * parts))
+                self.assertNotIn("FLEET_TEST_SLOT_OTHER_LEG", gate["leg_env"]("mac", 1))
             os.environ.update(TAFK_GATE_JOBS="3", TAFK_GATE_CONCURRENCY="5")
             env = gate["leg_env"]("linux", 2)
             self.assertEqual((env["TAFK_GATE_JOBS"], env["TAFK_GATE_CONCURRENCY"]), ("3", "5"))
+            self.assertEqual(gate["leg_env"]("mac", 2)["FLEET_TEST_SLOT_OTHER_LEG"], "15")
 
 
 class ReleaseGate(unittest.TestCase):

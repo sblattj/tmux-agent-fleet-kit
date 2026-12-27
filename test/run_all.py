@@ -4,7 +4,10 @@
     python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [--part I/N] [--set FILE]
                             [--retry-failed] [NAME ...]
 
-- -j N       files run at once (default: CPU count, at most 16).
+- -j N       files run at once (default: CPU count; never more than 8). On a shared Mac the run looks at the load
+             again before each new test: load that other work makes takes it down to 4 at the least, and it goes back
+             up when there is room. Its own tests and the release gate's Linux leg don't count as other work. A run of
+             the whole suite first waits up to 10 minutes for a quiet Mac, then starts anyway (issue #611).
 - -t SECS    per-file timeout (default 900; a file named in test/ci_caps.tsv gets the larger of -t and its own seconds,
              for a file that only waits out a slow box, #909). A file over it is stopped (TERM to its process group, then KILL) and
              counted as TIMEOUT. After every file, whatever is left of its group and every process whose argv or
@@ -516,23 +519,121 @@ def run_one(unit, outdir, timeout, base_env, suffix=""):
     return label, status, rc, secs, log, tests
 
 
+MAX_JOBS = 8  # never more files at once, whatever -j or the slot says (#611)
 LOAD_FLOOR = 4  # the width CI and the gate's parts are timed at
+QUIET_SECS = 600.0  # a whole-suite run waits at most this long for a quiet Mac, then starts anyway
+LOAD_PER_TEST = 1.5  # load one running test makes: a gate with nothing beside its 8 tests read 7 to 20, median 13 (#611)
+LEG_LOOK_SECS = 10.0  # how often the runner looks whether the gate's other leg still runs
 
 
 def load_cap(jobs, cores, load):
-    """Trim jobs to the cores the load leaves free, but never below LOAD_FLOOR: load is one reading for the whole run,
-    and a busy moment at the start (an install, the gate's other leg) must not make hours of it serial."""
+    """Trim jobs to the cores the load leaves free, but never below LOAD_FLOOR: a busy Mac must not make hours of a
+    run serial."""
     return min(jobs, max(LOAD_FLOOR, cores - math.ceil(load)))
 
 
+def linux_leg_up(commit):
+    """Is the release gate's Linux leg running for this commit on this machine?"""
+    try:
+        out = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    for line in out.decode(errors="replace").splitlines():
+        w = line.split()
+        if len(w) > 2 and w[0].endswith("bash") and w[1].endswith("release_gate_linux_leg.sh") and w[2] == commit:
+            return True
+    return False
+
+
+class Width:
+    """How many tests may run now (#611). Only load that someone else makes counts: the run's own tests, and the
+    gate's other leg while it runs, are taken off the one-minute load average first. The load average trails what runs
+    by about a minute, so what is taken off trails it the same way. load, clock and leg_up are parameters for tests."""
+
+    def __init__(self, ceiling, cores=None, load=None, clock=time.monotonic, leg_workers=0, leg_up=lambda: False):
+        self.ceiling, self.cores, self.clock = ceiling, cores or os.cpu_count() or 1, clock
+        self.load = load or (lambda: os.getloadavg()[0])
+        self.leg_workers, self.leg_up = leg_workers, leg_up
+        self.running, self.leg = 0, 0  # now: this run's tests, the other leg's workers
+        self.ours = 0.0  # both, averaged the way the load average is
+        self.at, self.leg_at = clock(), None
+        self.last = None  # the last load read
+        self.lock, self.looking = threading.Lock(), threading.Lock()
+
+    def _step(self):
+        now = self.clock()
+        k = math.exp(-max(0.0, now - self.at) / 60)
+        self.ours = self.ours * k + (self.running + self.leg) * (1 - k)
+        self.at = now
+
+    def begin(self):
+        with self.lock:
+            self._step()
+            self.running += 1
+
+    def end(self):
+        with self.lock:
+            self._step()
+            self.running -= 1
+
+    def _look_for_leg(self):
+        if self.leg_workers and self.looking.acquire(blocking=False):
+            try:
+                if self.leg_at is None or self.clock() - self.leg_at >= LEG_LOOK_SECS:
+                    up = self.leg_up()
+                    with self.lock:
+                        self._step()
+                        self.leg = self.leg_workers if up else 0
+                    self.leg_at = self.clock()
+            finally:
+                self.looking.release()
+
+    def allowed(self):
+        self._look_for_leg()
+        try:
+            load = self.load()
+        except (AttributeError, OSError):
+            return self.ceiling
+        with self.lock:
+            self._step()
+            self.last = load
+            return load_cap(self.ceiling, self.cores, max(0.0, load - LOAD_PER_TEST * self.ours))
+
+
+def wait_quiet(width, say, sleep=time.sleep, clock=time.monotonic):
+    """Before the first test: wait until there is room for the full width, at most QUIET_SECS."""
+    t0, room = clock(), width.allowed()
+    if room >= width.ceiling:
+        return
+    say(f"run_all: waiting for a quiet Mac before the first test, at most {QUIET_SECS / 60:g} min "
+        f"(load {width.last:.1f}, room for {room} of {width.ceiling} at once)")
+    while room < width.ceiling and clock() - t0 < QUIET_SECS:
+        sleep(0.25)
+        room = width.allowed()
+    say(f"run_all: {'quiet' if room >= width.ceiling else 'still busy'} after {clock() - t0:.0f}s "
+        f"(load {width.last:.1f}), starting with {room} at once")
+
+
+def shares_the_machine():
+    """A GitHub runner has no other run to share with, and its workflow chose -j. A standalone copy of this file in a
+    test's fixture has no slots either."""
+    return os.environ.get("GITHUB_ACTIONS") != "true" and os.path.isfile(os.path.join(ROOT, "bin", "fleet-test-slot"))
+
+
+def load_width(ceiling, commit=""):
+    """-> the Width for this run, or None when it keeps its width: see shares_the_machine, or nothing above the floor."""
+    if ceiling <= LOAD_FLOOR or not shares_the_machine():
+        return None
+    leg = os.environ.get("FLEET_TEST_SLOT_OTHER_LEG", "")
+    return Width(ceiling, leg_workers=int(leg) if leg.isdigit() else 0, leg_up=lambda: linux_leg_up(commit))
+
+
 def admit_parallel(jobs):
-    """#867: share the gate's pool across worktrees, including named and --set runs. A GitHub runner has no other run
-    to share with, and its workflow chose -j, so it keeps that."""
-    if os.environ.get("GITHUB_ACTIONS") == "true":
+    """#867: share the gate's pool across worktrees, including named and --set runs. -> the most files at once."""
+    jobs = min(jobs, MAX_JOBS)
+    if not shares_the_machine():
         return jobs
     slot = os.path.join(ROOT, "bin", "fleet-test-slot")
-    if not os.path.isfile(slot):  # standalone runner copies in fixtures
-        return jobs
     api = runpy.run_path(slot)
     _, record = api["inherited_slot"](api["state_dir"](), api["default_holder"]())
     wrapper = os.environ.pop("FLEET_RUN_ALL_WRAPPER", "")
@@ -540,7 +641,7 @@ def admit_parallel(jobs):
         if wrapper == str(os.getppid()):
             sys.exit("run_all: could not verify the slot just acquired")
         # Keep the slot owner outside the runner so even the signal path's
-        # os._exit releases admission. Recheck load only after the wait.
+        # os._exit releases admission. The load is looked at only after the wait.
         os.environ["FLEET_RUN_ALL_WRAPPER"] = str(os.getpid())
         os.execv(sys.executable, [sys.executable, slot, "run", "--note", "parallel run_all", "--",
                                   sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
@@ -548,16 +649,12 @@ def admit_parallel(jobs):
     share = os.environ.get("FLEET_TEST_SLOT_JOBS", "")
     if share.isdigit() and int(share) > 0:
         jobs = min(jobs, int(share))
-    try:
-        load = os.getloadavg()[0]
-    except (AttributeError, OSError):
-        return jobs
-    return load_cap(jobs, os.cpu_count() or 1, load)
+    return jobs
 
 
 def main():
     ap = argparse.ArgumentParser(description="Run the kit's test files in parallel.")
-    ap.add_argument("-j", type=int, default=min(os.cpu_count() or 4, 16))
+    ap.add_argument("-j", type=int, default=min(os.cpu_count() or 4, MAX_JOBS))
     ap.add_argument("-t", type=float, default=900)
     ap.add_argument("-o")
     ap.add_argument("--serial", action="store_true")
@@ -580,17 +677,19 @@ def main():
         found = want
     part, parts = a.part or (1, 1)
     committed = load_times(ci_times_path())
-    jobs = 1 if a.serial else max(1, a.j)
+    jobs = 1 if a.serial else max(1, min(a.j, MAX_JOBS))
     quiet = load_quiet()
     caps = load_caps()
     names = split_parts(found, parts, committed, quiet, jobs)[part - 1] if a.part else pick(found, a.names)
     if a.list:
         print("\n".join(names))
         return 0
-    # Partition with the requested width so load changes cannot move files
+    # Partition with the requested width so a slot's share cannot move files
     # between parts or change the membership reported by --list.
+    width = None
     if __name__ == "__main__" and jobs > 1:
         jobs = admit_parallel(jobs)
+        width = load_width(jobs, commit_id())
     outdir = a.o or tempfile.mkdtemp(prefix="tafk-tests.")
     os.makedirs(outdir, exist_ok=True)
     commit = commit_id()
@@ -722,14 +821,31 @@ def main():
 
     threads = []
 
+    said = [jobs]  # the width last printed
+
     def worker():
         while True:
+            room = width.allowed() if width else jobs  # looked at again before each new test
             with lock:
                 if STOPPING or not queue:
                     return
-                n = queue.pop(0)
-                started[0] += 1
-            r = run_one(n, outdir, file_cap(n[0], a.t, caps), env)
+                n = None
+                if not width or width.running < room:
+                    n = queue.pop(0)
+                    started[0] += 1
+                    if width:
+                        width.begin()
+                        if room != said[0]:
+                            said[0] = room
+                            print(f"run_all: {room} at once now (load {width.last or 0:.1f})", flush=True)
+            if n is None:
+                time.sleep(0.25)  # short, so a stop never waits for it
+                continue
+            try:
+                r = run_one(n, outdir, file_cap(n[0], a.t, caps), env)
+            finally:
+                if width:
+                    width.end()
             if r is None:
                 return
             with lock:
@@ -739,6 +855,8 @@ def main():
     for s in STOP_SIGNALS:
         signal.signal(s, on_signal)
 
+    if width and not (a.part or a.set or a.names):  # a few named files never wait
+        wait_quiet(width, lambda x: print(x, flush=True))
     for ph in phases:  # each phase ends (its workers joined) before the next one starts
         with lock:
             queue[:] = ph
