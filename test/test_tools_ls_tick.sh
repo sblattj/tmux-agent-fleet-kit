@@ -24,12 +24,13 @@ export FLEET_OC_COMPACT_PLUGIN_DIR=$HERE/stubs/opencode-compact-plugin
 for c in claude codex opencode kiro agy; do export "FLEET_$(printf '%s' "$c" | tr a-z A-Z)_BIN=$HERE/stubs/$c"; done
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$CODEX_HOME/sessions/2026/01/01" "$KIRO_HOME/sessions" "$XDG_CONFIG_HOME" "$W"
-SRVPID= OCPID=
+SRVPID= OCPID= HANGPID=
 . "$HERE/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   [ -z "$SRVPID" ] || kill "$SRVPID" 2>/dev/null
   [ -z "$OCPID" ] || kill "$OCPID" 2>/dev/null
+  [ -z "$HANGPID" ] || kill "$HANGPID" 2>/dev/null
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
   reap_run_procs "$T"; rm -rf "${T:?}"
   exit "$rc"
@@ -48,6 +49,7 @@ last() { jq -rs --arg p "$2" '[.[].text | select(test($p))] | last // ""' "$FLEE
 hooks() { "$LC" tick --hooks-only > "$T/hooks.out" 2>&1; }
 later() { # MINUTES: that much time has passed since the last reminders
   [ -f "$FLEET_STATE/tools-remind.json" ] || return 0
+  local s; s=$(date +%s); until [ "$(date +%s)" != "$s" ]; do sleep 0.1; done  # the key of a message holds its second
   jq --argjson s "$(( $1 * 60 ))" 'map_values(.last -= $s)' "$FLEET_STATE/tools-remind.json" > "$T/rem" && cp "$T/rem" "$FLEET_STATE/tools-remind.json"; }
 fresh() { reset_state; mkdir -p "$FLEET_STATE/log"; }
 tools() { # ANSWER-json OUT-json [ADDS-json] [ASKS-json]
@@ -158,6 +160,10 @@ inn "a look that hangs: the reminder goes out without the reason" "$(last ROUTE 
 t "well inside the minute it gets" test "$s" -lt 40
 edit 'del(.b1.toolsPending.ids)'; printf '{}' > "$FLEET_STATE/tools-remind.json"; hooks
 inn "an add whose record is damaged is said, not waited for in silence" "$(last ROUTE TOOL-ADD)" "gone or damaged, so nothing brings it"
+edit '.b1.toolsPending = {step:"telling",names:[],ids:[],more:[],moreIds:[],missing:["browser"],missingIds:[],at:"2026-01-01T00:00:00Z"}'; printf '{}' > "$FLEET_STATE/tools-remind.json"; hooks
+inn "an add that was tried and ROUTE never heard of names its tool" "$(last ROUTE TOOL-ADD)" "TOOL-ADD b1: browser is approved"
+n=$(msgs ROUTE TOOL-ADD); edit 'del(.b1.toolsPending)'; printf '{}' > "$FLEET_STATE/tools-remind.json"; hooks
+eq "and so is an ask on its way with no record of its add at all" $((n+1)) "$(msgs ROUTE TOOL-ADD)"
 eq "an ask on its way is never called unanswered" "0 0" "$(msgs ROUTE 'TOOL-ASK') $(msgs DECIDE 'TOOL-ASK')"
 
 # ---- (4) a broken roles.toml
@@ -180,9 +186,14 @@ for bad in 1e999 NaN '"x"'; do  # a damaged note: the wait starts anew, and the 
   printf '{}' > "$FLEET_STATE/tools-remind.json"; n=$(msgs ROUTE 'ROLES-BROKEN')
   printf '{}' > "$R"; addlane r1 claude worker "" "" "$(tools '["base"]' '["web"]' '[]' "[$(ask T7 web open 900 r1)]")"; m=$(msgs ROUTE 'TOOL-ASK')
   hooks; eq "a note since $bad: an ask is said all the same" "$n $((m+1))" "$(msgs ROUTE 'ROLES-BROKEN') $(msgs ROUTE 'TOOL-ASK')"
-  later 30; s=$(date +%s); until [ "$(date +%s)" != "$s" ]; do sleep 0.1; done  # the key of its message holds the second
-  hooks; eq "and 30 minutes on so is the file" $((n+1)) "$(msgs ROUTE 'ROLES-BROKEN')"
+  later 30; hooks; eq "and 30 minutes on so is the file" $((n+1)) "$(msgs ROUTE 'ROLES-BROKEN')"
 done
+python3 - "$R" <<'PY'  # a lane name that can't be written in a message takes no other lane's reminder with it
+import json, sys
+d = json.load(open(sys.argv[1])); d["a\ud800"] = json.loads(json.dumps(d["r1"])); json.dump(d, open(sys.argv[1], "w"))
+PY
+printf '{}' > "$FLEET_STATE/tools-remind.json"; m=$(msgs ROUTE 'TOOL-ASK'); python3 "$KIT/lib/fleet_tools_watch.py" remind >/dev/null 2>&1
+eq "a damaged lane name: the others are still said" $((m+1)) "$(msgs ROUTE 'TOOL-ASK')"
 printf '[mcp_deny]\nworker = ["docs"]\n' > "$FLEET_ROLES_FILE"; n=$(msgs ROUTE 'ROLES-BROKEN'); later 30; hooks
 eq "mended: nothing more" "$n" "$(msgs ROUTE 'ROLES-BROKEN')"
 t "and the note is gone" test ! -e "$FLEET_STATE/roles-broken.json"
@@ -302,18 +313,21 @@ hooks; eq "Codex: a command's output is no missing tool" 0 "$(msgs ROUTE 'TOOL-M
 hooks; eq "Codex: its own answer to the call is" 1 "$(msgs ROUTE 'TOOL-MISSING m2 agents: it called spawn_agent')"
 
 cat > "$T/oc.py" <<'PY'
-import http.server, json, os, sys
+import http.server, json, os, sys, time
 sys.path.insert(0, sys.argv[1])
-from loopback_httpd import Server
+from loopback_httpd import ThreadingServer
 D = sys.argv[2]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         p = os.path.join(D, self.path.strip("/").replace("/", "."))
+        if os.path.exists(p + ".hang"): time.sleep(40)
         ok = os.path.exists(p)
         b = open(p, "rb").read() if ok else b"{}"
-        self.send_response(200 if ok else 404); self.end_headers(); self.wfile.write(b)
+        self.send_response(200 if ok else 404)
+        if os.path.exists(p + ".cut"): self.send_header("Content-Length", str(len(b) + 9))
+        self.end_headers(); self.wfile.write(b)
     def log_message(self, *a): pass
-s = Server(("127.0.0.1", 0), H)
+s = ThreadingServer(("127.0.0.1", 0), H)
 open(os.path.join(D, "port"), "w").write(str(s.server_address[1]))
 s.serve_forever()
 PY
@@ -334,6 +348,31 @@ eq "and in a subagent's session" 1 "$(msgs ROUTE 'TOOL-MISSING m3 web: it called
 printf '[%s,%s]' "$(ocs ses_x $((ms+2)))" "$(ocs ses_c $((ms+2)))" > "$T/oc/session.ses_m.children"  # ses_x can't be read
 ocm invalid "$(gone task)" > "$T/oc/session.ses_c.message"; hooks
 eq "one session that can't be read doesn't hide the others" 1 "$(msgs ROUTE 'TOOL-MISSING m3 agents')"
+edit '.m3.tools.out += ["tool:slowone","tool:cutone"]'
+printf '[%s,%s,%s]' "$(ocs ses_h $((ms+3)))" "$(ocs ses_x $((ms+3)))" "$(ocs ses_c $((ms+3)))" > "$T/oc/session.ses_m.children"
+echo '[]' > "$T/oc/session.ses_x.message"; : > "$T/oc/session.ses_x.message.cut"; ocm invalid "$(gone cutone)" > "$T/oc/session.ses_c.message"; hooks
+eq "nor does one whose answer is cut off" 1 "$(msgs ROUTE 'TOOL-MISSING m3 tool:cutone')"
+printf '[%s,%s]' "$(ocs ses_h $((ms+4)))" "$(ocs ses_c $((ms+4)))" > "$T/oc/session.ses_m.children"
+: > "$T/oc/session.ses_h.message.hang"; ocm invalid "$(gone slowone)" > "$T/oc/session.ses_c.message"; hooks; hooks
+eq "nor one that hangs, a look later" 1 "$(msgs ROUTE 'TOOL-MISSING m3 tool:slowone')"
+rm -f "$T/oc/session.ses_h.message.hang"
+
+cat > "$T/hang.py" <<'PY'
+import os, socket, sys
+s = socket.create_server(("127.0.0.1", 0), backlog=50)
+open(sys.argv[1] + ".new", "w").write(str(s.getsockname()[1]))
+os.replace(sys.argv[1] + ".new", sys.argv[1])
+held = []
+while True:  # takes the call and never answers
+    held.append(s.accept())
+PY
+python3 "$T/hang.py" "$T/hang.port" >/dev/null 2>&1 & HANGPID=$!
+for _ in $(seq 1 100); do [ -s "$T/hang.port" ] && break; sleep 0.1; done
+s=$(date +%s)  # the compaction step alone, for one lane on that server
+jq -cn --argjson p "$(cat "$T/hang.port")" --argjson s "$((s - 60))" '[{name:"m4",cli:"opencode",session_id:"ses_h",port:$p,opencodeApi:null,file:null,since:$s,stalled:false,laneId:"L4",tools:{out:["web"],asked:[]}}]' \
+  | python3 "$KIT/lib/fleet_compact_loop.py" tick >/dev/null 2>&1
+s=$(( $(date +%s) - s )); kill "$HANGPID" 2>/dev/null
+t "a server that hangs is waited for once, 5 s, not by each check" test "$s" -ge 4 -a "$s" -lt 9
 
 # ---- (8) a move that would lose the browser
 fresh; "$KIT/bin/fleet-goal" new "$T/mv.goal.json" --goal 'Move test' --report-to ROUTE >/dev/null
@@ -360,6 +399,11 @@ mv_ '["base"]' '["browser"]'; o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1);
 mkdir -p "$T/codex2" "$FLEET_STATE/launch"; mv "$CODEX_HOME/config.toml" "$T/codex2/config.toml"
 jq -cn --arg h "$T/codex2" '{env:{CODEX_HOME:$h},mcp:{add:"",only:""}}' > "$FLEET_STATE/launch/mv1.launch.json"
 o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); inn "a CODEX_HOME of the lane's own that has the browser: it may go" "$o" "DRY RUN mv1"
+for k in add only; do
+  jq -cn --arg k "$k" '{env:{},mcp:({add:"",only:""} + {($k):"cdp-toolkit"})}' > "$FLEET_STATE/launch/mv1.launch.json"
+  o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); inn "a saved mcp $k that brings the browser: it may go" "$o" "DRY RUN mv1"
+done
+jq -cn --arg h "$T/codex2" '{env:{CODEX_HOME:$h},mcp:{add:"",only:""}}' > "$FLEET_STATE/launch/mv1.launch.json"
 mv "$T/codex2/config.toml" "$CODEX_HOME/config.toml"
 o=$("$FLEET" move mv1 --cli codex --dry-run 2>&1); inn "one that lacks it, though the default has it: refused" "$o" "can't give it here: "
 

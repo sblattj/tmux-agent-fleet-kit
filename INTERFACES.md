@@ -6149,6 +6149,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   | `TOOL-ADD`: an approved tool that isn't there | 30 minutes after the yes | every 30 minutes | ROUTE, with what holds it up, looked at then, and the `--now` command |
   | `ROLES-BROKEN`: no lane starts because of roles.toml | the launcher's own notice | every 30 minutes | ROUTE and DECIDE, with the line to mend and the lanes that wait |
 
+  `fleet tools add LANE NAME --now` writes a damaged record anew, with its asks.
   Finding out what holds the adds up takes 12 s each and 30 s in all at most; an add past that is said without it. One whose
   record is gone or damaged, so that nothing brings the tool, is said as that.
   An ask that is on its way counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
@@ -6162,6 +6163,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   OpenCode 1 a call to its tool `invalid` (also in the child sessions). The same words in a page, a file or a command's output are none of these.
   What Claude keeps from every subagent (`... is not available inside subagents`) isn't one either. Codex's row has not been seen in a real session. It runs in the compaction-loop step, for the lanes that step
   looks at, also with `[compact_loop]` switched off, and reads only what is new.
+  An OpenCode session that can't be read hides none of the others, and one that hangs is read after them from then on.
 - **Never parked** while an ask is open or an add on its way: `keep-tool-ask`, `keep-tool-add` (`fleet tick`).
 - **`fleet move`** (with `--back` and `--dry-run` too) refuses a lane that was given `browser` or `mcp:cdp-toolkit` by name, also an add still on its way, when a
   launch on the other CLI could not give it; the check is the launcher's own, as a dry run with the lane's saved `--env`, `--mcp` and `--mcp-only`, and nothing is closed first. An answer of `all` is not

@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import urllib.request
+from http.client import HTTPException
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -280,6 +281,9 @@ def changed_since(directory, at):
 
 # ---- OpenCode v1 over the lane's own port
 
+UNREAD = (OSError, ValueError, HTTPException)  # what http() raises: no answer, one that isn't JSON, one that is cut off
+
+
 def http(port, path, body=None, timeout=5):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request("http://127.0.0.1:%s%s" % (port, path), data=data,
@@ -338,7 +342,7 @@ def oc_session(lane):
     if "session" not in lane:
         try:
             lane["session"] = http(lane["port"], "/session/%s" % lane["session_id"])
-        except (OSError, ValueError) as e:  # a server that hangs is waited for once a tick, not by each check
+        except UNREAD as e:  # a server that hangs is waited for once a tick, not by each check
             lane["session"] = e
     if isinstance(lane["session"], Exception):
         raise lane["session"]

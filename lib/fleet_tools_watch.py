@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import signal
+import socket
 import sys
 import time
 
@@ -287,34 +288,49 @@ class _Late(BaseException):
     """Not an Exception, so nothing in the look takes it for a failure of its own and goes on."""
 
 
+def _held_up(lane):
+    """(what holds the lane's add up now, what to do about it or None), or None when nobody waits for it."""
+    import fleet_tools_apply as apply
+    try:
+        row = apply._row(lane)
+        m = apply._mark(row)
+        if not m:
+            return None  # it went through a moment ago, or was dropped
+        if m["step"] != "waiting":
+            return "it was cut off at the step %s, and the next tick goes on with it" % m["step"], "if it stays so: "
+        if not apply._alive(lane, row):
+            # its next start brings it, and the lane isn't waiting for it
+            return ("the lane isn't running, and the next tick opens it", None) if apply._wanted(lane, row, m) else None
+        return apply.closeable(lane, row, m)[0] or "nothing any more, so the next tick closes it and opens it again", None
+    except (apply.Wait, apply.asks.Refused) as e:
+        return str(e), None
+
+
 def add_line(lane, m, now, look):
     """What holds an add up, looked at now for at most LOOK seconds, not what its record says. None: nobody waits for it."""
-    names, do = _names(m.get("names"), m.get("more")), "--now closes it once its turn is over: "
+    names, do = _names(m.get("names"), m.get("more")) or _names(m.get("missing")), "--now closes it once its turn is over: "
     why = "it wasn't looked at this time"
+    if not names:
+        return None
     if m.get("lost"):
         why, do = "its record in the roster is gone or damaged, so nothing brings it", "say it again: "
     elif look > 0:
-        import fleet_tools_apply as apply
+        looking = []
 
         def late(*_):
-            raise _Late
+            if looking:
+                raise _Late
         was = signal.signal(signal.SIGALRM, late)
-        signal.setitimer(signal.ITIMER_REAL, look, 1)  # its state is asked of other programs, and one that hangs must not
-        try:                                        # keep the message from going out
-            row = apply._row(lane)
-            m = apply._mark(row)
-            if not m:
-                return None  # it went through a moment ago, or was dropped
-            if m["step"] != "waiting":
-                why, do = "it was cut off at the step %s, and the next tick goes on with it" % m["step"], "if it stays so: "
-            elif not apply._alive(lane, row):
-                if not apply._wanted(lane, row, m):
-                    return None  # its next start brings it, and the lane isn't waiting for it
-                why = "the lane isn't running, and the next tick opens it"
-            else:
-                why = apply.closeable(lane, row, m)[0] or "nothing any more, so the next tick closes it and opens it again"
-        except (apply.Wait, apply.asks.Refused) as e:
-            why = str(e)
+        try:
+            try:
+                looking.append(1)
+                signal.setitimer(signal.ITIMER_REAL, look, 1)  # its state is asked of other programs, and one that hangs must
+                held = _held_up(lane)                          # not keep the message from going out
+            finally:
+                looking.clear()
+            if not held:
+                return None
+            why, do = held[0], held[1] or do
         except _Late:
             why = "its state could not be read in %d s" % look
         except Exception as e:  # noqa: BLE001  the reminder goes out all the same
@@ -348,7 +364,7 @@ def roles_broken(state, seen, keep, now):
         return None
     findings = list(dict.fromkeys(x for e in errors.values() for x in str(e).splitlines()))
     path = next(iter(errors.values())).file
-    return launch.broken_text(path, errors, findings, lanes, _age(since, now)), "%s:%d" % (key, now)
+    return launch.broken_text(path, errors, findings, lanes, _age(since, now) if since else None), "%s:%d" % (key, now)
 
 
 # ---- a tool that was left out, called all the same ----------------------------------------------------------------
@@ -375,7 +391,7 @@ def group(cli, raw, out):
                 if raw.startswith(prefix):
                     return name
             elif re.match(r"mcp__(plugin_[A-Za-z0-9-]+_)?(%s|%s)_" % (re.escape(prefix), re.escape(re.sub("_+", "_", prefix))), raw):
-                # the second: Claude writes a run of _ in a claude.ai connector's name as one
+                # the second: Claude is said to write a run of _ in a claude.ai connector's name as one; not seen in a session
                 return name
         elif raw in known.get(name, ()) or name == "tool:" + raw:
             return name
@@ -474,21 +490,26 @@ def called(lane, st):
         todo = [loop.oc_session(lane)]  # raises when the server doesn't answer: then nothing else is asked of it
         try:
             todo += loop.http(port, "/session/%s/children" % sid) or []
-        except (OSError, ValueError):  # an older server without that list: the lane's own calls still count
+        except loop.UNREAD:  # an older server without that list: the lane's own calls still count
             pass
-        for i, s in enumerate(todo):
-            if not isinstance(s, dict) or (i and not isinstance(s.get("id"), str)):
-                continue
-            key, stamp = s["id"] if i else sid, _ms(s, "updated")
+        slow = st["slow"] = _names(st.get("slow"))  # the ones that hung, read after the others from then on
+        todo = [(s["id"] if i else sid, s) for i, s in enumerate(todo) if isinstance(s, dict) and (not i or isinstance(s.get("id"), str))]
+        for key, s in sorted(todo, key=lambda x: slow.index(x[0]) + 1 if x[0] in slow else 0):
+            stamp = _ms(s, "updated")
             if stamp and (stamp == seen.get(key) or stamp < since):
                 continue
             try:
-                yield from opencode_missing(loop.http(port, "/session/%s/message" % key, timeout=15) if i else loop.oc_messages(lane), since)
+                msgs = loop.http(port, "/session/%s/message" % key, timeout=15) if key != sid else loop.oc_messages(lane)
+                yield from opencode_missing(msgs, since)
                 now[key] = stamp
-            except TimeoutError:
-                return  # it hangs, and each of the others would wait as long
-            except (OSError, ValueError):
-                continue  # one session that can't be read; it is asked again next time
+                hung = False
+            except loop.UNREAD as e:  # one session that can't be read; it is asked again next time
+                hung = isinstance(e, (TimeoutError, socket.timeout))  # two things before Python 3.10
+            if key in slow:
+                slow.remove(key)
+            if hung:
+                slow.append(key)
+                return  # the others may hang as well, and there are more lanes to look at
         return
     path, find = lane.get("file"), {"claude": claude_missing, "codex": codex_missing}.get(cli)
     if not path or not find:
