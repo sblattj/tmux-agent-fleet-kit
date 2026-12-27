@@ -6,8 +6,8 @@
   fleet tools deny ID --why TEXT             ROUTE, or the human in their own shell
 
 The records are in the lane's roster row, `tools.asks` and `tools.adds`, written in one locked update each. An add is an
-answer, not a tool: a CLI reads its tool set when it starts, so the tool comes with the lane's next reopen, and nothing
-here says that a lane has it. INTERFACES.md, "Lean tools", 7.
+answer, not a tool: a CLI reads its tool set when it starts, so the tool comes with the lane's next reopen, and until
+then nothing here says that the lane has it. INTERFACES.md, "Lean tools", 7.
 """
 import argparse
 import json

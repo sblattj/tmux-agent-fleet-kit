@@ -630,7 +630,6 @@ def make(o):
             blocked = [fleet_roles.norm_server(n) for n in denied]
             off = [n for n in off if n != "computer-use" or fleet_roles.norm_server(n) in blocked]
             left = [n for n in left if n != "mcp:computer-use"]
-            out["record"]["out"] = left
         if not any(n.startswith(CLAUDE_AI) for n in wanted):
             env[CLAUDE_AI_ENV] = "false"  # a connector this box has not seen yet has no name to deny
     own = {fleet_roles.norm_server(x) for x in fleet_tools.OWN_SERVERS}
@@ -678,8 +677,8 @@ def _denied_here(b, o, denied):
 
 
 def _with_missing(left, missing):
-    """What a start records as left out: also what was asked for and not given. `fleet tools` goes by this alone: a name of
-    the answer or an add that isn't in it is one the lane has."""
+    """What a start records as left out: also what was asked for and not given. `fleet tools` takes a name of the
+    answer or an add that isn't in it for one that this start gave."""
     return list(dict.fromkeys(left + missing))
 
 
