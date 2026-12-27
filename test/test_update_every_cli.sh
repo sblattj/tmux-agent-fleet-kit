@@ -244,9 +244,10 @@ fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
 fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
 eq "lanes, broken: the prompts OpenCode points at stay" "$([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" there
 sed 1d "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
 echo mine > "$H/.config/fleet/lanes/.mine.md"
-fleet rules refresh > "$tmp/scope.log" 2>&1
-eq "lanes, fixed: the next refresh takes them out" "$? $([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" "0 gone"
+fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
+eq "lanes, fixed: the same move takes them out" "$? $([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" "0 gone"
 eq "lanes, fixed: a hidden file of yours is kept" "$(find "$H/.local/state/fleet/install-backups" -name .mine.md | grep -c .)" 1
 fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
 { echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
@@ -258,10 +259,57 @@ fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
 fleet uninstall > "$tmp/scope.log" 2>&1
 eq "lanes, uninstall that can't edit opencode.json: the prompts stay" "$([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" there
 has "lanes, uninstall: says so" '^WARN: kept: lanes-scope prompts' "$tmp/scope.log"
+sed 1d "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+fleet uninstall > "$tmp/scope.log" 2>&1
+eq "lanes, uninstall again once fixed: it finishes" "$(grep -c 'fleet/lanes' "$OC") $([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" "0 gone"
+
+# 10d. a CLI that a move back to global did not reach gets its rules at the next refresh
+all halfway; OC=$H/.config/opencode/opencode.json
+rules() { echo "$(jq -r '(.instructions // []) | length' "$OC" 2>/dev/null) $(grep -c 'fleet-rules:end' "$H/.codex/AGENTS.md")"; }
+eq "halfway: both have the rules (control)" "$(rules)" "1 1"
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+eq "halfway: lanes scope takes them out (control)" "$(rules)" "0 0"
+{ echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+echo '<!-- fleet-rules:begin -->' >> "$H/.codex/AGENTS.md"
+fleet rules refresh --rules-scope global > "$tmp/scope.log" 2>&1
+eq "halfway: exits 4" "$?" 4
+sed 1d "$OC" > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
+grep -v 'fleet-rules:begin' "$H/.codex/AGENTS.md" > "$tmp/x.md"; cat "$tmp/x.md" > "$H/.codex/AGENTS.md"
+update
+eq "halfway: the next update finishes the move" "$rc $(rules) $([ -e "$H/.config/fleet/lanes" ] && echo there || echo gone)" "0 1 1 gone"
+eq "halfway: and forgets about it" "$([ -e "$H/.config/fleet/installed/.to-global" ] && echo listed || echo clean)" clean
+fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+fleet rules refresh --cli codex --rules-scope global > "$tmp/scope.log" 2>&1
+fleet rules refresh > "$tmp/scope.log" 2>&1
+eq "halfway: --cli codex, then a plain refresh does the rest" "$(rules)" "1 1"
+
+# 10e. the lanes path spelled another way in opencode.json still counts
+all spelled; OC=$H/.config/opencode/opencode.json
+XDG_CONFIG_HOME=$H/.config/ fleet rules refresh --rules-scope lanes > "$tmp/scope.log" 2>&1
+eq "spelled: opencode.json has the other spelling (control)" "$(grep -q 'config//fleet/lanes' "$OC" && echo yes || echo no)" yes
+fleet rules refresh --cli codex --rules-scope global > "$tmp/scope.log" 2>&1
+eq "spelled: the prompts stay" "$([ -f "$H/.config/fleet/lanes/decide.md" ] && echo there || echo gone)" there
+
+# 10f. an opencode.json that can't be read is not "no OpenCode here"
+if [ "$(id -u)" != 0 ]; then
+  all unreadable; OC=$H/.config/opencode/opencode.json
+  chmod 000 "$OC"; update
+  eq "unreadable: update exits 4, the marker stays old" "$rc $(marker opencode)" "4 v$A"
+  has "unreadable: names OpenCode" '^STILL OLD: opencode .*fleet install opencode --no-desks$' "$tmp/update.log"
+  chmod 600 "$OC"; update
+  eq "readable again: an update brings it up to date" "$rc $(marker opencode)" "0 v$B"
+fi
+
+# 10g. linked agy skills: the command keeps them linked
+new_home linked; inst agy --link
+printf 'v0.0.1 2026-01-01T00:00:00Z\n' > "$H/.config/fleet/installed/agy"
+eq "linked: doctor's command keeps the links" "$(doc agy)" "stale fleet install agy --no-desks --link"
+fleet uninstall > "$tmp/uninstall.log" 2>&1; update
+has "linked: so does the update's" '^STILL OLD: agy .*fleet install agy --no-desks --link$' "$tmp/update.log"
 all globalbroken; OC=$H/.config/opencode/opencode.json
 { echo '// my note'; cat "$OC"; } > "$tmp/x.json" && cat "$tmp/x.json" > "$OC"
 fleet uninstall > "$tmp/scope.log" 2>&1
-has "uninstall, broken opencode.json: names the entry left in it" '^WARN: .*AGENTS.fleet.md out of its instructions' "$tmp/scope.log"
+has "uninstall, broken opencode.json: names the entry left in it" '^WARN: .*fleet uninstall again, or take .*AGENTS.fleet.md out of its instructions' "$tmp/scope.log"
 
 # 10c. a move to lanes scope takes Kiro's and Antigravity's rule files out: an edited one is kept as a copy and named
 all lanesrules

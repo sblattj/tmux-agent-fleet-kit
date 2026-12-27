@@ -343,6 +343,10 @@ def check_cli_files():
             fix = "fleet install %s --no-desks" % cli
             if cli == "agy" and git_root(os.path.join(agy_config(), "skills")):
                 fix += " --allow-git-dir"  # the installer refuses a git repo without it (issue #81)
+            skills = os.path.join(agy_config(), "skills")
+            if cli == "agy" and any(os.path.islink(os.path.join(skills, n)) and os.path.realpath(os.path.join(skills, n)) ==
+                                    os.path.realpath(os.path.join(KIT_SKILLS, n)) for n in os.listdir(KIT_SKILLS)):
+                fix += " --link"  # without it linked skills turn into copies
             out.append(item("cli-files", "%s files" % cli, path, "stale", fix,
                             "last written by %s; this kit is v%s" % (have, kit_version())))
     return out
