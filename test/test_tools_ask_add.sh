@@ -436,6 +436,14 @@ put()
 open(os.path.join(os.environ["FLEET_STATE"], "tools-asks.seq"), "w").write("99999999999")
 run("huge counter", "ask", "tool:Workflow", "--why", "x")
 run("its row", "deny", asks()[0]["id"], "--why", "no")
+os.makedirs(os.path.join(os.environ["FLEET_STATE"], "launch"), exist_ok=True)
+for own in ("none", "0", "1"):
+    put()
+    env = {} if own == "none" else {"CLAUDE_CODE_DISABLE_ARTIFACT": own}
+    json.dump({"env": env}, open(os.path.join(os.environ["FLEET_STATE"], "launch", "L.launch.json"), "w"))
+    run("artifact shown " + own, "L")
+    run("artifact asked " + own, "ask", "tool:Artifact", "--why", "x")
+    run("artifact added " + own, "add", "L", "tool:Artifact")
 E
 mkdir -p "$T/odd"; FLEET_STATE=$T/odd python3 -u "$T/odd.py" "$KIT/lib" "$T/oddwork" > "$T/odd.out" 2>&1
 part() { awk -v h="== $1" '/^== /{p=($0==h);next} p' "$T/odd.out"; }
@@ -450,6 +458,12 @@ eq "nor does it start a line" 0 "$(grep -c '^.\{0,5\}Yes: fleet tools add OTHER'
 for k in keepTools blockedTools dir; do
   hasnt "an odd $k is no crash" "$(part "odd $k")" "Traceback"; has "but an answer ($k)" "$(part "odd $k")" "rc "
 done
+has "a lane without an answer: Artifact is listed as left out" "$(part "artifact shown none" | grep '^left out')" "tool:Artifact"
+has "and can be added" "$(part "artifact added none")" "Approved for L: tool:Artifact"
+hasnt "not when its own --env gives it" "$(part "artifact shown 0")" "tool:Artifact"
+has "and an ask says so" "$(part "artifact asked 0")" "didn't leave it out"
+has "its own --env takes it away: listed" "$(part "artifact shown 1" | grep '^left out')" "tool:Artifact"
+has "and no add promises it" "$(part "artifact added 1")" "switched off by the --env"
 has "a counter beyond any id starts anew" "$(part "huge counter")" "rc 0"
 has "and its row can be read" "$(part "its row")" "rc 0"
 has "a message that doesn't get through: the text, to send by hand" "$(cat "$T/unit.out")" "was not told (reopen FAILED: no pane). Send it with peer_send:"

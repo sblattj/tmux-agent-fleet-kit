@@ -193,6 +193,14 @@ def _lane_env(name):
     return {k: v for k, v in env.items() if isinstance(v, str)} if isinstance(env, dict) else {}
 
 
+def _artifact_out(name, row):
+    """Does a Claude lane without an answer start without the Artifact tool? The lane's own --env wins (bin/fleet)."""
+    own = _lane_env(name).get(fleet_artifact_tool.ENV)
+    if own in ("0", "1"):
+        return own == "1"
+    return "Artifact" not in _csv(row.get("keepTools")) and fleet_artifact_tool.lane() == "off"
+
+
 class Box:
     """What the lane's CLI has on this box, and what may be given of it."""
 
@@ -237,6 +245,8 @@ class Box:
 
     def _off(self, name):
         if name == "tool:Artifact":
+            if _lane_env(self.name).get(fleet_artifact_tool.ENV) == "1":
+                return "tool:Artifact is switched off by the --env %s=1 %s was started with" % (fleet_artifact_tool.ENV, self.name)
             files = [x["file"] for x in fleet_artifact_tool.blocked_by()[0]]
             return "tool:Artifact is switched off in the human's own Claude settings (%s)" % ", ".join(files) if files else None
         if not self.b:
@@ -275,7 +285,7 @@ def _still_out(box, row, tools, names):
     if box.cli != "claude":
         raise Nothing("nothing to add: %s was started without an answer, so with everything" % box.name)
     out = _blocked(row)
-    if "Artifact" not in _csv(row.get("keepTools")) and fleet_artifact_tool.lane() == "off":
+    if _artifact_out(box.name, row):
         out.append("tool:Artifact")
     if "all" in names:
         names = names + [n for n in out if n != "tool:Artifact"]
@@ -527,6 +537,9 @@ def show(lane):
     since = [n for n in tools["adds"] if n not in waiting]
     order = fleet_tools._Names("worker", cli, [], [], {}).order
     left = [n for n in tools["out"] if not waiting or order(waiting + [n]) != order(waiting)]
+    if tools["answer"] == launch.UNANSWERED and cli == "claude" and "tool:Artifact" not in tools["adds"] + left \
+            and _artifact_out(lane, row):
+        left.append("tool:Artifact")
     if since:
         print("approved, and the last start didn't leave it out: %s" % _s(since))
     if waiting:

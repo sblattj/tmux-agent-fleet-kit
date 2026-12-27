@@ -705,5 +705,5 @@ test_auth_claude_button.py	512.0
 test_tools_sets.py	90.0
 test_launch_tools_answer.sh	300.0
 test_launch_tools_other_clis.sh	300.0
-test_tools_ask_add.sh	90.0
+test_tools_ask_add.sh	130.0
 test_tools_carried.sh	415.0
