@@ -665,6 +665,10 @@ class Strict(unittest.TestCase):
         self.write('[mcp_deny]\nworker = ["a"]\n[model]\ndefault = ["b"]\n')
         self.good("worker", ["a"])
         self.bad("probe", "without its header")
+        r = subprocess.run([sys.executable, os.path.join(LIB, "fleet_roles.py"), "check"], env=self.env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout.splitlines()[0], r"roles\.toml:4: .*; no probe starts until this is mended")
 
     def test_roles_check_names_what_stops_a_worker_first(self):
         self.write('[effort]\nworker = "SILLY"\n[keep_tools]\nworker = ["oss-search"]\n')

@@ -5932,7 +5932,7 @@ Part 4 below is how a launch uses the first two.
 
 - **Every worker and every probe start must use `--strict`,** reopens too, and refuse the start when it fails. Plain
   `mcp-deny` answers `[]` for a file it can't read. Desks keep the plain one.
-- `fleet roles check` shows the strict findings first, each ending in "no worker or probe starts until this is mended",
+- `fleet roles check` shows the strict findings first, each ending in "no worker or probe starts until this is mended" (or only the one of them it stops),
   then every other mistake.
 - Exit 0 and a JSON list; exit 1, an empty stdout and one `FILE:LINE: key K: why` line per mistake on stderr (`FILE:
   can't read: ...` for the file itself); exit 2 for any other role. No file is `[]`; a link to a missing file is an error.
@@ -5970,7 +5970,7 @@ Part 4 below is how a launch uses the first two.
   and recorded, `out` is empty, a note says so, and the lane starts as before.
 - Which servers a Claude lane could load is read from every place Claude Code reads one (user, folder and its parents,
   plugins from every source, managed, connectors, `mcp.json`). A file there that can't be read, a plugin's bundle
-  behind a link, or a plugin that is on and not downloaded yet, refuses a first launch with an answer other than `all`. A
+  behind a link, or a plugin that Claude Code would download at the start, refuses a first launch with an answer other than `all`. A
   connector the box hasn't connected yet has no name to deny: `ENABLE_CLAUDEAI_MCP_SERVERS=false` keeps those out unless
   one is named. A server that only an agent file's front matter starts isn't seen.
 - **Row field `tools`:** `{answer, out, by, at, adds, asks}`. `answer` is a list, or `"unanswered"`. `adds` and `asks` are

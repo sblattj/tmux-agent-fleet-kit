@@ -1781,13 +1781,18 @@ def retired_line(names, desks):
 def check():
     """(ok, lines): lines name the file, then each finding as `roles.toml:LINE: key K: why`."""
     p = path()
-    stops = []  # first what stops every worker and probe start (mcp_deny_strict), then the rest
-    try:
-        mcp_deny_strict("worker")
-    except McpDenyError as e:
-        stops = e.findings
-        if not isinstance(stops[0], RolesError):
-            return False, str(e).splitlines() + ["no worker or probe starts until this is mended"]
+    stops, who = [], {}  # first what stops worker and probe starts (mcp_deny_strict), then the rest
+    for role in STRICT_ROLES:
+        try:
+            mcp_deny_strict(role)
+        except McpDenyError as e:
+            if not isinstance(e.findings[0], RolesError):
+                return False, str(e).splitlines() + ["no worker or probe starts until this is mended"]
+            for x in e.findings:
+                if (x.line, x.key) not in who:
+                    stops.append(x)
+                who.setdefault((x.line, x.key), []).append(role)
+    stops.sort(key=lambda x: x.line)
     if not os.path.exists(p):
         return True, ["no %s: the kit defaults apply" % p]
     try:
@@ -1796,8 +1801,8 @@ def check():
     except (OSError, ValueError) as e:
         return False, ["%s: can't read: %s" % (p, e)]
     if stops or findings:  # issue #676: every bad key, each ignored on its own while the rest of the file applies
-        lines = ["%s:%s: key %s: %s; no worker or probe starts until this is mended" % (p, e.line, e.key, e.why)
-                 for e in stops]
+        lines = ["%s:%s: key %s: %s; no %s starts until this is mended" % (
+            p, e.line, e.key, e.why, " or ".join(who[(e.line, e.key)])) for e in stops]
         seen = {e.line for e in stops}
         lines += ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why) for e in findings if e.line not in seen]
         return False, lines + retired_warnings(p, doc)
