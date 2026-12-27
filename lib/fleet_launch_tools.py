@@ -604,7 +604,7 @@ def make(o):
     applied = o.cli in APPLIED
     if not applied and r["lean"] and r["names"][0] != "all":
         out["notes"].append("the answer is recorded; %s lanes still start with everything" % o.cli)
-    left = list(r["out"]) if applied else []
+    left = list(dict.fromkeys(r["out"] + r["dropped"])) if applied else []
     out["record"] = dict(rec, answer=a["answer"] if saved else r["answer"], out=left)
     attached = _csv(o.mcp_attached)
     direct = _direct_only(o.cli, o.dir, lane_env, b) if any(n.startswith("mcp:") for n in r["names"]) else []

@@ -245,16 +245,19 @@ class Box:
         have = [_plain(n) for n in have]
         return self.known.order(have + [name]) == self.known.order(have)
 
+    def missing(self, name):
+        """Why this lane can't have it at all, or None."""
+        return ("the name is empty" if not name else self.known.why_not(name, True)
+                or (self.known.elsewhere(name) and "%s can't give a lane %s" % (self.cli, name)) or None)
+
     def check(self, names, strict):
         """The names as the row spells them, or Refused with the reason. strict: an add, which also has to work at the
         next start. An ask runs inside the lane, whose own config hides what is left out."""
         for n in names:
             if not n.isprintable():  # a server's name can come from any project's file, and this one would go into ROUTE's pane
                 raise Refused("%s: a name with control characters or line breaks can't be asked for or added" % ascii(n))
-            why = self.known.why_not(n, True) if n else "the name is empty"
-            if not why and self.known.elsewhere(n):
-                why = "%s can't give a lane %s" % (self.cli, n)
-            elif not why and strict:
+            why = self.missing(n)
+            if not why and strict:
                 why = self._off(_plain(n))
                 if why:
                     raise Refused(why)
@@ -305,6 +308,8 @@ def _still_out(box, row, tools, names):
             names = [n for n in names if n != "tool:Artifact"]
     if tools["answer"] != launch.UNANSWERED:
         have = fleet_tools._split(tools["answer"]) + tools["adds"]
+        if box.cli == "claude" and not _unstarted(row) and "tool:Artifact" not in tools["out"]:
+            have.append("tool:Artifact")  # roles.toml artifact_tool = "on" gave it, whatever the answer
         return [n for n in names if not box.covers(have, n)]
     if box.cli != "claude":
         raise Nothing("nothing to add: %s was started without an answer, so with everything" % box.name)
@@ -541,6 +546,17 @@ def _find(which):
     raise Refused("\n".join(["no lane in the roster has an ask %s. A lane that was forgotten took its asks along" % which] + bad))
 
 
+def _gone(lane, row, adds):
+    """{name: why} of the adds this box or this CLI doesn't have: a server that was taken out since, a lane that moved."""
+    if not adds:
+        return {}
+    try:
+        box = Box(lane, row, adds)
+    except Refused:  # a [mcp_deny] that can't be read: the next start says so
+        return {}
+    return {} if box.full else {n: why for n, why in ((n, box.missing(n)) for n in adds) if why}
+
+
 def show(lane):
     roster = _load()
     if lane is None:
@@ -556,14 +572,17 @@ def show(lane):
     print("%s (%s)" % (lane, cli))
     print("given at launch: %s" % ("no answer, so everything but what is left out" if tools["answer"] == launch.UNANSWERED
                                    else _s(fleet_tools._split(tools["answer"]))))
-    waiting = [n for n in tools["adds"] if n in tools["out"]]
-    since = [n for n in tools["adds"] if n not in waiting]
+    gone = _gone(lane, row, tools["adds"])
+    waiting = [n for n in tools["adds"] if n in tools["out"] and n not in gone]
+    since = [n for n in tools["adds"] if n not in waiting and n not in gone]
     order = fleet_tools._Names("worker", cli, [], [], {}).order
     left = [n for n in tools["out"] if not waiting or order(waiting + [n]) != order(waiting)]
     if since:
         print("approved, and the last start didn't leave it out: %s" % _s(since))
     if waiting:
         print("approved, comes with the next reopen: %s" % _s(waiting))
+    for n, why in gone.items():
+        print("approved, but a reopen doesn't bring it: %s (%s)" % (launch._shown(n), one_line(why)))
     print("left out: %s" % ("known once it has started here" if _unstarted(row) else _s(left) or "nothing"))
     for a in tools["asks"]:
         print("asked: %s %s, %s%s" % (a["id"], launch._shown(a["name"]), a["state"],

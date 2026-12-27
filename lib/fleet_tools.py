@@ -400,10 +400,15 @@ def resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=Non
         _check_probe_servers(probe_servers)
     names, notes = _Names(role, cli, servers, denied, probe_servers), []
     first = names.read(answer, False, saved, notes)
-    every = names.order(first + names.read(adds, True, saved, notes))
+    more = names.read(adds, True, saved, notes)
+    every = names.order(first + more)
     notes = _uniq(notes)
     r = {"answer": first, "names": every, "out": [], "lean": True, "notes": notes, "servers": {}, "servers_off": [],
-         "blocked": [], "guard": []}
+         "blocked": [], "guard": [], "dropped": []}
+    for n in _split(adds):  # the adds this start can't give, the browser's server under its one name
+        n = "browser" if role == "worker" and n == "mcp:" + BROWSER else n
+        if n and n not in more + r["dropped"]:
+            r["dropped"].append(n)
 
     def have(name):
         return name in every or ("all" in every and name != "tool:Artifact")

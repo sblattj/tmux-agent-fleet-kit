@@ -382,6 +382,16 @@ hasnt "--env 0 gives it: not listed" "$("$FLEET" tools "${N}v0" | grep '^left ou
 hasnt "nor in the lane's own line" "$(tail -1 "$FLEET_STATE/launch/${N}v0.role.md")" "Artifact"
 has "--env 1 takes it away: listed" "$("$FLEET" tools "${N}v1" | grep '^left out')" "tool:Artifact"
 has "and in the lane's own line" "$(tail -1 "$FLEET_STATE/launch/${N}v1.role.md")" "Artifact"
+# an add that is gone at the next start: that start didn't give it, and no text says so
+cp "$FLEET_CLAUDE_JSON" "$T/claude.json.all"
+in_ ROUTE "fleet tools add ${N}v0 mcp:usersrv"; eq "a server is added" 0 "$RC"
+jq 'del(.mcpServers.usersrv)' "$T/claude.json.all" > "$FLEET_CLAUDE_JSON"
+OUT=$("$FLEET" park "${N}v0" --no-compact --force 2>&1); OUT=$("$FLEET" reopen "${N}v0" --no-proof 2>&1); eq "it starts without that server" 0 "$?"
+OUT=$("$FLEET" tools "${N}v0"); has "the list says it can't come" "$OUT" "approved, but a reopen doesn't bring it: mcp:usersrv ('mcp:usersrv': no MCP server 'usersrv' on this box)"
+has "and that it is left out" "$(grep '^left out' <<< "$OUT")" "mcp:usersrv"; hasnt "not that it was given" "$OUT" "the last start didn't leave it out"
+cp "$T/claude.json.all" "$FLEET_CLAUDE_JSON"
+OUT=$("$FLEET" tools "${N}v0"); has "the server is back: it comes with the next reopen" "$OUT" "comes with the next reopen: mcp:usersrv"
+hasnt "and still wasn't given" "$OUT" "the last start didn't leave it out"
 start --cli kiro --tools base "$K" prompt "$T/p.txt"; eq "a Kiro lane" 0 "$RC"
 in_ ROUTE "fleet tools add $K web"; eq "it has everything: nothing to add" 0 "$RC"; has "says so" "$OUT" "nothing to add"
 python3 -u - "$KIT/lib" > "$T/unit.out" 2>&1 <<'E'
@@ -470,6 +480,11 @@ run("imported", "L")
 run("imported add", "add", "L", "tool:Artifact")
 run("imported add again", "add", "L", "tool:Artifact")
 run("imported then", "L")
+put(tools={"answer": ["base"], "out": ["web"], "by": None, "at": None, "adds": [], "asks": []})
+run("artifact on", "ask", "tool:Artifact", "--why", "x")
+put(cli="codex", tools={"answer": ["base"], "out": [], "by": None, "at": None, "adds": ["tool:Workflow"], "asks": []})
+run("moved to codex", "L")
+put(cli="claude", tools={"answer": "unanswered", "out": None, "by": None, "at": None, "adds": ["tool:Artifact"], "asks": []})
 print("== imported out")
 print("out", json.load(open(R))["L"]["tools"]["out"])
 put(tools={"answer": ["base"], "out": None, "by": None, "at": None, "adds": ["web"], "asks": []})
@@ -507,6 +522,8 @@ done
 has "imported: an add is taken" "$(part "imported add")" "Approved for L: tool:Artifact"
 has "and waits" "$(part "imported add again")" "comes with its next reopen"
 has "and is listed so" "$(part "imported then")" "comes with the next reopen: tool:Artifact"
+has "a start that gave Artifact by the box's setting: nothing to ask" "$(part "artifact on")" "didn't leave it out"
+has "an add its new CLI can't give says so" "$(part "moved to codex")" "a reopen doesn't bring it: tool:Workflow (codex can't give a lane tool:Workflow)"
 has "still no start here" "$(part "imported out")" "out None"
 has "an add from before the export waits too" "$(part "imported, answered")" "comes with the next reopen: web"
 has "no last start is made up" "$(part "imported, has it")" "at its first start here anyway"

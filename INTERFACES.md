@@ -6061,6 +6061,7 @@ Parts 4 to 6 below are how a launch uses the first two.
 - **An add is an answer, not a tool.** A CLI reads its tools when it starts, so the tool comes with the lane's next reopen.
   No text says the lane has it. A name in both `adds` and `out` waits for that reopen; `out` is worked out anew at each start.
   For a Claude lane without an answer it holds the kit's own block, and `tool:Artifact` when that start left it out.
+  An add that start couldn't give, such as a server that was taken out since, is in it too, and `fleet tools LANE` says why.
   Null is an imported lane that has not started here yet.
   For a lane without an answer an add also goes into the row's `keepTools`.
 - Refused, with the reason: a server in `[mcp_deny]` or a `[mcp_deny]` that can't be read, a tool the worker role blocks,
