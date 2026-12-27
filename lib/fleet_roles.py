@@ -1789,9 +1789,9 @@ def check():
             if not isinstance(e.findings[0], RolesError):
                 return False, str(e).splitlines() + ["no worker or probe starts until this is mended"]
             for x in e.findings:
-                if (x.line, x.key) not in who:
+                if (x.line, x.key, x.why) not in who:
                     stops.append(x)
-                who.setdefault((x.line, x.key), []).append(role)
+                who.setdefault((x.line, x.key, x.why), []).append(role)
     stops.sort(key=lambda x: x.line)
     if not os.path.exists(p):
         return True, ["no %s: the kit defaults apply" % p]
@@ -1802,7 +1802,7 @@ def check():
         return False, ["%s: can't read: %s" % (p, e)]
     if stops or findings:  # issue #676: every bad key, each ignored on its own while the rest of the file applies
         lines = ["%s:%s: key %s: %s; no %s starts until this is mended" % (
-            p, e.line, e.key, e.why, " or ".join(who[(e.line, e.key)])) for e in stops]
+            p, e.line, e.key, e.why, " or ".join(who[(e.line, e.key, e.why)])) for e in stops]
         seen = {e.line for e in stops}
         lines += ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why) for e in findings if e.line not in seen]
         return False, lines + retired_warnings(p, doc)

@@ -143,15 +143,15 @@ def _plugins(home, cwd, env, unread):
     switched on, in place from a local marketplace, from a seed, in a skills folder, synced, or named in
     CLAUDE_CODE_PLUGIN_DIRS."""
     out, on, fetched, known, here = [], {}, set(), {"claude-plugins-official"}, set()
-    theirs = os.path.join(os.path.realpath(cwd), ".claude", "settings.json")
+    mine = os.path.join(home, "settings.json")
+    theirs, local = [os.path.join(cwd, ".claude", n) for n in ("settings.json", "settings.local.json")]
     vals = {}
-    for f in [os.path.join(home, "settings.json"), theirs, os.path.join(os.path.dirname(theirs), "settings.local.json")] \
-            + fleet_claude_mesh.managed_files():  # the later one wins
+    for f in [mine, theirs, local] + fleet_claude_mesh.managed_files():  # the later one wins
         doc = _load(f, [])  # a broken one is reported when the lane's own settings are built
         plugins = doc.get("enabledPlugins")
         got = {k: plugins[k] is not False for k in _names(plugins) if _path_ok(k)}
         on.update(got)
-        if f != theirs:  # one only the project switches on is not fetched: it waits until the person installs it
+        if f != theirs or os.path.realpath(theirs) == os.path.realpath(mine):  # one only the project switches on is not fetched: it waits until the person installs it
             fetched.update(k for k in got if got[k])
         known.update(_names(doc.get("extraKnownMarketplaces")))
         more = doc.get("env") if isinstance(doc.get("env"), dict) else {}
@@ -401,7 +401,8 @@ def read_answer(o):
         if o.tools is not None and (not given or _same(o.role, o.tools) != _same(o.role, answer)):
             raise ToolsError("--tools is for a first launch; %s starts again with %s" % (o.name, _spelled(answer)))
         if goal is not None and (not given or _differs(o.role, goal, answer)):
-            out["notes"].append("the goal file's tools are not used: %s starts again with %s" % (o.name, _spelled(answer)))
+            out["notes"].append("the goal file's tools are not used: %s starts again with %s" % (
+                o.name, _spelled(answer)))
         out.update(given=given, source="old" if old else "row", answer=answer if given else None,
                    record=None if old else rec, saved=True)
         return out
@@ -503,7 +504,8 @@ def make(o):
     if not all_in:
         off += [n for n in others if n not in wanted and not (_is_browser(n) and "browser" in r["names"])]
         if "desktop" in r["names"]:  # --needs desktop is this server
-            off = [n for n in off if n != "computer-use"]
+            blocked = [fleet_roles.norm_server(n) for n in denied]
+            off = [n for n in off if n != "computer-use" or fleet_roles.norm_server(n) in blocked]
             left = [n for n in left if n != "mcp:computer-use"]
             out["record"]["out"] = left
         if not any(n.startswith(CLAUDE_AI) for n in wanted):
@@ -555,12 +557,15 @@ def log(name, cli, role, source, record):
 
 # ---- the gate ----------------------------------------------------------------------------------------------------
 
-def _broken(role):
-    try:
-        fleet_roles.mcp_deny_strict(role)
-    except fleet_roles.McpDenyError:
-        return True
-    return False
+def _broken():
+    """{role: McpDenyError} of the roles that can't start. The two can differ, since each can have its own list."""
+    out = {}
+    for role in fleet_roles.STRICT_ROLES:
+        try:
+            fleet_roles.mcp_deny_strict(role)
+        except fleet_roles.McpDenyError as e:
+            out[role] = e
+    return out
 
 
 def gate(role, lane, quiet):
@@ -571,11 +576,11 @@ def gate(role, lane, quiet):
     except fleet_roles.McpDenyError as e:
         if not quiet:
             try:
-                _tell(note, lane, e, "worker or probe" if _broken("worker") else role)
+                _tell(note, lane, e.file, _broken() or {role: e})
             except Exception as x:  # noqa: BLE001  the refusal stands, told or not
                 sys.stderr.write("WARN could not tell ROUTE and DECIDE about it: %s\n" % x)
         raise
-    if not quiet and os.path.exists(note) and not any(_broken(r) for r in fleet_roles.STRICT_ROLES):
+    if not quiet and os.path.exists(note) and not _broken():
         with _lock(note):
             try:
                 os.unlink(note)
@@ -596,14 +601,15 @@ class _lock:
         self.f.close()
 
 
-def _tell(note, lane, error, who):
+def _tell(note, lane, path, errors):
     import fleet_mesh
     os.makedirs(state_dir(), exist_ok=True)
-    what = hashlib.sha256(("%s\0%s" % (error.file, error)).encode()).hexdigest()[:16]
+    findings = list(dict.fromkeys(x for e in errors.values() for x in str(e).splitlines()))
+    what = hashlib.sha256("\0".join([path] + list(errors) + findings).encode()).hexdigest()[:16]
     with _lock(note):
         st = _load(note, [])
         if st.get("what") != what:
-            st = {"what": what, "file": error.file, "findings": str(error).splitlines(), "since": time.time(),
+            st = {"what": what, "file": path, "findings": findings, "since": time.time(),
                   "lanes": {} if not st else st.get("lanes", {})}
         st["lanes"].setdefault(lane, _now())
         tmp = "%s.%d" % (note, os.getpid())
@@ -612,7 +618,7 @@ def _tell(note, lane, error, who):
         os.replace(tmp, note)
     text = "ROLES-BROKEN %s: no %s starts until it is mended, since a mistake in it could lift an " \
         "[mcp_deny] block. %s. Waiting: %s. Next: mend that line (fleet roles check), then start or reopen them." % (
-            st["file"], who, "; ".join(st["findings"]), ", ".join(sorted(st["lanes"])))
+            st["file"], " or ".join(errors), "; ".join(st["findings"]), ", ".join(sorted(st["lanes"])))
     for desk, env in (("ROUTE", "FLEET_ROUTE"), ("DECIDE", "FLEET_DECIDE")):
         try:
             fleet_mesh.deliver("fleet", os.environ.get(env) or desk, text, reopen=False,

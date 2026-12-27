@@ -568,6 +568,14 @@ class Strict(unittest.TestCase):
         self.env.update(FLEET_ROLES_FILE=self.p, HOME=self.t, FLEET_STATE=os.path.join(self.t, "state"),
                         PYTHONDONTWRITEBYTECODE="1")
 
+    def test_roles_check_names_each_role_once(self):
+        self.write('mcp_deny = ["a"]\n')
+        r = subprocess.run([sys.executable, os.path.join(LIB, "fleet_roles.py"), "check"], env=self.env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no worker or probe starts", r.stdout)
+        self.assertNotIn("worker or worker", r.stdout)
+
     def test_a_default_list_without_its_header_beside_a_desks_own(self):
         for table in ("keep_tools", "model"):
             self.write('[mcp_deny]\nroute = ["a"]\n[%s]\ndefault = ["denied"]\n' % table)
