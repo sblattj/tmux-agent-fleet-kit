@@ -512,6 +512,12 @@ def make(o):
         if not a["saved"] and "all" not in a["answer"]:
             raise ToolsError(why + "\nmend it, or start with --tools all")
         out["notes"].append(why)
+    if o.cli == "opencode" and b and b.unnamed:
+        why = ("can't tell what OpenCode calls the agent in %s, so what is left out can't be taken from it: write its name on "
+               "one line, as name: my-agent" % ", ".join(b.unnamed))
+        if not a["saved"] and "all" not in a["answer"]:
+            raise ToolsError(why + "; or start with --tools all")
+        out["notes"].append(why)
     rec = a["record"] or dict(fresh, by=_caller(), at=_now())
     r = fleet_tools.resolve(o.role, o.cli, a["answer"], adds=rec.get("adds") or [], servers=box, denied=deny,
                             saved=a["saved"], own_env=_own_env(o.dir, lane_env))
@@ -612,7 +618,7 @@ def _other_cut(o, r, b, off, blocked, left, out):
     out["line"] = line(left)
     cut = out["cut"] = other_clis.cut(o.cli, b, [n for n in off if n in have], blocked, _csv(o.mcp_attached), got,
                                       out["line"], skills)
-    back = [n for n in off if n in b.managed] if o.cli == "codex" else b.back(cut["deny"])
+    back = [n for n in off if n in b.managed] + b.back(cut["config"]) if o.cli == "codex" else b.back(cut["deny"])
     if back:
         out["notes"].append("this Mac's managed %s config may bring these back, since it goes over everything a launch can "
                             "set: %s" % (o.cli, ", ".join(back)))

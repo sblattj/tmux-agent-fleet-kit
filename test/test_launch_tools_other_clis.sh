@@ -83,7 +83,8 @@ enabled = true
 enabled = false
 E
 for p in on gone; do
-  mkdir -p "$CODEX_HOME/plugins/cache/shop/$p/1.0"
+  mkdir -p "$CODEX_HOME/plugins/cache/shop/$p/1.0/.codex-plugin"
+  printf '{"name":"%s"}' "$p" > "$CODEX_HOME/plugins/cache/shop/$p/1.0/.codex-plugin/plugin.json"
   printf '{"mcpServers":{"plug-%s":{"command":"x"}}}' "$p" > "$CODEX_HOME/plugins/cache/shop/$p/1.0/.mcp.json"
 done
 printf '[mcp_servers.proj]\ncommand = "x"\n' > "$W/.codex/config.toml"
@@ -143,20 +144,27 @@ mkdir -p "$C/cl/1.0/.claude-plugin" "$C/cu/1.0/.cursor-plugin" "$C/left/1.0" "$T
 echo '{"mcpServers":"./other.json"}' > "$C/cl/1.0/.claude-plugin/plugin.json"; echo '{"mcpServers":{"plug-cl":{"command":"x"}}}' > "$C/cl/1.0/other.json"
 echo '{"mcpServers":{"plug-cu":{"url":"https://example.invalid"}}}' > "$C/cu/1.0/.cursor-plugin/plugin.json"
 echo '{ broken' > "$C/left/1.0/.mcp.json"  # no entry in the config: Codex doesn't look at it
-printf '[plugins."cl@shop"]\nenabled = true\n[plugins."cu@shop"]\nenabled = true\n' >> "$CODEX_HOME/config.toml"
-PL='.config.mcp_servers["plug-cl"].enabled, .config.mcp_servers["plug-cu"].enabled'
+mkdir -p "$C/ap/1.0" "$C/two/1.0/.codex-plugin" "$C/two/1.0/.claude-plugin" "$C/old/0.9.0/.codex-plugin" "$C/old/0.10.0/.codex-plugin"
+echo '{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"ap","version":"1.0.0","description":"d"}' > "$C/ap/1.0/plugin.json"
+echo '{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"plug-ap":{"type":"stdio","command":"x"}}}' > "$C/ap/1.0/mcp.json"
+echo '{"name":"two","mcpServers":{"plug-first":{"command":"x"}}}' > "$C/two/1.0/.codex-plugin/plugin.json"; echo '{ broken' > "$C/two/1.0/.claude-plugin/plugin.json"
+echo '{"name":"old","mcpServers":{"plug-new":{"command":"x"}}}' > "$C/old/0.10.0/.codex-plugin/plugin.json"
+echo '{"name":"old","mcpServers":{"plug-gone":{"command":"x"}}}' > "$C/old/0.9.0/.codex-plugin/plugin.json"
+for p in cl cu ap two old; do printf '[plugins."%s@shop"]\nenabled = true\n' "$p"; done >> "$CODEX_HOME/config.toml"
+PL='.config.mcp_servers["plug-cl"].enabled, .config.mcp_servers["plug-cu"].enabled, .config.mcp_servers["plug-ap"].enabled'
 EV=codex; cx() { run --cli codex "$@"; CX=$(printf '%s' "$OUT" | "$PY" "$HERE/lean_cli_eval.py" $EV "$T/empty" "$W" none); }  # the launch's own options only
 cx --tools base "$L" prompt "$P"
-eq "codex: servers named in a Claude or Cursor kind of plugin manifest are off" "0 false false" "$RC $(off_ "$PL")"
+eq "codex: servers named in a Claude, Cursor or Agent Plugins kind of plugin are off" "0 false false false" "$RC $(off_ "$PL")"
 t "codex: and named" has ",$(outs)," ",mcp:plug-cl,"
-deny '"plug-cl", "plugin:cu:plug-cu"'; cx "$L" prompt "$P"
-eq "codex: denied, without an answer too, also as Claude spells a plugin's server" "0 false false" "$RC $(off_ "$PL")"
+eq "codex: a plugin's first manifest and its newest version count, the others don't" "plug-ap plug-cl plug-cu plug-first plug-new" "$(outs | tr , '\n' | sed -n 's/^mcp:\(plug-\)/\1/p' | grep -v '^plug-on$' | sort | paste -sd' ' -)"
+deny '"plug-cl", "plugin:cu:plug-cu", "plug-ap"'; cx "$L" prompt "$P"
+eq "codex: denied, without an answer too, also as Claude spells a plugin's server" "0 false false false" "$RC $(off_ "$PL")"
 : > "$ROLES"
 W0=$W; W=$T/top/sub/repo; touch "$T/top/.top"; printf '[mcp_servers.upper]\ncommand = "x"\n' > "$T/top/.codex/config.toml"
 cx --tools base "$L" prompt "$P"; t "codex: a folder above the checkout is not the project's" hasnt ",$(outs)," ,mcp:upper,
 printf 'project_root_markers = [".top"]\n%s\n' "$(cat "$CODEX_HOME/config.toml")" > "$T/cfg"; mv "$T/cfg" "$CODEX_HOME/config.toml"
 cx --tools base "$L" prompt "$P"; eq "codex: unless the person's own marker says so" false "$(q .config.mcp_servers.upper.enabled)"
-W=$W0; rm -rf "${C:?}/cl" "${C:?}/cu" "${C:?}/left"; cp "$T/cx.toml" "$CODEX_HOME/config.toml"
+W=$W0; rm -rf "${C:?}/cl" "${C:?}/cu" "${C:?}/left" "${C:?}/ap" "${C:?}/two" "${C:?}/old"; cp "$T/cx.toml" "$CODEX_HOME/config.toml"
 cx() { run --cli codex "$@"; CX=$(printf '%s' "$OUT" | "$PY" "$HERE/lean_cli_eval.py" codex "$CODEX_HOME" "$W" fleet-worker); }
 mkdir -p "$T/etc"; printf '[mcp_servers.docs]\nenabled = true\n' > "$T/etc/managed_config.toml"
 eq "codex: a managed config that switches a denied server on refuses the start" "refused: Codex" "$("$PY" - "$KIT" "$T/etc" "$W" <<'E'
@@ -170,6 +178,16 @@ try:
     print("started")
 except m.ToolsError as e:
     print("refused:", "Codex" if "managed Codex config" in str(e) else e)
+E
+)"
+mkdir -p "$T/prefs"; eq "codex: what it brings back is known, from the managed preferences too" "web agents" "$("$PY" - "$KIT" "$T" "$W" <<'E'
+import base64, os, plistlib, sys
+sys.path.insert(0, sys.argv[1] + "/lib")
+import fleet_tools_other_clis as m
+m.SYSTEM, m.PREFERENCES = sys.argv[2] + "/etc", sys.argv[2] + "/prefs"
+with open(m.PREFERENCES + "/com.openai.codex.plist", "wb") as f:
+    plistlib.dump({"config_toml_base64": base64.b64encode(b'web_search = "live"\n[agents]\nenabled = true\n[features]\napps = false\n').decode()}, f)
+print(*m.Codex(sys.argv[3], os.environ, "worker", {}).back({"web_search": "disabled", "agents": {"enabled": False}, "features": {"apps": False}}))
 E
 )"
 
@@ -236,7 +254,17 @@ eq "opencode: an agent in a markdown file is cut too" "$BASE" "$(allowed mdhelpe
 printf -- '---\nname: bar\ndescription: d\nmode: subagent\npermission:\n  webfetch: allow\n  question: allow\n---\nHi\n' > "$W/.opencode/agent/foo.md"
 oc --tools base "$L" prompt "$P"
 eq "opencode: under the name its own text gives it, and no other" "deny deny null" "$(o '.config.agent | "\(.bar.permission.webfetch) \(.bar.permission.question) \(.foo)"')"
+for n in '>-\n  bar' '\n  bar' '"b\\u0061r"' '~'; do
+  printf -- "---\nname: $n\ndescription: d\nmode: subagent\npermission:\n  webfetch: allow\n---\nHi\n" > "$W/.opencode/agent/foo.md"
+  oc --tools base "$L" prompt "$P"; t "opencode: a name it can't be sure of refuses the start and names the file: $n" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "agent/foo.md.*write its name on one line"' _ "$RC" "$ERR"
+done
+oc "$L" prompt "$P"; eq "opencode: not one without an answer" 0 "$RC"
+oc --tools all "$L" prompt "$P"; t "opencode: nor all, which says so" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "agent/foo.md"' _ "$RC" "$ERR"
+printf -- '---\ndescription: >-\n  name: not this\nmode: subagent\n---\nHi\n' > "$W/.opencode/agent/foo.md"
+oc --tools base "$L" prompt "$P"; eq "opencode: nor one with no name of its own" "0 deny" "$RC $(o .config.agent.foo.permission.webfetch)"
 rm -rf "${W:?}/.opencode"
+echo '{"agent":{"helper":{"tools":{"web*":true}}}}' > "$OPENCODE_TEST_MANAGED_CONFIG_DIR/opencode.json"
+oc --tools base "$L" prompt "$P"; t "opencode: a managed config's older tools list counts too" has "$ERR" "may bring these back"
 echo '{"permission":{"web*":"allow"}}' > "$OPENCODE_TEST_MANAGED_CONFIG_DIR/opencode.json"
 oc --tools base "$L" prompt "$P"; t "opencode: a managed config that may bring a tool back is told" has "$ERR" "managed opencode config may bring these back"
 t "opencode: with its name" bash -c 'printf "%s" "$1" | grep "may bring these back" | grep -q webfetch' _ "$ERR"
@@ -249,6 +277,8 @@ oc --tools base --env 'OPENCODE_PERMISSION={"webfetch":"allow","task":"allow"}' 
 eq "opencode: nor OPENCODE_PERMISSION" "$BASE" "$(allowed fleet-worker)"
 cfg "{${SRV/cdp-toolkit/locs_},$AG}"; oc --tools base,mcp:locs_ --env 'OPENCODE_PERMISSION={"docs*":"allow","web*":"allow"}' "$L" prompt "$P"
 eq "opencode: and there a named server keeps its tools beside one spelled almost the same" "bash,edit,fleet_peer_send,locs__ask,read,skill" "$(allowed fleet-worker)"
+oc --tools base --env 'OPENCODE_PERMISSION={"webfet?h":"allow","web*":"allow"}' "$L" prompt "$P"
+t "opencode: nor does a rule there in the kit's own spelling" hasnt ",$(allowed fleet-worker)," ,webfetch,
 cfg "{$SRV,$AG}"
 oc --tools all "$L" prompt "$P"
 t "opencode all: every tool" has ",$(allowed fleet-worker)," ",webfetch,websearch,"

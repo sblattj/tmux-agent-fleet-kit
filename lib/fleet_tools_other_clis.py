@@ -22,13 +22,17 @@ What each CLI does with it (measured on Codex 0.177.4 and OpenCode 1.19.0, again
 A server left out by the answer is hidden by rules on OpenCode; one the human switched off ([mcp_deny]) is off, on both.
 Python 3.9+, stdlib only; reading Codex's own config needs a Python with tomllib (3.11+).
 """
+import base64
 import fnmatch
-import glob
+import functools
+import io
 import json
 import os
+import plistlib
 import re
 import shlex
 import sys
+from xml.parsers.expat import ExpatError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -38,7 +42,7 @@ import fleet_roles  # noqa: E402
 from fleet_tools import OWN_SERVERS, ToolsError  # noqa: E402
 
 CLIS = ("codex", "opencode")
-SYSTEM = "/etc/codex"
+SYSTEM, PREFERENCES = "/etc/codex", "/Library/Managed Preferences"
 OFF = {"command": "true", "url": "http://127.0.0.1:9/"}  # a dummy transport; the server never starts
 GONE = {"type": "local", "command": ["true"], "enabled": False}  # as lib/fleet_local_model.py switches one off
 SKILLS_OFF = "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"
@@ -88,23 +92,28 @@ class Codex:
                     if any(os.path.exists(os.path.join(ups[i], m)) for m in marks)), len(ups) - 1)
         docs += [self.read(p) for p in (os.path.join(d, ".codex", "config.toml") for d in ups[top:])
                  if os.path.realpath(p) != mine]
-        managed = self.read(os.path.join(SYSTEM, "managed_config.toml"))
+        # these two go over whatever a launch says, so nothing here could switch off what they switch on
+        managed = [self.read(os.path.join(SYSTEM, "managed_config.toml"))] + self.preferences()
         plugins = {}
-        for doc in docs + [managed, given]:
+        for doc in docs + managed + [given]:
             self.add(obj(doc.get("mcp_servers")))
             for name, spec in obj(doc.get("plugins")).items():
-                plugins.setdefault(name, {}).update(obj(spec))
+                _over(plugins.setdefault(name, {}), obj(spec))
             if doc is not given and isinstance(doc.get("developer_instructions"), str):
                 self.text = doc["developer_instructions"]
-        # that file goes over whatever a launch says, so nothing here could switch these off
-        self.managed = [n for n, s in obj(managed.get("mcp_servers")).items() if obj(s).get("enabled") is True]
-        for root in glob.glob(os.path.join(glob.escape(home), "plugins", "cache", "*", "*", "*")):
-            shop, name = root.split(os.sep)[-3:-1]
-            if plugins.get("%s@%s" % (name, shop), {"enabled": False}).get("enabled") is False:  # no entry: a leftover
+        self.over = {}
+        for doc in managed:
+            _over(self.over, doc)
+        self.managed = [n for n, s in obj(self.over.get("mcp_servers")).items() if obj(s).get("enabled") is True]
+        for key, conf in plugins.items():  # a folder in the cache with no entry here is a leftover
+            name, _, shop = key.rpartition("@")
+            root = _version(os.path.join(home, "plugins", "cache", shop, name)) if name and shop else None
+            if conf.get("enabled") is False or not root:
                 continue
-            for s, spec in self.plugin(root).items():
+            for s, spec in _plugin(root).items():
                 if s not in self.servers:
-                    self.add({s: spec})
+                    self.add({s: dict(obj(spec), **{k: v for k, v in obj(obj(conf.get("mcp_servers")).get(s)).items()
+                                                    if k == "enabled"})})
 
     def read(self, path):
         try:
@@ -122,25 +131,79 @@ class Codex:
             kind = "url" if "url" in spec else "command" if "command" in spec else was["kind"]
             self.servers[name] = {"kind": kind, "on": spec.get("enabled", was["on"]) is not False}
 
-    def plugin(self, root):
-        """{name: entry} of a plugin's servers: .mcp.json, and what its manifest says (Codex takes three CLIs' kinds)."""
-        def load(rel):
-            path = os.path.join(root, rel)
+    def preferences(self):
+        """The config an organization puts in this Mac's managed preferences."""
+        out = []
+        for d in (PREFERENCES, os.path.join(PREFERENCES, os.environ.get("USER") or "")):
+            path = os.path.join(d, "com.openai.codex.plist")
             try:
-                with open(path, encoding="utf-8") as f:
-                    return obj(json.load(f))
+                with open(path, "rb") as f:
+                    text = plistlib.load(f).get("config_toml_base64")
+                out += [self.toml(io.BytesIO(base64.b64decode(text)))] if text else []
             except (FileNotFoundError, NotADirectoryError):
-                return {}
-            except (OSError, ValueError, RecursionError):
+                pass
+            except (OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException, ExpatError):
                 self.unread.append(path)
-                return {}
-        docs, out = [load(".mcp.json")], {}
-        for kind in (".cursor-plugin", ".claude-plugin", ".codex-plugin"):
-            given = load(os.path.join(kind, "plugin.json")).get("mcpServers")
-            docs.append(load(given) if isinstance(given, str) else {"mcpServers": obj(given)})
-        for doc in docs:
-            out.update(obj(doc.get("mcpServers", doc)))
         return out
+
+    def back(self, config):
+        """What the managed config brings back, of the tools the cut's config switches off."""
+        def at(doc, *keys):
+            for k in keys:
+                doc = obj(doc).get(k)
+            return doc
+        return [name for name, *keys in (("web", "web_search"), ("agents", "agents", "enabled"), ("apps", "features", "apps"))
+                if at(config, *keys) in (False, "disabled") and at(self.over, *keys) not in (None, at(config, *keys))]
+
+
+# Codex 0.177.4's own rules, from its source: core-plugin-common/src/installed.rs (the version),
+# utils/plugins/src/plugin_namespace.rs (the manifest), core-plugins/src/loader.rs (the servers). It starts without the
+# servers of a plugin whose files are broken, so a broken file here is no reason to refuse a launch.
+SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?")
+
+
+def _version(folder):
+    """The one version folder of a plugin that Codex reads: local, or the newest."""
+    try:
+        names = [e.name for e in os.scandir(folder) if e.is_dir(follow_symlinks=False)
+                 and re.fullmatch(r"[A-Za-z0-9._+-]+", e.name)]
+    except OSError:
+        return None
+
+    def parts(text, none):
+        return (none,) + tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in text.split(".")) if text else (1 - none,)
+
+    def order(a, b):
+        x, y = SEMVER.fullmatch(a), SEMVER.fullmatch(b)
+        if x and y:  # a version with a pre-release part is older than the same one without, build parts are the reverse
+            a, b = ([tuple(map(int, m.groups()[:3])), parts(m.group(4), 0), parts(m.group(5), 1)] for m in (x, y))
+        return (a > b) - (a < b)
+    names.sort(key=functools.cmp_to_key(order))
+    return os.path.join(folder, "local" if "local" in names else names[-1]) if names else None
+
+
+def _plugin(root):
+    """{name: entry} of the servers a plugin brings. Only the first manifest counts, and one that is broken is no plugin."""
+    def load(rel):
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError, RecursionError):
+            return None
+    if str(obj(load("plugin.json")).get("$schema")).startswith("https://agent-plugins.org/schemas/"):
+        doc = load("mcp.json")
+    else:
+        first = next((p for p in (os.path.join(d, "plugin.json") for d in (".codex-plugin", ".claude-plugin", ".cursor-plugin"))
+                      if os.path.lexists(os.path.join(root, p))), None)
+        manifest = load(first) if first else None
+        if not isinstance(manifest, dict):
+            return {}
+        doc = manifest.get("mcpServers")
+        if not isinstance(doc, dict):
+            named = isinstance(doc, str) and re.match(r"\./[^/]", doc) and ".." not in doc.split("/")
+            doc = load(doc if named else ".mcp.json")
+    doc = obj(doc)
+    return obj(doc.get("mcpServers", doc))
 
 
 class OpenCode:
@@ -154,13 +217,14 @@ class OpenCode:
         self.env, self.cwd = env, cwd
         self.servers, self.unread = {}, []
         self.docs = [d for _, d in self.src.docs] + [given]
-        self.agents = []
+        self.agents, self.unnamed = [], []  # unnamed: files whose agent has a name only a full YAML reader could tell
         for _, name, path in self.src.agents:
             try:
-                head = oc.front(path)
+                head, sure = oc.front(path), gen == "v2" or oc.plain_name(path)
             except oc.SourceError:
-                head = {}  # OpenCode can't read that one either
+                head, sure = {}, True  # OpenCode can't read that one either
             self.agents += oc.agent_names(name, head, gen)
+            self.unnamed += [] if sure else [path]
         for doc in self.docs + [d for _, d in self.src.managed]:
             for name, spec in oc.servers(doc).items():
                 was = self.servers.get(name, {"on": True})
@@ -173,10 +237,10 @@ class OpenCode:
 
     def back(self, deny):
         """What the managed config may bring back: its rules come after everything a launch can set."""
-        rules = [r for _, d in self.src.managed
-                 for r in [d.get("permission")] + [obj(a).get("permission") for k in ("agent", "mode")
-                                                   for a in obj(d.get(k)).values()]]
+        docs = [x for _, d in self.src.managed for x in [d] + [obj(a) for k in ("agent", "mode") for a in obj(d.get(k)).values()]]
+        rules = [d.get("permission") for d in docs]
         allowed = [p for r in rules for p, v in ({"*": r} if isinstance(r, str) else obj(r)).items() if v != "deny"]
+        allowed += [p for d in docs for p, v in obj(d.get("tools")).items() if v is True]  # the older way to say it
         return [k for k in deny if any(fnmatch.fnmatchcase(k, p) or fnmatch.fnmatchcase(p, k) for p in allowed)]
 
     # ---- the skills OPENCODE_DISABLE_CLAUDE_CODE_SKILLS hides
@@ -425,8 +489,10 @@ def opencode_permission(c, doc):
     """OpenCode puts OPENCODE_PERMISSION over the finished config, so a new pattern in it would come last."""
     rules = {"*": doc} if isinstance(doc, str) else obj(doc)
     for k in c["deny"]:
-        rules.pop(k, None)
-        rules[k + "*" if k.endswith("*") else k[:-2] + "?" + k[-1]] = "deny"  # a third spelling: _late's is taken
+        third = k + "*" if k.endswith("*") else k[:-2] + "?" + k[-1]  # the config above already has the other two
+        for spelled in (k, third):
+            rules.pop(spelled, None)
+        rules[third] = "deny"
     return rules
 
 

@@ -151,6 +151,25 @@ def front(path):
     return out
 
 
+def plain_name(path):
+    """False when front() may miss the name OpenCode 1 reads in a markdown agent: YAML has more ways to write one."""
+    m = re.match(r"\s*---[ \t]*\r?\n([\s\S]*?)\r?\n---", _text(path) or "")
+    lines = [x for x in (m.group(1).splitlines() if m else ()) if x.strip() and not x.lstrip().startswith("#")]
+    if lines and not re.match(r"[A-Za-z_][\w-]*\s*:", lines[0]):
+        return False  # indented, {...}, or a quoted first key
+    for i, x in enumerate(lines):
+        if re.match(r"""["'?{&*!<]""", x):
+            return False  # a key that could spell `name` in another way
+        if re.match(r"name\s*:", x):
+            v = re.sub(r"\s+#.*$", "", x.split(":", 1)[1]).strip()
+            more = i + 1 < len(lines) and lines[i + 1][:1] in " \t"
+            plain = re.fullmatch(r"[A-Za-z_][\w ./-]*", v) and v.lower() not in (
+                "null", "true", "false", "yes", "no", "on", "off", "y", "n")
+            if more or not plain and not re.fullmatch(r""""[^"\\]+"|'[^']+'""", v):
+                return False
+    return True
+
+
 def agent_names(name, head, gen=""):
     """What OpenCode calls the agent of a markdown file. v1 lets its front matter (head) name it, v2 always uses the path
     (name). A generation nobody knows: both."""
