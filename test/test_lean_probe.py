@@ -373,7 +373,7 @@ class Text(Lean):
         for k in [k for k in fleet_roles.TOP if k != "lean_probe"] + ["[%s]" % t for t in fleet_roles.TABLES]:
             for line in (k + " = ?", k[:2] + k[3:] + ' = "x"'):
                 self.write("config/roles.toml", line + "\n")
-                with mock.patch.dict(os.environ, self.env):
+                with mock.patch.dict(os.environ, self.env, clear=True):
                     self.assertEqual(L.setting(), ("on", None), line)
 
     def test_a_damaged_line_never_starts_lean(self):
@@ -381,7 +381,7 @@ class Text(Lean):
         a comment, and one that now plainly says on."""
         seed = int(os.environ.get("FLEET_LEAN_PROBE_SEED") or random.randrange(10 ** 9))
         rnd, done, chars = random.Random(seed), 0, "abelnoprf_-=\"' .#[]{},;:0\n\t\\\u0435\u2028\ufeff"
-        with mock.patch.dict(os.environ, self.env):
+        with mock.patch.dict(os.environ, self.env, clear=True):
             for _ in range(int(os.environ.get("FLEET_LEAN_PROBE_ROUNDS") or 3000)):
                 line = rnd.choice(('lean_probe = "off"', 'lean_probe="off"  # full starts', "lean_probe = 'off'"))
                 for _ in range(rnd.randint(1, 3)):
