@@ -194,6 +194,7 @@ for n in $D $E; do eq "the export says $n's answer stays here" 1 "$(printf '%s\n
   run "$FLEET" import "$T/fleet.json" --apply; eq "import" 0 "$rc" || said
   same='if type == "object" then {answer, adds, at, by} else . end'
   for n in $A $B $N; do
+    eq "import: $n: no start here yet, so nothing says what is left out" null "$(fieldof "$n" | jq -c .out)"
     eq "import: $n keeps answer, additions and when" "$(jq -c --arg n "$n" ".[\$n].tools | $same" "$T/state/roster.json")" "$(fieldof "$n" | jq -c "$same")"
   done
   for n in $O $D $E; do eq "import: $n has no field" '"no field"' "$(fieldof "$n")"; done

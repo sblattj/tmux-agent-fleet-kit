@@ -195,8 +195,8 @@ class Plan:
             raise Fail("the file is not safe to use: a lane has the name of a desk")
         if not safe_dir(row["dir"]):
             raise Fail("the file is not safe to use: the folder of lane %s is not a plain full path" % row["name"])
-        if "tools" in row:
-            row["tools"] = dict({"out": [], "by": None, "at": None, "adds": [], "asks": []}, **row["tools"])
+        if "tools" in row:  # out null: no start here yet, so what it leaves out isn't known (lib/fleet_tools_ask.py)
+            row["tools"] = dict({"out": None, "by": None, "at": None, "adds": [], "asks": []}, **row["tools"])
         export.prune_blocks(goal)
         if export.goal_problem(goal):
             raise damaged("the goal of lane %s does not pass fleet-goal check" % row["name"])
