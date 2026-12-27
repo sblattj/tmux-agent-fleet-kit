@@ -562,6 +562,9 @@ def make(o):
     if not a["given"]:
         if a["source"] == "none":
             out["record"] = dict(fresh, by=_caller(), at=_now())
+        elif out["record"] and o.cli == "claude":  # an add a role file blocks since; bin/fleet puts the launcher's block to it
+            known = fleet_tools._Names(o.role, o.cli, [], [], {})
+            out["record"] = dict(out["record"], out=[n for n in out["record"].get("adds") or [] if known.why_not(n, True)])
         denied = _denied(o.cli, json.loads(o.deny))
         if o.cli in other_clis.CLIS and denied:
             b = _box(o)

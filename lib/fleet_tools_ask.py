@@ -228,7 +228,10 @@ def _full(row):
 
 def _waiting(tools):
     """Approved, and the last start didn't give it: a name of the answer or an add that is in `out`."""
-    return [n for n in dict.fromkeys(_answered(tools) + tools["adds"]) if n in tools["out"]]
+    names = _answered(tools) + tools["adds"]
+    if "all" in names and "all" not in tools["out"]:  # it had `all`, so what is out was asked for by name beside it
+        names += [n for n in tools["out"] if n != "tool:Artifact"]
+    return [n for n in dict.fromkeys(names) if n in tools["out"]]
 
 
 def _answered(tools):

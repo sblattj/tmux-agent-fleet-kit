@@ -1245,12 +1245,13 @@ drop_saved_browser() { # cmd_launch locals
 publish_lane_launch() {
   local lane=$1 payload=$2 identity= legacy= e art=${artoff:-0}
   # The lane's tool answer, for tmux and ACP alike. An unanswered Claude lane has the launcher's own block (worker_block),
-  # and is without the Artifact tool when that is switched off, where the lane's own --env has the last word.
+  # and is without the Artifact tool when that is switched off, where the lane's own --env has the last word. Its record
+  # comes with the adds a role file blocks in `out`.
   if [ -n "$toolsrec" ]; then
     if [ "$cli:$toolsgiven" = claude:0 ]; then
       for e in ${envs[@]+"${envs[@]}"}; do case $e in CLAUDE_CODE_DISABLE_ARTIFACT=*) art=${e#*=} ;; esac; done
-      toolsrec=$(jq -c --arg b "$blocked" --arg art "$art" 'if . == null then . else .out = (($b | split(",") | map(select(. != "") | "tool:" + .))
-        + if $art | test("^\\s*(1|true|yes|on)\\s*$"; "i") then ["tool:Artifact"] else [] end) end' <<< "$toolsrec")
+      toolsrec=$(jq -c --arg b "$blocked" --arg art "$art" 'if . == null then . else .out = ((.out // []) as $not | ($b | split(",") | map(select(. != "") | "tool:" + .))
+        + if $art | test("^\\s*(1|true|yes|on)\\s*$"; "i") then ["tool:Artifact"] else [] end | . + ($not - .)) end' <<< "$toolsrec")
     fi
     payload=$(jq -c --argjson t "$toolsrec" '. + {tools:$t}' <<< "$payload")
     case $toolssrc in flag|goal|none)
