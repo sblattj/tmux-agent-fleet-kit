@@ -565,14 +565,25 @@ class Installed(Base):
         os.symlink(self.work + "/bin/fleet", prefix + "/bin/fleet")
         self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], FLEET_PREFIX=prefix), "a worktree the prefix link names")
 
-    def test_a_worktree_that_is_the_only_install_keeps_working_under_its_prefix(self):
+    def test_a_worktree_behind_its_own_prefix_needs_its_installer_once(self):
         home, prefix = tempfile.mkdtemp(dir=self.tmp), tempfile.mkdtemp(dir=self.tmp)
         os.makedirs(prefix + "/bin")
         os.makedirs(home + "/.local/state/fleet")
         os.symlink(self.work + "/bin/fleet", prefix + "/bin/fleet")
         own = dict(HOME=home, FLEET_LOGIN_HOME=home, FLEET_PREFIX=prefix)
-        self.allowed(self.run_in(self.work, ["@/bin/fleet", "ls"], **own), "it")
-        self.refused(self.run_in(self.work, ["@/bin/fleet", "ls"], **dict(own, FLEET_PREFIX=None)), "without the prefix")
+        ls = ["@/bin/fleet", "ls"]
+        plugin = copy_kit(os.path.join(home, ".claude", "plugins", "cache", "kit"))
+        self.refused(self.run_in(self.work, ls, **own), "next to a plugin copy, which no link names")
+        self.allowed(self.run_in(plugin, ls, **own), "the plugin copy")
+        os.makedirs(home + "/.local/bin")
+        os.symlink(self.tmp + "/away/bin/fleet", home + "/.local/bin/fleet")
+        self.refused(self.run_in(self.work, ls, **own), "while an update has the installed kit away")
+        os.unlink(home + "/.local/bin/fleet")
+        shutil.rmtree(plugin)
+        self.refused(self.run_in(self.work, ls, **own), "alone, before its installer ran")
+        self.allowed(self.run_in(self.work, ["bash", "@/install/codex.sh", "--no-desks"], **own), "its installer")
+        self.allowed(self.run_in(self.work, ls, **own), "after it")
+        self.allowed(self.run_in(self.work, ls, **dict(own, FLEET_PREFIX=None)), "after it, without the prefix")
 
     def test_an_install_with_its_own_records_folder_can_be_uninstalled(self):
         root, prefix = copy_kit(os.path.join(self.tmp, "own-records")), tempfile.mkdtemp(dir=self.tmp)

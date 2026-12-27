@@ -191,7 +191,7 @@ def _plugin_copy(root, homes):
 
 
 def _prefix_root(homes):
-    """The kit root the `fleet` link under FLEET_PREFIX points to, or None."""
+    """The kit root the `fleet` link under FLEET_PREFIX points to, or None. A git worktree there is still a work copy."""
     try:
         prefix = os.path.abspath(os.environ["FLEET_PREFIX"]) if os.environ.get("FLEET_PREFIX") else None
     except OSError:  # a relative one, in a folder that is gone
@@ -199,19 +199,16 @@ def _prefix_root(homes):
     # A prefix in a temp folder is a test's, unless the login home is made up too
     if not prefix or (_temp(prefix) and not all(_temp(h) for h in homes)):
         return None
-    return _linked_root(None, prefix)
+    root = _linked_root(None, prefix)
+    return None if root and linked_worktree(root) else root
 
 
 def _known(found):
     """The installed roots for a real folder: what its login home's `fleet` link points to, and what its marker lists."""
     _folder, home, marked = found
     homes = [home] if home else login_homes()
-    known = [r for r in map(_linked_root, homes) if r] + marked
-    prefix = _prefix_root(homes)
-    # A git worktree there is still a work copy, unless it is the only install
-    if prefix and not (linked_worktree(prefix) and any(map(_on_disk, known))):
-        known.append(prefix)
-    return known
+    linked = [_linked_root(h) for h in homes] + [_prefix_root(homes)]
+    return [r for r in linked if r] + marked
 
 
 def _on_disk(root):
@@ -536,8 +533,8 @@ def check_home(home, root=None, every=False):
                 and verdict(root, found) == WORK_COPY and _others(found)):
             _say(home_refusal(root, h))
             return False
-    others = [_prefix_root([h]) for h in login_homes()] if worktree else []
-    if any(r and _on_disk(r) and not linked_worktree(r) for r in others):  # that `fleet` link is another install's, whatever HOME says
+    others = [r for r in (_prefix_root([h]) for h in login_homes()) if r] if worktree else []
+    if any(map(_on_disk, others)):  # that `fleet` link is another install's, whatever HOME says
         _say(home_refusal(root, os.environ["FLEET_PREFIX"], True))
         return False
     return True
