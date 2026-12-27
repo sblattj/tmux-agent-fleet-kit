@@ -203,21 +203,32 @@ os.environ.update(FLEET_STATE=sys.argv[2], FLEET_ROLES_FILE=sys.argv[2] + "/role
 import fleet_launch_tools as f, fleet_mesh
 sent = []
 fleet_mesh.deliver = lambda who, to, text, **k: sent.append((k["message_key"], text))
-def go(text, *roles):
+def go(text, *roles, lane=None):
     del sent[:]
     open(os.environ["FLEET_ROLES_FILE"], "w").write(text)
     for r in roles:
         try:
-            f.gate(r, "x" + r, False)
+            f.gate(r, lane or "x" + r, False)
         except f.fleet_roles.McpDenyError:
             pass
     return len(sent), len({k for k, _ in sent}), sent[-1][1].split(": no ")[1].split(" until")[0], \
         sent[-1][1].split("Waiting: ")[1].split(". Next")[0]
 print(go('[mcp_deny]\nworker = ["a"]\n[model]\ndefault = ["b"]\nprobe = ["c"]\n', "worker", "probe", "worker", "probe"),
       go('[mcp_deny]\nprobe = ["a"]\n[model]\ndefault = ["b"]\n', "worker", "probe", "worker"))
+note, both = sys.argv[2] + "/roles-broken.json", '[mcp_deny]\nworker = ["a"]\n[model]\ndefault = ["b"]\nprobe = ["c"]\n'
+probe = '[mcp_deny]\nworker = ["a"]\n[model]\ndefault = ["b"]\n'
+os.remove(note)
+go(both, "worker", lane="X")
+print(go(probe, "probe", lane="X")[2:])
+st = f.json.load(open(note))
+st["lanes"] = {"old": "a time only"}
+f.json.dump(st, open(note, "w"))
+print(go(probe, "probe", lane="Y")[2:])
 E
 eq "one message key per broken file, whoever starts, and it names who can't" \
-  "(8, 1, 'worker or probe starts', 'xprobe, xworker') (4, 1, 'worker starts', 'xworker')" "$(cat "$T/two.out")"
+  "(8, 1, 'worker or probe starts', 'xprobe, xworker') (4, 1, 'worker starts', 'xworker')" "$(sed -n 1p "$T/two.out")"
+eq "a lane refused in another role stays on the list" "('probe starts', 'X')" "$(sed -n 2p "$T/two.out")"
+eq "a note whose lanes don't read well doesn't stop the message" "('probe starts', 'Y')" "$(sed -n 3p "$T/two.out")"
 jq '.enabledPlugins["late@gone"]=true' "$T/s.keep" > "$S"
 cl --tools base "$L" prompt "$P"; eq "one of a marketplace this box doesn't know can't load: starts" 0 "$RC"
 cp "$T/s.keep" "$S"

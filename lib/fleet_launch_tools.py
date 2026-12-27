@@ -611,8 +611,10 @@ def _tell(note, lane, role, path, errors):
         if st.get("what") != what:
             st = {"what": what, "file": path, "findings": findings, "since": time.time(),
                   "lanes": {} if not st else st.get("lanes", {})}
-        st["lanes"].setdefault(lane, {"at": _now(), "role": role})
-        st["lanes"] = {n: x for n, x in st["lanes"].items() if x["role"] in errors}  # the others can start again
+        lanes = {n: x for n, x in st["lanes"].items()  # the others can start again
+                 if isinstance(x, dict) and x.get("role") in errors}
+        lanes[lane] = {"at": lanes.get(lane, {}).get("at") or _now(), "role": role}
+        st["lanes"] = lanes
         tmp = "%s.%d" % (note, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, indent=1)
