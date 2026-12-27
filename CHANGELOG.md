@@ -8,10 +8,13 @@
   - Before, a run that started while the Mac was still busy stayed at 4 at once to its end. Now it looks again before each test. Its own tests and the release gate's Linux leg don't count as other work, and each change is printed with its numbers.
   - A run of the whole suite first waits up to 10 minutes for the Mac to get quiet. No run goes over 8 at once, before 16.
 - GitHub's Mac tests run in ten parts instead of five, so a part on a slow runner ends within its time limit (refs #611). No test is dropped.
+  - A Mac part may take 60 minutes, not 45, since one of the ten took 40 on a slow runner. The planned times per file come from a real run again, so the parts are about equally long.
 
 ### Fixed
 
 - The test runner saves its results after every test file (refs #611). A run or a GitHub part that is cut off now shows what passed, what failed, what was running and what never ran, and `suite complete` never counts it as passed.
+- The release gate no longer fails when another `git worktree add` in the same repo is halfway (refs #611). It tries again for about 5 seconds on exactly that git error.
+- The test that 120 PRs are read in one run no longer depends on how fast the machine is (refs #611).
 - Two faults in the wake pointer test: one case failed when the input box was slow to draw, another passed although the code it calls had died (refs #611).
 
 ## v1.0.49 (2026-12-26)
