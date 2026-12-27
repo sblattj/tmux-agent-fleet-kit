@@ -67,7 +67,16 @@ def _tools(name, row):
             or not (out is None or isinstance(out, list) and all(isinstance(n, str) for n in out)):
         raise Refused("the saved tools of %s can't be read in its roster row, so nothing is changed there. Look at "
                       "`tools` of %s in %s and mend it" % (name, name, fleet_roster.roster_path(launch.state_dir())))
-    return dict(rec, adds=list(rec.get("adds") or []), asks=[dict(a) for a in asks or []], out=list(out or []))
+    adds = list(rec.get("adds") or [])
+    if out is None:  # an imported lane that has not started here: each add waits for that start
+        out = adds + [n for n in (_blocked(row) + _artifact_out(name, row) if rec["answer"] == launch.UNANSWERED else [])
+                      if n not in adds]
+    return dict(rec, adds=adds, asks=[dict(a) for a in asks or []], out=list(out))
+
+
+def _unstarted(row):
+    """An imported lane that has not started here yet: its record has no `out`, and only a start writes one."""
+    return isinstance(row.get("tools"), dict) and row["tools"].get("out") is None
 
 
 def _csv(value):
@@ -166,6 +175,8 @@ def _change(name, look, edit):
                 raise _Moved()
             tools = _tools(name, now)
             got.append(edit(roster, now, tools, seen))
+            if _unstarted(now):
+                tools["out"] = None
             roster[name] = dict(now, tools=tools)
             return roster
         try:
@@ -253,8 +264,6 @@ class Box:
 
     def _off(self, name):
         if name == "tool:Artifact":
-            if _artifact_env(self.name):
-                return "tool:Artifact is switched off by the --env %s that %s was started with" % (fleet_artifact_tool.ENV, self.name)
             files = [x["file"] for x in fleet_artifact_tool.blocked_by()[0]]
             return "tool:Artifact is switched off in the human's own Claude settings (%s)" % ", ".join(files) if files else None
         if not self.b:
@@ -287,6 +296,13 @@ def _still_out(box, row, tools, names):
     block is out, and `all` means that block."""
     if box.full:
         raise Nothing("nothing to add: %s, whatever the answer" % box.full)
+    if box.cli == "claude" and "tool:Artifact" in names:
+        off = _artifact_env(box.name)
+        if off:
+            raise Refused("tool:Artifact is switched off by the --env %s that %s was started with, and each start gets that "
+                          "again" % (fleet_artifact_tool.ENV, box.name))
+        if off is False:  # it has the tool, whatever the answer
+            names = [n for n in names if n != "tool:Artifact"]
     if tools["answer"] != launch.UNANSWERED:
         have = fleet_tools._split(tools["answer"]) + tools["adds"]
         return [n for n in names if not box.covers(have, n)]
@@ -471,6 +487,7 @@ def add(lane, given, why):
         wait = [n for n in good if _waits(box, row, tools, n)]
         raise Nothing("nothing to add, so nothing was changed or sent: %s" % (
             "%s is approved for %s already, and comes with its next reopen" % (_s(wait), lane) if wait else
+            "%s gets %s at its first start here anyway" % (lane, _s(good)) if _unstarted(row) else
             "the last start of %s didn't leave out %s" % (lane, _s(good))))
 
     new, ids, row = _change(lane, look, edit)
@@ -547,7 +564,7 @@ def show(lane):
         print("approved, and the last start didn't leave it out: %s" % _s(since))
     if waiting:
         print("approved, comes with the next reopen: %s" % _s(waiting))
-    print("left out: %s" % (_s(left) or "nothing"))
+    print("left out: %s" % ("known once it has started here" if _unstarted(row) else _s(left) or "nothing"))
     for a in tools["asks"]:
         print("asked: %s %s, %s%s" % (a["id"], launch._shown(a["name"]), a["state"],
                                       ": " + one_line(a["answer"]) if a.get("answer") else ""))

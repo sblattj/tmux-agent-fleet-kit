@@ -2143,7 +2143,7 @@ cmd_launch() {
     local ti tadd toolspy=python3 toolscfg= tk tv
     targs+=(--cli "$cli" --dir "$dir" --deny "$mcpstrict" "--mcp-attached=$mcpnames")
     for ti in ${ENVK[@]+"${!ENVK[@]}"}; do  # only these: an --env value can be a secret, and argv is public (#1024)
-      case ${ENVK[$ti]} in HOME|CLAUDE_CONFIG_DIR|CLAUDE_CODE_PLUGIN_CACHE_DIR|CLAUDE_CODE_PLUGIN_DIRS|CLAUDE_CODE_PLUGIN_SEED_DIR|SLASH_COMMAND_TOOL_CHAR_BUDGET) targs+=(--env "${ENVK[$ti]}=${ENVV[$ti]}") ;; esac
+      case ${ENVK[$ti]} in HOME|CLAUDE_CONFIG_DIR|CLAUDE_CODE_PLUGIN_CACHE_DIR|CLAUDE_CODE_PLUGIN_DIRS|CLAUDE_CODE_PLUGIN_SEED_DIR|SLASH_COMMAND_TOOL_CHAR_BUDGET|CLAUDE_CODE_DISABLE_ARTIFACT) targs+=(--env "${ENVK[$ti]}=${ENVV[$ti]}") ;; esac
     done
     [ "$(python3 "$ROOT/lib/fleet_artifact_tool.py" lane 2>/dev/null)" != on ] || targs+=(--artifact-on)
     case $cli in

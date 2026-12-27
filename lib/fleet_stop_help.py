@@ -209,7 +209,7 @@ NOT_STOPPING = (
     "info-pane install keep-warm lane-decisions lane-view launch layout learn listen ls mcp move move-stop opencode-sid outbox "
     "overnight pr-grant pr-ledger pr-lanes pr-loop pr-policy probe reground release-gate remote reopen restore resume "
     "resume-dialog roles rules saved-work send show side signin-view skills start start-cost status-label table "
-    "test-slot tick ui uninstall update version wake watch watchers who-opened handoff").split()
+    "test-slot tick tools ui uninstall update version wake watch watchers who-opened handoff").split()
 
 # Stop-like verbs that are no row of their own: (file, verb) -> why. A new one must be added here or to ROWS.
 NOT_LISTED_VERBS = {pair: why for why, pairs in (

@@ -39,6 +39,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_compact_cap  # noqa: E402
 import fleet_claude_mesh  # noqa: E402
 import fleet_mcp_direct  # noqa: E402
 import fleet_roles  # noqa: E402
@@ -634,9 +635,12 @@ def make(o):
     kept = [t for t in BLOCK if t not in got["deny"]]
     if "tool:Artifact" in r["names"]:
         kept.append("Artifact")
-    elif o.artifact_on and "tool:Artifact" in left:
-        left.remove("tool:Artifact")  # roles.toml artifact_tool = "on"
-        out["record"]["out"] = left
+    own = lane_env.get("CLAUDE_CODE_DISABLE_ARTIFACT")  # the lane's own --env has the last word (bin/fleet)
+    if o.artifact_on if own is None else not fleet_compact_cap.truthy(own):  # roles.toml artifact_tool = "on"
+        left = [n for n in left if n != "tool:Artifact"]
+    elif own is not None and "tool:Artifact" not in left:
+        left.append("tool:Artifact")
+    out["record"]["out"] = left
     out.update(deny=got["deny"], servers_off=off, env=env, kept=",".join(kept),
                blocked=",".join(t for t in BLOCK if t in got["deny"]), line=line(left))
     return out

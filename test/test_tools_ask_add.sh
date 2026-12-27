@@ -374,6 +374,14 @@ hasnt "with the tool, and the list follows" "$("$FLEET" tools "${N}a")" "tool:Ar
 "$FLEET" artifact-tool off >/dev/null 2>&1
 start --cli claude --env CLAUDE_CODE_DISABLE_ARTIFACT=true --keep-tools Artifact "${N}e" prompt "$T/p.txt"
 has "an --env that takes it away wins over keepTools: $RC" "$("$FLEET" tools "${N}e" | grep '^left out')" "tool:Artifact"
+for v in 0 1; do  # the same for a lane with an answer
+  start --cli claude --env CLAUDE_CODE_DISABLE_ARTIFACT=$v --tools "base$([ $v = 0 ] || echo ,tool:Artifact)" "${N}v$v" prompt "$T/p.txt"
+  eq "a lane with an answer and --env $v runs" 0 "$RC"
+done
+hasnt "--env 0 gives it: not listed" "$("$FLEET" tools "${N}v0" | grep '^left out')" "tool:Artifact"
+hasnt "nor in the lane's own line" "$(tail -1 "$FLEET_STATE/launch/${N}v0.role.md")" "Artifact"
+has "--env 1 takes it away: listed" "$("$FLEET" tools "${N}v1" | grep '^left out')" "tool:Artifact"
+has "and in the lane's own line" "$(tail -1 "$FLEET_STATE/launch/${N}v1.role.md")" "Artifact"
 start --cli kiro --tools base "$K" prompt "$T/p.txt"; eq "a Kiro lane" 0 "$RC"
 in_ ROUTE "fleet tools add $K web"; eq "it has everything: nothing to add" 0 "$RC"; has "says so" "$OUT" "nothing to add"
 python3 -u - "$KIT/lib" > "$T/unit.out" 2>&1 <<'E'
@@ -454,6 +462,19 @@ for own in ("none", "0", "1", "false", "Yes"):
     run("artifact shown " + own, "L")
     run("artifact asked " + own, "ask", "tool:Artifact", "--why", "x")
     run("artifact added " + own, "add", "L", "tool:Artifact")
+put(tools={"answer": ["base"], "out": ["tool:Artifact"], "by": None, "at": None, "adds": [], "asks": []})
+run("answered, own env", "ask", "tool:Artifact", "--why", "x")
+os.remove(os.path.join(os.environ["FLEET_STATE"], "launch", "L.launch.json"))
+put(tools={"answer": "unanswered", "out": None, "by": None, "at": None, "adds": [], "asks": []})
+run("imported", "L")
+run("imported add", "add", "L", "tool:Artifact")
+run("imported add again", "add", "L", "tool:Artifact")
+run("imported then", "L")
+print("== imported out")
+print("out", json.load(open(R))["L"]["tools"]["out"])
+put(tools={"answer": ["base"], "out": None, "by": None, "at": None, "adds": ["web"], "asks": []})
+run("imported, answered", "L")
+run("imported, has it", "add", "L", "base")
 E
 mkdir -p "$T/odd"; FLEET_STATE=$T/odd python3 -u "$T/odd.py" "$KIT/lib" "$T/oddwork" > "$T/odd.out" 2>&1
 part() { awk -v h="== $1" '/^== /{p=($0==h);next} p' "$T/odd.out"; }
@@ -477,7 +498,18 @@ done
 for v in 1 Yes; do
   has "its own --env takes it away: listed ($v)" "$(part "artifact shown $v" | grep '^left out')" "tool:Artifact"
   has "and no add promises it ($v)" "$(part "artifact added $v")" "switched off by the --env"
+  has "nor does an ask go to ROUTE ($v)" "$(part "artifact asked $v")" "rc 1 told 0"
 done
+has "the lane's own --env holds with an answer too" "$(part "answered, own env")" "switched off by the --env"
+for k in "imported" "imported, answered"; do
+  has "$k: what its first start leaves out is not known" "$(part "$k")" "left out: known once it has started here"
+done
+has "imported: an add is taken" "$(part "imported add")" "Approved for L: tool:Artifact"
+has "and waits" "$(part "imported add again")" "comes with its next reopen"
+has "and is listed so" "$(part "imported then")" "comes with the next reopen: tool:Artifact"
+has "still no start here" "$(part "imported out")" "out None"
+has "an add from before the export waits too" "$(part "imported, answered")" "comes with the next reopen: web"
+has "no last start is made up" "$(part "imported, has it")" "at its first start here anyway"
 has "a counter beyond any id starts anew" "$(part "huge counter")" "rc 0"
 has "and its row can be read" "$(part "its row")" "rc 0"
 has "a message that doesn't get through: the text, to send by hand" "$(cat "$T/unit.out")" "was not told (reopen FAILED: no pane). Send it with peer_send:"
