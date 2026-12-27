@@ -6,7 +6,8 @@
       mistake that could hide an entry; the finding is on stderr and, without --quiet, ROUTE and DECIDE get one message
       per broken file. The lanes that wait are in $FLEET_STATE/roles-broken.json until the file reads well again.
   fleet_launch_tools.py pick OPTIONS
-      Before the CLI is chosen: {given, needs, claude_only}. claude_only names what only Claude can give.
+      Before the CLI is chosen: {given, needs, claude_only, saved}. claude_only names what only Claude can give; saved:
+      the answer is one read back (the lane's row, or --tools-saved), not one given now.
   fleet_launch_tools.py set OPTIONS --cli CLI --dir DIR [--deny JSON] [--env KEY=VALUE]... [--mcp-attached A,B]
       The whole answer, checked by lib/fleet_tools.py: {given, record, source, notes}, and for a CLI in APPLIED also
       {deny, servers_off, env, line, kept, blocked}. mcp_add names servers of mcp.json the launcher must attach.
@@ -484,9 +485,10 @@ def pick(o):
     names = fleet_tools._split(a["answer"]) if a["given"] else []
     names = ["browser" if n == "mcp:" + BROWSER else n for n in names]
     needs = [n for n in ("browser", "desktop") if n in names]
-    only = [] if a["saved"] or getattr(o, "tools_saved", False) else [n for n in names if n == "desktop" or n in fleet_tools.CLAUDE_ONLY]
+    saved = a["saved"] or getattr(o, "tools_saved", False)
+    only = [] if saved else [n for n in names if n == "desktop" or n in fleet_tools.CLAUDE_ONLY]
     return {"given": a["given"], "needs": ",".join(n for n in needs if n not in _csv(o.needs)),
-            "claude_only": ", ".join(only)}
+            "claude_only": ", ".join(only), "saved": bool(saved)}
 
 
 # ---- the set -----------------------------------------------------------------------------------------------------

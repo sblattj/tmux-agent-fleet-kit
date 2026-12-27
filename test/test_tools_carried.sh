@@ -244,6 +244,23 @@ has "and that is said" "$out" "starts with everything"
 gone "$l1"; jq --arg k "example/$REPO#1" '.loops[$k].tools = ["base", "web", "tool:ReportFindings"]' "$P" > "$T/p" && cp "$T/p" "$P"
 sweep 1 --cli codex; eq "a name that only Claude has doesn't keep a Codex lane down" "0 codex" "$rc $(field "$l1" cli)" || said
 eq "and the answer stays whole there" '["base","web","tool:ReportFindings"]' "$(answer "$l1")"
+run "$FLEET" launch --cli codex --dir "$W" --no-proof --needs browser "TCCDX$$" prompt hi; eq "control: Codex has no cdp-toolkit here" 1 "$rc"; has "and that is the reason" "$out" "--needs browser for codex"
+run "$FLEET" launch --cli codex --dir "$W" --no-proof --tools base,browser "TCCDX$$" prompt hi; eq "nor does an answer given now start without it" 1 "$rc"; has "for the same reason" "$out" "--needs browser for codex"
+eq "and neither left a lane" "" "$(field "TCCDX$$" cli)"
+gone "$l1"; jq --arg k "example/$REPO#1" '.loops[$k].tools = ["base", "browser"]' "$P" > "$T/p" && cp "$T/p" "$P"
+sweep 1 --cli codex; eq "a saved browser doesn't keep a Codex lane down" "0 codex" "$rc $(field "$l1" cli)" || said
+has "and it is said that it's missing" "$out" "tools: dropped: browser: "
+eq "the answer keeps the browser" '["base","browser"] ["base","browser"]' "$(answer "$l1") $(kept 1)"
+eq "and the lane is not one that needs it" "" "$(field "$l1" needs)"
+again "$l1"; run "$FLEET" reopen "$l1" --no-proof; eq "it can be reopened" "0 live" "$rc $(field "$l1" status)" || said
+has "and that is said again" "$out" "tools: dropped: browser: "; eq "with its answer whole" '["base","browser"]' "$(answer "$l1")"
+again "$l1"; edit --arg n "$l1" '.[$n].needs = "browser"'
+run "$FLEET" reopen "$l1" --no-proof; eq "control: a lane whose row needs the browser is still refused" "1 parked" "$rc $(field "$l1" status)" || said
+edit --arg n "$l1" '.[$n].needs = null'
+gone "$l1"; cp "$CODEX_HOME/config.toml" "$T/codex.toml" 2>/dev/null || : > "$T/codex.toml"
+printf '\n[mcp_servers.cdp-toolkit]\ncommand = "bun"\nargs = ["run", "/fixture/cdp-toolkit/src/server.ts"]\n' >> "$CODEX_HOME/config.toml"
+sweep 1 --cli codex; eq "where Codex has the browser, the lane gets it" "0 codex browser" "$rc $(field "$l1" cli) $(field "$l1" needs)" || said
+hasnt "and nothing is dropped" "$out" "tools: dropped"; cp "$T/codex.toml" "$CODEX_HOME/config.toml"
 
 # with shared lanes on, a PR's answer is for its own lane only
 for i in 1 2 3; do gone "$(lane $i)"; done; echo '{"loops":{}}' > "$P"
@@ -276,6 +293,11 @@ timer 4; eq "the timer starts its own lane" "TCPR4x$$" "$(lane 4)" || said; eq "
 timer 5; eq "and one without an answer" "TCPR5x$$" "$(lane 5)" || said; eq "unanswered" '"unanswered"' "$(answer "TCPR5x$$")"
 jq --arg k "example/$REPO#6" '.loops[$k].tools = {"answer": 7}' "$P" > "$T/p" && cp "$T/p" "$P"
 timer 6; eq "and one that can't be read" "TCPR6x$$" "$(lane 6)" || said; eq "with everything" '"unanswered"' "$(answer "TCPR6x$$")"
+# a start that failed after the PR had moved: every later sweep finishes that handoff first, so the PR would stay stuck
+snap 7; start 7; eq "a PR for a Codex lane" 0 "$rc" || said
+jq --arg k "example/$REPO#7" --arg to "TCPR7x$$" '.loops[$k].tools = ["base", "browser"] | .loops[$k].handoff = {id: ("prh-" + $to), from: "prs-authored",
+  to: $to, step: "moved", at: "2026-12-01T10:00:00Z", by: "ROUTE", why: "code", tries: 8} | .loops[$k].cli = "codex" | .loops[$k].lane = $to' "$P" > "$T/p" && cp "$T/p" "$P"
+sweep 7 --cli codex; eq "a Codex lane with a saved browser gets out of a failed start" "TCPR7x$$ codex" "$(lane 7) $(field "TCPR7x$$" cli)" || said
 t "and the log says so" grep -rq "starts with everything" "$FLEET_STATE/log"
 eq "the shared lane is still unanswered" '"unanswered"' "$(answer prs-authored)"
 

@@ -6003,9 +6003,13 @@ Part 4 below is how a launch uses the first two.
   registry row (`tools`, a list), because such a lane is launched anew when its roster row is gone. A later start, a sweep
   and the timer's unfinished handoffs read it there. What was added to the lane later (`adds`) is in the roster row only,
   so it is gone when a lane that is done or forgotten is launched anew.
-  From there it counts as an answer read back (the launcher's internal flag `--tools-saved`): a server that is gone since
-  (or that another CLI can't give) is dropped with a note, so the lane still starts. `browser` is the exception on other CLIs: as with `--needs browser`,
-  a lane that needs it isn't started without it. When it is given it is checked like at
-  a launch, also for a shared lane, and `desktop` is refused: such a lane can't reopen. A PR's own lane that is live or
-  parked keeps what it has, and a note says `--tools` is not used. **A shared lane never gets the answer of a PR**: it is
-  kept for the day the PR has its own lane.
+  From there it counts as an answer read back (the launcher's internal flag `--tools-saved`): a server that is gone
+  since (or that another CLI can't give) is dropped with a note, so the lane still starts, and so is a `browser` that
+  another CLI has no cdp-toolkit for: a sweep or a timer has nobody there to choose again. A reopen of that lane does
+  the same. A lane that did get its browser has `needs: browser` in its row, so a reopen without cdp-toolkit is refused.
+  `--needs browser`, or `--tools` with it for a new lane, is still refused; for a PR that is taken back or moved to
+  another lane, `--tools` counts as saved. When it is given it is checked like at a launch, also for a shared lane, and
+  `desktop` is refused: such a lane can't reopen. The check looks in `--dir`, else `FLEET_DIR`, else the current folder;
+  a PR taken back from a stopped goal lane starts in that lane's folder, so give `--dir` there. A PR's own lane that is
+  live or parked keeps what it has, and a note says `--tools` is not used. **A shared lane never gets the answer of a
+  PR**: it is kept for the day the PR has its own lane.
