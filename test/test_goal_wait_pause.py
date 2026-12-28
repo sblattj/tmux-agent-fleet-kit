@@ -481,6 +481,20 @@ class Lane:
                 self.assertEqual((self.goal_now() == "active", self.sent), (False, []))
                 time.sleep(1.1)
 
+    def test_a_goal_that_is_blocked_after_the_kit_started_it_early_is_still_started_by_the_answer(self):
+        """Active after the kit's stop isn't always a person's doing: the kit's own start can land late."""
+        self.waits()
+        self.goal_is("active")
+        self.settle()
+        self.assertIsNone(self.note())
+        self.assertTrue(mesh.read_goal_wait("w"), "the wait still stands")
+        if self.CLI == "codex":
+            with contextlib.closing(sqlite3.connect(os.path.join(self.env2["CODEX_HOME"], "goals_1.sqlite"))) as db, db:
+                db.execute("update thread_goals set status='blocked'")
+            self.answer()
+            self.settle()
+            self.assertEqual((self.goal_now(), self.sent), ("active", ["typed the goal"]))
+
     def test_a_goal_a_person_changes_before_the_stop_is_sent(self):
         self.goal_wait()
         self.goal_is("active", "theirs")
@@ -625,9 +639,10 @@ class Lane:
         self.deaf = True
         self.answer()
         self.settle()
-        self.goal_is("active")
         self.row(status="parked")
-        self.assertEqual((self.tick(), [t for t in self.to_route() if "The goal of w was stopped" in t]), ("", []))
+        for state in ("active", "met", None):
+            self.goal_is(state)
+            self.assertEqual((self.tick(), [t for t in self.to_route() if "The goal of w was stopped" in t]), ("", []), state)
 
     def test_a_waiting_lane_whose_pane_died_is_brought_back(self):
         plan = [LIFE, "restore", "--dry-run", "--json"]

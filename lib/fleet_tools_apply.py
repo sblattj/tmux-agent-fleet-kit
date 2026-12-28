@@ -21,7 +21,6 @@ A run goes by what it sees, not by the step alone: a lane that still runs was no
 may be. `live` is for a tool that only a permission holds back, and never happens on a normal install: the deny-all rule of the
 kit's own fleet-probe agent rules it out (_live_plan).
 """
-import contextlib
 import fcntl
 import glob
 import json
@@ -548,10 +547,6 @@ def goal_back(lane, up=False):
                                                   "It may be stopped: /goal resume in its pane starts it" % (lane, "while it waited" if waits else "to bring it a tool"),
                                                   "tools-goal-%s" % halt["id"], wake_existing=True)[0]:
             return
-    person = other or seen[0] == "gone" or seen[0] == "active" and halt.get("stopped")  # who cleared, changed or resumed it
-    if waits and person and row.get("cli") == "codex" and (mesh.read_goal_wait(lane) or {}).get("at") == halt["wait"]:
-        with contextlib.suppress(FileNotFoundError):  # an answer that is still to come would set the old goal again
-            os.remove(mesh.goal_wait_path(lane))
     _note(lane, halt)
 
 
@@ -662,9 +657,13 @@ def after_wait(lane, spend, manual=False):
         state = _goal(lane, row)[0]
         return "re-armed: its goal is active" if state == "active" else "skipped: %s" % (
             "a person cleared its goal; fleet goal-rearm %s sets it again" % lane if state == "gone" else "its goal is %s" % state)
-    if state != "stopped" or manual:
+    was = None if manual else (mesh.read_goal_wait(lane) or {}).get("codexGoal")  # [session, id], from `fleet-goal wait`
+    changed = was and state not in ("stopped", "unread") and was[0] == row.get("session_id") and was[1] != which
+    if not changed and (state != "stopped" or manual):
         return None
     spend()
+    if changed:  # the re-arm would set the old goal again
+        return "skipped: %s" % ("its goal is active" if state == "active" else "a person cleared or changed its goal; fleet goal-rearm %s sets it again" % lane)
     return "skipped: %s" % ("the add that stopped its goal starts it again" if halt else "a person stopped its goal; /goal resume in its pane starts it")
 
 
@@ -1425,7 +1424,7 @@ def tick():
             halt = row.get(HALTED) if isinstance(row, dict) else None
             back = halt and (halt.get("unsent") or not _waits_on(lane, row))
             if back and not _alive(lane, row):  # one that is down gets it back with its start, which nobody may ask for
-                back = _tell_stuck(lane, row) if (halt.get("tries") or halt.get("over")) and "wait" in halt and not _over(row) and _goal(lane, row)[0] != "active" else None
+                back = _tell_stuck(lane, row) if (halt.get("tries") or halt.get("over")) and "wait" in halt and not _over(row) and _goal(lane, row)[0] in ("stopped", "unread") else None
         except Wait:
             continue
         except Exception as e:  # noqa: BLE001  one lane's damaged record is not the others'

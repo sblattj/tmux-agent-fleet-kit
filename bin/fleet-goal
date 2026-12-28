@@ -633,7 +633,17 @@ def cmd_wait(args):
         wd = os.path.join(state_root(), 'goal-wait')
         if not os.path.isdir(wd):
             os.makedirs(wd)
-        tmp = os.path.join(wd, '.%s.%d.tmp' % (name, os.getpid()))
+        tmp, cli, of = os.path.join(wd, '.%s.%d.tmp' % (name, os.getpid())), None, None
+        try:  # issue #1172: Codex's re-arm types the goal, but not over one that a person cleared or changed since
+            with open(os.path.join(state_root(), 'roster.json')) as fh:
+                row = json.load(fh)[name]
+            cli = row.get('cli')
+            if cli == 'codex':
+                sys.path.insert(0, os.environ['FLEET_GOAL_LIB'])
+                import fleet_codex_goal
+                of = fleet_codex_goal.goal_row(name, row.get('session_id'))
+        except Exception:
+            pass  # not known: the re-arm goes on as before
         with open(tmp, 'w') as fh:
             m = {'lane': name, 'goal': os.path.abspath(path), 'calls': ids, 'at': now(),
                  'reportTo': d.get('reportTo') or '', 'goalMtime': os.path.getmtime(path)}
@@ -641,6 +651,8 @@ def cmd_wait(args):
                 m['holds'] = dict((i, holds[i]) for i in ids if i in holds)
                 if all(i in holds and str(reasons.get(i)).strip().lower() == 'fleet resume' for i in ids):
                     m['resume'] = True  # issue #1053: fleet resume itself re-arms it
+            if of:
+                m['codexGoal'] = [row.get('session_id'), of[-1]]
             if loop_key:  # issues #272, #273: a wake for this loop re-arms; tick parks while the loop still waits
                 m.update({'prLoop': loop_key, 'prLoopState': loop_state})
             if shared:  # issue #496
@@ -650,8 +662,6 @@ def cmd_wait(args):
         os.rename(tmp, os.path.join(wd, name + '.json'))
         print('re-arm: the next message to %s types this goal back' % name)
         try:  # issue #1172: Codex and OpenCode go on with a goal by themselves, so it stops until the wait is over
-            with open(os.path.join(state_root(), 'roster.json')) as fh:
-                cli = json.load(fh)[name].get('cli')
             if cli in ('codex', 'opencode'):
                 apply = os.path.join(os.environ['FLEET_GOAL_LIB'], 'fleet_tools_apply.py')
                 subprocess.run([sys.executable, apply, 'wait-pause', name], env=dict(os.environ, FLEET_STATE=state_root()),
