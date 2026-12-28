@@ -13,7 +13,8 @@
 #     refreshing installers. A failure exits nonzero. Rerun fleet update after fixing the cause.
 #     Then the bin symlinks in $FLEET_PREFIX/bin (default ~/.local/bin)
 #     that already point into ROOT are refreshed, and `tafk` is added next to a `fleet` link that points here, the rules layer is re-rendered
-#     (install/rules.sh refresh, from the new tree: also the installed role files of every CLI and the agy skill copies, issue #625),
+#     (install/rules.sh refresh, from the new tree: also everything an install copied for each CLI: role files, agy skills, Codex deny rules, OpenCode
+#     plugins; issues #625 and #542),
 #     and the Claude Code plugin is checked (issue #284): when the fleet-kit marketplace in
 #     ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json is a directory that no longer exists (the checkout was moved or
 #     deleted), it is re-pointed here (install/claude.sh --plugin-only: `claude plugin marketplace add ROOT`); when it
@@ -24,6 +25,8 @@
 #   Already current: resume any installed migration and refresh its links and rules, then check the
 #     Claude plugin marketplace and the info panes. Prints "already at vX.Y.Z" on success. An installed migration can
 #     also recover locally if the latest release cannot be checked.
+#   A CLI whose files could not be refreshed (issue #542) is named in a "STILL OLD:" line with the command to run; the
+#     others are still refreshed, the last line says so, and the exit code is 4 instead of 0.
 #   --to TAG: select an exact stable or vX.Y.Z-rc.N tag on origin (Git checkouts only).
 #   --check: report versions and any pending migration in the installed release; writes nothing.
 #   --dry-run: fetch or download the destination into scratch storage to preview its migration.
@@ -62,7 +65,7 @@ update_main() {
   local python_prefix="fleet update: "
   [ "$dry" = 0 ] || python_prefix="fleet update: real update would refuse: "
   fleet_python_check "$python_prefix" "; nothing changed" || return $?
-  STAGE=
+  STAGE= REFRESH_RC=0
   T=${FLEET_UPDATE_TIMEOUT:-20}
   REPO=${FLEET_UPDATE_REPO:-sblattj/tmux-agent-fleet-kit}
   PREFIX_BIN=${FLEET_PREFIX:-$HOME/.local}/bin
@@ -71,9 +74,10 @@ update_main() {
   if [ "$refresh" = 1 ]; then
     relink 0
     # issue #540: a saved name wins over the environment, which a long-lived tmux server can hold stale
-    FLEET_RULES_KEEP_SAVED=1 FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || return 1
+    FLEET_RULES_KEEP_SAVED=1 FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || REFRESH_RC=$?
+    [ "$REFRESH_RC" = 0 ] || [ "$REFRESH_RC" = 4 ] || return 1
     refresh_plugin 0
-    return 0
+    return "$REFRESH_RC"
   fi
   local top
   top=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)
@@ -228,7 +232,15 @@ print(s.get("path","") if s.get("source")=="directory" else (json.dumps(s) if s 
   [ -n "$src" ] || return 0
   if [ -d "$src" ] && [ "$(cd "$src" && pwd -P)" = "$ROOT" ]; then echo "unchanged: claude plugin marketplace fleet-kit -> $ROOT"; return 0; fi
   local a=(--plugin-only --no-desks); [ "$dry" = 1 ] && a+=(--dry-run)
-  bash "$ROOT/install/claude.sh" "${a[@]}" || echo "WARN: the claude plugin check failed; rerun: fleet install claude --no-desks" >&2
+  bash "$ROOT/install/claude.sh" "${a[@]}" && return 0
+  echo "WARN: the claude plugin check failed; rerun: fleet install claude --no-desks" >&2
+  [ "$dry" = 0 ] || return 0
+  local flag= real
+  real=$(python3 -c 'import os,sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "$st")
+  # settings.json from your dotfiles: the installer writes it only with this flag
+  if [ -L "$st" ] || git -C "$real" rev-parse --show-toplevel >/dev/null 2>&1; then flag=" --allow-git-dir"; fi
+  echo "STILL OLD: claude loads the fleet plugin from $src, not from this kit; fix what the lines above name, then run: fleet install claude --no-desks$flag" >&2
+  [ "$REFRESH_RC" != 0 ] || REFRESH_RC=4
 }
 
 # The destination release owns the migration. A same-version call lets it resume
@@ -304,7 +316,7 @@ update_current() {
     recover_migration "$cur" "$dry"
     refresh_plugin "$dry"  # a stale marketplace is fixed even when the kit is current (#284)
     restart_panes "$dry"  # issue #813: a pane an older update left behind
-    echo "$line"
+    finish "$line"
   fi
 }
 
@@ -496,10 +508,20 @@ restart_panes() {  # issue #813: the info panes, from the new tree; bounded, nev
 }
 
 refresh_rules() {
-  if [ "$1" = 1 ]; then echo "would refresh: the fleet rules layer, the installed role files and the agy skill copies (install/rules.sh refresh)"; return 0; fi
+  if [ "$1" = 1 ]; then echo "would refresh: the fleet rules layer, the installed files of every CLI (install/rules.sh refresh)"; return 0; fi
   [ -f "$ROOT/install/rules.sh" ] || return 0
   # issue #540: a saved name wins over the environment, which a long-lived tmux server can hold stale
-  FLEET_RULES_KEEP_SAVED=1 FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || echo "WARN: fleet rules refresh failed; rerun: fleet rules refresh" >&2
+  FLEET_RULES_KEEP_SAVED=1 FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || REFRESH_RC=$?
+  case $REFRESH_RC in 0|4) ;; *) echo "WARN: fleet rules refresh failed; rerun: fleet rules refresh" >&2 ;; esac
+}
+
+# issue #542: the last line of an update. When a CLI kept old files it says so and the update exits 4, never 0.
+finish() {
+  case $REFRESH_RC in
+    0) echo "$1" ;;
+    4) echo "$1, but not every CLI has the new files: run the command in each STILL OLD line above"; return 4 ;;
+    *) echo "$1, but the rules, role files and skills are still old: fix the error above, then run: fleet rules refresh"; return 4 ;;
+  esac
 }
 
 update_git() {
@@ -613,7 +635,7 @@ update_git() {
   refresh_rules 0
   refresh_plugin 0
   restart_panes 0
-  echo "updated: $cur -> $latest ($ROOT)"
+  finish "updated: $cur -> $latest ($ROOT)"
 }
 
 stage_copied_release() {
@@ -687,7 +709,7 @@ update_tree() {
   refresh_rules 0
   refresh_plugin 0
   restart_panes 0
-  echo "updated: $cur -> $latest ($ROOT; the old tree is kept at $prev)"
+  finish "updated: $cur -> $latest ($ROOT; the old tree is kept at $prev)"
 }
 
 update_main "$@"

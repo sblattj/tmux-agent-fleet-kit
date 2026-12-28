@@ -9,7 +9,8 @@ installed one while CLAUDE_CODE_EXECUTABLE / CODEX_PATH is unset. Asks the npm r
 One line per kit file the installers place, with a verdict:
   linked    a symlink into this kit checkout (always current)
   copied    a copy identical to this kit
-  stale     a copy identical to an older kit release (vX.Y.Z or an rc), a codex CLI whose catalog lacks the model a
+  stale     a copy identical to an older kit release (vX.Y.Z or an rc), a CLI whose kit files an older kit wrote
+            last (cli-files, issue #542: fleet update could not refresh it; fix with fleet install CLI), a codex CLI whose catalog lacks the model a
             codex lane would get (issue #669), or a live desk running role text older than the
             kit's roles/<role>.md (issue #590: fix with fleet desks restart NAME), or a whosaid older than the
             version outbox.json needs (issue #599: 1.64.0 for send --approval-file, 1.65.0 for drafts stage-file or
@@ -326,6 +327,64 @@ def cli_in_use(cli):
     if fp:
         return True, "kit files found: " + fp
     return False, "no install marker, no %s lane in the roster, no kit files in its config" % cli
+
+
+def check_cli_files():
+    """Issue #542: a CLI whose kit files were last written by an older kit than this one. The installers and every
+    refresh (install/rules.sh) write that version to installed/<cli>; a marker with no version says nothing."""
+    out, listed, kit = [], setting_clis(), version_tuple(kit_version())
+    for cli in ("claude", "codex", "opencode", "kiro", "agy"):
+        path = os.path.join(config_dir(), "installed", cli)
+        if listed is not None and cli not in listed:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                have = (f.read().split() or [""])[0]
+        except OSError:
+            continue
+        if kit and version_tuple(have) and version_tuple(have) < kit and cli_bin(cli):  # a removed CLI needs nothing
+            fix = "fleet install %s --no-desks" % cli
+            if cli == "agy" and git_root(os.path.join(agy_config(), "skills")):
+                fix += " --allow-git-dir"  # the installer refuses a git repo without it (issue #81)
+            skills = os.path.join(agy_config(), "skills")
+            have_skills = [n for n in os.listdir(KIT_SKILLS) if os.path.lexists(os.path.join(skills, n))]
+            linked = [n for n in have_skills if os.path.islink(os.path.join(skills, n))]
+            if cli == "agy" and linked == have_skills and any(
+                    os.path.realpath(os.path.join(skills, n)) == os.path.realpath(os.path.join(KIT_SKILLS, n)) for n in linked):
+                fix += " --link"  # without it linked skills turn into copies; with copies among them it replaces those
+            out.append(item("cli-files", "%s files" % cli, path, "stale", fix,
+                            "last written by %s; this kit is v%s%s" % (have, kit_version(), role_files_elsewhere(cli))))
+    return out
+
+
+def role_files_elsewhere(cli):
+    """A hint for a CLI with a marker but no role files where the kit looks: the fix would install a second set there."""
+    var, default, pattern = {
+        "codex": ("CODEX_HOME", ".codex", "fleet-*.config.toml"),
+        "kiro": ("KIRO_HOME", ".kiro", "agents/fleet-*.json"),
+        "agy": ("FLEET_AGY_HOME", ".gemini", "config/agents/fleet-*.md"),
+        "opencode": ("FLEET_OC_CONFIG_DIR", "", "opencode.json"),
+    }.get(cli, (None, None, None))
+    if not var:
+        return ""
+    root = os.environ.get(var) or os.path.join(home(), default)
+    if cli == "opencode" and not os.environ.get(var):
+        root = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home(), ".config"), "opencode")
+    found = glob.glob(os.path.join(glob.escape(root), pattern))
+    if cli == "opencode" and found:
+        try:
+            with open(found[0], encoding="utf-8", errors="replace") as f:
+                found = '"fleet-' in f.read()
+        except OSError:
+            pass
+    if found:
+        return ""
+    return "; no role files in %s: if they are in another folder, set %s to it first" % (root, var)
+
+
+def version_tuple(v):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", v)
+    return tuple(int(x) for x in m.groups()) if m else None
 
 
 def unused_item(cli, path, why):
@@ -1407,13 +1466,17 @@ def check_desk_layout():
 
 
 def codex_bin():
-    """The codex binary a lane would run (lib/fleet_cli_bin.sh order): FLEET_CODEX_BIN, PATH, ~/.codex/bin, ~/.local/bin."""
+    return cli_bin("codex")
+
+
+def cli_bin(cli):
+    """The binary a lane of cli would run (lib/fleet_cli_bin.sh order): FLEET_<CLI>_BIN, PATH, ~/.<cli>/bin, ~/.local/bin."""
     import shutil
-    name = os.environ.get("FLEET_CODEX_BIN") or "codex"
+    name = os.environ.get("FLEET_%s_BIN" % cli.upper()) or ("kiro-cli" if cli == "kiro" else cli)
     hit = shutil.which(name)
     if hit or "/" in name:
         return hit
-    for d in (os.path.join(home(), ".codex", "bin"), os.path.join(home(), ".local", "bin")):
+    for d in (os.path.join(home(), "." + cli, "bin"), os.path.join(home(), ".local", "bin")):
         f = os.path.join(d, name)
         if os.path.isfile(f) and os.access(f, os.X_OK):
             return f
@@ -1788,7 +1851,7 @@ def doctor():
     agy, why = cli_in_use("agy")
     if not agy and os.path.isdir(agy_config()):
         items.append(unused_item("agy", agy_config(), why))
-    items += check_skills() + check_rules(claude) + check_bins()
+    items += check_cli_files() + check_skills() + check_rules(claude) + check_bins()
     items += check_desk_layout()  # issue #674
     items += check_cred_env()  # issue #875
     if claude:

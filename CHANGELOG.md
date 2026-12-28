@@ -55,6 +55,16 @@
   - When the check itself fails or takes too long, the command is refused.
   - It normalizes control characters before matching.
   - A Kiro role with hooks of its own can now run over ACP, and a project's own `.kiro/hooks` now run in ACP lanes too.
+- After `fleet update` every installed CLI has the new version's files, or the update names the CLI that doesn't (fixes #542).
+  - Codex's outbox deny rules and the OpenCode goal and compact plugins (with the `/goal` entry) stayed on the old version. They are refreshed now, only for a CLI the kit was installed for. A failed re-point of Claude's plugin counts too.
+  - A CLI that can't be refreshed, for example because `opencode.json` has a comment in it, a download fails, or its folder can't be opened or is somewhere else (another `CODEX_HOME`), no longer goes unnoticed or stops the others: a `STILL OLD:` line gives the command to run, and `fleet update` exits 4. The first update to this version still ends with exit 0 and only prints STILL OLD, because the old updater runs it; fix what it names, and running `fleet update` or the named command once more settles it.
+  - A kit file you had edited is still replaced, but the update names it and where your text is kept. That now covers the Antigravity skill copies, which were overwritten with no copy, and the lanes-scope prompts. A skill the kit no longer has is moved to the same backup folder, unless you had edited it. An edited Kiro or Antigravity rule file is copied before a move to lanes scope or an uninstall removes it.
+  - The OpenCode prompts of lanes scope stay as long as `opencode.json` points at them, also after `fleet uninstall`. If a CLI can't be refreshed on a move from lanes to global, the scope stays lanes, and `fleet rules refresh` says so and exits 4.
+  - `claude` is found in `~/.local/bin` when that isn't on PATH, so an update from a plain `ssh` command re-points its plugin too.
+  - A commit of your own in an OpenCode plugin clone gets a branch before the installer moves the clone.
+  - A CLI you removed since keeps its files, and a note says where they are. Nothing is downloaded for it.
+  - After `fleet uninstall`, an update names the CLIs whose role files stay behind on the old version, unless that CLI was removed too.
+  - `fleet doctor install` says when a CLI's files were last written by an older kit.
 
 ## v1.0.49 (2026-12-26)
 

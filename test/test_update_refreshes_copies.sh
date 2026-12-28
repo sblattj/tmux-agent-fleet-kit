@@ -17,8 +17,9 @@ unset CODEX_HOME KIRO_HOME CLAUDE_CONFIG_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_S
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-refreshcopies.XXXXXX")
 tmp=$(cd "$tmp" && pwd -P)
-cleanup() { local rc=$?; rm -rf "${tmp:?}"; exit "$rc"; }
+cleanup() { local rc=$?; own_tmux_clean; rm -rf "${tmp:?}"; exit "$rc"; }
 trap cleanup EXIT
+. "$ROOT/test/own_tmux.sh"  # never the live tmux server
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
@@ -85,7 +86,7 @@ mkdir -p "$H/.config/fleet/lanes" && echo mine > "$H/.config/fleet/lanes/mine.md
 h0=$(snap)
 fleet update --to "v$B" --dry-run > "$tmp/dry.log" 2>&1
 eq "dry run leaves HOME unchanged" "$(snap)" "$h0"
-grep -q 'would refresh: the fleet rules layer, the installed role files and the agy skill copies' "$tmp/dry.log" \
+grep -q 'would refresh: the fleet rules layer, the installed files of every CLI' "$tmp/dry.log" \
   && pass "dry run names the role files and agy skills" || fail "dry run names the role files and agy skills ($(grep 'would refresh' "$tmp/dry.log"))"
 fleet update --to "v$B" > "$tmp/update.log" 2>&1; eq "update exits 0" "$?" 0
 grep -q "^updated: v$A -> v$B" "$tmp/update.log" && pass "update moved the kit" || fail "update moved the kit ($(tail -3 "$tmp/update.log"))"
@@ -125,15 +126,18 @@ for d in "$K"/skills/*/; do n=$(basename "$d")
 done
 eq "link install: every skill still a symlink into the kit" "${bad:-none}" none
 
-# 6. a skills dir inside a git repo: the refresh WARNs and goes on (exit 0); the skill is left as it was
+# 6. a skills dir inside a git repo: the refresh names agy and its command (exit 4, issue #542); the skill is left as it was
 new_home gitdir
 git -C "$H" init -q
 inst agy --allow-git-dir
-fleet update --to "v$B" > "$tmp/update.log" 2>&1; eq "git dir: update exits 0" "$?" 0
+fleet update --to "v$B" > "$tmp/update.log" 2>&1; eq "git dir: update exits 4" "$?" 4
 grep -q '^WARN: the agy skills in .* were not refreshed; rerun: fleet install agy --no-desks' "$tmp/update.log" \
   && pass "git dir: WARN names the rerun command" || fail "git dir: WARN names the rerun command ($(grep -i warn "$tmp/update.log" | head -2))"
+grep -q '^STILL OLD: agy .*run: fleet install agy --no-desks --allow-git-dir$' "$tmp/update.log" \
+  && pass "git dir: the exact command is named" || fail "git dir: the exact command is named ($(tail -2 "$tmp/update.log"))"
 eq "git dir: skill left as it was" "$(state "$H/.gemini/config/skills/running-the-decisions-desk/SKILL.md")" stale
 eq "git dir: agy agent still refreshed" "$(state "$H/.gemini/config/agents/fleet-decide.md")" fresh
 
+own_tmux_check
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAILED"
 [ "$fails" = 0 ]

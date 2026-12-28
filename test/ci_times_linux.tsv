@@ -733,3 +733,4 @@ test_relay_reach_roles.py	17.0
 test_agy_role_guard.sh	12.0
 test_agy_role_guard_live.sh	0.0
 test_kiro_role_guard.py	15.0
+test_update_every_cli.sh	470.0
