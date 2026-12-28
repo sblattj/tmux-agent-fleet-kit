@@ -6136,8 +6136,10 @@ Parts 4 to 6 below are how a launch uses the first two.
   OpenCode's goal plugin does the same and marks its texts (`synthetic`, `metadata["opencode-goal-plugin"].kind: continuation`); by that same rule those
   don't count. Codex leaves no pause between two such turns and OpenCode a second or two, so the add stops the goal (#1171, #1175): `/goal halt` on
   OpenCode, `/goal pause` typed into Codex's empty input box, once for each add, only from an open turn of an agreed lane, then up to 180 s
-  (`FLEET_TOOLS_HALT_WAIT`) for that turn to end. The row's `toolsHalt` `{id, at}` is written before the halt and goes when the goal is seen running again (or
-  is met or gone). `/goal resume` comes with the lane's start, at the end of each run, and from the tick after a run that was killed, also in a lane without an add.
+  (`FLEET_TOOLS_HALT_WAIT`) for that turn to end. The row's `toolsHalt` `{id, at, goal}` is written before the halt and goes when the goal is seen running again (or
+  is met, gone or another one than `goal`). `/goal resume` comes with the lane's start, at the end of each run, and from the tick after a run that was killed, also in a
+  lane without an add. When it doesn't take five times, ROUTE hears once that the goal stays stopped. Known limit: a goal that a human pauses while the note is there
+  looks the same as one the kit stopped, and is started again.
 - A parked lane is opened for it when it waits for this ask, or asked and has no goal file; any other gets it at its next start.
 - **Refused before anything is changed:** a lane with the desktop (it needs a fresh lane), a paused fleet, a lane without a session id,
   and all that 7 refuses. A pause, a `fleet tmux-socket restart`, a lane lock somebody holds or a roles.toml that breaks later only

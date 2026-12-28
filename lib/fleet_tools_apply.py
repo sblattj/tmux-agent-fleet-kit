@@ -57,6 +57,7 @@ LEFT_OUT = "its last start left it out"
 HTTP_WAIT = 20  # seconds an OpenCode server gets to connect its MCP servers after a start
 HALTED = "toolsHalt"  # the row's note that an add stopped the lane's goal: it stays until the goal runs again
 HALT_WAIT = 180  # seconds a stopped lane's open turn gets to end
+BACK_WAIT, BACK_TRIES = 15, 5  # seconds for a goal to stop or to run again; how often its start is tried before ROUTE is told
 
 
 class Wait(Exception):
@@ -327,6 +328,16 @@ def _goal(lane, row):
     return goal_state.file_state(row.get("dir"), row.get("session_id"))
 
 
+def _goal_id(row, lane):
+    if row.get("cli") == "codex":
+        return (codex.goal_row(lane, row.get("session_id")) or [None])[-1]
+    try:
+        with open(goal_state.state_file(row.get("dir"), row.get("session_id")), encoding="utf-8") as f:
+            return next(g.get("goalId") for g in json.load(f)["goals"] if g.get("sessionID") == row.get("session_id"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return None
+
+
 def _type(lane, row, word):
     """/goal WORD into Codex's own input box, also while a turn is open, and only when nobody typed there."""
     def ours():
@@ -341,7 +352,7 @@ def _type(lane, row, word):
 
 
 def _goal_command(lane, row, word, until):
-    """/goal WORD, and up to 15 s for the state it should bring."""
+    """/goal WORD, and up to BACK_WAIT for the state it should bring."""
     def send():  # OpenCode's answer comes only when a turn is over: nobody waits for it
         try:
             oc._ask(row.get("port"), "/session/%s/command" % row.get("session_id"), time.monotonic() + 60, body={"command": "goal", "arguments": word})
@@ -351,7 +362,7 @@ def _goal_command(lane, row, word, until):
         _type(lane, row, "pause" if word == "halt" else word)
     else:
         threading.Thread(target=send, daemon=True).start()
-    end = time.monotonic() + 15
+    end = time.monotonic() + BACK_WAIT
     while _goal(lane, row) != until and time.monotonic() < end:
         time.sleep(0.1)
     return _goal(lane, row) == until
@@ -366,8 +377,10 @@ def _may_halt(lane, row, m):
 
 def _halt(lane, m):
     """Stop the lane's goal, once for each add, and wait for its open turn to end. -> what closeable says then"""
+    which = _goal_id(_row(lane), lane)
+
     def note(row, tools, m):
-        m["halted"], row[HALTED] = True, {"id": m["id"], "at": time.time()}  # first: a run that is killed now leaves the goal to the next
+        m["halted"], row[HALTED] = True, {"id": m["id"], "at": time.time(), "goal": which}  # first: a run that is killed now leaves the goal to the next
     _edit(lane, note)
     _die("halt")
     done, why = _goal_command(lane, _row(lane), "halt", "stopped"), "its goal could not be stopped"
@@ -382,16 +395,30 @@ def _halt(lane, m):
 
 
 def goal_back(lane, up=False):
-    """The goal that an add stopped runs again; one that is met or gone by now stays so. The note goes only when that is seen."""
+    """The goal that an add stopped runs again; one that is met, gone or not that one by now stays so. The note goes when that is
+    seen, or when ROUTE has heard that the goal can't be started."""
     row = _row(lane)
+    halt = row.get(HALTED)
     try:
-        if not row.get(HALTED) or not (up or _alive(lane, row)):  # one that is down gets it back with its start
+        if not halt or not (up or _alive(lane, row)):  # one that is down gets it back with its start
             return
     except Wait:
         return
-    if _goal(lane, row) == "stopped" and not _goal_command(lane, row, "resume", "active"):
-        mesh.log("tools-apply %s: its goal could not be started again; the next run tries once more" % lane)
-        return
+    end = time.monotonic() + 3
+    while _goal(lane, row) is None and time.monotonic() < end:  # its file is being written, or it has none
+        time.sleep(0.2)
+    tries = halt.get("tries") or 0
+    other = len({halt.get("goal"), _goal_id(row, lane), None}) > 2  # an id that can't be read says nothing
+    if _goal(lane, row) == "stopped" and not other and not (tries < BACK_TRIES and _goal_command(lane, row, "resume", "active")):
+        def again(roster):
+            (roster.get(lane, {}).get(HALTED) or {})["tries"] = tries + 1
+            return roster
+        fleet_roster.update(again, launch.state_dir())
+        mesh.log("tools-apply %s: its goal could not be started again (%d)" % (lane, tries + 1))
+        if tries + 1 < BACK_TRIES or not _deliver("fleet", mesh.orch_name(), "The goal of %s was stopped to bring it a tool and could not be started "
+                                                  "again. It stays stopped until somebody types /goal resume in its pane" % lane,
+                                                  "tools-goal-%s" % halt["id"], wake_existing=True)[0]:
+            return
 
     def clear(roster):
         roster.get(lane, {}).pop(HALTED, None)
