@@ -31,7 +31,7 @@ The fleet operating rules every lane loads at start (`rules/AGENTS.fleet.md`) ar
 - Asking DECIDE in plain text instead of `decision_open`: put the questions in one numbered "your calls" list.
 
 ## Launching on a goal
-- Write a living goal file (`fleet-goal new <goal.json> --goal "<text>" --report-to ROUTE`), edit it, validate it (`fleet-goal check <goal.json>`), build the condition (`fleet-goal condition <goal.json> > cond.txt`), and launch with `fleet launch [--cli <claude|codex|opencode|kiro|agy>] <name> goal cond.txt`. Only ROUTE launches. The `launching-a-goal-lane` skill (`fleet:launching-a-goal-lane` in Claude Code) has every step.
+- Write a living goal file (`fleet-goal new <goal.json> --goal "<text>" --report-to ROUTE`), edit it, validate it (`fleet-goal check <goal.json>`), build the condition (`fleet-goal condition <goal.json> > cond.txt`), and launch with `fleet launch --tools <names> [--cli <claude|codex|opencode|kiro|agy>] <name> goal cond.txt`. Only ROUTE launches. The `launching-a-goal-lane` skill (`fleet:launching-a-goal-lane` in Claude Code) has every step.
 - No `--cli`: a worker gets `roles.toml` `[cli] worker` (else `[cli] desks`, then Claude). Add `--needs browser` to drive the browser (checks cdp-toolkit on that CLI), `--needs monitor` for the Claude-only Monitor tool.
 
 ## Messaging, per CLI

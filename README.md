@@ -165,7 +165,7 @@ install/claude.sh --no-cdp-toolkit                # skip installing the pinned c
 fleet desks up --dir ~/work/project              # the five desks (the installer already ran it; rerun for another --dir): deskA (AUTH over ROUTE | DECIDE), deskB (INBOX), deskC (OUTBOX)
 fleet-goal new /tmp/lane-a.goal.json --goal "..." --report-to ROUTE
 fleet-goal condition /tmp/lane-a.goal.json --report-to ROUTE > /tmp/lane-a.cond.txt
-fleet launch lane-a goal /tmp/lane-a.cond.txt     # roles.toml [cli] worker, then desks, then claude; --cli C picks one, --needs browser checks that CLI, --needs monitor selects Claude
+fleet launch lane-a goal /tmp/lane-a.cond.txt     # roles.toml [cli] worker, then desks, then claude; --cli C picks one, --tools says what it may need, --needs browser checks that CLI, --needs monitor selects Claude
 ```
 
 Claude Code skills come from the plugin, so nothing is copied into `~/.claude/skills`: the installer runs `claude plugin marketplace add <this checkout>` and `claude plugin install fleet@fleet-kit --scope user`, and the plugin reads `skills/` straight from this checkout, so `fleet update` moves them. A rerun sees the plugin and runs nothing. Each `claude` call is bounded by `FLEET_CLAUDE_CALL_TIMEOUT` (default 60 seconds); a failed or timed-out call, or no `claude` on PATH, is a WARN with the command to run by hand, and the rest of the install goes on. If the plugin's checkout was moved or deleted (the `fleet-kit` marketplace dir is gone, and Claude Code keeps serving its cached copy of the old plugin), the installer re-points it here with `claude plugin marketplace add <this checkout>`, which re-points the marketplace in place, no `marketplace remove` needed. If the plugin loads from another checkout that still exists, or is disabled, the installer says so, leaves it, and prints the one command that moves it. `--link` has no effect for Claude Code (it still applies to Antigravity).
@@ -501,6 +501,29 @@ A lane can get the MCP servers its role needs straight from `fleet launch`, over
 | browse | owns the shared browser: does the coordination desks' browser tasks, reaps agent-origin tabs of gone lanes, relaunches the port | same as decide |
 | outbox | owns every message to people from draft to sent; sends a version only after the human typed `send NUMBER` in DECIDE or in the info pane's outbox view, and only when the box turned sending on | same as decide |
 | worker | runs one goal, reports to ROUTE, asks DECIDE | `fleet launch`, `park`, `stop`, `reopen` |
+
+#### Which tools a lane gets
+
+A lane that starts with fewer tools has a smaller first request. So ROUTE says what a new worker or probe may need, and a launch by ROUTE without that is refused with this list (#1168):
+
+| `--tools` | When |
+|---|---|
+| `base` | always in it: files, the shell, the fleet's own tools |
+| `agents` | it sends out helpers of its own (brings `web`) |
+| `web` | it searches or reads the web, without helpers |
+| `skills` | it works by skills, a release for example |
+| `browser` | it works on a web site in the browser |
+| `desktop` | it works this Mac's screen; can't be added later |
+| `mcp:NAME`, `tool:NAME` | one MCP server this box has, one tool workers start without |
+| `all` | everything, when you can't tell |
+
+```bash
+fleet launch --tools base,agents fix-login goal /tmp/fix-login.cond.txt
+```
+
+`"tools": ["base", "agents"]` in the goal file (`fleet-goal new --tools base,agents`) is the same answer. A probe takes one too, from a read-only list: `base`, `web`, `advisor`, `mcp:NAME` for a server `mcp.json` lists for probes, or `all` of these. `fleet pr-loop start` and `sweep` take `--tools` for the PR lanes they open.
+
+Nobody asks you: a launch from your own shell works without an answer, and so do the timers, the shared PR lanes and every lane that starts again. `fleet ls` marks such a lane `all(unanswered)`. A lane that turns out to need more asks for it (`fleet tools ask`, a probe with `probe_tool_ask`).
 
 #### Lean probes
 

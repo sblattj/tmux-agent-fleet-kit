@@ -576,7 +576,7 @@ t "--role listener launch: no roster entry" bash -c '! jq -e "has(\"LST\")" "$1"
 for f in route.md route.codex.toml inbox.md inbox.codex.toml decide.md decide.codex.toml; do  # issue #967
   t "#967 roles/$f hands no browser task to the retired BROWSE desk" bash -c '! grep -q "to BROWSE" "$1"' _ "$ROOT/roles/$f"
 done
-t "#967 roles/route.md points browser work at a browser worker lane or a browser job" grep -q "needs browser.*fleet browser-job request" "$ROOT/roles/route.md"
+t "#967 roles/route.md points browser work at a browser worker lane or a browser job" grep -q "tools base,browser.*fleet browser-job request" "$ROOT/roles/route.md"
 
 # #973: the compaction steer keeps state persisted nowhere else and ends with the reload line
 for k in "shown-number map" "standing instructions" "read but not yet handled" "Reload the desk skill, then run fleet decisions queue --receipt before acting."; do

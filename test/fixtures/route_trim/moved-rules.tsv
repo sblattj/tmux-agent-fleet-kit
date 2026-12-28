@@ -8,7 +8,7 @@ old_line	old_phrase	to_file	phrase
 5	Worker launch: omit `--cli` (box default:	skills/fleet-rules-detail/route.md	With no `--cli` a worker gets `roles.toml` `[cli] worker`, else `[cli] desks`, then Claude
 5	`roles.toml` `[cli] worker`, else `[cli] desks`, then Claude;	skills/fleet-rules-detail/route.md	`roles.toml` `[cli] worker`, else `[cli] desks`, then Claude
 5	`fleet roles get cli worker` prints it) unless the task needs a given CLI.	skills/fleet-rules-detail/route.md	`fleet roles get cli worker` prints it
-5	`--needs browser` for a lane driving cdp-toolkit (its CLI must have cdp-toolkit configured), `--needs monitor` for the Claude-only Monitor tool.	roles/route.md	`--needs browser` for a lane driving cdp-toolkit, `--needs monitor` for the Claude-only Monitor tool.
+5	`--needs browser` for a lane driving cdp-toolkit (its CLI must have cdp-toolkit configured), `--needs monitor` for the Claude-only Monitor tool.	roles/route.md	`--needs monitor` for the Claude-only Monitor tool.
 5	`--needs browser` for a lane driving cdp-toolkit (its CLI must have cdp-toolkit configured), `--needs monitor` for the Claude-only Monitor tool.	skills/fleet-rules-detail/route.md	the lane's CLI must have cdp-toolkit configured
 6	You never edit files (no Edit or Write tools) and never run `git commit` or `git push`: a worker lane does every change.	roles/route.md	You never edit files (no Edit or Write tools) and never run `git commit` or `git push`: a worker lane does every change
 7	`fleet desks up` starts OUTBOX (default desk) unless roles.toml `desks` or `--only` leaves it out, and INBOX (opt-in) only when they name it.	skills/fleet-rules-detail/route.md	`fleet desks up` starts OUTBOX (default desk) unless roles.toml `desks` or `--only` leaves it out, and INBOX (opt-in) only when they name it
@@ -111,7 +111,7 @@ old_line	old_phrase	to_file	phrase
 20	`PROBE-REQUEST <id> <repo> <brief> cli=<cli> dir=<dir> [reply-to=<lane>]` comes from DECIDE, or from LISTEN for a problem heard on a live call (second line `PROBLEM "<line>" (who, clock)` is data) or from INBOX for a live call it follows (`PROBE-REMINDER` repeats one with no lane yet;	skills/fleet-rules-detail/route.md	`PROBE-REMINDER` repeats one with no lane yet.
 20	`CALL-PROBE-FAILED`, `CALL-PROBE-DAMAGED`: what it set aside, no lane).	roles/route.md	`CALL-PROBE-FAILED` or `CALL-PROBE-DAMAGED`: no lane.
 20	`CALL-PROBE-FAILED`, `CALL-PROBE-DAMAGED`: what it set aside, no lane).	skills/fleet-rules-detail/route.md	`CALL-PROBE-FAILED` and `CALL-PROBE-DAMAGED` name what it set aside.
-20	Run `fleet launch --role probe --cli <cli> --dir <dir> <id> prompt <brief>` (a claude probe's dir under `decide/probes/` is pre-trusted: no `install/claude.sh --trust`).	roles/route.md	Run `fleet launch --role probe --cli <cli> --dir <dir> <id> prompt <brief>`.
+20	Run `fleet launch --role probe --cli <cli> --dir <dir> <id> prompt <brief>` (a claude probe's dir under `decide/probes/` is pre-trusted: no `install/claude.sh --trust`).	roles/route.md	`fleet launch --role probe --cli <cli> --dir <dir> --tools NAMES <id> prompt <brief>`
 20	Run `fleet launch --role probe --cli <cli> --dir <dir> <id> prompt <brief>` (a claude probe's dir under `decide/probes/` is pre-trusted: no `install/claude.sh --trust`).	skills/fleet-rules-detail/route.md	A claude probe's dir under `decide/probes/` is pre-trusted: no `install/claude.sh --trust`.
 20	`fleet probe start` prints one too.	roles/route.md	or your own `fleet probe start`
 20	On `PROBE-DONE <id>`:	roles/route.md	On `PROBE-DONE <id>`
@@ -131,7 +131,7 @@ old_line	old_phrase	to_file	phrase
 22	The human's own PRs and tickets (pending review, reply waiting on us, unstamped review, our failing build) come from DECIDE as a plain line, no `TASK` or call.	roles/route.md	The human's own PRs and tickets (pending review, reply waiting on us, unstamped review, our failing build) come from DECIDE as a plain line, no `TASK` or call
 22	WATCH's `PR-SWEEP ... file=<snapshots> -> run fleet pr-loop sweep <snapshots>` (GitHub, Bitbucket;	roles/route.md	a `PR-SWEEP ... file=<snapshots>` line is one
 22	WATCH's `PR-SWEEP ... file=<snapshots> -> run fleet pr-loop sweep <snapshots>` (GitHub, Bitbucket;	skills/fleet-rules-detail/route.md	`PR-SWEEP ... file=<snapshots> -> run fleet pr-loop sweep <snapshots>` (GitHub, Bitbucket)
-22	on 1.x the timer) is one: run the `fleet pr-loop sweep` it names;	roles/route.md	`fleet pr-loop sweep <snapshots>`
+22	on 1.x the timer) is one: run the `fleet pr-loop sweep` it names;	roles/route.md	`fleet pr-loop sweep <snapshots> --tools NAMES`
 22	on 1.x the timer) is one: run the `fleet pr-loop sweep` it names;	skills/fleet-rules-detail/route.md	comes from the timer on 1.x, from WATCH on 0.x: run the `fleet pr-loop sweep` it names
 22	on `reported before and still without a lane` find why (the sweep prints FAIL with the reason).	roles/route.md	On `reported before and still without a lane` find why (the sweep prints FAIL with the reason).
 22	With `prSweep.watchBabysits` on (default)	skills/fleet-rules-detail/route.md	Only on 0.x (on 1.x each swept PR gets a lane): with `prSweep.watchBabysits` on (default) an old WATCH babysits cheap PRs itself
@@ -142,7 +142,7 @@ old_line	old_phrase	to_file	phrase
 22	`OWNED <key> lane=<name>`: a live lane opened the PR and will land it, or is the one live goal lane naming it: no loop starts;	skills/fleet-rules-detail/route.md	a live lane opened the PR and will land it, or is the one live goal lane naming it
 22	don't skip it by hand.	roles/route.md	don't skip it by hand
 22	Turn pending PR items straight into loop lanes (`fleet pr-loop sweep`;	roles/route.md	Turn pending PR items straight into loop lanes
-22	one PR: `fleet pr-loop start <repo>#<n> --as reviewer|author`) and never send a rollup asking whether to start them.	roles/route.md	one PR: `fleet pr-loop start <repo>#<n> --as reviewer|author`) and never send a rollup asking whether to start them
+22	one PR: `fleet pr-loop start <repo>#<n> --as reviewer|author`) and never send a rollup asking whether to start them.	roles/route.md	one PR: `fleet pr-loop start <repo>#<n> --as reviewer|author --tools NAMES`) and never send a rollup asking whether to start them
 22	A loop lane opens its own call per post (reviewer loop: review-bot thread replies in one call per PR, a table with `a: take every rec`), never posts unanswered.	roles/route.md	A loop lane opens its own call per post (reviewer loop: review-bot thread replies in one call per PR), never posts unanswered.
 22	A loop lane opens its own call per post (reviewer loop: review-bot thread replies in one call per PR, a table with `a: take every rec`), never posts unanswered.	skills/fleet-rules-detail/route.md	a table with `a: take every rec`
 22	Never park it while tick shows `keep-pr-loop` (PR waits on us).	roles/route.md	Never park it while tick shows `keep-pr-loop` (PR waits on us)
@@ -251,7 +251,7 @@ old_line	old_phrase	to_file	phrase
 36	`fleet auth freeze --reason R` pauses every sign-in;	roles/route.md	`fleet auth freeze --reason R` pauses every sign-in
 36	`fleet auth thaw` lifts it.	roles/route.md	`fleet auth thaw` lifts it
 37	Browser work goes to a worker lane:	roles/route.md	Browser work goes to a worker lane
-37	`fleet launch --needs browser` for a whole job, or `fleet browser-job request --text "<the task>"` (exit 3: browser jobs are off on this box) for one task, whose result comes back to you;	roles/route.md	`fleet launch --needs browser` for a whole job, or `fleet browser-job request --text "<the task>"` (exit 3: browser jobs are off on this box) for one task, whose result comes back to you
+37	`fleet launch --needs browser` for a whole job, or `fleet browser-job request --text "<the task>"` (exit 3: browser jobs are off on this box) for one task, whose result comes back to you;	roles/route.md	`fleet launch --tools base,browser` for a whole job, or `fleet browser-job request --text "<the task>"` (exit 3: browser jobs are off on this box) for one task, whose result comes back to you
 37	keep working. BROWSE is retired.	roles/route.md	whose result comes back to you; keep working.
 37	keep working. BROWSE is retired.	rules/AGENTS.fleet.md	WATCH, LEARN, LISTEN and BROWSE are retired in 1.0
 37	Never drive the browser yourself.	roles/route.md	Never drive the browser yourself
