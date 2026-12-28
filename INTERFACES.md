@@ -6145,7 +6145,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   A halt counts as sent from Codex's Enter, or from OpenCode's connection on; any doubt counts as sent. One that failed before that uses nothing up: the
   note goes and the next run tries again. The mark's `stops` counts those tries, and after five ROUTE hears once that the goal couldn't be stopped and the tool
   comes at the next start. The row's `toolsTyped` `{pane, text}` is written before the first key goes into Codex's box; after a failed try it
-  says what is left there (all of it when the screen can't be read). The next run takes that out, only when the box holds exactly that and nobody types; anything
+  says what is left there (all of it when the screen can't be read or other text is in the box). The next run takes that out, only when the box holds exactly that and nobody types; anything
   else is a person's and stays. Until the box is empty `toolsHalt` stays too, with `unsent`: what is there can be our command with a person's edits,
   whose Enter could still send it, and then the goal is started again. After five looks both notes go, and ROUTE hears that the goal may be stopped.
   Known limits: when only `/goal` was left of our command and a person replaces it by the same word, theirs is taken out. A goal that a human pauses while the note is there looks the same as one the kit stopped, and is started again. Between that last look and
