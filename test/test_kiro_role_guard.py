@@ -166,7 +166,7 @@ class CannotDecide(Base):
         kit = self.tmp / "kit"
         (kit / "lib").mkdir(parents=True)
         (kit / "roles").mkdir()
-        for f in ("fleet_role_guard.py", "fleet_guard_heredoc.py", "fleet_guard_control.py"):
+        for f in ("fleet_role_guard.py", "fleet_guard_heredoc.py", "fleet_guard_control.py", "fleet_state_guard.py"):
             shutil.copy(ROOT / "lib" / f, kit / "lib" / f)
         shutil.copy(ROOT / "roles/auth.guard.json", kit / "roles/auth.guard.json")
         hook = guard.kiro_entry("auth", str(kit))
