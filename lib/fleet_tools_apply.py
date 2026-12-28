@@ -55,6 +55,7 @@ _mark = asks._record
 TRIES = 3
 LEFT_OUT = "its last start left it out"
 HTTP_WAIT = 20  # seconds an OpenCode server gets to connect its MCP servers after a start
+TYPED = "toolsTyped"  # {pane, text}: the command being typed into Codex's box, noted before the first key and gone when none of it is left there
 HALTED = "toolsHalt"  # the row's note that an add stopped the lane's goal: it stays until the goal runs again
 HALT_WAIT = 180  # seconds a stopped lane's open turn gets to end
 BACK_WAIT, BACK_TRIES = 15, 5  # seconds for a goal to stop or to run again; how often its start is tried before ROUTE is told
@@ -333,33 +334,67 @@ def _goal(lane, row):
     return (goal_state.file_state(row.get("dir"), row.get("session_id")) or "unread", mine[0]) if mine else ("gone", None)
 
 
-def _type(lane, row, word, look):
+def _ours(lane, row):
+    now = _row(lane)
+    return now.get("pane") == row.get("pane") and now.get("session_id") == row.get("session_id") and _alive(lane, now)
+
+
+def _typed(lane, what):
+    def edit(roster):
+        if lane in roster:
+            roster[lane].pop(TYPED, None)
+            roster[lane].update({TYPED: what} if what else {})
+        return roster
+    fleet_roster.update(edit, launch.state_dir())
+
+
+def _untype(lane, row):
+    """A command of ours that a failed try left in Codex's box is taken out: it would hold up the next one, and the lane's own messages."""
+    left = row.get(TYPED)
+    try:
+        if left and (left["pane"] != row.get("pane") or codex.take_out(left["pane"], left["text"], lambda: _ours(lane, row))):
+            _typed(lane, None)
+    except Exception as e:  # noqa: BLE001  the note stays, and the next run looks again
+        mesh.log("tools-apply %s: its box could not be cleared: %s: %s" % (lane, type(e).__name__, e))
+
+
+def _type(lane, row, word, look, out):
     """/goal WORD into Codex's own input box, also while a turn is open, and only when nobody typed there."""
-    def ours():
-        now = _row(lane)
-        return now.get("pane") == row.get("pane") and now.get("session_id") == row.get("session_id") and _alive(lane, now)
+    def typing():
+        look()
+        _typed(lane, {"pane": row.get("pane"), "text": "/goal " + word})
     for again in (True, False):
         try:
-            return codex._submit(row.get("pane"), "/goal " + word, 30, ours, look, running=True)
+            codex._submit(row.get("pane"), "/goal " + word, 30, lambda: _ours(lane, row), typing, running=True, entering=lambda: out.append(1))
+            return _typed(lane, None)
         except (RuntimeError, OSError, Wait) as e:
             if not again or codex.CLEARED_OWN not in str(e):  # as in set_goal: a session that just started can drop an Enter
                 return mesh.log("tools-apply %s: /goal %s: %s" % (lane, word, e))
 
 
-def _goal_command(lane, row, word, until, look):
+def _goal_command(lane, row, word, until, look, out):
     """/goal WORD, and up to BACK_WAIT for the state it should bring. look() comes right before it, and raises to send nothing.
-    No error leaves here: whoever asked has a note to take back or a try to count."""
-    def send():  # OpenCode's answer comes only when a turn is over: nobody waits for it
+    `out` stays empty when nothing went out; any doubt fills it. No error leaves here: whoever asked has a note to take back or a try to count."""
+    known = threading.Event()
+
+    def send():  # OpenCode's answer comes only when a turn is over: nobody waits for it, only for the connection
         try:
-            oc._ask(row.get("port"), "/session/%s/command" % row.get("session_id"), time.monotonic() + 60, body={"command": "goal", "arguments": word})
-        except oc.ServerError:
-            pass
+            oc._ask(row.get("port"), "/session/%s/command" % row.get("session_id"), time.monotonic() + 60, body={"command": "goal", "arguments": word},
+                    connected=lambda: (out.append(1), known.set()))
+        except Exception as e:  # noqa: BLE001
+            mesh.log("tools-apply %s: /goal %s: %s: %s" % (lane, word, type(e).__name__, e))
+        finally:
+            known.set()
     try:
         if row.get("cli") == "codex":
-            _type(lane, row, "pause" if word == "halt" else word, look)
+            _type(lane, row, "pause" if word == "halt" else word, look, out)
         else:
             look()
             threading.Thread(target=send, daemon=True).start()
+            if not known.wait(BACK_WAIT):
+                out.append(1)
+        if not out:
+            return False
         end = time.monotonic() + BACK_WAIT
         while _goal(lane, row)[0] != until and time.monotonic() < end:
             time.sleep(0.1)
@@ -378,40 +413,48 @@ def _may_halt(lane, row, m):
 
 def _halt(lane, m):
     """Stop the lane's goal, once for each add, and wait for its open turn to end. -> what closeable says then"""
-    seen, sent = _goal(lane, _row(lane)), []
+    seen, out, theirs = _goal(lane, _row(lane)), [], []
 
     def look():
         why = agreed(lane, _row(lane), m, _facts(lane))
         if why or seen[0] != "active" or _goal(lane, _row(lane)) != seen:
+            theirs.append(1)
             raise RuntimeError(why or "its goal isn't the one that ran a moment ago")
-        sent.append(1)
 
     def note(row, tools, m):
         m["halted"], row[HALTED] = True, {"id": m["id"], "at": time.time(), "goal": seen[1]}  # first: a run that is killed now leaves the goal to the next
     _edit(lane, note)
     _die("halt")
-    done, why = _goal_command(lane, _row(lane), "halt", "stopped", look), "its goal could not be stopped"
-    if not sent:  # somebody else was there first: nothing was stopped, and the add waits as before
+    done, why = _goal_command(lane, _row(lane), "halt", "stopped", look, out), "its goal could not be stopped"
+    if not out:  # nothing was stopped, and the add waits as before. When somebody else was there first that was no try
         _note(lane)
-        _set(lane, halted=None)
+        stops = (m.get("stops") or 0) + (not theirs)
+        _set(lane, halted="unsent" if stops >= BACK_TRIES else None, stops=stops)
         return closeable(lane, _row(lane), m)[0] or why, None
     if done:
         _note(lane, stopped=True)
     _die("halted")
     end = time.monotonic() + float(os.environ.get("FLEET_TOOLS_HALT_WAIT") or HALT_WAIT)
     while done and time.monotonic() < end:
-        why, force = closeable(lane, _row(lane), m)
-        if why is None or agreed(lane, _row(lane), m, _facts(lane)):  # free, or something came in between: as it was before
-            return why, force
+        try:
+            why, force = closeable(lane, _row(lane), m)
+            if why is None or agreed(lane, _row(lane), m, _facts(lane)):  # free, or something came in between: as it was before
+                return why, force
+        except Exception as e:  # noqa: BLE001  the one stop is used up, so ROUTE has to hear of it
+            mesh.log("tools-apply %s: after its goal was stopped: %s: %s" % (lane, type(e).__name__, e))
+            return "it could not be looked at: %s" % e, None
         time.sleep(0.5)
     return why, None
 
 
 def _tell_halted(lane, m, why):
-    """ROUTE hears once for each add that its one stop of the goal didn't get the lane closed."""
-    if _mark(_row(lane)).get("halted") is True and _deliver("fleet", mesh.orch_name(), "%s waits for %s. Its goal was stopped once to "
-            "close it, and that didn't come about: %s. The goal goes on, and its next start brings it: fleet tools %s"
-            % (lane, asks._s(m["names"]), why, lane), "tools-halt-%s" % m["id"], wake_existing=True)[0]:
+    """ROUTE hears once for each add that its one stop of the goal didn't get the lane closed, or that no stop could be sent."""
+    halted = _mark(_row(lane)).get("halted")
+    text = {True: "Its goal was stopped once to close it, and that didn't come about: %s. The goal goes on, and its next start brings it" % why,
+            "unsent": "The kit couldn't stop its goal to close it (%d tries, nothing was sent). The goal goes on, and the tool comes at the lane's "
+                      "next start" % BACK_TRIES}.get(halted)
+    if text and _deliver("fleet", mesh.orch_name(), "%s waits for %s. %s: fleet tools %s" % (lane, asks._s(m["names"]), text, lane),
+                         "tools-halt-%s" % m["id"], wake_existing=True)[0]:
         _set(lane, halted="told")
 
 
@@ -431,6 +474,7 @@ def goal_back(lane, up=False):
     """The goal that an add stopped runs again; one that is met, gone or not that one by now stays so. The note goes when that is
     seen, or when ROUTE has heard that nobody can tell or that it can't be started. A stop that nobody saw land can still come."""
     row = _row(lane)
+    _untype(lane, row)
     halt = row.get(HALTED)
     try:
         if not halt or not (up or _alive(lane, row)):  # one that is down gets it back with its start
@@ -447,7 +491,7 @@ def goal_back(lane, up=False):
             raise RuntimeError("its goal isn't the one that was stopped a moment ago")
     other = len({halt.get("goal"), seen[1], None}) > 2  # an id that can't be read says nothing
     if seen[0] == "unread" or not other and (seen[0] == "active" and not halt.get("stopped") or seen[0] == "stopped" and not (
-            tries < BACK_TRIES and _goal_command(lane, row, "resume", "active", look))):
+            tries < BACK_TRIES and _goal_command(lane, row, "resume", "active", look, []))):
         _note(lane, tries=tries + 1)
         mesh.log("tools-apply %s: its goal is %s after a stop (%d)" % (lane, seen[0], tries + 1))
         if tries + 1 < BACK_TRIES or not _deliver("fleet", mesh.orch_name(), "The goal of %s was stopped to bring it a tool, and it could not be "
@@ -1206,14 +1250,14 @@ def tick():
     for lane, row in asks._load().items():
         try:
             m = _mark(row) if isinstance(row, dict) and (asks._is_worker(row) or asks._is_probe(row)) else None
-            back = isinstance(row, dict) and row.get(HALTED) and _alive(lane, row)  # one that is down gets it back with its start
+            back = isinstance(row, dict) and (row.get(HALTED) or row.get(TYPED)) and _alive(lane, row)  # one that is down gets it back with its start
         except Wait:
             continue
         except Exception as e:  # noqa: BLE001  one lane's damaged record is not the others'
             mesh.log("tools-apply %s: tick could not read its add: %s: %s" % (lane, type(e).__name__, e))
             continue
         if back and not fleet_pause._flocked(os.path.join(launch.state_dir(), "move-locks", lane + ".lock")):
-            spawn(lane)  # a run was killed while the lane's goal was stopped
+            spawn(lane)  # a run was killed while the lane's goal was stopped, or a command of ours is still in its box
         elif m:
             todo.append((m.get("last") or 0, m["step"] == "waiting", str(m.get("at")), lane, row, m))
     for _, _, _, lane, row, m in sorted(todo, key=lambda x: x[:4]):

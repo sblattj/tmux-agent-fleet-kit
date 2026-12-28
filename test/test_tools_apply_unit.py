@@ -1935,6 +1935,91 @@ class GoalLoop(Served):
                 self.assertGreater(len(calls), 2)
                 self.runs()
 
+    def cannot_send(self, times=99):
+        """The stop fails before it is out: here nobody listens on the lane's port any more."""
+        real, left = ap.oc._ask, [1] * times
+
+        def ask(port, path, *a, **k):
+            if path.endswith("/command") and left:
+                left.pop()
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))  # bound and not listening: the connection is refused
+                    return real(s.getsockname()[1], path, *a, **k)
+            return real(port, path, *a, **k)
+        return mock.patch.object(ap.oc, "_ask", ask)
+
+    def test_a_stop_that_cannot_be_sent_is_no_stop(self):
+        with self.cannot_send(times=2):
+            for n in (1, 2):
+                self.assertEqual(ap.run("A"), 1)
+                self.assertEqual((self.goal(), self.sent, self.opened, self.to("ROUTE")), ("active", [], [], []))
+                self.assertNotIn("toolsHalt", self.get())
+                self.assertEqual((self.get()["toolsPending"]["halted"], self.get()["toolsPending"]["stops"]), (None, n))
+            self.assertEqual(ap.run("A"), 0)
+        self.assertEqual((self.states(), self.opened), ({"T7": "approved"}, ["A"]))
+        self.runs()
+
+    def test_five_stops_that_cannot_be_sent_are_told_once_as_what_they_are(self):
+        with self.cannot_send():
+            for n in range(1, ap.BACK_TRIES + 4):
+                self.assertEqual(ap.run("A"), 1)
+                self.assertEqual(len(self.to("ROUTE")), int(n >= ap.BACK_TRIES))
+                self.assertNotIn("toolsHalt", self.get())
+        self.assertEqual((self.goal(), self.sent, self.opened, self.get()["toolsPending"]["stops"]), ("active", [], [], ap.BACK_TRIES))
+        self.assertIn("couldn't stop its goal", self.to("ROUTE")[0])
+        self.assertIn("comes at the lane's next start", self.to("ROUTE")[0])
+        self.assertNotIn("was stopped", self.to("ROUTE")[0])
+        self.assertNotIn("may be stopped", self.to("ROUTE")[0])
+
+    def test_an_error_after_the_stop_landed_is_told(self):
+        def closeable(*a):
+            if self.goal() == "stopped":
+                raise KeyError("turn")
+            return real(*a)
+        real = ap.closeable
+        with mock.patch.object(ap, "closeable", closeable):
+            self.assertEqual(ap.run("A"), 1)
+        self.assertEqual(len(self.to("ROUTE")), 1)
+        self.assertIn("was stopped once", self.to("ROUTE")[0])
+        self.runs()
+
+    def test_an_answer_that_is_slow_or_an_error_is_no_failure(self):
+        for name in ("slow", "error"):
+            with self.subTest(name):
+                self.sent.clear(), self.opened.clear()
+                self.up["A"], self.turn, self.ends = True, "open", 2
+                self.goal_is({"goalId": "g"})
+                self.put(A=self.row(more=dict(self.oc, mode="goal")))
+                n, real = len(self.messages), ap.oc._ask
+
+                def ask(port, path, *a, name=name, **k):
+                    got = real(port, path, *a, **k)
+                    if path.endswith("/command"):
+                        if name == "slow":
+                            time.sleep(1)
+                        else:
+                            raise ap.oc.ServerError("the OpenCode server answered with HTTP status 500")
+                    return got
+                with mock.patch.object(ap.oc, "_ask", ask):
+                    self.assertEqual(ap.run("A"), 0)
+                self.assertEqual(self.opened, ["A"])
+                self.runs()
+                del self.messages[n:]
+
+    def test_a_connection_that_nobody_can_tell_of_counts_as_sent(self):
+        real, go = ap.oc._ask, threading.Event()
+        self.addCleanup(go.set)
+
+        def ask(port, path, *a, **k):
+            if path.endswith("/command"):
+                go.wait(30)
+                raise ap.oc.ServerError("late")
+            return real(port, path, *a, **k)
+        with mock.patch.object(ap.oc, "_ask", ask), mock.patch.object(ap, "BACK_WAIT", 0.1):
+            self.assertEqual(ap.run("A"), 1)
+        self.assertTrue(self.get()["toolsHalt"])
+        self.assertTrue(self.get()["toolsPending"]["halted"])
+
     def test_a_start_that_fails_counts_as_a_try(self):
         for e in self.ERRORS:
             with self.subTest(type(e).__name__):
@@ -2071,9 +2156,108 @@ class GoalLoop(Served):
         self.assertNotIn("toolsHalt", self.get())
 
 
+class CodexBox(Case):
+    """The real typing against a box that is played here: what a failed try leaves in it, and what is a person's."""
+    def setUp(self):
+        super().setUp()
+        self.box, self.keys, self.human, self.deaf, self.shows = "", [], False, False, lambda text: text
+        c, m = ap.codex, ap.mesh
+
+        def run(argv):
+            key = argv[-1]
+            self.keys.append(key)
+            if self.deaf:
+                return False, "tmux said no"
+            if key in ("C-u", "Enter"):
+                self.box = ""
+            return True, ""
+
+        def deliver(pane, text, paste=False):
+            self.box += self.shows(text)
+            return True, ""
+        for p in (mock.patch.object(c, "_screen", lambda pane: ("empty" if not self.box else "other", [], 2, 0)),
+                  mock.patch.object(c, "_draft", lambda pane: (m._squash(self.box), False)),
+                  mock.patch.object(c, "_box_empty", lambda pane, running=False: not self.box),
+                  mock.patch.object(c, "_check_blocked", lambda pane, state, *a: state), mock.patch.object(c, "_note", lambda t: None),
+                  mock.patch.object(m, "human_active", lambda pane, quiet=None: self.human), mock.patch.object(m, "_run", run),
+                  mock.patch.object(m, "_deliver_text", deliver), mock.patch.object(ap, "_ours", lambda *a: True),
+                  mock.patch.dict(os.environ, {"FLEET_GOAL_REARM_LAND": "0.1"})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.up["A"] = True
+        self.put(A=self.row(more={"cli": "codex", "pane": "%4"}))
+
+    def type(self):
+        out = []
+        ap._type("A", self.get(), "pause", lambda: None, out)
+        return out
+
+    def leave(self, at):
+        """A try that fails before Enter while somebody presses keys: it may not clear the box then."""
+        def shows(text):
+            self.human = at in text
+            return text
+        self.shows = shows
+        self.assertEqual(self.type(), [])
+        self.shows = lambda text: text
+        self.assertNotIn("Enter", self.keys)
+
+    def test_it_is_out_only_at_enter(self):
+        self.assertEqual(self.type(), [1])
+        self.assertEqual((self.keys, self.box), (["Enter"], ""))
+        self.assertNotIn("toolsTyped", self.get())
+
+    def test_an_enter_that_tmux_reports_as_failed_is_a_doubt(self):
+        self.deaf = True
+        self.assertEqual(self.type(), [1])
+
+    def test_our_text_is_taken_out_by_the_next_look(self):
+        for at, left in (("pause", "/goal pause"), ("/goal", "/goal ")):
+            with self.subTest(left):
+                self.box, self.human, self.keys[:] = "", False, []
+                self.leave(at)
+                self.assertEqual((self.box, self.get()["toolsTyped"]), (left, {"pane": "%4", "text": "/goal pause"}))
+                ap._untype("A", self.get())
+                self.assertEqual((self.box, self.keys), (left, []), "somebody still types there")
+                self.human = False
+                ap.goal_back("A")
+                self.assertEqual((self.box, self.keys), ("", ["C-u"]))
+                self.assertNotIn("toolsTyped", self.get())
+                self.assertEqual((self.type(), self.keys), ([1], ["C-u", "Enter"]), "and then it is typed once")
+
+    def test_a_persons_text_is_neither_erased_nor_sent(self):
+        for text in ("do this fi", "/goal pause it later", "/goal pau", "/go"):
+            with self.subTest(text):
+                self.box, self.human, self.keys[:] = "", False, []
+                self.leave("pause")
+                self.box, self.human = text, False
+                ap._untype("A", self.get())
+                self.assertEqual((self.box, self.keys), (text, []))
+                self.assertNotIn("toolsTyped", self.get())
+                with mock.patch.object(ap.codex, "_poll", lambda check, seconds: check()):
+                    self.assertEqual(self.type(), [])
+                self.assertEqual((self.box, self.keys), (text, []))
+
+    def test_a_note_from_another_pane_types_nothing(self):
+        r = self.get()
+        r["toolsTyped"], self.box = {"pane": "%3", "text": "/goal pause"}, "/goal pause"
+        self.put(A=r)
+        ap._untype("A", self.get())
+        self.assertEqual((self.box, self.keys), ("/goal pause", []))
+        self.assertNotIn("toolsTyped", self.get())
+
+    def test_the_tick_comes_back_for_it(self):
+        r = dict(self.get(), toolsPending=None, toolsTyped={"pane": "%4", "text": "/goal pause"})
+        self.put(A=r)
+        ap.tick()
+        self.assertEqual(self.spawned, ["A"])
+
+
 class CodexGoalLoop(GoalLoop):
     """Issue #1175: the same rules for Codex, whose goal is stopped by /goal pause, typed while its turn is open."""
     LATE = (("do this first", None),)
+    # only OpenCode's stop has a connection of its own, in a thread of its own
+    test_an_answer_that_is_slow_or_an_error_is_no_failure = test_a_connection_that_nobody_can_tell_of_counts_as_sent = None
 
     def setUp(self):
         self.words = {"pause": ("halt", "paused"), "resume": ("resume", "active")}
@@ -2108,9 +2292,21 @@ class CodexGoalLoop(GoalLoop):
     def goal(self):
         return {"paused": "stopped"}.get(self.status, self.status)
 
-    def typed(self, pane, command, wait, permitted, before_typing=lambda: None, running=False):
+    def cannot_send(self, times=99):
+        real, left = self.typed, [1] * times
+
+        def typed(pane, command, wait, permitted, before_typing=lambda: None, running=False, entering=None):
+            if not left:
+                return real(pane, command, wait, permitted, before_typing, running, entering)
+            left.pop()
+            before_typing()
+            raise RuntimeError("Codex did not display the typed slash command; cleared its partial Codex draft")
+        return mock.patch.multiple(ap.codex, _submit=typed, take_out=lambda *a: True)
+
+    def typed(self, pane, command, wait, permitted, before_typing=lambda: None, running=False, entering=lambda: None):
         self.assertTrue(permitted() and running)
         before_typing()
+        entering()
         word, status = self.words[command.split()[1]]
         self.sent.append(word)
         if word not in self.deaf:

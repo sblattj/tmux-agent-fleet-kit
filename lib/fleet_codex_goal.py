@@ -482,7 +482,7 @@ def _wait_taken(pane, command, permitted, wait, running=False):
         time.sleep(0.15)
 
 
-def _submit(pane, command, wait, permitted, before_typing=None, running=False):
+def _submit(pane, command, wait, permitted, before_typing=None, running=False, entering=None):
     if any(ord(c) < 32 or ord(c) == 127 for c in command):
         raise RuntimeError("Codex slash commands require a single line without control characters")
 
@@ -518,6 +518,8 @@ def _submit(pane, command, wait, permitted, before_typing=None, running=False):
             ok, _ = mesh._deliver_text(pane, rest, paste=False)
             if not ok or not _poll(lambda: landed(command), draw_wait):
                 raise RuntimeError("Codex did not display the typed slash command")
+            if entering:  # from here on it may have gone out; before, nothing has
+                entering()
             ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "Enter"))
             if not ok:
                 raise RuntimeError("could not submit the Codex slash command")
@@ -540,6 +542,21 @@ def _submit(pane, command, wait, permitted, before_typing=None, running=False):
                 elif entered and visible:
                     _note("%s: the input box holds other text after our %s; left as it is" % (pane, prefix))
             raise
+
+
+def take_out(pane, command, permitted):
+    """Clears `command` that an earlier _submit typed and could not take back, whole or only its first word. -> True when nothing of
+    ours is in the box. Text that isn't exactly ours is a person's and stays; so does everything while somebody types there."""
+    with mesh._PaneLock(pane) as locked:
+        if not locked or not permitted() or mesh.human_active(pane):
+            return False
+        visible, clipped = _draft(pane)
+        if not visible:
+            return _box_empty(pane, True)
+        if clipped or visible not in (mesh._squash(command), command.split(" ", 1)[0]):
+            return True
+        ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "C-u"))
+        return bool(ok and _poll(lambda: _box_empty(pane, True), 1))
 
 
 REPLACE = ("Replace current goal", "Keep the current goal")
