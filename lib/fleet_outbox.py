@@ -9,6 +9,7 @@ never counts.
   fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
                                     [--app APP] [--thread ID | --member WHO ...] [--attachment FILE ... | --clear-attachments]
                                     [--mention NAME ... | --clear-mentions]
+                                    [--account ADDRESS --to ADDRESS ... [--cc ADDRESS ...] [--reply-thread ID --reply-message ID]]
         record a draft (state drafted). Trailing whitespace and newlines are stripped from the text, inner ones kept
         (#870); --sha may name the file as written or the stripped text. The body is kept locally (mode 600) and only its sha256 goes in
         the ledger and log. Guard: a chat that already holds another open draft (drafted, verified or staged) is
@@ -162,11 +163,13 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
                "reconcile": [argv]},
    "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3],
             "apps": ["teams"], "not_delivered_exit": []},
-   "switches": {"teams": false, "messages": false, "jira": false, "outlook": false}, "copy": {"command": [argv, "{body_file}"]},
-   "outlook": {"host": "https://outlook.office.com"}}
+   "switches": {"teams": false, "messages": false, "jira": false, "outlook": false, "email": false}, "copy": {"command": [argv, "{body_file}"]},
+   "outlook": {"host": "https://outlook.office.com"}, "email": {"account": "", "auth": {"token": "cmd:COMMAND"}}}
   An email (issue #944): "outlook" in send.builtin plus switches.outlook; add with --app outlook --thread ADDRESS[,ADDRESS]
   --topic SUBJECT, stage it (the kit's own Outlook tab, read back), then send N. docs/design/outbox-desk.md, "Email in
   Outlook on the web".
+  An email through Gmail (issue #1003): "email" in send.builtin plus switches.email and the email block; add with --app email
+  --account ADDRESS --to ADDRESS --topic SUBJECT, then send N. Same page, "Email through Gmail".
   A send needs the app's switch, send.enabled and the app in send.apps (the apps the send command can reach).
   not_delivered_exit: exit codes that mean "nothing was sent" when the last output line is JSON with ok false and sent
   false. With no list, that line must also say result "not_sent" and exit with its own code (whosaid does). Such a
