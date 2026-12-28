@@ -5,6 +5,7 @@ Every case uses its own mktemp FLEET_STATE and drops the calling fleet's FLEET_*
 """
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import runpy
@@ -136,11 +137,11 @@ done
             with mock.patch.dict(os.environ, self.env(GITHUB_ACTIONS="true"), clear=True):
                 self.assertEqual(admit(4), 4)
                 self.assertFalse(os.path.exists(self.dir), "no slot dir touched")
-            # control: the same load off GitHub, inside a slot this process holds, is trimmed to the slot's share or the floor of 4
+            # control: off GitHub, inside a slot this process holds, the same ask gets the slot's share, at most 8
             take = self.slot("take", "--slots", "1", "--holder", "lane-a", "--pid", str(os.getpid()))
             self.assertEqual(take.returncode, 0, take.stderr)
             with mock.patch.dict(os.environ, self.env(FLEET_NAME="lane-a", **inherited), clear=True):
-                self.assertEqual(admit(16), min(8, self.status()["held"]["1"]["jobs"], 4))
+                self.assertEqual(admit(16), min(8, self.status()["held"]["1"]["jobs"]))
 
     def test_take_hands_out_n_slots_then_busy_lists_holders(self):
         a = self.slot("take", "--slots", "2", "--holder", "lane-a")
@@ -471,6 +472,264 @@ done
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("test slots: 0/3 held", p.stdout)
         self.assertTrue(os.path.isdir(self.dir), "state lives under $FLEET_STATE/test-slots")
+
+
+class Mac:
+    """A made-up Mac with 18 cores: a clock the test moves, and a load average that follows what runs the way the
+    real one does (one-minute decay). `other(t)` is other lanes' work, `leg(t)` the gate's Linux leg, in runnable
+    threads; each of the run's own tests adds `per_test(t)`."""
+
+    def __init__(self, run_all, start, other=lambda t: 0, leg=lambda t: 0, per_test=lambda t: 1.6, workers=0, jobs=8,
+                 cores=18):
+        self.t, self.value, self.running, self.said = 0.0, float(start), 0, []
+        self.other, self.leg, self.per_test, self.run_all = other, leg, per_test, run_all
+        self.width = run_all.Width(jobs, cores=cores, load=lambda: self.value, clock=lambda: self.t, leg_workers=workers,
+                                   leg_up=lambda: self.leg(self.t) > 0)
+
+    def sleep(self, secs):
+        end = self.t + secs
+        while self.t < end:
+            dt = min(5.0, end - self.t)
+            k = math.exp(-dt / 60)
+            now = self.other(self.t) + self.leg(self.t) + self.running * self.per_test(self.t)
+            self.value = self.value * k + now * (1 - k)
+            self.t += dt
+
+    def wait(self):
+        self.run_all.wait_quiet(self.width, say=self.said.append, sleep=self.sleep, clock=lambda: self.t)
+        return self.t
+
+    def run(self, secs):
+        """Tests of about 15 s with a full queue: -> how many ran at once, every 15 s."""
+        out, end = [], self.t + secs
+        while self.t < end:
+            for _ in range(self.running):
+                self.width.end()
+            self.running = 0
+            while self.running < self.width.allowed():
+                self.width.begin()
+                self.running += 1
+            out.append(self.running)
+            self.sleep(15)
+        return out
+
+
+class LoadWidth(unittest.TestCase):
+    """#611: how many tests run at once follows the load other work makes, looked at again before each test."""
+
+    def setUp(self):
+        sys.path.insert(0, HERE)
+        self.addCleanup(sys.path.remove, HERE)
+        import run_all
+        self.run_all = run_all
+
+    def test_a_busy_moment_is_waited_out(self):
+        mac = Mac(self.run_all, start=49)
+        waited = mac.wait()
+        self.assertTrue(30 < waited < 180, waited)
+        self.assertEqual(set(mac.run(1800)), {8})
+        self.assertEqual(len(mac.said), 2, mac.said)  # that it waits, and how that ended
+        quiet = Mac(self.run_all, start=6)
+        self.assertEqual((quiet.wait(), quiet.said), (0, []), "a quiet Mac starts at once and says nothing")
+
+    def test_a_small_mac_at_rest_never_waits(self):
+        for cores, idle in ((8, 0.3), (8, 2.5), (10, 3.0), (12, 3.5)):
+            with self.subTest(cores=cores, idle=idle):
+                mac = Mac(self.run_all, start=idle, other=lambda t: idle, cores=cores)
+                self.assertEqual((mac.wait(), mac.said), (0, []))
+        busy = Mac(self.run_all, start=9, other=lambda t: 9 if t < 200 else 0, cores=8)
+        self.assertTrue(200 < busy.wait() < 400, "control: a busy one still waits")
+
+    def test_a_mac_that_stays_busy_starts_at_four_after_ten_minutes_and_goes_back_to_eight(self):
+        mac = Mac(self.run_all, start=30, other=lambda t: 30 if t < 1500 else 0)
+        self.assertTrue(600 <= mac.wait() <= 610, mac.t)
+        busy = mac.run(1500 - mac.t)
+        self.assertEqual(set(busy), {4}, "other work holds it at the floor")
+        after = mac.run(1800)
+        self.assertEqual(after[0], 4)
+        self.assertEqual(set(after[12:]), {8}, "back to 8 within three minutes of the other work's end")
+
+    def test_its_own_tests_never_slow_it_down(self):
+        # 8 tests made a load of 7 to 20 on the real Mac; the old rule turns the median, 13, into 5 at once
+        mac = Mac(self.run_all, start=6, per_test=lambda t: 1.6 + 0.8 * math.sin(t / 97))
+        mac.wait()
+        seen, loads = [], []
+        for _ in range(240):
+            seen += mac.run(15)
+            loads.append(mac.value)
+        self.assertGreater(max(loads), 15)
+        self.assertLess(self.run_all.load_cap(8, 18, max(loads)), 5, "control: the bare load says 4")
+        self.assertEqual(set(seen), {8})
+
+    def test_the_gates_other_leg_is_no_reason_to_wait_or_slow_down(self):
+        leg = dict(start=6, leg=lambda t: 12)
+        mac = Mac(self.run_all, workers=8, **leg)
+        self.assertEqual(mac.wait(), 0)
+        self.assertEqual(set(mac.run(3600)), {8})
+        control = Mac(self.run_all, workers=0, **leg)
+        self.assertLess(min(control.run(3600)), 8, "control: the same load from someone else does count")
+
+    def test_an_ended_leg_stops_excusing_load(self):
+        mac = Mac(self.run_all, start=6, workers=8, leg=lambda t: 12 if t < 1200 else 0,
+                  other=lambda t: 0 if t < 1200 else 20)
+        self.assertEqual(set(mac.run(1200)), {8})
+        self.assertEqual(set(mac.run(1200)[20:]), {4})
+
+    def test_tests_that_mostly_wait_never_hide_much_other_work(self):
+        # 1.5 a test is too much for these, so some of the other work passes for the run's own; the cost is bounded
+        for per_test in (0, 0.5, 1.0):
+            for other in range(0, 41, 2):
+                mac = Mac(self.run_all, start=other, other=lambda t: other, per_test=lambda t: per_test)
+                seen = mac.run(3600)[120:]
+                with self.subTest(per_test=per_test, other=other):
+                    if max(seen) > 4:
+                        self.assertLess(other + per_test * max(seen), 22.5)
+        mac = Mac(self.run_all, start=6, other=lambda t: 20 if t > 900 else 0, per_test=lambda t: 0.5)
+        self.assertEqual(set(mac.run(900)), {8})
+        self.assertEqual(set(mac.run(1800)[40:]), {4}, "20 of other work beside 8 waiting tests brings it down to 4")
+
+    def test_never_more_than_eight_nor_the_share_nor_less_than_four(self):
+        for jobs, start, want in ((8, 0, 8), (6, 0, 6), (8, 500, 4), (5, 500, 4)):
+            with self.subTest(jobs=jobs, start=start):
+                self.assertEqual(Mac(self.run_all, start=start, jobs=jobs).width.allowed(), want)
+        self.assertEqual(self.run_all.MAX_JOBS, 8)
+
+    def test_no_load_reading_keeps_the_width(self):
+        def broken():
+            raise OSError
+        self.assertEqual(self.run_all.Width(8, cores=18, load=broken, clock=lambda: 0.0).allowed(), 8)
+
+    def test_only_a_run_with_a_slot_and_room_above_the_floor_looks_at_the_load(self):
+        make = self.run_all.load_width
+        with mock.patch.dict(os.environ, {"FLEET_TEST_SLOT_OTHER_LEG": "8"}):
+            os.environ.pop("GITHUB_ACTIONS", None)
+            self.assertEqual(make(8).leg_workers, 8)
+            self.assertIsNone(make(4), "at the floor there is nothing to trim, so nothing to wait for")
+            os.environ["GITHUB_ACTIONS"] = "true"
+            self.assertIsNone(make(8))
+
+    def test_the_other_leg_is_seen_only_while_it_works_in_its_vm_for_this_commit(self):
+        d = self.dir()
+        script, orb, sha = os.path.join(d, "release_gate_linux_leg.sh"), os.path.join(d, "orb"), "ab" * 20
+        os.symlink(shutil.which("bash"), orb)  # not sleep: on some Linux that is one binary that goes by its name
+        with open(script, "w") as f:  # first it waits for a suite lock, then an orb client runs under it
+            f.write(f"touch {d}/waiting\nread -r _\n{orb} -c 'while :; do sleep 1; done' & echo $! > {d}/pid\nwait\n")
+        p = subprocess.Popen(["bash", script, sha, "logs"], stdin=subprocess.PIPE)
+        self.addCleanup(p.stdin.close)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.assertTrue(wait_for(lambda: os.path.exists(f"{d}/waiting")))
+        self.assertFalse(self.run_all.linux_leg_up(sha), "a leg that waits for its lock makes no load")
+        p.stdin.write(b"go\n")
+        p.stdin.flush()
+        self.addCleanup(lambda: os.path.exists(f"{d}/pid") and subprocess.run(["kill", Path(f"{d}/pid").read_text().strip()],
+                                                                              stderr=subprocess.DEVNULL))
+        self.assertTrue(wait_for(lambda: self.run_all.linux_leg_up(sha)))
+        self.assertFalse(self.run_all.linux_leg_up("cd" * 20))
+        p.kill()
+        p.wait()
+        self.assertFalse(self.run_all.linux_leg_up(sha))
+
+    def dir(self):
+        d = tempfile.mkdtemp(prefix="test_load_width.")
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    # The real scripts, start to end, both on a made-up machine with 18 cores (a CI runner has 4, and the slot shares
+    # those out). The clock runs 60 times as fast and the load comes from a file the test writes.
+    DRIVER = """
+import os, subprocess, sys, threading, time
+real, path = time.monotonic, sys.argv[1]
+time.monotonic = lambda: real() * 60
+os.cpu_count = lambda: 18
+def load():
+    with open(os.environ["LOAD_FILE"]) as f:
+        return (float(f.read()), 0, 0)
+os.getloadavg = load
+sys.path.insert(0, os.path.dirname(path))
+sys.argv = [path] + sys.argv[2:]
+sys.path.insert(0, os.path.join(os.path.dirname(path), "..", "bin"))
+with open(path) as f:
+    code = compile(f.read(), path, "exec")
+main = sys.modules["__main__"]
+main.__file__ = path
+exec(code, main.__dict__)
+"""
+
+    def start(self, load, *args, names=20, **extra):
+        root = Path(self.dir())
+        (root / "test").mkdir()
+        (root / "bin").mkdir()
+        (root / "up").mkdir()
+        shutil.copy(SLOT, root / "bin")
+        shutil.copy(Path(HERE) / "run_all.py", root / "test")
+        (root / "driver.py").write_text(self.DRIVER)
+        (root / "load").write_text(str(load))
+        for i in range(names):
+            (root / "test" / f"test_p{i:02}.sh").write_text(
+                f'touch "$UP/{i}"\nuntil [ -e "$UP/go" ] || [ -e "$UP/go{i}" ]; do [ "$SECONDS" -lt 60 ] || exit 1; sleep 0.05; done\n'
+                f'rm "$UP/{i}"\n')
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k != "GITHUB_ACTIONS"}
+        env.update(FLEET_STATE=str(root / "state"), FLEET_TEST_SLOTS="1", HOME=str(root), XDG_CACHE_HOME=str(root / "cache"),
+                   UP=str(root / "up"), LOAD_FILE=str(root / "load"), **extra)
+        log = root / "log"
+        with log.open("w") as f:
+            p = subprocess.Popen([sys.executable, str(root / "driver.py"), SLOT, "run", "--", sys.executable, str(root / "driver.py"),
+                                  str(root / "test" / "run_all.py"), "-o", str(root / "out"), *args],
+                                 env=env, stdout=f, stderr=f, start_new_session=True)
+
+        def stop():
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=30)
+        self.addCleanup(stop)
+        up = lambda: len([n for n in os.listdir(root / "up") if n.isdigit()])
+        return root, p, log, up
+
+    def test_the_script_waits_starts_at_four_and_goes_back_to_eight(self):
+        root, p, log, up = self.start(60, "-j", "16")
+        self.assertTrue(wait_for(lambda: "waiting for a quiet Mac" in log.read_text()), log.read_text())
+        self.assertEqual(up(), 0, "no test starts while it waits")
+        self.assertTrue(wait_for(lambda: up() >= 4, 40), log.read_text())
+        time.sleep(1)  # a minute on its clock: a fifth test would have started
+        self.assertEqual(up(), 4, log.read_text())
+        (root / "load").write_text("3")
+        self.assertTrue(wait_for(lambda: up() >= 8), "no test ended, and there is room again\n" + log.read_text())
+        time.sleep(1)
+        self.assertEqual(up(), 8, "-j 16 still means 8\n" + log.read_text())
+        self.assertRegex(log.read_text(), r"run_all: 8 at once now \(load 3\.0, own tests [0-9.]+, other work [0-9.]+\)")
+        (root / "up" / "go").touch()
+        self.assertEqual(p.wait(timeout=60), 0, log.read_text())
+        self.assertIn("20/20 files passed", log.read_text())
+
+    def test_a_named_run_does_not_wait_and_a_stop_ends_the_wait(self):
+        root, p, log, up = self.start(60, "-j", "8", "test_p01", "test_p02")
+        self.assertTrue(wait_for(lambda: up() == 2), log.read_text())
+        self.assertNotIn("waiting", log.read_text())
+        (root / "up" / "go").touch()
+        self.assertEqual(p.wait(timeout=60), 0, log.read_text())
+        root, p, log, up = self.start(60, "-j", "8")
+        self.assertTrue(wait_for(lambda: "waiting for a quiet Mac" in log.read_text()), log.read_text())
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=20)
+        self.assertEqual(up(), 0)
+        self.assertIn("20 not started", log.read_text())
+
+    def test_a_slow_file_is_split_for_the_full_width_even_on_a_busy_start(self):
+        root, p, log, up = self.start(60, "-j", "8", "test_big", names=0)
+        p.wait(timeout=60)  # nothing of that name yet: only the tree is wanted
+        (root / "test" / "__init__.py").touch()
+        (root / "test" / "test_big.py").write_text("import unittest\nclass T(unittest.TestCase):\n" + "".join(
+            f"    def test_{i}(self): pass\n" for i in range(12)))
+        (root / "test" / "ci_times.tsv").write_text("test_big.py\t400\n")
+        (root / "test" / "ci_times_linux.tsv").write_text("test_big.py\t400\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k != "GITHUB_ACTIONS"}
+        env.update(FLEET_STATE=str(root / "state"), FLEET_TEST_SLOTS="1", HOME=str(root), XDG_CACHE_HOME=str(root / "cache"),
+                   LOAD_FILE=str(root / "load"))
+        r = subprocess.run([sys.executable, str(root / "driver.py"), SLOT, "run", "--", sys.executable, str(root / "driver.py"),
+                            str(root / "test" / "run_all.py"), "-j", "8", "-o", str(root / "out2"), "test_big"], env=env,
+                           capture_output=True, text=True, timeout=90)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 files (8 runs,", r.stdout)
 
 
 if __name__ == "__main__":

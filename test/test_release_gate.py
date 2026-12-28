@@ -153,16 +153,24 @@ class GateBudget(unittest.TestCase):
 
     def test_worker_split(self):
         gate = runpy.run_path(GATE)
+        both = ["mac", "linux"]
         with mock.patch.dict(os.environ, FLEET_TEST_SLOT_JOBS="16", TAFK_GATE_JOBS="", TAFK_GATE_CONCURRENCY=""):
             for share, mac, jobs, parts in [(16, 8, 4, 2), (8, 4, 4, 1), (5, 3, 2, 1), (1, 1, 1, 1)]:
                 os.environ["FLEET_TEST_SLOT_JOBS"] = str(share)
-                env = gate["leg_env"]("linux", 2)
+                env = gate["leg_env"]("linux", both)
                 self.assertEqual((env["TAFK_GATE_JOBS"], env["TAFK_GATE_CONCURRENCY"]), (str(jobs), str(parts)))
-                self.assertEqual(gate["leg_env"]("mac", 2)["FLEET_TEST_SLOT_JOBS"], str(mac))
-                self.assertEqual(gate["leg_env"]("mac", 1)["FLEET_TEST_SLOT_JOBS"], str(share))
+                self.assertEqual(gate["leg_env"]("mac", both)["FLEET_TEST_SLOT_JOBS"], str(mac))
+                # alone, or beside a leg that only watches GitHub: the whole share, never over 8, and no other leg (#611)
+                for legs in (["mac"], ["mac", "github"]):
+                    env = gate["leg_env"]("mac", legs)
+                    self.assertEqual(env["FLEET_TEST_SLOT_JOBS"], str(min(8, share)), legs)
+                    self.assertNotIn("FLEET_TEST_SLOT_OTHER_LEG", env, legs)
+                # the mac leg is told what the linux leg runs, so it doesn't take that load for someone else's (#611)
+                self.assertEqual(gate["leg_env"]("mac", both)["FLEET_TEST_SLOT_OTHER_LEG"], str(jobs * parts))
             os.environ.update(TAFK_GATE_JOBS="3", TAFK_GATE_CONCURRENCY="5")
-            env = gate["leg_env"]("linux", 2)
+            env = gate["leg_env"]("linux", both)
             self.assertEqual((env["TAFK_GATE_JOBS"], env["TAFK_GATE_CONCURRENCY"]), ("3", "5"))
+            self.assertEqual(gate["leg_env"]("mac", both)["FLEET_TEST_SLOT_OTHER_LEG"], "15")
 
 
 class ReleaseGate(unittest.TestCase):
@@ -393,8 +401,8 @@ class ReleaseGate(unittest.TestCase):
         self.assertEqual(self.leg_line(p.stdout, "mac").group(1), "PASS")
         with open(fake) as f:
             got = json.load(f)
-        jobs = str(min(os.cpu_count() or 1, 16))
-        self.assertEqual(got["argv"][:2], ["-j", jobs])  # FLEET_TEST_SLOTS=1: one slot holds every core (at most 16)
+        jobs = str(min(os.cpu_count() or 1, 8))
+        self.assertEqual(got["argv"][:2], ["-j", jobs])  # one slot holds every core, and the runner takes at most 8 (#611)
         self.assertNotEqual(os.path.realpath(got["cwd"]), os.path.realpath(self.repo))
         p = self.gate("run", "--legs", "mac", FAKE_RUN_ALL_RC="1", **env)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
@@ -440,13 +448,13 @@ class ReleaseGate(unittest.TestCase):
 
     def test_mac_leg_runs_in_a_test_slot_with_its_jobs_share(self):
         """issue #675: the real mac leg runs under fleet test-slot run, so its run_all gets the slot's -j share
-        (cores / N, at most 16) and the slot is free again when the leg ends."""
+        (cores / N, at most 8) and the slot is free again when the leg ends."""
         fake = os.path.join(self.tmp, "run_all.json")
         p = self.gate("run", "--legs", "mac", FAKE_RUN_ALL_OUT=fake, FLEET_RELEASE_GATE_MAC_LEG="", FLEET_TEST_SLOTS="2")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         with open(fake) as f:
             got = json.load(f)
-        self.assertEqual(got["argv"][:2], ["-j", str(max(1, min((os.cpu_count() or 1) // 2, 16)))])
+        self.assertEqual(got["argv"][:2], ["-j", str(max(1, min((os.cpu_count() or 1) // 2, 8)))])
         self.assertRegex(p.stdout, rf"test-slot: SLOT 1/2 holder=release-gate:{self.sha[:12]} jobs=\d+")
         self.assertEqual(os.listdir(os.path.join(self.state, "test-slots")), [".mutex"], "slot freed after the leg")
 
@@ -571,6 +579,58 @@ class ReleaseGate(unittest.TestCase):
         machines = sorted(slurp(os.path.join(out, "machine")) for _, _, out, _, _ in res)
         self.assertEqual(machines, ["tafk-gate-ubuntu2604", "tafk-gate-ubuntu2604-2"])
         self.assertEqual(os.listdir(os.path.join(self.state, "test-slots")), [".mutex"], "machine locks freed")
+
+    def half_made_worktree(self, heals):
+        """Another process's `git worktree add`, stopped between making its commondir file and filling it. HEALS: it
+        goes on once git has failed on it twice. -> (gate run, how often git failed on it)"""
+        self.git("worktree", "add", "-q", "--detach", os.path.join(self.tmp, "other"), "HEAD")
+        half = os.path.join(self.repo, ".git", "worktrees", "other", "commondir")
+        open(half, "w").close()
+        bin_dir, count = os.path.join(self.tmp, "gitbin"), os.path.join(self.tmp, "failed")
+        os.makedirs(bin_dir)
+        with open(os.path.join(bin_dir, "git"), "w") as f:
+            f.write(f"""#!/bin/bash
+"{shutil.which('git')}" "$@" 2>"{self.tmp}/err.$$"; rc=$?
+cat "{self.tmp}/err.$$" >&2
+if grep -q 'worktrees/other/commondir' "{self.tmp}/err.$$"; then
+  echo x >> "{count}"
+  if [ {int(heals)} = 1 ] && [ "$(wc -l < "{count}")" -ge 2 ]; then echo ../.. > "{half}"; fi
+fi
+exit $rc
+""")
+        os.chmod(os.path.join(bin_dir, "git"), 0o755)
+        p = self.gate("run", "--legs", "linux", PATH=bin_dir + os.pathsep + os.environ["PATH"])
+        return p, len(slurp(count).split())
+
+    def test_a_worktree_another_process_is_still_making_does_not_end_the_gate(self):
+        p, failed = self.half_made_worktree(heals=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(failed, 2, "the case never came up")
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 2, "the gate's own worktree is gone")
+
+    def test_a_stop_during_the_cleanup_leaves_nothing_behind(self):
+        bin_dir, tmp = os.path.join(self.tmp, "gitbin"), os.path.join(self.tmp, "tmpdir")
+        os.makedirs(bin_dir)
+        os.makedirs(tmp)
+        with open(os.path.join(bin_dir, "git"), "w") as f:
+            f.write(f"""#!/bin/bash
+[ "$3 $4" = "worktree remove" ] && {{ echo x >> "{self.tmp}/stopped"; kill -TERM $PPID; }}
+exec "{shutil.which('git')}" "$@"
+""")
+        os.chmod(os.path.join(bin_dir, "git"), 0o755)
+        p = self.gate("run", "--legs", "linux", PATH=bin_dir + os.pathsep + os.environ["PATH"], TMPDIR=tmp)
+        self.assertEqual(slurp(os.path.join(self.tmp, "stopped")), "x\n", "the case never came up")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual([n for n in os.listdir(tmp) if n.startswith("release-gate.")], [])
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1, "the gate's worktree is still there")
+        self.assertEqual([n for n in os.listdir(os.path.join(self.state, "release-gate")) if n == f"{self.sha}.lock"], [])
+
+    def test_a_worktree_that_stays_half_made_ends_the_gate_with_gits_words(self):
+        p, failed = self.half_made_worktree(heals=False)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("worktrees/other/commondir", p.stderr)
+        self.assertGreater(failed, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "linux.info")), "a leg ran")
 
     def test_two_gates_on_a_one_machine_pool_queue_instead_of_failing(self):
         res = self.two_gates(TAFK_GATE_MACHINES="1")

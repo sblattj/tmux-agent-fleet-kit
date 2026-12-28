@@ -537,11 +537,17 @@ class NarrowBoxTest(WakePointerPileupTest):
         self.unseen(POINTER.replace("alpha", "a-lane-" + "x" * 90))
         self.wake()
         self.assertEqual(len(self.lines("PASTE")), 2, "control: it is typed once more")
+        for _ in range(3):  # a box that is slow to draw: these see an empty one, type nothing and are used up (#611)
+            self.assertIsNone(self.wake()[0])
+        self.assertEqual((len(self.lines("PASTE")), self.lines("SUBMIT")), (2, []))
         self.show()
-        for _ in range(3):
-            self.wake()
-        self.assertTrue(_wait(lambda: self.lines("SUBMIT"), timeout=5), self.tm("capture-pane", "-p", "-t", self.pane))
-        self.assertEqual(self.lines("SUBMIT")[0].count("[fleet]"), 1, self.lines("SUBMIT"))
+        screen = lambda: self.tm("capture-pane", "-p", "-t", self.pane)
+        self.assertTrue(_wait(lambda: screen().count("[fleet]") == 2, timeout=30), "control: both are drawn\n" + screen())
+        for _ in range(3):  # now each one sees them, on a machine of any speed
+            if not self.lines("SUBMIT"):
+                self.wake()
+        self.assertTrue(self.lines("SUBMIT"), screen())
+        self.assertEqual(self.lines("SUBMIT")[0], POINTER, "a piece of the longer one is left")
 
     def test_no_hold_is_left_when_keys_were_eaten_and_cleared(self):
         self.narrow()
@@ -560,21 +566,31 @@ class NarrowBoxTest(WakePointerPileupTest):
     def test_a_waker_that_gives_up_during_a_new_note_stays_marked(self):
         mesh._append_line(mesh._inbox_path("cl"), json.dumps({"id": "m1", "at": mesh.now(), "from": "alpha", "to": "cl", "text": "x"}))
         mesh.note_deferred("cl", "busy")
-        real, sent, threads = mesh._waiting, mesh.deliver, []
+        real, sent, threads, told, died = mesh._waiting, mesh.deliver, [], [], []
         self.addCleanup(setattr, mesh, "_waiting", real)
         self.addCleanup(setattr, mesh, "deliver", sent)
-        mesh.deliver = lambda *a, **k: "ok"
+        mesh.deliver = lambda *a, **k: told.append(a) or "ok"
 
-        def between(*a):  # the marker is read and not yet written back
+        def give_up():
+            try:
+                mesh.warn_deferred("cl", "x", "y", True)
+            except BaseException as e:  # a thread's error is only printed: the test has to fail on it (#611)
+                died.append(e)
+
+        def between(*a, **k):  # the marker is read and not yet written back
             if not threads:
-                threads.append(threading.Thread(target=mesh.warn_deferred, args=("cl", "x", "y", True)))
+                threads.append(threading.Thread(target=give_up))
                 threads[0].start()
                 threads[0].join(1)
-            return real(*a)
+            return real(*a, **k)
         mesh._waiting = between
         mesh.note_deferred("cl", "busy")
         self.assertTrue(threads, "control: it gave up in between")
-        threads[0].join(10)
+        threads[0].join(30)
+        self.assertFalse(threads[0].is_alive(), "it still waits for the marker")
+        self.assertEqual(died, [], "it died on its way to telling ROUTE")
+        self.assertEqual([m[:2] for m in told], [("fleet", "ORCHESTRATOR")])
+        self.assertIn("(message m1)", told[0][2])
         rec = mesh._deferred("cl")
         self.assertEqual((rec.get("gaveUp"), rec.get("alerted")), (rec["since"], rec["since"]))
 
