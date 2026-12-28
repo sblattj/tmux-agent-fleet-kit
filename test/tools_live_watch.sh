@@ -16,6 +16,7 @@ for _ in $(seq 60); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
 [ -d "$T" ] || exit 0
 kill -KILL "$PID" 2>/dev/null
 rm -f "$T/nohost-home/.claude/.credentials.json" "$T/codex/auth.json"  # the logins first, whatever happens next
+[ ! -s "$T/warm.pid" ] || kill -KILL "$(cat "$T/warm.pid")" 2>/dev/null
 kill_own_tmux "$FLEET_TMUX_SOCKET"
 reap_run_procs "$T"
 for _ in $(seq 20); do rm -rf "${T:?}" && [ ! -e "$T" ] && break; sleep 0.5; done

@@ -154,6 +154,7 @@ cleanup() {
   local rc=$?
   trap - EXIT; trap '' INT TERM HUP
   [ -z "$KID" ] || kill "$KID" 2>/dev/null
+  [ ! -s "$T/warm.pid" ] || kill -KILL "$(cat "$T/warm.pid")" 2>/dev/null
   if [ -n "$KEEP" ]; then
     mkdir -p "$KEEP" && for x in state/roster.json state/tools-log.jsonl state/inbox state/log state/launch trace.jsonl out work nohost-home/.claude/projects codex/sessions xdg/data/opencode/log dump; do
       [ ! -e "$T/$x" ] || { mkdir -p "$KEEP/$(dirname "$x")"; cp -R "$T/$x" "$KEEP/$(dirname "$x")/"; }
@@ -250,9 +251,10 @@ opencode)
   # home's empty download cache that takes about a minute, as long as a reopen may take
   git init -q "$T/warm"; mkdir -p "$T/warm/.opencode/goals"; port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   ( cd "$T/warm" && exec "${BOXED[@]}" "$BIN" serve --hostname 127.0.0.1 --port "$port" ) > "$T/out/warm.txt" 2>&1 & warm=$!
+  echo "$warm" > "$T/warm.pid"  # its command line doesn't name the folder, so a run that is cut off here has to know it
   aside curl -sS --retry 60 --retry-delay 1 --retry-connrefused --max-time 240 -o /dev/null "http://127.0.0.1:$port/config" 2>> "$T/out/warm.txt" \
     || echo "note: OpenCode was not ready before the first lane: $(tail -1 "$T/out/warm.txt")"
-  kill -KILL "$warm" 2>/dev/null; wait "$warm" 2>/dev/null ;;
+  kill -KILL "$warm" 2>/dev/null; wait "$warm" 2>/dev/null; rm -f "$T/warm.pid" ;;
 esac
 for v in HOME FLEET_STATE FLEET_CONFIG_DIR CODEX_HOME CLAUDE_CONFIG_DIR TMUX_TMPDIR; do
   case ${!v-} in "$T"/*) echo "$v=${!v}" ;; *) echo "FAIL $v is not in the run's folder"; exit 1 ;; esac
