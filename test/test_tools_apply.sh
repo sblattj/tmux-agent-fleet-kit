@@ -341,6 +341,21 @@ eq "opened again without its tool, and waiting for it: the job brings it" "none 
 late "its server is gone"; job
 eq "opened again, and its server is gone: ROUTE hears it, and the ask is open again" "none open 0 1" "$(step "$A") $(state_ "$A" "$ID") $(windows) $(said ROUTE "Not added: mcp:usersrv for $A ($ID)")" || cat "$T/tick.out"
 srv; status_ "$A" idle
+for how in parked dead; do  # restore, before that job, and the earlier add had got as far as a reopen
+  late "restore, $how"; srv; status_ "$A" idle; edit --arg n "$A" '.[$n].toolsPending |= (. + {step: "opening", closed: true, tries: 1, snap: .names, cut: true})'
+  if [ $how = parked ]; then "$FLEET" park "$A" --no-compact --force >/dev/null 2>&1; restore_; rc=$?; restore_; rc=$rc$?
+  else tmux -L "$SOCK" kill-pane -t "$(row "$A" .pane | tr -d '"')"; FLEET_RESTORE_WAS_LIVE=$A restore_; rc=$?; fi
+  case $how in parked) want="00 parked 0" ;; *) want="0 live 1" ;; esac
+  eq "restore does with it as with any $how lane, and the job sees to that add" "$want" "$rc $(row "$A" .status | tr -d '"') $(windows)" || cat "$T/restore.out"
+  if [ $how = parked ]; then
+    hooks_; waitfor sh -c '[ "$(jq -r --arg n "$1" ".[\$n] | .toolsPending.laneId == .laneId" "$0")" = true ]' "$R" "$A"; hooks_; restore_; rc=$?; restore_
+    eq "that job and two more restores leave a lane parked by hand as it is, and its add waits" "00 parked true waiting coming 0" \
+      "$rc$? $(row "$A" .status | tr -d '"') $(own) $(step "$A") $(state_ "$A" "$ID") $(windows)" || cat "$T/restore.out"
+    "$FLEET" reopen "$A" --no-proof >/dev/null 2>&1
+  fi
+  ready "$A"; prompt_ "$A"; job
+  eq "and that job still brings it its tool, once it runs ($how)" "live none approved 1 no" "$(row "$A" .status | tr -d '"') $(step "$A") $(state_ "$A" "$ID") $(said "$A" "Added: mcp:usersrv") $(row "$A" '.tools.out | if index("mcp:usersrv") then "yes" else "no" end' | tr -d '"')" || cat "$T/tick.out"
+done
 N=TPN$$; start --cli claude --tools base "$N" prompt "$T/p.txt"; ready "$N"; prompt_ "$N"; turn_ "$N" "go on"; status_ "$N" busy; add_ "$N" web
 "$FLEET" park "$N" --no-compact --force >/dev/null 2>&1; "$FLEET" retire "$N" --why "not needed" --force >/dev/null 2>&1; start --cli claude --tools base "$N" prompt "$T/p.txt"
 eq "a new lane with a retired one's name: control, that add is still in the row" "0 live waiting" "$RC $(row "$N" .status | tr -d '"') $(step "$N")" || printf '%s\n' "$OUT"

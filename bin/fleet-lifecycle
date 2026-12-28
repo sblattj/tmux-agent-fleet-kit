@@ -2689,7 +2689,9 @@ def cmd_restoreplan(args):
                 action, why = "desk", "desk pane dead"
         elif role == "worker" and isinstance(e.get("toolsPending"), dict) and e["toolsPending"].get("step") not in (None, "waiting", "live") \
                 and status != "done" \
+                and not (e["toolsPending"].get("laneId") and e.get("laneId") and e["toolsPending"]["laneId"] != e["laneId"]) \
                 and not e.get("nightParked"):  # issue #1161: that code knows how far it is, and tells the lane
+            # (issue #1163: an add from before the lane was opened again isn't one of these, the next tick sees to it)
             action, why = "tools", "a new tool was on its way when this stopped (step %s)" % e["toolsPending"]["step"]
         elif alive:
             action, why = ("clear", "live again; restore marker cleared") if pend else ("skip", "live")

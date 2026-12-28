@@ -6158,7 +6158,9 @@ Parts 4 to 6 below are how a launch uses the first two.
   A record from an earlier lane of the same name counts for nothing here. The next tick ends it, also while the lane is in a turn. When
   the row still has that add (a lane that was retired and opened again), it goes on as this lane's own, without the `--now`: the lane
   is told when its start brought the tool, and ROUTE when nothing can bring it (`add-taken-over`). A new lane with a retired one's name
-  gets nothing of that. An add that is there, but that the lane could not be told of yet, is said as that. An ask that is on its way
+  gets nothing of that, but a retired name started with `resume` counts as the same lane, whatever session it resumes. `fleet restore`
+  goes by the lane's own add only and leaves an earlier one to the tick.
+  An add that is there, but that the lane could not be told of yet, is said as that. An ask that is on its way
   counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
   `FLEET_TICK_READONLY=1` send none.
 - `$FLEET_STATE/tools-remind.json` (`{KEY: {last, n, decide}}`) says what was sent. It is written before the message, under
