@@ -42,6 +42,7 @@
   - If the tool isn't there afterwards, or the lane doesn't open with it, the lane runs on the tools it had, the ask is open again and ROUTE hears why.
   - An add that is cut off, by a crash or a restart, is finished by the next `fleet tick` or restore. A paused fleet, a lane with the desktop and a lane without a session refuse an add that needs a reopen.
   - On Codex and OpenCode a lane in a goal waits with its goal running on, turn after turn, so it is hardly ever free to be closed. The kit stops that goal once for the add (`/goal pause` on Codex, `/goal halt` on OpenCode), lets the open turn end, closes the lane, opens it on the same session and starts the goal again (fixes #1171, fixes #1175).
+  - In a paused fleet such a goal stays stopped. It starts again after the resume.
     It does so only after ROUTE's yes, while the lane waits for that tool and nobody wrote to it since. If the close doesn't come about, the goal goes on, the add keeps waiting and ROUTE hears why. A stop that can't be sent is tried five times, then ROUTE hears that too. A goal that was stopped or finished before stays that way.
   - On OpenCode too the tool arrives by closing the lane and opening it again on the same session.
 - A Codex or OpenCode lane that waits (`fleet-goal wait`) uses no turns until the answer comes (fixes #1172). Before, its goal went on turn after turn with nothing to do.

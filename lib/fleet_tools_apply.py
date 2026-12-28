@@ -530,6 +530,8 @@ def goal_back(lane, up=False):
     end = time.monotonic() + 3
     while (seen := _goal(lane, row))[0] == "unread" and time.monotonic() < end:  # its file is being written
         time.sleep(0.2)
+    if not up and _paused():  # a started goal takes turns in the paused fleet; the note stays, and tick starts it after the resume
+        return
     tries = halt.get("tries") or 0
 
     def look():

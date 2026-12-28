@@ -2091,6 +2091,21 @@ class GoalLoop(Served):
                 self.assertEqual((self.sent, self.to("ROUTE")), ([], []))
                 self.assertNotIn("toolsHalt", self.get())
 
+    def test_a_paused_fleet_starts_no_goal(self):
+        pause = os.path.join(os.environ["FLEET_STATE"], "pause.json")
+        self.noted(stopped=True)
+        self.goal_is({"goalId": "g", "stopped": True})
+        with open(pause, "w") as f:
+            json.dump({"id": "p", "since": "2026-01-01T00:00:00Z", "phase": "draining"}, f)
+        for _ in range(ap.BACK_TRIES + 1):  # no look at it counts as a try
+            ap.goal_back("A")
+        self.assertEqual((self.goal(), self.sent, self.to("ROUTE")), ("stopped", [], []))
+        self.assertTrue(self.get()["toolsHalt"])
+        os.unlink(pause)
+        self.ticks(1)
+        self.assertEqual((self.goal(), self.sent), ("active", ["resume"]))
+        self.assertNotIn("toolsHalt", self.get())
+
     def test_a_dead_lane_with_the_note_starts_no_run(self):
         self.noted()
         self.goal_is({"goalId": "g", "stopped": True})
