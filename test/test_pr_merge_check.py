@@ -502,6 +502,24 @@ class MergeCheck(Box, unittest.TestCase):
         self.refused(["git push origin HEAD:main"], "registry")
         self.silent(["git status"])
 
+    def test_the_kiro_and_agy_hooks_do_not_ask_it(self):
+        self.set('"on"')
+        merge = "gh pr merge 12"
+        self.refused([merge])  # control: a Claude or Codex lane is asked
+        env = dict(self.env, FLEET_ROLE="worker", FLEET_NAME=AUTHORED)
+        for name, args, call in (
+                ("kiro", [GUARD, "kiro-hook", "worker"], lambda c: {"tool_name": "execute_bash", "tool_input": {"command": c}}),
+                ("agy", [GUARD.with_name("fleet_agy_guard.py"), "hook", "worker"],
+                 lambda c: {"toolCall": {"name": "run_command", "args": {"CommandLine": c}}})):
+            for command, denied in ((merge, False), ("fleet park x", True)):  # the second: the hook does judge
+                with self.subTest(hook=name, command=command):
+                    p = subprocess.run([sys.executable, *map(str, args)], input=json.dumps(call(command)), env=env,
+                                       cwd=str(self.work), text=True, capture_output=True, timeout=60)
+                    said = p.stdout + p.stderr
+                    self.assertEqual("Bash(fleet park:*)" in said, denied, said)
+                    if not denied:
+                        self.assertEqual((said, p.returncode), ("", 0))
+
     def test_a_bad_value_leaves_it_off_and_says_so(self):
         for value in ('"On"', '"yes"', "true", '""'):
             self.set(value)
