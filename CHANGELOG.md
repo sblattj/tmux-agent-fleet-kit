@@ -23,6 +23,7 @@
   - The launch, the installer and `fleet doctor` check that the guard answers. A launch stops when it doesn't.
   - agy lets a call through when its hook times out. The guard answers "denied" well before that, but this is an accident guard, not a security boundary. README, known limits, says what is left.
   - agy over ACP is unchanged: the lane host already answers each call there.
+- `pr_merge_check` in `roles.toml`, off by default (#1110). Turn it on and a PR lane on Claude or Codex needs your grant for a PR before it merges it or pushes to the branch it merges into; the refusal says how to grant that one PR. Release lanes and other workers with a goal of their own land work as before. The README says what it can't see
 
 ### Changed
 
