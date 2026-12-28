@@ -548,6 +548,19 @@ class Installed(Base):
         self.works(root)
         self.refused(self.run_in(self.work, ["bash", "@/install/rules.sh", "refresh"], FLEET_UPDATE_MIGRATION_HANDLED="1"), "a worktree's")
 
+    def test_an_install_with_its_own_prefix_before_there_are_any_records(self):
+        home = os.path.join(self.tmp, "new-home")
+        os.makedirs(home + "/.local/bin")
+        os.symlink(self.installed + "/bin/fleet", home + "/.local/bin/fleet")
+        root, state = copy_kit(os.path.join(self.tmp, "second")), home + "/.local/state/fleet"
+        env = dict(HOME=home, FLEET_LOGIN_HOME=home, FLEET_STATE=None)
+        self.refused(self.run_in(root, ["@/bin/fleet", "ls"], **env), "before its installer ran")
+        self.assertFalse(os.path.exists(state))
+        p = self.run_in(root, ["bash", "@/install/codex.sh", "--no-desks", "--prefix", self.tmp + "/opt2"], **env)
+        self.allowed(p, "its installer")
+        self.assertEqual(os.stat(state).st_mode & 0o777, 0o700)
+        self.allowed(self.run_in(root, ["@/bin/fleet", "ls"], **env), "without the prefix, once its installer has run")
+
     def test_a_worktree_behind_the_prefix_link_is_still_a_work_copy(self):
         prefix = tempfile.mkdtemp(dir=self.tmp)
         os.makedirs(prefix + "/bin")

@@ -557,6 +557,12 @@ def adopt(folder, root=None, dry=False):
     if dry or _staging(root):
         return True
     home = os.path.realpath(os.environ.get("HOME") or os.path.expanduser("~"))
+    if found and not os.path.isdir(folder) and verdict(root, found) != INSTALLED:  # without the mark this copy stays refused
+        try:
+            os.makedirs(folder, 0o700)
+        except OSError as e:
+            _say("fleet: can't make %s (%s), so this copy of the kit is not marked as the installed one." % (folder, e.strerror))
+            return False
     if os.path.isdir(folder) and (found or not _temp(folder)) and (_marker_roots(folder), _marker_home(folder)) != ([root], home):
         _write_marker(folder, [root], home)
     return True
