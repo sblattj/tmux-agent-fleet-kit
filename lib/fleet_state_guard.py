@@ -28,7 +28,8 @@ How it is used:
   path, wherever the path came from (a variable, --state, a goal file argument). An installed kit gets no hook.
 - Shell: `. lib/fleet_state_guard.sh; fleet_state_guard ROOT PATH`.
 
-FLEET_REAL_RECORDS=read lets a work copy read the real records, never write them. It says so each time.
+FLEET_REAL_RECORDS=read lets a work copy's Python programs read the real records, never write them. They say so each time.
+Its shell commands (bin/fleet) stay refused, since those can write.
 
 The live tmux server is guarded the same way, since a test folder alone does not keep a work copy off it: a lookup, a new
 window or a kill on `tmux -L fleet` in the user's own socket folder is refused before tmux starts (the shell asks in
@@ -244,7 +245,7 @@ def verdict(root, found):
 
 def refusal(root, path):
     return ("fleet: this copy of the kit (%s) is not the installed one, so it does not use the fleet's real records (%s).\n"
-            "Give it a test folder and tmux server first: %s   To only read the real ones: %s=read%s"
+            "Give it a test folder and tmux server first: %s   Its Python programs may read the real ones with %s=read%s"
             % (root, path, TEST_SETUP, READ_VAR,
                "" if linked_worktree(root) else "   If this is the copy you use, run its installer once."))
 

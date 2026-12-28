@@ -9,7 +9,7 @@
   - When GitHub can't be used, the VM tests before the tag still allow it, as before. The gate's record says which Linux result it holds.
 - Only the installed kit uses the fleet's real records and its live tmux server (refs #1140).
   - Kit code from a git worktree or a second checkout stops before its first read or write there, exits 3, and says how to set a test folder and server.
-  - `FLEET_REAL_RECORDS=read` lets such code read the real records, never write them.
+  - `FLEET_REAL_RECORDS=read` lets its Python programs read the real records, never write them. Shell commands such as `fleet ls` stay refused.
   - A git worktree's installers leave your login home alone while another copy is installed there (`claude.sh --trust-only` still marks a folder as trusted), and `fleet uninstall` works only from the installed copy.
   - Installs, updates, their preview and their rollback work as before. An install with its own `FLEET_PREFIX`, next to an old `~/.local/bin/fleet` link to another copy, needs its installer run once on this version. When the kit can't tell which copy is installed, it goes on and says so once.
   - It stops accidents; it is no sandbox. README, "A work copy never uses the real fleet", says what it doesn't see.
