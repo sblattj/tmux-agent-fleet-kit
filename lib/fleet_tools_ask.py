@@ -822,6 +822,8 @@ def _cancel(lane, row, tools, ask):
     names = [name]
     if name == "all" and tools["answer"] == launch.UNANSWERED and isinstance(mark, dict):  # its tools, but for those with a yes of their own
         names = [n for n in mark["more" if later else "names"] if _yes(mark, n) == ["all"]]
+        if mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:  # a new lane with that name was never given them
+            names = [n for n in names if n in tools["adds"]]
     elif name == "all" and _only_by_all(tools, _waiting(tools)):  # its record was lost
         names = _only_by_all(tools, _waiting(tools))
     elif wider or name not in tools["adds"]:

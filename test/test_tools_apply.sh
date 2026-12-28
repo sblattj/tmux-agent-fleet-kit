@@ -373,6 +373,13 @@ for how in reopen restore; do  # and that add takes nothing from what the new la
   eq "$how: it still has that tool" "live Workflow" "$(row "$N" .status | tr -d '"') $(row "$N" .keepTools | tr -d '"')" || cat "$T/restore.out"
   "$FLEET" park "$N" --no-compact --force >/dev/null 2>&1; "$FLEET" retire "$N" --why "not needed" --force >/dev/null 2>&1
 done
+start --cli claude "$N" prompt "$T/p.txt"; ready "$N"; prompt_ "$N"; status_ "$N" busy; add_ "$N" all
+"$FLEET" park "$N" --no-compact --force >/dev/null 2>&1; "$FLEET" retire "$N" --why "not needed" --force >/dev/null 2>&1
+start --cli claude --keep-tools Workflow "$N" prompt "$T/p.txt"; ready "$N"; prompt_ "$N"; ask_ "$N" all
+eq "a no to a new lane: control, it keeps a tool, and the earlier add of everything is in its row" "0 Workflow waiting false" "$RC $(row "$N" .keepTools | tr -d '"') $(step "$N") $(A=$N; own)"
+in_ ROUTE "fleet tools deny $ID --why no"
+eq "that no takes only what was asked for: it still has its tool" "0 denied Workflow" "$RC $(state_ "$N" "$ID") $(row "$N" .keepTools | tr -d '"')" || printf '%s\n' "$OUT"
+"$FLEET" park "$N" --no-compact --force >/dev/null 2>&1
 
 # a tool that is added while the lane goes back to the set it had is not in that start, which it could break as well: it comes with the next
 back_() { # LANE NAME: as a run leaves the row that was killed after another tool's start failed, NAME added since
