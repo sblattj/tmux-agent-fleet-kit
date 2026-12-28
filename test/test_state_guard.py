@@ -552,7 +552,7 @@ class Installed(Base):
         home = os.path.join(self.tmp, "new-home")
         os.makedirs(home + "/.local/bin")
         os.symlink(self.installed + "/bin/fleet", home + "/.local/bin/fleet")
-        root, state = copy_kit(os.path.join(self.tmp, "second")), home + "/.local/state/fleet"
+        root, state = copy_kit(os.path.join(self.tmp, "no-records-yet")), home + "/.local/state/fleet"
         env = dict(HOME=home, FLEET_LOGIN_HOME=home, FLEET_STATE=None)
         self.refused(self.run_in(root, ["@/bin/fleet", "ls"], **env), "before its installer ran")
         self.assertFalse(os.path.exists(state))
