@@ -56,6 +56,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1346,7 +1347,7 @@ def start(target, cli="claude", what="", eid=None, reply_to=None):
     log_decision("probe-start", target, verbatim="probe %s queued by %s (%s)%s" % (
         pid, role() or "human", what or "look for work", " reply-to %s" % reply_to if reply_to else ""),
         call_id=None, relayed_to=[mesh.orch_name()])
-    line = request_line(pid, target, bp, cli, reply_to)
+    line = request_line(pid, target, bp, cli, reply_to) + "\n" + launch_line(pid, bp, cli)
     send_route(line)
     return pid, line
 
@@ -1467,8 +1468,8 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
     pid = holder["id"]
     os.makedirs(scratch(pid), exist_ok=True)
     bp = write_problem_brief(pid, live, statement, heard)
-    line = request_line(pid, live[0], bp, cli) + '\nPROBLEM "%s" (%s, %s) candidates=%s' % (
-        heard["text"].replace('"', "'"), heard["speaker"], heard["clock"], ",".join(live))
+    line = request_line(pid, live[0], bp, cli) + '\nPROBLEM "%s" (%s, %s) candidates=%s\n%s' % (
+        heard["text"].replace('"', "'"), heard["speaker"], heard["clock"], ",".join(live), launch_line(pid, bp, cli))
     log_decision("probe-start", live[0], verbatim="problem probe %s queued (%s)" % (pid, statement),
                      relayed_to=[mesh.orch_name()], asker="LISTEN")
     mesh.deliver(os.environ.get("FLEET_NAME") or "LISTEN", mesh.orch_name(), line)
@@ -1479,6 +1480,12 @@ def request_line(pid, target, brief, cli, reply_to=None):
     """The fixed line ROUTE acts on (route role text, LANDER-NOTES): launch it with --role probe."""
     line = "PROBE-REQUEST %s %s %s cli=%s dir=%s" % (pid, target, brief, cli, scratch(pid))
     return line + (" reply-to=%s" % reply_to if reply_to else "")
+
+
+def launch_line(pid, brief, cli):
+    """The last line of a request (issue #1168): the command ROUTE runs, with the one word that only ROUTE can fill in."""
+    return "LAUNCH: fleet launch %s --tools NAMES %s (you say NAMES: base; base,web when it has to search the web; " \
+        "not sure: all)" % (shlex.join(["--role", "probe", "--cli", cli, "--dir", scratch(pid)]), shlex.join([pid, "prompt", brief]))
 
 
 def due(start_them=False, cli="claude"):

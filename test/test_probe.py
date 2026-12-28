@@ -1236,7 +1236,8 @@ class TestCli(Base):
     def test_start_line_and_stats_json(self):
         p = self.run_cli("start", "acme/widget", "--what", "open bugs")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertRegex(p.stdout.strip(), r"^PROBE-REQUEST probe-1 acme/widget \S+/probe-1\.md cli=claude dir=\S+$")
+        self.assertRegex(p.stdout.strip(), r"^PROBE-REQUEST probe-1 acme/widget \S+/probe-1\.md cli=claude dir=\S+\n"
+                         r"LAUNCH: .* --tools NAMES probe-1 prompt \S+/probe-1\.md \(you say NAMES: .*\)$")
         brief = p.stdout.split()[3]
         with open(brief) as f:
             self.assertIn("open bugs", f.read())
@@ -1345,7 +1346,7 @@ class TestRouteQueueAndAnswer(Base):
     def test_route_can_queue_with_reply_to_and_the_answer_reaches_the_asker(self):
         self.as_role("route")
         pid, line = P.start("acme/widget", what="which commit added app.py?", reply_to="worker-7")
-        self.assertTrue(line.endswith(" reply-to=worker-7"), line)
+        self.assertTrue(line.splitlines()[0].endswith(" reply-to=worker-7"), line)
         r = P.row(pid)
         self.assertEqual((r["replyTo"], r["queuedBy"]), ("worker-7", "route"))
         with open(P.brief_path(pid)) as f:
@@ -1366,7 +1367,7 @@ class TestRouteQueueAndAnswer(Base):
     def test_route_default_reply_to_is_route_and_decide_has_none(self):
         self.as_role("route")
         pid, line = P.start("acme/widget")
-        self.assertTrue(line.endswith(" reply-to=ROUTE"), line)
+        self.assertTrue(line.splitlines()[0].endswith(" reply-to=ROUTE"), line)
         self.as_role("probe", pid)
         P.report(pid, False, "quiet", answer="nothing there")
         self.assertTrue([t for t in inbox("ROUTE") if t.startswith("PROBE-ANSWER %s" % pid)])

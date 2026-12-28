@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import time
 import zipfile
@@ -529,8 +530,62 @@ def _caller():
         return "other:%s" % (os.environ.get("FLEET_LANE") or os.environ.get("FLEET_NAME") or "?")
 
 
+# What ROUTE is shown when it gave no answer. test/test_tools_refused.py holds the names against the resolver's own.
+WORKER_NAMES = (
+    ("base", "always: files, the shell, the fleet's own tools"),
+    ("agents", "it sends out helpers of its own (brings web)"),
+    ("web", "it searches or reads the web, without helpers"),
+    ("skills", "it works by skills, a release for example: their descriptions, not only the names"),
+    ("browser", "it works on a web site in the browser"),
+    ("desktop", "it works this Mac's screen; can't be added later"),
+    ("mcp:NAME", "one MCP server this box has"),
+    ("tool:NAME", "one tool workers start without: tool:Workflow, tool:ScheduleWakeup, tool:ReportFindings, tool:Artifact"),
+    ("all", "everything, when you can't tell"),
+)
+PROBE_NAMES = (
+    ("base", "always: reads files, and web pages on Claude; its fleet-probe tools"),
+    ("web", "it searches the web (Claude, OpenCode 1)"),
+    ("advisor", "it may ask the advisor (Claude)"),
+)
+
+
+def _table(rows):
+    return ["  %-10s %s" % r for r in rows]
+
+
+def answer_table(role):
+    """The names of an answer, one a line, each with when to give it."""
+    if role != "probe":
+        return _table(WORKER_NAMES)
+    try:
+        listed = ["mcp:" + n for n in fleet_tools.probe_servers(fleet_mcp_direct.load())]
+    except (OSError, fleet_mcp_direct.ConfigError):
+        listed = []
+    return _table(PROBE_NAMES + tuple((n, "a server mcp.json lists for probes") for n in listed)
+                  + (("all", "all of this list, nothing else"),))
+
+
+def asked_by_route():
+    """Is it ROUTE who starts this? Only ROUTE has to answer: the human's own shell, a timer and anyone who can't be told
+    apart start a lane without one, and its row says unanswered."""
+    return _caller().startswith("route:")
+
+
+def unanswered_text(o):
+    start = "base,agents" if o.role == "worker" else "base"
+    cmd = ["fleet", "launch"] + (["--role", "probe"] if o.role == "probe" else []) + ["--tools", start, o.name, o.mode, o.arg]
+    return "\n".join(
+        ["%s has no tool answer. Say what it may need (--tools%s):" % (
+            o.name, "" if o.role == "probe" else ', or "tools" in its goal file')]
+        + answer_table(o.role)
+        + ["for example, with the other options you gave:", "  " + shlex.join([x for x in cmd if x]),
+           "not sure? --tools all"])
+
+
 def pick(o):
     a = read_answer(o)
+    if a["source"] == "none" and not getattr(o, "tools_unanswered", False) and asked_by_route():
+        raise ToolsError(unanswered_text(o))
     names = fleet_tools._split(a["answer"]) + ((a["record"] or {}).get("adds") or []) if a["given"] else []
     names = ["browser" if n == "mcp:" + BROWSER else n for n in names]
     needs = [n for n in ("browser", "desktop") if n in names]
@@ -927,6 +982,7 @@ def main(argv):
     p.add_argument("--gen", default="")
     p.add_argument("--local-model", action="store_true")
     p.add_argument("--tools-saved", action="store_true")  # --tools was checked when it was given and kept since
+    p.add_argument("--tools-unanswered", action="store_true")  # the kit's own start of a lane nobody can answer for
     o = p.parse_args(argv[1:])
     try:
         print(json.dumps((pick if argv[0] == "pick" else make)(o)))

@@ -1013,7 +1013,7 @@ def open_lane(key, row, to, start_dir=None, cli=None, no_proof=False, yes=False,
         # issue #754: a CLI read back from the registry is a plain string; when it is today's default, launch with the
         # default itself so its source (roles.toml, kit, fallback) is recorded instead of an explicit --cli
         argv = L.launch_argv(to, d if not cli or (getattr(cli, "source", None) is None and cli == d) else cli,
-                             cond, start_dir, no_proof, yes, tools, kept)
+                             cond, start_dir, no_proof, yes, tools, kept, unanswered=True)
         env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME", "FLEET_GOAL_FILE")}
         log("%s launches %s for %s" % (caller()[0] or "operator", to, key))
         try:
@@ -1906,7 +1906,10 @@ def cmd_dedicate(a):
     def check(k, row):
         if not is_boss() and not heavy(row):
             raise Refused("%s has no failing check or needs-work review on record; ask ROUTE for anything else" % k)
-    print("OK %s is with %s" % (k, move(k, to, why, old, code_facts(k, row, places(a, old)), check)))
+    owner = move(k, to, why, old, code_facts(k, row, places(a, old)), check)
+    print("OK %s is with %s" % (k, owner))
+    if (lane_entry(owner).get("tools") or {}).get("answer") == "unanswered":
+        print("note: %s has no tool answer, so it starts as before; fleet ls shows tools=all(unanswered)" % owner)
 
 
 def dedicate_live(a):

@@ -213,7 +213,8 @@
 #                                                       a standing loop lane per PR (issue #115): registers the loop and launches
 #                                                       its goal lane (fleet-goal new/condition + fleet launch ... goal); an
 #                                                       existing loop is not launched twice; a snapshot (FILE|-) lets it
-#                                                       derive --as; ROUTE or the human only
+#                                                       derive --as; ROUTE or the human only. ROUTE has to give --tools
+#                                                       for a PR's own lane; a shared lane takes none
 #   fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--tools ANSWER]
 #                                                       PR snapshots (JSONL) -> start a loop for every PR waiting on us, wake a
 #                                                       parked one; one line per PR, no prompt, no rollup to DECIDE;
@@ -332,10 +333,12 @@
 #                                 fleet's own tools), plus skills, agents, web, browser, desktop, mcp:NAME (a server this
 #                                 box has), tool:NAME (tool:Workflow), or all. A goal file can say it instead
 #                                 ("tools": ["base", "web"]); both and different is refused, and so is a name this box
-#                                 doesn't have. Not sure? all. Claude lanes start with exactly that set and are told in
-#                                 one line what was left out; the other CLIs record it and still start with everything.
-#                                 No answer starts the lane as before (worker block included), marked "unanswered"; an
-#                                 explicit all also lifts that block. The row keeps the answer for every later start.
+#                                 doesn't have. Not sure? all. The lane is told in one line what was left out, and can ask
+#                                 for it (fleet tools). A probe takes base plus web, advisor or a server mcp.json lists
+#                                 for probes, or all of these. ROUTE has to give an answer for every new worker and
+#                                 probe: without one its launch is refused, with the names and an example. For anyone
+#                                 else no answer starts the lane as before (worker block included), marked "unanswered";
+#                                 an explicit all also lifts that block. The row keeps the answer for every later start.
 #                                 See INTERFACES.md "Lean tools".
 #   --keep-tools LIST             claude worker lanes only: comma list of tools to keep out of the worker
 #                                 block (Workflow,ScheduleWakeup,ReportFindings, or "all"). By default a claude
@@ -1501,7 +1504,7 @@ cmd_desktop() { # fleet desktop check [--goal FILE]: read-only, any role
 cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 fsforced=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local tools= toolsset=0 toolssaved= browsersaved= browserwhy= browserdropped= toolsgiven=0 toolsonly= toolsrec= toolsset_json= probeset= toolscut= toolsline= toolssrc= mcpstrict= targs=()
+  local tools= toolsset=0 toolssaved= toolsunanswered= browsersaved= browserwhy= browserdropped= toolsgiven=0 toolsonly= toolsrec= toolsset_json= probeset= toolscut= toolsline= toolssrc= mcpstrict= targs=()
   local clisrcflag= clireason=
   local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0 savedenv=0
   while [ $# -gt 0 ]; do
@@ -1520,6 +1523,7 @@ cmd_launch() {
       --role) [ $# -ge 2 ] || usage; role=$2; shift 2 ;;
       --keep-tools) [ $# -ge 2 ] || usage; keep=$2; shift 2 ;;
       --tools-saved) toolssaved=1; shift ;;  # internal (issue #1135): --tools comes from a PR's registry row
+      --tools-unanswered) toolsunanswered=1; shift ;;  # internal (issue #1168): nobody can answer for this lane, a shared PR lane for example
       --tools) [ $# -ge 2 ] || usage; [ "$toolsset" = 0 ] || die "--tools is given twice; one comma list"; tools=$2; toolsset=1; shift 2 ;;
       --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
       --cost-tag) [ $# -ge 2 ] || usage; costtag=$2; shift 2 ;;
@@ -1586,8 +1590,9 @@ cmd_launch() {
       targs=(--name "$name" --role "$clirole" --mode "$mode" "--arg=$arg" "--needs=$needs" "--keep-tools=$keep" "--mcp=$mcpadd")
       [ "$toolsset" = 0 ] || targs+=("--tools=$tools")
       [ -z "$toolssaved" ] || targs+=(--tools-saved)
+      [ -z "$toolsunanswered" ] || targs+=(--tools-unanswered)
       [ -z "$mcponly" ] || targs+=("--mcp-only=$mcponly")
-      tpick=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_launch_tools.py" pick "${targs[@]}") || die "$name not started: its tool answer is refused (see above)"
+      tpick=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_launch_tools.py" pick "${targs[@]}") || die "$name not started: its tool answer is missing or refused (see above)"
       [ "$(jq -r .given <<< "$tpick")" != true ] || toolsgiven=1
       toolsonly=$(jq -r .claude_only <<< "$tpick")
       need1=$(jq -r .needs <<< "$tpick")

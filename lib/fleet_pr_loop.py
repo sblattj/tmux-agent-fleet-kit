@@ -77,6 +77,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1386,7 +1387,7 @@ def _write_goal(key, role, lane, url, host="github", host_name=None, doc=None):
     return goal, cond
 
 
-def launch_argv(lane, cli, cond, dir_=None, no_proof=False, yes=False, tools=None, kept=False):
+def launch_argv(lane, cli, cond, dir_=None, no_proof=False, yes=False, tools=None, kept=False, unanswered=False):
     a = [fleet_bin(), "launch", "--cli", cli]
     src = getattr(cli, "source", None)  # issue #754: a default (DefaultCli) is not a flag
     if src in ("roles.toml", "kit", "fallback"):
@@ -1402,6 +1403,8 @@ def launch_argv(lane, cli, cond, dir_=None, no_proof=False, yes=False, tools=Non
         a.append("--yes")
     if tools:  # issue #1135
         a += ["--tools", ",".join(tools)] + (["--tools-saved"] if kept else [])
+    elif unanswered:  # issue #1168: start() has asked whoever can answer
+        a.append("--tools-unanswered")
     return a + [lane, "goal", cond]
 
 
@@ -1455,6 +1458,33 @@ def check_tools(cli, tools, dir_):
     return fleet_launch_tools.check_kept(cli, tools, dir_)
 
 
+class NoAnswer(ValueError):
+    """ROUTE started a PR's own lane without a tool answer (issue #1168). Nothing was launched or written."""
+
+
+def need_answer(key, cur, lane):
+    """Raise NoAnswer when starting LANE, a lane of this PR's own, takes an answer that nobody gave."""
+    import fleet_launch_tools as T
+    if tool_answer(key, cur, lane) == (None, None) and T.asked_by_route():
+        raise NoAnswer("its lane %s was not started: it has no tool answer (--tools)" % lane)
+
+
+def how_to_answer(argv):
+    """What ROUTE reads after a NoAnswer: the names, and the whole command to run again. argv: without --tools."""
+    import fleet_launch_tools as T
+    return "\n".join(["say what the lane may need:"] + T.answer_table("worker") + [
+        "then run this, with your names for base,agents:",
+        "  " + shlex.join(["fleet", "pr-loop"] + argv + ["--tools", "base,agents"]), "not sure? --tools all"])
+
+
+def options(*names):
+    """The options that were given, as words of a command."""
+    out = []
+    for flag, v in names:
+        out += [flag] if v is True else [flag, str(v)] if v else []
+    return out
+
+
 NOT_USED = "note %s: %s has its tools already, so --tools is not used"
 
 
@@ -1480,6 +1510,10 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         if not dry_run:
             _guard("start")
         key, cur = lanes.find(reg["loops"], key)[0] or key, lanes.find(reg["loops"], key)[1]
+        if tools is None and not finishes:  # an unfinished move has its answer, or nobody who could give one
+            verb, lane = lanes.place(key, role, cur, reg["loops"], True)
+            if verb not in ("LIVE", "PARKED") and not lanes.shared_role(lane) and not lane_status(lane):
+                need_answer(key, cur, lane)
         verb, lane = lanes.place(key, role, cur, reg["loops"], dry_run, start_dir=dir_, cli=given, no_proof=no_proof,
                                  yes=yes, tools=tools, say=out)
         shared = lanes.shared_role(lane)
@@ -1514,6 +1548,8 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         if tools:
             out(NOT_USED % (key, lane))
         return ("LIVE" if status == "live" else "PARKED"), lane
+    if tools is None and not lanes and not status:
+        need_answer(key, cur, lane)
     url = (ev or {}).get("url") or (cur or {}).get("url") or ""
     host = (ev or {}).get("host") or (cur or {}).get("host") or "github"
     host_name = server_key = None
@@ -1551,7 +1587,7 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         _goal = lanes.goal_path(lane)
     else:
         _goal, cond = _write_goal(key, role, lane, url, host, host_name)
-        r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes, tools, kept), stdin=subprocess.DEVNULL, timeout=900)
+        r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes, tools, kept, True), stdin=subprocess.DEVNULL, timeout=900)
         if r.returncode != 0:
             raise RuntimeError("fleet launch %s: %s" % (lane, (r.stderr.strip() or r.stdout.strip())[-400:]))
         for ln in tool_notes(r):
@@ -2160,6 +2196,10 @@ def cmd_start(a):
         verb, lane = start(a.key, a.as_ or ev["as"], a.cli, a.dir, a.no_proof, a.dry_run, ev=ev, yes=a.yes, tools=a.tools)
     except PermissionError as e:
         _die(str(e), 3 if str(e).startswith("REFUSED") else 1)
+    except NoAnswer as e:
+        _die("pr-loop start %s: %s\n%s" % (a.key, e, how_to_answer(["start", a.key] + ([a.file] if a.file else []) + options(
+            ("--as", a.as_), ("--ticket-re", a.ticket_re), ("--cli", a.cli), ("--dir", a.dir), ("--no-proof", a.no_proof),
+            ("--yes", a.yes), ("--dry-run", a.dry_run)))))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
         _die("pr-loop start %s: %s" % (a.key, e))
     if verb == "DRY":
@@ -2182,7 +2222,7 @@ def cmd_sweep(a):
     if not _repos().allow_list(cfg):
         print("REFUSED sweep: %s" % _repos().NO_LIST)
         sys.exit(3)
-    fails = 0
+    fails, unanswered = 0, 0
     for s in snaps:
         ev = evaluate(with_acks(s), a.as_, a.ticket_re, review_drafts=cfg.get("reviewDrafts"))
         key = ev["key"]
@@ -2233,9 +2273,19 @@ def cmd_sweep(a):
                 _die(str(e))
             fails += 1
             print("FAIL %s %s" % (key, e))
+        except NoAnswer as e:
+            fails, unanswered = fails + 1, unanswered + 1
+            print("FAIL %s %s" % (key, e))
         except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError) as e:
             fails += 1
             print("FAIL %s %s" % (key, e))
+    if unanswered:
+        file = "FILE" if a.file == "-" else a.file
+        print(how_to_answer(["sweep", file] + options(
+            ("--as", a.as_), ("--ticket-re", a.ticket_re), ("--config", a.config), ("--cli", asked_cli(a.cli)),
+            ("--dir", a.dir), ("--no-proof", a.no_proof), ("--yes", a.yes))))
+        print("It starts only the PRs that have no lane yet, all with these names, and changes no shared lane. For one PR alone: "
+              "fleet pr-loop start KEY %s --tools NAMES" % shlex.quote(file))
     sys.exit(1 if fails else 0)
 
 

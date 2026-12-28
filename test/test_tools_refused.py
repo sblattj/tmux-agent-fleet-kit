@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Lean tools, part 9 (issue #1168): ROUTE says which tools a new lane or probe needs. A launch of its own without an
+answer is refused before anything is written, with the names, an example and what to give when it can't tell. Everyone
+else's starts, and the kit's own, go on and are recorded as unanswered. Real commands on scratch state."""
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "lib")]
+import fleet_launch_tools as T  # noqa: E402
+import fleet_tools  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
+from pr_lanes_box import Box, FLEET, ONE, TWO, snapshot  # noqa: E402
+from test_tools_sets import in_a_terminal  # noqa: E402
+
+ROUTE, HUMAN = "lane:route:ROUTE", "human"
+SAYS = "has no tool answer. Say what it may need"
+
+
+def tree(root):
+    """Every file under root with its content, every folder and link by name."""
+    return {str(p.relative_to(root)): p.read_bytes() if p.is_file() else None for p in sorted(Path(root).rglob("*"))}
+
+
+class As(Box):
+    def as_who(self, who, argv, **env):
+        """Run it as ROUTE, as the human in a terminal, or as somebody who can't be told (None)."""
+        if who:
+            argv = [sys.executable, str(HERE / "fleet_as.py"), who, "--"] + (in_a_terminal(argv) if who == HUMAN else argv)
+        return subprocess.run(argv, env=dict(self.env, **env), cwd=str(self.work), text=True, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+
+    def by(self, who, *args, rc=0, **env):
+        p = self.as_who(who, [str(FLEET), *map(str, args)], **env)
+        if rc is not None and who != HUMAN:  # the terminal's helper has no exit code
+            self.assertEqual(p.returncode, rc, "%s\n%s" % (args, p.stdout))
+        return p.stdout
+
+
+class Launch(As, unittest.TestCase):
+    """The real launcher."""
+
+    def setUp(self):
+        super().setUp()
+        no_host_tick(self.env, str(self.root))
+        self.sock = "toolrefuse-%d-%s" % (os.getpid(), self.root.name[-6:])
+        self.env.update(FLEET_TMUX_SOCKET=self.sock, FLEET_TMUX_SESSION="toolrefuse", FLEET_NO_DESKS="1",
+                        FLEET_CONFIG_DIR=str(self.root / "config"), FLEET_CLAUDE_HOME=str(self.home / "claude"),
+                        FLEET_CLAUDE_JSON=str(self.home / "claude.json"), FLEET_SIDE_WATCH_SPAWN="0",
+                        FLEET_CLAUDE_MANAGED_DIRS=str(self.root / "managed"), CODEX_HOME=str(self.home / "codex"),
+                        FLEET_CLAUDE_BIN=str(HERE / "stubs" / "claude"), FLEET_CODEX_BIN=str(HERE / "stubs" / "codex"))
+        del self.env["FLEET_BIN"]
+        (self.root / "config").mkdir(exist_ok=True)
+        self.put("roster.json", {})
+        (self.work / "p.txt").write_text("do it\n")
+
+    def probe(self, repo="acme/widget"):
+        """A registered probe, and the line that asks ROUTE to launch it."""
+        out = self.run_fleet("probe", "start", repo, "--what", "x", env=dict(self.env, FLEET_ROLE="decide")).stdout
+        return out.split()[1], next(x for x in out.splitlines() if x.startswith("LAUNCH: "))
+
+    def launch(self, who, *args, name="RFW1", rc=0, mode="prompt", arg="p.txt", dry=True, **env):
+        return self.by(who, "launch", *(["--dry-run"] if dry else []), "--cli", "claude", "--dir", self.work, *args, name,
+                       mode, arg, rc=rc, **env)
+
+    def record(self, out):
+        line = next((x for x in out.splitlines() if x.startswith("## tools ")), None)
+        self.assertIsNotNone(line, out)
+        return json.loads(line[len("## tools "):])
+
+    def started(self, who, *args, name="RFW1"):
+        """What the lane's row would say. A dry run passes and prints a record only when there is an answer, so the
+        record comes from the launcher's own helper, run as the same caller."""
+        out = self.launch(who, *args, name=name)
+        self.assertNotIn(SAYS, out)
+        self.assertNotIn("## tools ", out)
+        argv = [sys.executable, T.__file__, "set", "--name", name, "--mode", "prompt",
+                "--arg", "p.txt", "--cli", "claude", "--dir", str(self.work), "--deny", "[]",
+                *([] if "--role" in args else ["--role", "worker"]), *args]
+        p = self.as_who(who, argv)
+        self.assertIn("{", p.stdout)
+        return json.loads(p.stdout[p.stdout.index("{"):p.stdout.rindex("}") + 1])["record"]
+
+    def goal(self, text):
+        (self.work / "g.json").write_text(text)
+        (self.work / "c.txt").write_text("/goal Work the living goal file %s; the file wins, or stop after 5 turns.\n"
+                                         % (self.work / "g.json"))
+        return {"mode": "goal", "arg": "c.txt"}
+
+    def test_route_is_refused_and_nothing_is_made(self):
+        for role, name in (("worker", "RFW1"), ("probe", self.probe()[0])):
+            with self.subTest(role):
+                before = tree(self.root)
+                out = self.launch(ROUTE, "--role", role, name=name, rc=1, dry=False)
+                self.assertIn(SAYS, out)
+                self.assertIn(name + " not started", out)
+                self.assertEqual(tree(self.root), before)
+                p = subprocess.run(["tmux", "-L", self.sock, "list-sessions"], env=self.env, capture_output=True, text=True)
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+
+    def test_the_text_teaches_the_answer(self):
+        out = self.launch(ROUTE, rc=1)
+        self.assertIn('--tools, or "tools" in its goal file', out)
+        for name, _ in T.WORKER_NAMES:
+            self.assertRegex(out, r"(?m)^  %s +\S" % name)
+        self.assertIn("not sure? --tools all", out)
+        example = next(x for x in out.splitlines() if x.startswith("  fleet launch "))
+        self.assertEqual(shlex.split(example), ["fleet", "launch", "--tools", "base,agents", "RFW1", "prompt", "p.txt"])
+        rec = self.record(self.launch(ROUTE, "--tools", "base,agents"))
+        self.assertEqual((rec["answer"], rec["by"]), (["base", "agents", "web"], "route:ROUTE"))
+
+    def test_the_probe_text_has_the_read_only_list(self):
+        (self.root / "config" / "mcp.json").write_text(json.dumps({
+            "servers": {"notes": {"command": "/bin/echo", "tools": ["read_note"]}, "loose": {"command": "/bin/echo"}},
+            "roles": {"probe": ["notes", "loose"]}}))
+        name, line = self.probe()
+        out = self.launch(ROUTE, "--role", "probe", name=name, rc=1)
+        for word in ("base", "web", "advisor", "mcp:notes", "all"):
+            self.assertRegex(out, r"(?m)^  %s +\S" % word)
+        for word in ("agents", "browser", "desktop", "mcp:loose", "goal file"):
+            self.assertNotIn(word, out)
+        self.assertIn("fleet launch --role probe --tools base %s prompt p.txt" % name, out)
+        # the request shows the command, and it runs once ROUTE has filled in the names
+        (self.root / "config" / "mcp.json").unlink()  # a server listed without its tools stops every probe
+        cmd = shlex.split(line[len("LAUNCH: "):line.index(" (you say NAMES")])
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "NAMES")
+        self.by(ROUTE, "launch", "--dry-run", *cmd[2:], rc=1)
+        out = self.by(ROUTE, "launch", "--dry-run", *[{"NAMES": "base,web"}.get(x, x) for x in cmd[2:]])
+        self.assertEqual(self.record(out)["answer"], ["base", "web"])
+
+    def test_the_names_in_the_text_are_the_ones_that_are_taken(self):
+        worker, probe = [n for n, _ in T.WORKER_NAMES], [n for n, _ in T.PROBE_NAMES]
+        self.assertEqual({n for n in worker if ":" not in n}, set(fleet_tools.GROUPS) | {"base", "all"})
+        self.assertEqual(set(probe), set(fleet_tools.PROBE_EXTRAS) | {"base"})
+        text = " ".join(when for _, when in T.WORKER_NAMES)
+        singles = [w.strip(",") for w in text.split() if w.startswith("tool:")]
+        self.assertEqual(len(singles), 4)
+        for n in [n for n in worker if ":" not in n and n not in ("browser", "desktop")] + singles:
+            self.assertEqual(self.launch(ROUTE, "--tools", n).count("## tools "), 1, n)
+        for n in ("browser", "desktop"):  # taken as names; this scratch box may have neither
+            self.assertNotIn("unknown", self.launch(ROUTE, "--tools", n, rc=None))
+        self.assertIn("no-such", self.launch(ROUTE, "--tools", "no-such", rc=1))
+
+    def test_old_and_broken_goal_files_are_refused_not_a_crash(self):
+        for text, want in (('{"goal":"x"}', SAYS), ('{"goal":"x","tools":null}', "tools"), ('{"goal":"x","tools":7}', "tools"),
+                           ('{"goal":', ""), ("[]", "")):
+            with self.subTest(text):
+                out = self.launch(ROUTE, rc=1, **self.goal(text))
+                self.assertIn("RFW1 not started", out)
+                self.assertIn(want, out)
+                self.assertNotIn("Traceback", out)
+        out = self.launch(ROUTE, **self.goal('{"goal":"x","tools":["base"]}'))
+        self.assertEqual(self.record(out)["answer"], ["base"])
+
+    def test_the_human_the_kit_and_an_unknown_caller_pass_unanswered(self):
+        for role, name in (("worker", "RFW1"), ("probe", self.probe()[0])):
+            for who, by in ((HUMAN, "human:terminal"), (None, "other:?")):
+                with self.subTest(role=role, who=who):
+                    rec = self.started(who, "--role", role, name=name)
+                    self.assertEqual((rec["answer"], rec["by"]), ("unanswered", by))
+        self.assertEqual(self.started(ROUTE, "--tools-unanswered")["answer"], "unanswered")
+
+    def test_a_lane_that_starts_again_passes(self):
+        row = {"name": "RFW1", "role": "worker", "cli": "claude", "status": "parked", "session_id": "s-1", "laneId": "l-1"}
+        for tools in ({"answer": "unanswered", "out": [], "adds": []}, None):
+            with self.subTest(tools=tools):
+                self.put("roster.json", {"RFW1": dict(row, **({"tools": tools} if tools else {}))})
+                self.assertNotIn(SAYS, self.launch(ROUTE, mode="resume", arg="s-1", rc=None))
+        self.put("roster.json", {})
+        self.assertIn(SAYS, self.launch(ROUTE, mode="resume", arg="s-1", rc=1))
+
+
+class PrLanes(As, unittest.TestCase):
+    """PR lanes, with a stand-in for the launcher that keeps the options it got."""
+
+    def snap(self, *keys, **pr):
+        self.put("snap.json", [snapshot(k, build="failing", **pr) for k in keys] if len(keys) > 1
+                 else snapshot(keys[0], build="failing", **pr))
+        return self.state / "snap.json"
+
+    def pr(self, who, *args, key=ONE, rc=0):
+        return self.by(who, "pr-loop", "start", key, self.snap(key), "--as", "author", "--cli", "claude", *args, rc=rc)
+
+    def again(self, out, verb):
+        """The whole command the text gives, as words after `fleet`."""
+        lines = [x for x in out.splitlines() if x.startswith("  fleet pr-loop %s " % verb)]
+        self.assertEqual(len(lines), 1, out)
+        return shlex.split(lines[0])[1:]
+
+    def options(self, n=-1):
+        return self.launches()[n]["args"]
+
+    def fresh(self):
+        self.put("roster.json", {"WATCH": self.get("roster.json")["WATCH"]})
+        self.put("pr-loops.json", {"loops": {}})
+        shutil.rmtree(self.state / "pr-loops", ignore_errors=True)
+
+    def lose(self, key=ONE):
+        """The PR's lane is gone from the roster, as after a cleanup."""
+        roster = self.get("roster.json")
+        del roster[self.owner(key)]
+        self.put("roster.json", roster)
+
+    def test_a_start_is_refused_with_the_command_to_run_again(self):
+        for on in (False, True):
+            with self.subTest(lanes=on):
+                self.fresh()
+                if on:
+                    self.on(author="dedicated")
+                loops, n = self.get("pr-loops.json")["loops"], len(self.launches())
+                goals = sorted(p.name for p in self.state.rglob("*.goal.json"))
+                out = self.pr(ROUTE, "--dir", self.work, "--no-proof", rc=1)
+                self.assertIn("it has no tool answer (--tools)", out)
+                self.assertIn("not sure? --tools all", out)
+                self.assertEqual((self.get("pr-loops.json")["loops"], len(self.launches())), (loops, n))
+                self.assertEqual(sorted(p.name for p in self.state.rglob("*.goal.json")), goals)
+                self.assertIn("no tool answer", self.pr(ROUTE, "--dry-run", rc=1))
+                self.by(ROUTE, *self.again(out, "start"))
+                args = self.options()
+                self.assertEqual(args[args.index("--tools") + 1], "base,agents")
+                self.assertIn("--no-proof", args)
+                self.assertEqual(args[args.index("--dir") + 1], str(self.work))
+                self.assertEqual(self.row()["tools"], ["base", "agents"])
+
+    def test_the_human_and_an_unknown_caller_start_one_unanswered(self):
+        self.pr(None)
+        self.assertIn("--tools-unanswered", self.options())
+        self.pr(HUMAN, key=TWO)
+        self.assertEqual(len(self.launches()), 2)
+        self.assertIn("--tools-unanswered", self.options())
+
+    def test_an_answer_kept_for_the_pr_is_enough(self):
+        self.pr(ROUTE, "--tools", "base,web")
+        self.lose()
+        self.pr(ROUTE)
+        args = self.options()
+        self.assertEqual((len(self.launches()), args[args.index("--tools") + 1]), (2, "base,web"))
+
+    def test_a_sweep_names_the_command_and_it_starts_only_what_is_missing(self):
+        for on in (False, True):
+            with self.subTest(lanes=on):
+                self.fresh()
+                if on:
+                    self.on(author="dedicated")
+                self.pr(ROUTE, "--tools", "base")
+                n, first = len(self.launches()), self.row()
+                out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--cli", "claude", rc=1)
+                fails = [x for x in out.splitlines() if x.startswith("FAIL ")]
+                self.assertEqual(len(fails), 1, out)
+                self.assertTrue(fails[0].startswith("FAIL %s " % TWO), out)
+                self.assertNotIn(TWO, self.get("pr-loops.json")["loops"])
+                self.assertEqual(len(self.launches()), n)
+                out = self.by(ROUTE, *self.again(out, "sweep"))
+                self.assertEqual(len(self.launches()), n + 1, out)
+                self.assertEqual(self.options()[-3], self.owner(TWO))
+                self.assertEqual((self.owner(), self.row()["tools"]), (first["lane"], ["base"]))
+                self.assertEqual(self.row(TWO)["tools"], ["base", "agents"])
+
+    def test_a_shared_lane_starts_unanswered(self):
+        self.on()
+        self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--cli", "claude")
+        self.assertEqual(self.launched(), ["prs-authored"])
+        self.assertIn("--tools-unanswered", self.options())
+        self.assertEqual((self.owner(), self.owner(TWO)), ("prs-authored", "prs-authored"))
+
+    def test_a_sync_and_an_unfinished_move_go_on_unanswered(self):
+        for verb in ("sync", "start"):
+            with self.subTest(verb):
+                self.fresh()
+                self.on(author="dedicated")
+                self.pr(None)
+                self.lose()
+                (self.state / "launch-fail").write_text("FAIL no such model")
+                self.pr(None, rc=None)
+                self.assertEqual(self.row()["handoff"]["step"], "moved")
+                (self.state / "launch-fail").unlink()
+                n = len(self.launches())
+                if verb == "sync":
+                    self.by(ROUTE, "pr-lanes", "sync")
+                else:
+                    self.pr(ROUTE)
+                self.assertEqual(len(self.launches()), n + 1)
+                self.assertIn("--tools-unanswered", self.options())
+                self.assertNotIn("handoff", self.row())
+
+    def test_dedicate_goes_on_and_says_the_lane_is_unanswered(self):
+        self.on()
+        self.start()
+        self.failing()
+        # the stand-in writes no tools record, the real launcher does
+        launcher = self.bin / "launcher"
+        launcher.write_text(launcher.read_text().replace(
+            'if "--dir" in args:', 'row["tools"] = {"answer": "unanswered"}\n    if "--dir" in args:', 1))
+        out = self.by(ROUTE, "pr-lanes", "dedicate", ONE, "--why", "the build needs a code fix")
+        self.assertIn("--tools-unanswered", self.options())
+        self.assertIn("note: %s has no tool answer" % self.owner(), out)
+        self.assertIn("tools=all(unanswered)", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -208,7 +208,7 @@ def no_browser(name, cli, row):
     mcp = read(state() / "launch" / (name + ".launch.json"), {}).get("mcp") or {}  # the move takes these and the env along
     flags = [x for flag, key in (("--mcp", "add"), ("--mcp-only", "only")) if mcp.get(key) for x in (flag, mcp[key])]
     p = subprocess.run([BIN / "fleet", "launch", "--dry-run", "--cli", cli, "--dir", row.get("dir") or ".", "--needs", "browser",
-                        "--saved-env", *flags, name, "prompt", "x"], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+                        "--saved-env", "--tools-unanswered", *flags, name, "prompt", "x"], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
     m = re.search(r"--needs browser for [^:]*: (.*)", p.stderr)
     return m[1].strip().rstrip(".") if p.returncode and m else None
 
