@@ -410,9 +410,10 @@ def questions(path=None):
 
 
 def answers(path=None):
-    """{Qn: (answer time, the answer's words)} from the decisions log, the last answer per id."""
+    """{Qn: (answer time, the answer's words)} from the decisions log, the last answer per id. The words of an answer
+    given outside DECIDE say so."""
+    import fleet_mesh as mesh
     if path is None:
-        import fleet_mesh as mesh
         path = os.path.join(mesh.state_dir(), "decisions-log.jsonl")
     out = {}
     try:
@@ -422,8 +423,11 @@ def answers(path=None):
                     r = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(r, dict) and r.get("id") and r.get("verbatim"):
-                    out[str(r["id"])] = (r.get("at"), str(r["verbatim"]))
+                if isinstance(r, dict) and r.get("takenBack"):
+                    out.pop(str(r.get("id")), None)
+                elif isinstance(r, dict) and r.get("id") and r.get("verbatim"):
+                    mark = " (answered elsewhere)" if mesh.is_elsewhere(r) else ""
+                    out[str(r["id"])] = (r.get("at"), str(r["verbatim"]) + mark)
     except OSError:
         pass
     return out

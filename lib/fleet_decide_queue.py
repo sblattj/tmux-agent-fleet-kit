@@ -544,7 +544,7 @@ def receipt_for(slots, rows, cards, state, meta=None):
     meta = decisions.calls_meta() if meta is None else meta
     # Issue #859: a topic change only files the call; it must not void the human's next letter.
     display_rows = {cid: {key: value for key, value in rows[cid].items()
-                          if key not in ("askers", "pendingNotices", "topic")}
+                          if key not in ("askers", "pendingNotices", "pendingAnswerLog", "topic")}
                     for cid in slots if cid is not None}
     data = [state.get("epoch"), state.get("displayed"),
             [(display_rows.get(cid), meta.get(cid), cards.get(cid, {}).get("conflict")) for cid in slots]]

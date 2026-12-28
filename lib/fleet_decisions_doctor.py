@@ -174,6 +174,10 @@ def _goal_bin():
     return shutil.which("fleet-goal") or os.path.join(os.path.dirname(HERE), "bin", "fleet-goal")
 
 
+# The desk copy says an answer was given elsewhere, but holds no saved log line: it is from before there were any.
+NO_LINE = "; no answers-log row was written"
+
+
 def apply():
     """Reconcile both stores. Returns (backup dir, actions, findings after, goal check output)."""
     dst = backup()
@@ -206,9 +210,15 @@ def apply():
                    "answer": it.get("answer"), "answeredAt": it.get("answeredAt"), "origin": "desk",
                    "migratedAt": stamp}
             rec.update(_overtaken_fields(it))
+            if it.get("aliases"):
+                rec["aliases"] = it["aliases"]  # its answer row may stand under an earlier id
+            line = mesh.desk_elsewhere_line(it)
+            if line:
+                mesh._queue_elsewhere_line(rec, line)
             rows.append(rec)
             by_id[rec["id"]] = rec
-            actions.append("unrowed %s -> row (origin desk, %s)" % (rec["id"], rec["status"]))
+            actions.append("unrowed %s -> row (origin desk, %s)%s" % (
+                rec["id"], rec["status"], NO_LINE if rec["status"] == mesh.ELSEWHERE and not line else ""))
         refind = scan(rows, goal, key, damaged)
         desk = {it.get("id"): it for it in items}  # after the twin renames
         for gh in refind["ghost"]:
@@ -229,9 +239,12 @@ def apply():
                 actions.append("ghost %s left for repair: the desk answer was amended" % gh["id"])
                 continue
             given = copy.get("answeredAt") or "an unknown date"  # maybe long ago: this only copies it
+            line = mesh.desk_elsewhere_line(copy)
             mesh.set_decision_answer(row, gh.get("answer"), {"via": "doctor", "givenAt": given},
-                                     status=gh["deskStatus"], stamp=stamp, recorded=True)
-            actions.append("ghost %s closed from the desk answer" % gh["id"])
+                                     status=gh["deskStatus"], stamp=line["at"] if line else stamp, recorded=True,
+                                     elsewhere=line or False)
+            actions.append("ghost %s closed from the desk answer%s" % (
+                gh["id"], NO_LINE if gh["deskStatus"] == mesh.ELSEWHERE and not line else ""))
         for sl in refind["stale"]:  # the desk still holds it open: reopen the row, never drop an open call
             row = by_id[sl["id"]]
             if row.get("status") == mesh.OVERTAKEN:  # issue #384: DECIDE closed it; only the copy missed it
@@ -253,7 +266,8 @@ def apply():
                 actions.append("stale %s closed on the desk with the answer of its join %s"
                                % (sl["id"], row["joinedAnswerOf"]))
                 continue
-            mesh.reopen_decision(row, stamp, why="the desk still had it open, so your answer was not recorded there")
+            mesh.reopen_decision(row, stamp, why="the desk still had it open, so your answer was not recorded there",
+                                 by="doctor")
             actions.append("stale %s reopened in decisions.jsonl (the desk still has it open)" % sl["id"])
         if goal is not None:
             for dr in refind["dropped"]:
@@ -268,6 +282,10 @@ def apply():
         return actions
 
     mesh._with_decisions(go, with_damage=True)
+    try:
+        mesh._recover_answer_logs(mesh.decisions())
+    except OSError as exc:  # upkeep writes them
+        mesh.log("doctor: answers-log lines are pending: %s" % type(exc).__name__)
     out = ""
     if goal is not None:
         if actions:

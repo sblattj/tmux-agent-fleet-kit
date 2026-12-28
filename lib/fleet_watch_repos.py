@@ -237,15 +237,17 @@ def _authentic(row):
     """(ok, by): the human gave this answer: a `fleet decisions pick` or the UI (human_only-gated; its row carries
     `via` such as "ui"), or the desk's own decision_answer (its log row's `by` is the desk, or `human`
     with the caller label the call holds). `via: "desk"` alone proves nothing: `fleet mesh mark` stamps it for any
-    caller, so that case needs the log row."""
+    caller, so that case needs the log row. Only a call that is `answered` counts: `answered-elsewhere` is a report of
+    what the human said, whatever an earlier answer to the same call left in the log."""
     import fleet_mesh as mesh
-    if row.get("via") and row.get("via") != "desk" and row.get("answerKind"):
+    typed = row.get("status") == "answered"
+    if typed and row.get("via") and row.get("via") != "desk" and row.get("answerKind") in mesh.ANSWER_KINDS:
         return True, "human via %s" % row["via"]
     by, signed = None, False
     for rec in mesh.decision_log_rows():
         if rec.get("id") == row.get("id") and not rec.get("action"):
             by, signed = rec.get("by"), mesh.answer_signed(rec, row)
-    if signed:
+    if signed and typed:
         return True, by
     return False, by
 

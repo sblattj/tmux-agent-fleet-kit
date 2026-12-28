@@ -9,7 +9,10 @@
 #   desk.sh take <id> [relayTo...]                     take a decisions.jsonl call verbatim (same id, question, options)
 #   desk.sh add  <id|-> <from> <question> [relayTo...] goal-only call: also appends a decisions.jsonl row (- = next id)
 #   desk.sh answer <id> <answer> [relayTo...]          close item + append decision D<n> + a line in $FLEET_STATE/decisions-log.jsonl
-#   desk.sh elsewhere <id> <answer-with-source>        answered in another session: close, no decision
+#   desk.sh elsewhere <id> <answer> [--where <text>] [--given | --derived-from <id>]
+#                                                      answered outside DECIDE: close, no decision, one decisions-log.jsonl
+#                                                      line that never counts as typed. --given: the human said it about
+#                                                      this call; --derived-from: worked out from the answer to another
 #   desk.sh amend <id> <addendum> [relayTo...]         the human added to an answer already given (refuses an open call);
 #                                                      also appends a decisions-log.jsonl line with amend:true, the whole
 #                                                      amended answer as verbatim and the addendum as amended (issue #207)
@@ -107,9 +110,9 @@ kit_fleet() {  # sets fb
 }
 
 record_elsewhere() {
-  local id=$1 a=$2
-  apply --arg id "$id" --arg a "$a" --arg chg "$id closed: answered in another session" --arg why "not re-asked" \
-          "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" || exit $?
+  local id=$1 a=$2 line=${3:-null}  # line: the log line of a call with no store row, kept here until it is in the log
+  apply --arg id "$id" --arg a "$a" --argjson line "$line" --arg chg "$id closed: answered in another session" --arg why "not re-asked" \
+          "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=(\$line.at // \$now)|(if \$line then .elsewhereLine=\$line else del(.elsewhereLine) end)) $log" || exit $?
 }
 case $cmd in
   open) lines=$(jq -r --arg k "$k" '(.[$k] // [])[]|select(.status=="open")|"\(.id)\t\(.from // "?")\t\(.question)"' "$f")
@@ -181,12 +184,14 @@ case $cmd in
         ;;
   elsewhere) mesh may-answer || exit $?
         mesh no-quiz || exit $?
-        id=$(need_gid "$1") a=$2; mesh check-store "$id" || exit $?; not_overtaken "$id"; not_tabled "$id"
+        id=$(need_gid "$1") a=$2; shift 2; mesh check-store "$id" || exit $?; not_overtaken "$id"; not_tabled "$id"
         if mesh get "$id" >/dev/null 2>&1; then
-          FLEET_DECISION_DESK_SCRIPT=$here/desk.sh mesh mark "$id" "$a" answered-elsewhere >/dev/null || exit $?
+          FLEET_DECISION_DESK_SCRIPT=$here/desk.sh mesh mark "$id" "$a" answered-elsewhere "$@" >/dev/null || exit $?
           echo OK; exit 0
         fi
-        record_elsewhere "$id" "$a"
+        line=$(mesh elsewhere-line "$id" "$a" "$@") || exit $?
+        record_elsewhere "$id" "$a" "$line"
+        mesh log-elsewhere "$id" || echo "WARN $id is closed; its decisions-log line is pending" >&2  # upkeep writes it
         mesh tell-elsewhere "$id" "$a" || true ;;  # the item is recorded; asking "was this you?" never fails it
   _record-elsewhere) mesh may-mirror || exit $?
         id=$1 a=$2
@@ -243,5 +248,5 @@ case $cmd in
         case $mode in add) expr='.relayTo=((.relayTo//[])+$rt|unique)';; set) expr='.relayTo=$rt';; *) echo "mode must be add|set"; exit 2;; esac
         apply --arg id "$id" --argjson rt "$rt" --arg chg "Relay targets for $id: $mode $*" --arg why "duplicate asker or stopped session" \
           "(.[\$k][]|select(.id==\$id)) |= ($expr) $log" ;;
-  *) sed -n '2,32p' "$0"; exit 2 ;;
+  *) sed -n '2,35p' "$0"; exit 2 ;;
 esac

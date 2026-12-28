@@ -153,7 +153,9 @@ def route_state(limit=ROUTE_LOG_ROWS):
     rows = [{"id": str(r.get("id") or ""), "at": str(r.get("at") or ""),
              "asker": str(r.get("asker") or r.get("by") or ""),
              # A `fleet auto` flip has no verbatim: show its text.
-             "verbatim": str(r.get("verbatim") or r.get("text") or ""), "by": str(r.get("by") or "")}
+             "verbatim": str(r.get("verbatim") or r.get("text") or ""), "by": str(r.get("by") or ""),
+             # Where an answer given outside DECIDE was given: a report, not typed here. None for every other line.
+             "reported": str(r.get("where") or "unknown") if mesh.is_elsewhere(r) else None}
             for r in mesh.decision_answer_history()]
     return {"lanes": lanes, "log": rows[-limit:][::-1]}
 
@@ -181,7 +183,8 @@ def route_page(token):
         esc(l["name"]), esc(l["role"]), esc(l["cli"]), esc(l["status"]), esc(l["goal"] or l["dir"]))
         for l in s["lanes"]) or '<tr><td colspan="5">no lanes in the roster</td></tr>'
     log_rows = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-        esc(r["at"]), esc(r["id"]), esc(r["asker"]), esc(r["verbatim"][:300]))
+        esc(r["at"]), esc(r["id"]), esc(r["asker"]), esc(r["verbatim"][:300] + (
+            "" if r["reported"] is None else " (answered elsewhere: %s)" % r["reported"][:100])))
         for r in s["log"]) or '<tr><td colspan="4">no answers yet</td></tr>'
     return ("<!doctype html><html><head><meta charset=\"utf-8\"><title>Fleet ROUTE board</title>"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"

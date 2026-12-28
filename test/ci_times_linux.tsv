@@ -738,3 +738,4 @@ test_pr_merge_check.py	90.0
 test_desk_no_goal.sh	23.0
 test_decide_after_compact.py	39.8
 test_readme_windows.py	0.2
+test_reported_answers_log.py	90.0

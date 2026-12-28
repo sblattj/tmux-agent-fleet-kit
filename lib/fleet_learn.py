@@ -1564,6 +1564,10 @@ def _sync_decisions(res, now):
     for line in history:
         n = numbers.get(id(line))
         r = dict(line)
+        if mesh.is_elsewhere(r):  # a report of what the human said, not their words to learn from
+            answers.pop(str(r.get("id")), None)
+            st["skipped"] += 1
+            continue
         if r.get("retry") is True or not isinstance(r.get("verbatim"), str) or not r["verbatim"].strip():
             st["skipped"] += 1
             continue

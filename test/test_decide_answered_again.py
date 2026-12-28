@@ -130,6 +130,65 @@ class AnsweredAgain(revised.RevisedTask):
         self.forward(3)
         self.assertEqual(self.counts(), (0, 1))
 
+    def test_a_report_with_the_same_words_hides_no_change_to_the_first_answer(self):
+        """A joined call's TASK waits for a change to the other call's answer, whatever that call was told since."""
+        for change in ("damaged", "with no time"):
+            for words in ("other words", revised.YES):
+                with self.subTest(change=change, words=words):
+                    first, second = self.calls(2)
+                    self.yes(first)
+                    if change == "damaged":
+                        self.damage('{"id": "%s", "amend": true, "verb' % second)
+                    else:
+                        self.add_line(second, bound="none", at=None)
+                    self.reopen(second)
+                    self.elsewhere(second, words)
+                    self.forward(3)
+                    self.assertEqual(self.sent(), [])
+                    self.assertEqual(len(self.inbox("DECIDE", "WAITING ") + self.inbox("DECIDE", "HELD ")), 1)
+
+    def test_a_change_to_the_first_answer_is_told_after_a_report_with_the_same_words(self):
+        for words in ("other words", revised.YES):
+            with self.subTest(words=words):
+                call, = self.task_went()
+                self.add_line(call, bound="none", at=None, words="stop")
+                self.reopen(call)
+                self.elsewhere(call, words)
+                self.forward(3)
+                self.assertEqual((self.sent(), self.told()), ([call], (0, 1)))
+
+    def test_a_new_answer_waits_for_its_own_line_after_a_report_with_the_same_words(self):
+        call, = self.task_went()
+        self.reopen(call)
+        self.elsewhere(call, "no: drop")
+        self.forward()
+        self.reopen(call)
+        log = self.state / "decisions-log.jsonl"
+        log.chmod(0o400)
+        try:
+            self.no(call)
+            self.py("d.follow_amendments()")
+            self.assertEqual(self.counts(), (1, 0))  # its line is still to be written: nobody is told yet
+        finally:
+            log.chmod(0o600)
+        self.py("m.retry_pending_decision_deliveries()")
+        self.forward(3)
+        self.assertEqual((self.sent(), self.counts()), ([call], (2, 0)))
+
+    def test_a_change_to_a_reported_answer_reaches_route_whoever_made_it(self):
+        for caller in ("decide", "terminal", "no-terminal", "info-pane", "page", None):
+            with self.subTest(caller=caller):
+                call, = self.task_went()
+                self.reopen(call)
+                self.elsewhere(call)
+                self.forward()
+                self.py("m.answer_fence = lambda *a, **k: sys.argv[2]\n"
+                        "m.amend_decision(sys.argv[1], 'stop all', caller=sys.argv[2])", call, caller or "terminal")
+                if caller is None:  # nothing on the call says who made it
+                    self.edit_store(lambda r: r["answerAmendment"].pop("caller", None) and None)
+                self.forward(3)
+                self.assertEqual((self.sent(), self.told()), ([call], (1, 0) if caller else (0, 1)))
+
     def test_a_joined_call_is_told_once_for_each_task(self):
         for how in ("one", "both", "elsewhere", "partner answered itself"):
             with self.subTest(how=how):
