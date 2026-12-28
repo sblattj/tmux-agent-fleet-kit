@@ -322,6 +322,55 @@ class PrLanes(As, unittest.TestCase):
         self.assertIn("codex can't give a lane tool:Workflow",
                       self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--tools", "base,tool:Workflow", rc=1))
 
+    def test_names_that_nobody_has_never_reach_a_launch_or_the_row(self):
+        self.on_codex(False)
+        self.edit_lane(self.owner(), status="done")
+        n = len(self.launches())
+        out = self.by(ROUTE, "pr-loop", "start", ONE, "--as", "author", "--tools", "base,nonsense", rc=1)
+        self.assertIn("nonsense", out)
+        self.assertEqual((len(self.launches()), self.row()["tools"]), (n, ["base"]))
+        self.on_codex(True)  # WATCH has the PR, and the lane it goes back to is there
+        for names, note in (("base,tool:Workflow", "so --tools is not used"), ("base,web", "so --cli, --tools are not used")):
+            with self.subTest(names=names):
+                self.edit_row(lane="WATCH")
+                n = len(self.launches())
+                args = ["--cli", "claude"] if names == "base,web" else []
+                out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--tools", names, *args)
+                self.assertIn(note, out)
+                self.assertNotEqual(self.owner(), "WATCH")
+                self.assertEqual((len(self.launches()), self.row()["tools"], self.row()["cli"]), (n, ["base"], "codex"))
+
+    def test_the_same_names_in_another_form_are_not_called_unused(self):
+        self.on_codex(True)
+        self.edit_lane(self.owner(), tools={"answer": ["base", "agents", "web"]})
+        self.edit_row(state="done")
+        out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--tools", "agents,base")
+        self.assertNotIn("not used", out)
+
+    def test_a_damaged_lane_or_row_does_not_spread(self):
+        self.on_codex(True)
+        self.edit_lane(self.owner(), cli=7, dir=7, tools="x")
+        self.edit_row(state="done")
+        out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--tools", "base", "--dir", self.work, rc=1)
+        self.assertIn("could not wake", out)  # nobody can wake that lane, and the next PR is still looked at
+        self.assertEqual(self.row()["cli"], "codex")
+        self.assertIn(TWO, self.get("pr-loops.json")["loops"])
+        self.lose()
+        self.edit_row(cli="kiro")  # no PR's lane runs on that
+        self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE))
+        self.assertNotIn("kiro", self.launches()[-1])
+        self.assertIn(self.row()["cli"], ("claude", "codex"))
+        self.on_codex(True)
+        goal = self.state / "mine.goal.json"
+        goal.write_text(json.dumps({"goal": "land " + ONE}))
+        lanes = self.get("roster.json")
+        lanes["MINE"] = {"name": "MINE", "cli": "codex", "role": "worker", "status": "live", "session_id": "s",
+                         "goalFile": str(goal)}
+        self.put("roster.json", lanes)
+        self.edit_row(handoff="broken")
+        self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--tools", "base", rc=1)
+        self.assertIn(TWO, self.get("pr-loops.json")["loops"])
+
     def test_a_pr_that_opens_again_with_its_lane_there_keeps_what_the_lane_has(self):
         self.on_codex(True)
         self.edit_row(state="done")

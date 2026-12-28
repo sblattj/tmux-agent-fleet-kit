@@ -1164,7 +1164,7 @@ def finish(key, start_dir=None, cli=None, no_proof=False, yes=False, tools=None,
         h = row.get("handoff")
         if not h:
             return row["lane"]
-        launched, use = False, cli or row.get("cli")
+        launched, use = False, cli or (row.get("cli") if row.get("cli") in loops().CLIS else None)
         own = not h.get("live") and h["to"] != loops().DESK and not shared_role(h["to"])
         if h.get("live"):
             why = live_lane_refusal(h["to"]) if h["step"] == "begun" else None
@@ -1186,7 +1186,7 @@ def finish(key, start_dir=None, cli=None, no_proof=False, yes=False, tools=None,
         if launched and note:
             noted(h["to"])
         # the CLI the lane runs on, also when an earlier try that launched it never got to write it down
-        ran = (lane_entry(h["to"]).get("cli") or (launched and use)) if launched or own else None
+        ran = (runs_on(h["to"]) or (launched and use)) if launched or own else None
         if h["step"] == "begun":
             if not flip(k, h["id"], launched, ran):
                 raise Refused("%s was merged or closed first; the handoff is cancelled" % k)
@@ -1206,6 +1206,12 @@ def finish(key, start_dir=None, cli=None, no_proof=False, yes=False, tools=None,
         return h["to"]
 
 
+def runs_on(lane):
+    """The CLI LANE runs on, None when its roster row names none that a PR's lane can have."""
+    has = lane_entry(lane).get("cli")
+    return has if has in loops().CLIS else None
+
+
 def lane_answer(lane):
     """The tool answer LANE was launched with, None when nobody gave one."""
     has = lane_entry(lane).get("tools")
@@ -1215,12 +1221,15 @@ def lane_answer(lane):
 
 def say_unused(say, key, lane, cli=None, start_dir=None, no_proof=False, yes=False, tools=None):
     """Say which options a start was given that LANE, which runs already, does not have."""
-    has = lane_entry(lane)
+    import fleet_launch_tools
+    has, answer = lane_entry(lane), lane_answer(lane)
+    place = has.get("dir") if isinstance(has.get("dir"), str) else "/"
     given = [o for o, v in (
         ("--cli", cli and str(cli) != has.get("cli")),
-        ("--dir", start_dir and os.path.realpath(start_dir) != os.path.realpath(has.get("dir") or "/")),
+        ("--dir", start_dir and os.path.realpath(start_dir) != os.path.realpath(place)),
         ("--no-proof", no_proof), ("--yes", yes),
-        ("--tools", tools and not shared_role(lane) and tools != lane_answer(lane))) if v]
+        ("--tools", tools and not shared_role(lane) and (
+            answer is None or fleet_launch_tools._differs("worker", tools, answer)))) if v]
     if given:
         say("note %s: this start launched nothing, %s has the PR already, so %s %s not used" % (
             key, lane, ", ".join(given), "is" if len(given) == 1 else "are"))

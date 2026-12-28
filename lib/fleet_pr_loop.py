@@ -1487,18 +1487,19 @@ def options(*names):
     return out
 
 
-def tools_for(cli, tools, dir_, lane):
-    """The names of --tools, checked for CLI. A PR's own LANE that is there already gets none of them, so names that its
-    CLI doesn't have are no reason to refuse: the caller says that they are not used."""
+NOT_USED = "note %s: %s has its tools already, so --tools is not used"
+
+
+def tools_for(key, cli, tools, dir_, lane, say):
+    """The names of --tools, checked for CLI. A PR's own LANE that is live or parked gets none of them, so names that its
+    CLI doesn't have are no reason to refuse: they are dropped here, with a note."""
     try:
         return check_tools(cli, tools, dir_)
     except ValueError:
-        if lane_status(lane) and not _lanes().shared_role(lane):
-            return tools
-        raise
-
-
-NOT_USED = "note %s: %s has its tools already, so --tools is not used"
+        if lane_status(lane) not in ("live", "parked") or _lanes().shared_role(lane):
+            raise
+        say(NOT_USED % (key, lane))
+        return None
 
 
 def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None, out=print, yes=False, cfg=None,
@@ -1526,7 +1527,7 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         key, cur = lanes.find(reg["loops"], key)[0] or key, lanes.find(reg["loops"], key)[1]
         verb, lane = lanes.place(key, role, cur, reg["loops"], True)
         if tools is not None:
-            tools = tools_for(cli, tools, dir_, cur["handoff"]["to"] if finishes else lane)
+            tools = tools_for(key, cli, tools, dir_, cur["handoff"]["to"] if finishes else lane, out)
         elif not finishes:  # an unfinished move has its answer, or nobody who could give one
             if verb not in ("LIVE", "PARKED") and not lanes.shared_role(lane) and not lane_status(lane):
                 need_answer(key, cur, lane)
@@ -1548,16 +1549,17 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
                 return "DRY", lane
             if ev:
                 edit_registry(lambda d: _apply_eval(d["loops"][key], ev))
-            if tools:  # its lane is started from the row, now or at a later try
+            if tools and (shared or not lane_status(lane)):  # its lane is started from the row, now or at a later try
                 edit_registry(lambda d: d["loops"][key].update(tools=tools))
-            return "START", lanes.take(key, verb, lane, start_dir=dir_, cli=given, no_proof=no_proof, yes=yes)
+            return "START", lanes.take(key, verb, lane, start_dir=dir_, cli=given, no_proof=no_proof, yes=yes, tools=tools,
+                                       say=out)
     else:
         taken = {e.get("lane"): k for k, e in reg["loops"].items() if isinstance(e, dict)}
         lane = (cur or {}).get("lane")
         if not lane or lane == DESK:  # issue #355: a loop WATCH holds goes to a new lane when the work is heavy
             lane = lane_for(key, taken)
         if tools is not None:
-            tools = tools_for(cli, tools, dir_, lane if (cur or {}).get("state") != "done" else None)
+            tools = tools_for(key, cli, tools, dir_, lane if (cur or {}).get("state") != "done" else None, out)
     status = lane_status(lane)
     _, bound = poller_context(key, cur)
     if bound and ev:
@@ -1604,7 +1606,7 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
                                    lane, dir_, cli, no_proof, yes, kept)
         _goal = lanes.goal_path(lane)
         if not lanes.shared_role(lane):  # what the lane has is what the row says, also when it ran already
-            cli = lanes.lane_entry(lane).get("cli") or cli
+            cli = lanes.runs_on(lane) or cli
             if not launched:
                 lanes.say_unused(out, key, lane, given, dir_, no_proof, yes, None if kept else tools)
                 tools = lanes.lane_answer(lane) or (cur or {}).get("tools")
@@ -2269,8 +2271,10 @@ def cmd_sweep(a):
                 continue
             owner = owner_lane(ev)
             if owner and _lanes().checks_on():  # issue #817: a row the shared lane holds moves to it, or its gh is refused
-                to = ((cur or {}).get("handoff") or {}).get("to") or owner
-                tools = a.tools and tools_for(asked_cli(a.cli) or (cur or {}).get("cli") or a.cli, a.tools, a.dir, to)
+                has = _lanes().find(reg, key)[1] or {}
+                to, on = (has.get("handoff") or {}).get("to") or owner, has.get("cli")
+                tools = a.tools and tools_for(key, asked_cli(a.cli) or (on if on in CLIS else a.cli), a.tools, a.dir, to,
+                                              print)
                 owner = _lanes().adopt_for_goal(key, owner, start_dir=a.dir, cli=asked_cli(a.cli), no_proof=a.no_proof,
                                                 yes=a.yes, tools=tools, say=print) or owner
             if owner:  # issue #277: the lane that opened it lands it; a loop lane would race it on the same branch
