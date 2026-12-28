@@ -1088,6 +1088,9 @@ class TestConfig(unittest.TestCase):
         import fleet_watch_contract as C
         self.assertEqual(C.pr_sweep_errors({"hosts": [{"kind": "github"}]}), [])
         self.assertEqual(C.pr_sweep_errors({"hosts": [{"kind": "gitlab"}]}), [])
+        for name, ok in (("mona-cat_octo", True), ("octo_admin", True), ("a b", False), ("a/b", False), ("-a", False),
+                         ("alice\n", False)):  # #1179: a managed user's login has an underscore
+            self.assertEqual(not C.pr_sweep_errors({"hosts": [{"kind": "github", "account": name}]}), ok, name)
         errs = C.pr_sweep_errors({"hosts": [{"kind": "gitea"}]})
         self.assertTrue(any("is not one of github, bitbucket, gitlab" in e for e in errs), errs)
         errs = C.pr_sweep_errors({"hosts": [{"kind": "bitbucket", "token": "x"}]})

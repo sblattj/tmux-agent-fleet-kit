@@ -5,8 +5,12 @@
   status.json             optional {"<host>__<user>": "<state>"} overrides (default success)
   calls.log               every argv, one per line (tests assert no `auth switch`, no --show-token)
 Served: `auth token --hostname H --user U`, `auth status --json hosts`, and `auth login --hostname H --with-token`
-(the token on stdin; the account is the login api.json maps it to, and it becomes the active one, as gh does). Anything
-else exits 2."""
+(the token on stdin; the account is the login api.json maps it to, and it becomes the active one, as gh does; a token
+whose api.json scopes lack repo or read:org is refused, as gh does). Anything else exits 2.
+FAKE_GH_STATUS_BROKEN=1: `auth status` fails the way gh does on a hosts.yml it can't read; a file status_broken does the
+same until a step ran.
+FAKE_GH_LOGIN_HALF=1: the login saves the token (its own keychain entry, the active one, and half a hosts.yml in
+GH_CONFIG_DIR), then exits 1 before the account is known."""
 import json
 import os
 import sys
@@ -28,6 +32,10 @@ if args[:2] == ["auth", "token"]:
         sys.exit(1)
     sys.stdout.write(open(p).read().strip() + "\n")
     sys.exit(0)
+broken = os.path.exists(os.path.join(D, "status_broken")) and not os.path.exists(os.path.join(D, "steps.log"))
+if (broken or os.environ.get("FAKE_GH_STATUS_BROKEN")) and args[:2] == ["auth", "status"]:
+    sys.stderr.write("failed to load config: invalid config file hosts.yml: invalid yaml\n")
+    sys.exit(1)
 OLD = bool(os.environ.get("FAKE_GH_NO_JSON"))  # act like gh 2.72: no `auth status --json`, plain text only
 if OLD and args[:2] == ["auth", "status"] and "--json" in args:
     sys.stderr.write("unknown flag: --json\n")
@@ -53,6 +61,9 @@ if OLD and args[:2] == ["auth", "status"]:
             print("  - Token: %s%s" % (tok[:4], "*" * (len(tok) - 4)))
             print("  - Token scopes: 'gist', 'read:org', 'repo'")
             print()
+    if not hosts.get(opt("--hostname")) and opt("--hostname"):
+        sys.stderr.write("You are not logged into any accounts on %s\n" % opt("--hostname"))
+        sys.exit(1)
     sys.exit(0)
 if args[:2] == ["auth", "status"] and "--json" in args:
     try:
@@ -79,6 +90,18 @@ if args[:2] == ["auth", "login"] and "--with-token" in args:
         who = None
     if not who:
         sys.stderr.write("error validating token\n")
+        sys.exit(1)
+    sc = json.load(open(os.path.join(D, "api.json")))[tok].get("scopes")
+    if sc and ("repo" not in sc or not set(sc) & {"read:org", "write:org", "admin:org"}):
+        sys.stderr.write("error validating token: missing required scope\n")
+        sys.exit(1)
+    if os.environ.get("FAKE_GH_LOGIN_HALF"):
+        for acct in (who, ""):
+            with open(os.path.join(D, "tokens", "%s__%s" % (host, acct)), "w") as f:
+                f.write(tok)
+        with open(os.path.join(os.environ["GH_CONFIG_DIR"], "hosts.yml"), "w") as f:
+            f.write("%s:\n    users:\n        %s:\n            oauth_token: %s\n" % (host, who, tok))
+        sys.stderr.write("open hosts.yml: no space left on device %s\n" % tok)
         sys.exit(1)
     with open(os.path.join(D, "tokens", "%s__%s" % (host, who)), "w") as f:
         f.write(tok)

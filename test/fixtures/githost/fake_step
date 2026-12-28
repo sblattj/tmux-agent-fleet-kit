@@ -3,7 +3,9 @@
 whoami answers $FAKE_BROWSER_LOGIN. confirm and mint write a fresh sentinel token into the fake gh store and the fake
 API's token map ($FAKE_GH_DIR/api.json, expiring $FAKE_MINT_DAYS days out, default 30), then print the metadata line.
 $FAKE_STEP_MODE: ok (default) | fail | leak (prints the token) | switch (moves the active account) | noverify (says ok,
-writes nothing) | bad (no JSON). $FAKE_MINT_GRANT mints a gho_ token in that grant, as gh's own login does. Every call is appended to $FAKE_GH_DIR/steps.log."""
+writes nothing) | bad (no JSON) | first (the owner becomes the active account when there is none, as gh does).
+$FAKE_MINT_SCOPES: the minted token's scopes ("asked": the ones the kit handed over in FLEET_AUTH_STEP_SCOPES).
+$FAKE_STEP_WARN: a "warn" for the JSON line. scopes.log gets "<action> <FLEET_AUTH_STEP_SCOPES or ->" per call. $FAKE_MINT_GRANT mints a gho_ token in that grant, as gh's own login does. Every call is appended to $FAKE_GH_DIR/steps.log."""
 import datetime
 import json
 import os
@@ -17,6 +19,8 @@ kind, action, host, owner = sys.argv[1:5]
 mode = os.environ.get("FAKE_STEP_MODE", "ok")
 with open(os.path.join(D, "steps.log"), "a") as f:
     f.write("%s %s %s %s\n" % (kind, action, host, owner))
+with open(os.path.join(D, "scopes.log"), "a") as f:
+    f.write("%s %s\n" % (action, os.environ.get("FLEET_AUTH_STEP_SCOPES", "-")))
 if action == "whoami":
     print(json.dumps({"login": os.environ.get("FAKE_BROWSER_LOGIN", "")}))
     sys.exit(0)
@@ -39,6 +43,8 @@ if mode != "noverify":
         with open(p) as f:
             m = json.load(f)
     sc = os.environ.get("FAKE_MINT_SCOPES")  # the minted token's X-OAuth-Scopes; unset = it names none
+    if sc == "asked":
+        sc = os.environ.get("FLEET_AUTH_STEP_SCOPES", "").replace(" ", ",")
     m[tok] = {"login": owner, "expires": exp_h, "grant": grant,
               "scopes": [x.strip() for x in sc.split(",") if x.strip()] if sc is not None else None}
     with open(p, "w") as f:
@@ -55,10 +61,14 @@ if os.environ.get("FAKE_STEP_REVOKE") == "1":  # the old grant was revoked: keys
             r[k] = []
     with open(rp, "w") as f:
         json.dump(r, f)
-if mode == "switch":
-    with open(os.path.join(D, "active", host), "w") as f:
+act = os.path.join(D, "active", host)
+if mode == "switch" or (mode == "first" and not os.path.exists(act)):
+    with open(act, "w") as f:
         f.write(owner)
 if mode == "leak":
     print("new token: " + tok)
-print(json.dumps({"ok": True, "login": owner, "expires": exp.strftime("%Y-%m-%dT%H:%M:%SZ"), "name": "fleet-" + owner,
-                  "scopes": "repo, workflow"}))
+res = {"ok": True, "login": owner, "expires": exp.strftime("%Y-%m-%dT%H:%M:%SZ"), "name": "fleet-" + owner,
+       "scopes": "repo, workflow"}
+if os.environ.get("FAKE_STEP_WARN"):
+    res["warn"] = os.environ["FAKE_STEP_WARN"]
+print(json.dumps(res))

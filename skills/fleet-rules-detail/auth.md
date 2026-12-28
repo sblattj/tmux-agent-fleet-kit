@@ -9,7 +9,7 @@ AUTH's role text (`roles/auth.md`) and the fleet rules hold the rules. This file
 
 ## Git hosts
 
-- `fleet auth restore git-host` verifies with GET /user as O and checks the gh account is unmoved.
+- `fleet auth restore git-host` verifies with GET /user as O and checks the gh account is unmoved. `--scopes LIST` asks for a token with those rights (the two key scopes are always added) and says when GitHub gave others.
 - A GitHub Mobile step shows the human the number with a tmux message and a macOS notification. On a CLI with no SendMessage, DECIDE gets a tmux notice after `FLEET_AUTH_GITHOST_NUMBER_GRACE` seconds (default 10).
 - `fleet auth renew`: `fleet tick` runs `fleet auth renew --events` at most hourly when roles.toml sets `[wake] auth = "expiry"`; it lists AWS SSO sessions too.
 - `fleet auth doctor` checks every token and every repo's *DEPLOY_KEY* Actions secret.

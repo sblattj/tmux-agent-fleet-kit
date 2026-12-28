@@ -72,12 +72,14 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         stop or resume every sign-in (human, ROUTE or DECIDE)
   fleet auth status [--json]                            snapshot: the slot, freeze, open asks, verdicts, last rows
   fleet auth helpers                                    the human's own sign-in helpers, by reference only
-  fleet auth restore git-host --host H --owner O [--ask A<n>] [--dry-run]
+  fleet auth restore git-host --host H --owner O [--scopes LIST] [--ask A<n>] [--dry-run]
                                                         AUTH only: bring a per-owner git-host token back: (1) the cached
                                                         token, (2) the browser if signed in as O, (3) the password
                                                         injector, (4) a DECIDE call. Steps 2 and 3 run in a begin/end
                                                         slot restore takes itself, so never run it inside your own
-                                                        `fleet auth begin` (it is refused while the slot is held)
+                                                        `fleet auth begin` (it is refused while the slot is held).
+                                                        --scopes repo,read:org asks for a token with those rights;
+                                                        read:public_key and read:gpg_key are always added
   fleet auth rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]
                                                         AUTH only: replace a leaked token: list keys, revoke the old one
                                                         first, mint after, flag lost keys. A gh OAuth token is never
@@ -1260,9 +1262,10 @@ def fmt(r):
             "what=%s" % json.dumps(r.get("what"))]
     for k in ("on", "closedBy", "when", "server", "host", "owner", "step", "result", "site", "identity", "identityMatch",
               "expected", "login", "expires", "sign_in", "flow", "match", "ask", "url", "target",
-              "why", "note", "quote"):
+              "scopes_asked", "scopes_granted", "why", "note", "quote"):
         if r.get(k):
-            bits.append("%s=%s" % (k, json.dumps(r[k]) if k in ("why", "note", "quote") else r[k]))
+            v = ",".join(r[k]) if k.startswith("scopes_") else r[k]
+            bits.append("%s=%s" % (k, json.dumps(v) if k in ("why", "note", "quote") else v))
     return " ".join(bits)
 
 
@@ -1351,6 +1354,9 @@ def main(argv=None):
     ro.add_argument("--host", default="github.com")
     ro.add_argument("--owner", required=True)
     ro.add_argument("--ask", dest="ask_id", default="", help="the ask this restore serves, A<n>")
+    ro.add_argument("--scopes", default=None, metavar="LIST",
+                    help="the rights to ask for, comma or space separated (repo,read:org); read:public_key and "
+                         "read:gpg_key are always added. Without it the step's own list is used")
     ro.add_argument("--dry-run", action="store_true", help="resolve every step and run none (any role)")
     rt = sp.add_parser("rotate", help="AUTH only: replace a leaked git-host token: keys listed, old revoked first, "
                                       "new minted after")
@@ -1563,17 +1569,22 @@ def main(argv=None):
                     print("%s\t%s\t%s%s" % (h["name"], h["ref"], h["use"],
                                               "\t(mcp-login hook for %s)" % h["mcp"] if h["mcp"] else ""))
         elif args.cmd == "restore" and args.dry_run:
-            ok, rows = githost.dry_run(githost.find_entry(args.host, args.owner))
+            ok, rows = githost.dry_run(githost.find_entry(args.host, args.owner), args.scopes)
             for r in rows:
                 print("%-8s %-14s %s" % (r["step"], r["status"], r["detail"]))
             print("%s %s on %s: %s" % ("OK" if ok else "FAIL", args.owner, args.host,
                                        "every step resolved" if ok else "not every step resolved"))
             return 0 if ok else 1
         elif args.cmd == "restore":
-            ok, step, r = githost.restore(githost.find_entry(args.host, args.owner), ask_id=args.ask_id)
+            ok, step, r = githost.restore(githost.find_entry(args.host, args.owner), ask_id=args.ask_id,
+                                          scopes=args.scopes)
             if ok:
                 print("OK %s on %s restored via %s: alive as %s, expires %s" % (
                     args.owner, args.host, step, r.get("login"), r.get("expires") or "never"))
+                if r.get("scopes_asked"):
+                    print("scopes asked for: %s" % " ".join(r["scopes_asked"]))
+                if r.get("warn"):
+                    print("WARN %s" % r["warn"])
                 if r.get("lostKeys"):
                     print("WARN keys gone since the last listing: %s (DECIDE call opened)" % ", ".join(r["lostKeys"]))
             elif step == "decide":

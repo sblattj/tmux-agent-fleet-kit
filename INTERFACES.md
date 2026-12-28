@@ -5693,8 +5693,8 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   [argv]}]`, argv items may use `{host}`, `{owner}`, `{action}` (docs/git-hosts.example.json); no file = every
   account `gh auth status` knows, steps 2 and 3 unset. State `auth/git-hosts-state.json` (last check, expiry and its
   source, key-id baseline). A token is never printed, logged, stored or put in argv.
-  - `restore git-host --host H --owner O --dry-run` (any role, #89): one line per step, `<step> <resolved|missing|not
-    configured> <detail>` (the resolved argv per action), then `OK|FAIL <owner> on <host>: ...`; exit 1 unless
+  - `restore git-host --host H --owner O [--scopes LIST] --dry-run` (any role, #89): one line per step, `<step>
+    <resolved|missing|not configured> <detail>` (the resolved argv per action, and `asks for: ...` with `--scopes`), then `OK|FAIL <owner> on <host>: ...`; exit 1 unless
     every step resolved. Runs no step and no probe, reads no token, takes no slot, writes no row, opens no call.
   - `bin/fleet-auth-githost whoami|confirm|mint|check` (#89): the kit's default browser and injector step for
     GitHub (docs/design/auth-desk.md). Flags `--host`, `--owner`, `--cdp`, `--scopes` (always plus `read:public_key read:gpg_key` when missing, #145), `--fresh-profile`, `--name`,
@@ -5706,11 +5706,19 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
     DECIDE's native heads-up for the number waits before its tmux notice, default 10; #250). `mint` with an entry
     that has no TOTP seed signs in with GitHub Mobile (#146); run it in the background so the `WAKE-DECIDE` line
     can be relayed while the push is open. The step itself shows the number on every attached tmux client and in a macOS notification (#266; test hooks `FLEET_AUTH_TMUX`, `FLEET_AUTH_OSASCRIPT`), so no relay or pipe is needed.
-  - `restore git-host --host H --owner O [--ask A<n>]` (auth or unset): cached -> browser (`whoami` then `confirm`,
+  - `restore git-host --host H --owner O [--scopes LIST] [--ask A<n>]` (auth or unset): cached -> browser (`whoami` then `confirm`,
     only when it reports `{"login": O}`) -> injector (`mint`) -> one deduped DECIDE call. Steps 2 and 3 run in
     `begin`/`end`; after one says `{"ok": true}` the kit probes `GET /user` itself and fails the step if the active gh
     account moved. Prints `OK <owner> on <host> restored via <step>: alive as <login>, expires <when>`, plus
     `WARN keys gone since the last listing: ...` when SSH, GPG or deploy keys vanished across the step.
+    `--scopes repo,read:org` (#1179; comma or space separated, always plus the two key scopes) reaches `confirm` and
+    `mint` as `FLEET_AUTH_STEP_SCOPES` (space separated; it wins over `--scopes` in the step's argv). A cached token
+    ends the run only when it has them all. Refused before any step: an empty or odd list, and one without `repo` and
+    `read:org` for gh's active or first account (gh would not save that token). Then `restore` also prints `scopes
+    asked for: ...`, plus `WARN the token has other rights than asked: ...` when they differ, and the `token-restore`
+    row has `scopes_asked` and `scopes_granted`. A step may report such a difference itself in `warn`.
+    With no gh account on the host at all, the owner becomes the active one; that is the only move allowed.
+    `lib/fleet_githost_names.py` holds what a login (underscore included), a host and a scope may look like.
   - `rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]` (auth or unset): replace a leaked token. A gh
     OAuth token (`gho_`, `ghu_`): without `--whole-grant`, nothing is revoked or minted and one DECIDE call opens
     (exit 3), because `credentials/revoke` on it takes the whole grant and the keys made through it. Otherwise: keys

@@ -4,8 +4,10 @@
   fleet-auth-githost whoami  [--owner O] [--host H] [--cdp BASE]
         the account the human's CDP browser is signed in to on H as (github's user-login meta): {"login": "..."}
   fleet-auth-githost confirm [--owner O] [--host H] [--cdp BASE] [--scopes S]
-        (S replaces the default list, but read:public_key and read:gpg_key are always added when S lacks them: the
-        scopes `fleet auth keys` needs, #145)
+        (S, comma or space separated, replaces the default list, but read:public_key and read:gpg_key are always added
+        when S lacks them: the scopes `fleet auth keys` needs, #145. FLEET_AUTH_STEP_SCOPES, set by the kit for
+        `restore --scopes`, wins over S. An empty or odd list is refused. A token GitHub gave other rights than asked
+        for is kept, and "warn" in the result names the difference, #1179)
         step 2: GitHub's OAuth device flow (gh's own client id), the code approved in the human's CDP browser. Refuses
         when that browser is not signed in as O. A sudo (confirm password) page fails the step: the kit moves on.
   fleet-auth-githost mint --fresh-profile --name ENTRY --injector-mcp "CMD ARGS" [--browser PATH] [--headed] ...
@@ -21,13 +23,16 @@
 Contract (lib/fleet_auth_githost.py): the last stdout line is one JSON object; the token is never printed, logged,
 written to a file or put in argv. It goes from GitHub's token endpoint into memory, is probed with GET /user (it must
 answer as O), then into gh's store without moving the active account:
+  - gh has no account on H at all: `gh auth login --hostname H --with-token` as well, so gh saves the token its own way
+    (the keychain, or plain text in hosts.yml where there is none) and O becomes the active account. When that does not
+    finish, what it wrote is taken out again. gh must say it has none: no answer, or accounts with none active, refuses.
   - O is the active gh account: `gh auth login --hostname H --with-token` (the token on stdin).
   - any other account: the macOS keychain entry gh reads (service gh:H, account O) through `security -i` with the
     command on stdin, and O added to the users map in gh's hosts.yml (backed up first) when it is missing.
   Afterwards `gh auth token --user O` must return the new token and the active account must be unchanged.
 The device user code is never printed either (it is typed into the page, nothing else).
 
-Env: CDP_BASE (default http://127.0.0.1:9222), FLEET_AUTH_STEP_HOST/OWNER/ACTION (set by the kit), FLEET_AUTH_GH,
+Env: CDP_BASE (default http://127.0.0.1:9222), FLEET_AUTH_STEP_HOST/OWNER/ACTION/SCOPES (set by the kit), FLEET_AUTH_GH,
 FLEET_AUTH_GIT_API and FLEET_AUTH_GIT_WEB (tests point them at fakes), FLEET_AUTH_SECURITY (the keychain tool),
 FLEET_AUTH_INJECTOR_MCP, FLEET_AUTH_FRESH_BROWSER, FLEET_AUTH_GH_CLIENT_ID, FLEET_AUTH_GITHOST_WAIT (page waits, s),
 FLEET_AUTH_GITHOST_MOBILE=1 (only AUTH sets it, for a run it announced: on GitHub's "Confirm access" page the step
@@ -55,15 +60,12 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import fleet_githost_names as names  # noqa: E402  what a login, a host and a scope may look like
 import fleet_http  # noqa: E402  a request with a credential stays on its host
 import fleet_screen_notice  # noqa: E402
 
 GH_CLIENT_ID = "178c6fc778ccc68e1d6a"  # gh's own public OAuth app (cli/cli internal/authflow)
 DEFAULT_SCOPES = "repo read:org gist workflow read:public_key read:gpg_key"  # the key scopes: fleet auth keys (#137)
-# The scopes `fleet auth keys` needs to list SSH and GPG keys, each with the wider scopes that already include it. Every
-# device flow asks for them, whatever --scopes lists, so a custom list can't mint a token short of them (#145).
-KEY_SCOPES = (("read:public_key", ("write:public_key", "admin:public_key")),
-              ("read:gpg_key", ("write:gpg_key", "admin:gpg_key")))
 # The fresh profile's browser when --browser, FLEET_AUTH_FRESH_BROWSER and CDP_BROWSER_APP name none that is here (#815).
 # Google Chrome is never one of them, nor used when a setting names it (is_chrome).
 BROWSERS = ("/Applications/Helium.app/Contents/MacOS/Helium",
@@ -74,16 +76,7 @@ BROWSER_SETTINGS = "--browser, FLEET_AUTH_FRESH_BROWSER or CDP_BROWSER_APP"
 NO_BROWSER = ("no browser for the fresh profile: none of Helium, Vivaldi or Chromium is installed (Google Chrome is "
               "never used); install one, or name one with " + BROWSER_SETTINGS)
 TOKEN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
-
-
-def with_key_scopes(scopes):
-    """scopes (space-separated) plus each key scope it lacks, in order: "repo delete_repo" ->
-    "repo delete_repo read:public_key read:gpg_key". A wider scope that includes a key scope counts as having it."""
-    have = scopes.replace(",", " ").split()
-    for need, wider in KEY_SCOPES:
-        if need not in have and not any(w in have for w in wider):
-            have.append(need)
-    return " ".join(have)
+KEY_SCOPES, with_key_scopes = names.KEY_SCOPES, names.with_key_scopes
 
 
 # Poll intervals (seconds). Module constants so the tests, whose fake page answers synchronously, can shorten them.
@@ -830,12 +823,12 @@ def ensure_user_in_hosts(host, owner):
         raise StepError("hosts.yml has no users map for %s (gh older than 2.40?)" % host)
     ind_u = len(lines[ui]) - len(lines[ui].lstrip())
     j = ui + 1
-    names = []
+    users = []
     while j < end and lines[j].strip() and len(lines[j]) - len(lines[j].lstrip()) > ind_u:
         if len(lines[j]) - len(lines[j].lstrip()) == ind_u + 4:
-            names.append(lines[j].strip().rstrip(":"))
+            users.append(lines[j].strip().rstrip(":").strip("\"'"))  # gh quotes a login of digits
         j += 1
-    if owner in names:
+    if owner in users:
         return False
     shutil.copy2(p, p + ".fleet-bak")
     lines.insert(j, " " * (ind_u + 4) + owner + ":")
@@ -846,19 +839,133 @@ def ensure_user_in_hosts(host, owner):
     return True
 
 
-def store_token(host, owner, tok):
-    """Put tok where gh reads it for owner, never moving the active account. Raises StepError with the reason."""
-    before = gh_active(host)
-    if not before:
-        raise StepError("gh has no active account on %s; log one in first" % host)
-    if before.lower() == owner.lower():
+def active_or_none(host):
+    """gh's active account on host, or "" when gh says it has no account there. Anything else raises: accounts with none
+    active, or a gh that can't say."""
+    active = gh_active(host)
+    if active or names.no_account(gh_bin(), clean_env(), host):
+        return active
+    if gh_accounts(host):
+        raise StepError("gh has accounts on %s but no active account; pick one first" % host)
+    raise StepError("gh could not say which accounts it has on %s; nothing was saved" % host)
+
+
+def can_save(host, owner, scopes):
+    """Raise, before any sign-in, when the token this run would get could not be saved."""
+    active = active_or_none(host)
+    why = names.gh_refuses(scopes.split()) if active.lower() in ("", owner.lower()) else ""
+    if why:
+        raise StepError(why)
+
+
+def gh_login(host, tok):
+    """gh saves tok its own way, the token on stdin."""
+    try:
         p = subprocess.run([gh_bin(), "auth", "login", "--hostname", host, "--git-protocol", "https", "--with-token"],
                            input=tok + "\n", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=clean_env(),
                            timeout=60, universal_newlines=True)
-        if p.returncode != 0:
-            raise StepError("gh auth login --with-token exited %d" % p.returncode)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        raise StepError("gh auth login --with-token did not finish (%s)" % type(ex).__name__)
+    if p.returncode != 0:
+        raise StepError("gh auth login --with-token exited %d" % p.returncode)
+
+
+def has_keychain():
+    return sys.platform == "darwin" or bool(os.environ.get("FLEET_AUTH_SECURITY"))
+
+
+def keychain_tool(action, host, account):
+    return subprocess.run([security_bin(), action, "-s", "gh:" + host, "-a", account], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=clean_env(), timeout=20,
+                          universal_newlines=True)
+
+
+def keychain_entry(host, account):
+    """The metadata (never the token) of gh's keychain entry for account, "" when there is none. account "" is the one
+    gh reads for the active account."""
+    if not has_keychain():
+        return ""
+    try:
+        p = keychain_tool("find-generic-password", host, account)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        raise StepError("the keychain did not answer (%s)" % type(ex).__name__)
+    m = re.search(r'"acct"<blob>=(?:"(.*)"|<NULL>)', p.stdout or "") if p.returncode == 0 else None
+    return p.stdout if m and (m.group(1) or "") == account else ""
+
+
+def read_hosts(path):
+    """(bytes, mode) of gh's hosts.yml, (None, 0o600) when there is none."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(), os.fstat(f.fileno()).st_mode & 0o777
+    except FileNotFoundError:
+        return None, 0o600
+    except OSError as ex:
+        raise StepError("gh's hosts.yml can't be read (%s)" % type(ex).__name__)
+
+
+def undo_first(host, owner, path, hosts, entries):
+    """Take out what a first save that did not finish wrote: gh's keychain entries for owner and for the active account,
+    unless they are the ones from before, and what it changed in hosts.yml. Returns what could not be taken out."""
+    left = []
+    if not has_keychain():  # a Linux keyring, if there is one, is only reachable through gh
+        try:
+            subprocess.run([gh_bin(), "auth", "logout", "--hostname", host, "--user", owner], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=clean_env(), timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    for account, was in entries.items():
+        try:
+            if keychain_entry(host, account) not in ("", was):
+                keychain_tool("delete-generic-password", host, account)
+                if keychain_entry(host, account):
+                    raise StepError("still there")
+        except (OSError, subprocess.TimeoutExpired, StepError):
+            left.append("the keychain entry gh:%s (%s)" % (host, account or "active"))
+    tmp = path + ".fleet-tmp"
+    try:
+        if read_hosts(path)[0] != hosts[0]:
+            if hosts[0] is None:
+                os.remove(path)
+            else:
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                    f.write(hosts[0])
+                os.chmod(tmp, hosts[1])
+                os.replace(tmp, path)
+    except (OSError, StepError):
+        left.append("hosts.yml")
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return left
+
+
+def store_first(host, owner, tok):
+    """The first account on host: gh saves the token and makes owner active. All of it or nothing."""
+    path = os.path.realpath(os.path.join(gh_config_dir(), "hosts.yml"))
+    hosts = read_hosts(path)
+    entries = {a: keychain_entry(host, a) for a in (owner, "")}
+    try:
+        gh_login(host, tok)
+        if gh_active(host).lower() != owner.lower():
+            raise StepError("gh does not name %s as the active account after the save" % owner)
+        if gh_token(host, owner) != tok:
+            raise StepError("gh auth token --user %s does not return the new token after the save" % owner)
+    except StepError as ex:
+        left = undo_first(host, owner, path, hosts, entries)
+        raise StepError("%s; %s" % (ex, "still there, remove by hand: " + ", ".join(left) if left
+                                    else "nothing was kept"))
+
+
+def store_token(host, owner, tok):
+    """Put tok where gh reads it for owner, never moving the active account; with no account on host at all, owner becomes
+    the active one. Raises StepError with the reason."""
+    before = active_or_none(host)
+    if not before:
+        return store_first(host, owner, tok)
+    if before.lower() == owner.lower():
+        gh_login(host, tok)
     else:
-        if sys.platform != "darwin" and not os.environ.get("FLEET_AUTH_SECURITY"):
+        if not has_keychain():
             raise StepError("storing a token for a non-active gh account is only done through the macOS keychain")
         if not SAFE_TOKEN.match(tok):
             raise StepError("the minted token has an unexpected shape; not stored")
@@ -1059,6 +1166,7 @@ def device_flow(tab, host, owner, scopes, sudo=None):
     store it. sudo: a callable that answers a confirm-password page (mint), or None to fail on one (confirm)."""
     web = web_base(host)
     scopes = with_key_scopes(scopes)
+    can_save(host, owner, scopes)
     cid = os.environ.get("FLEET_AUTH_GH_CLIENT_ID") or GH_CLIENT_ID
     dc = post_form(web + "/login/device/code", {"client_id": cid, "scope": scopes})
     if not dc.get("device_code") or not dc.get("user_code"):
@@ -1115,12 +1223,12 @@ def device_flow(tab, host, owner, scopes, sudo=None):
         raise StepError("the device approval did not finish (page %s, %s)%s" % (
             (s.get("path") or "") + ("?reason=" + s["reason"] if s.get("reason") else ""), s.get("last") or s["kind"],
             ': "%s"' % s["text"] if s.get("text") else ""))
-    tok = ""
+    tok, granted = "", None
     while time.time() < expires and not tok:
         r = post_form(web + "/login/oauth/access_token", {
             "client_id": cid, "device_code": device, "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
         if r.get("access_token"):
-            tok = r["access_token"]
+            tok, granted = r["access_token"], r.get("scope")
             break
         err = r.get("error") or ""
         if err == "slow_down":
@@ -1136,7 +1244,12 @@ def device_flow(tab, host, owner, scopes, sudo=None):
         raise StepError("the new token answers as %s, not %s; discarded" % (login or "nobody", owner))
     store_token(host, owner, tok)
     tok = None
-    return {"ok": True, "login": login, "scopes": scopes.replace(" ", ",")}
+    res = {"ok": True, "login": login, "scopes": scopes.replace(" ", ",")}
+    if isinstance(granted, str):
+        differs = names.compare(scopes.split(), granted.replace(",", " ").split())
+        if differs:
+            res["warn"] = differs
+    return res
 
 
 # ---------------------------------------------------------------- actions
@@ -1261,6 +1374,7 @@ def a_mint(o):
     binary = find_browser(o.browser)
     if not binary:
         raise StepError(NO_BROWSER)
+    can_save(o.host, o.owner, with_key_scopes(o.scopes))
     br = FreshBrowser(binary, headed=o.headed)
     inj = tab = None
     try:
@@ -1347,7 +1461,8 @@ def main(argv):
     ap.add_argument("--owner", default=os.environ.get("FLEET_AUTH_STEP_OWNER") or "")
     ap.add_argument("--cdp", default=(os.environ.get("CDP_BASE") or "http://127.0.0.1:9222").rstrip("/"))
     ap.add_argument("--scopes", default=DEFAULT_SCOPES,
-                    help="the token's scopes; read:public_key and read:gpg_key are always added (#145)")
+                    help="the token's scopes, comma or space separated; read:public_key and read:gpg_key are always "
+                         "added (#145)")
     ap.add_argument("--fresh-profile", action="store_true")
     ap.add_argument("--browser", default="")
     ap.add_argument("--headed", action="store_true")
@@ -1356,8 +1471,13 @@ def main(argv):
     ap.add_argument("--probe-entry", action="store_true",
                     help="check only: start the injector and confirm the --name entry exists (metadata, no secret)")
     o = ap.parse_args(argv)
-    o.scopes = " ".join(o.scopes.replace(",", " ").split())
-    if o.action != "check" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$", o.owner):
+    try:
+        o.scopes = " ".join(names.parse_scopes(os.environ.get("FLEET_AUTH_STEP_SCOPES", o.scopes)))
+    except ValueError as ex:
+        out({"ok": False, "reason": str(ex)})
+    if not names.is_host(o.host):
+        out({"ok": False, "reason": "--host is not a host name"})
+    if o.action != "check" and not names.is_login(o.owner):
         out({"ok": False, "reason": "--owner is not a GitHub login"})
     try:
         r = {"whoami": a_whoami, "confirm": a_confirm, "mint": a_mint, "check": a_check}[o.action](o)
