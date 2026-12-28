@@ -87,7 +87,7 @@ class Tmp(unittest.TestCase):
         k = self.d / "kit"
         (k / "lib/pr-shim").mkdir(parents=True)
         for n in ("fleet_lane_checks.py", "fleet_lane_guard_opencode.js", "fleet_role_guard.py", "fleet_guard_heredoc.py",
-                  "fleet_browser_need.py", "fleet_mcp_catalog.py"):
+                  "fleet_guard_control.py", "fleet_state_guard.py", "fleet_browser_need.py", "fleet_mcp_catalog.py"):
             if n != without:
                 shutil.copy(LIB / n, k / "lib" / n)
         for n in ("codex", "opencode"):
