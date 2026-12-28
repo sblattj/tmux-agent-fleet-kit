@@ -1551,7 +1551,8 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
                 return "DRY", lane
             if ev:
                 edit_registry(lambda d: _apply_eval(d["loops"][key], ev))
-            if tools and (shared or not lane_status(lane)):  # its lane is started from the row, now or at a later try
+            # its lane is started from the row, now or at a later try; one that runs already doesn't change a kept answer
+            if tools and (shared or not lane_status(lane) or not cur.get("tools")):
                 edit_registry(lambda d: d["loops"][key].update(tools=tools))
             return "START", lanes.take(key, verb, lane, start_dir=dir_, cli=given, no_proof=no_proof, yes=yes, tools=tools,
                                        say=out)
@@ -1561,7 +1562,7 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         if not lane or lane == DESK:  # issue #355: a loop WATCH holds goes to a new lane when the work is heavy
             lane = lane_for(key, taken)
         if tools is not None:
-            tools = tools_for(key, cli, tools, dir_, lane if (cur or {}).get("state") != "done" else None, out)
+            tools = tools_for(key, cli, tools, dir_, lane if cur and cur.get("state") != "done" else None, out)
     status = lane_status(lane)
     _, bound = poller_context(key, cur)
     if bound and ev:
@@ -2275,8 +2276,8 @@ def cmd_sweep(a):
             if owner and _lanes().checks_on():  # issue #817: a row the shared lane holds moves to it, or its gh is refused
                 has = _lanes().find(reg, key)[1] or {}
                 to, on = (has.get("handoff") or {}).get("to") or owner, has.get("cli")
-                tools = a.tools and tools_for(key, asked_cli(a.cli) or (on if on in CLIS else a.cli), a.tools, a.dir, to,
-                                              print)
+                on = to == owner and _lanes().runs_on(owner) or asked_cli(a.cli) or (on if on in CLIS else a.cli)
+                tools = a.tools and tools_for(key, on, a.tools, a.dir, to, print)
                 owner = _lanes().adopt_for_goal(key, owner, start_dir=a.dir, cli=asked_cli(a.cli), no_proof=a.no_proof,
                                                 yes=a.yes, tools=tools, say=print) or owner
             if owner:  # issue #277: the lane that opened it lands it; a loop lane would race it on the same branch

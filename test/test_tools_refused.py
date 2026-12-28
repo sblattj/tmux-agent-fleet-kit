@@ -340,6 +340,39 @@ class PrLanes(As, unittest.TestCase):
                 self.assertNotEqual(self.owner(), "WATCH")
                 self.assertEqual((len(self.launches()), self.row()["tools"], self.row()["cli"]), (n, ["base"], "codex"))
 
+    def test_an_answer_is_not_lost_on_a_lane_that_runs_without_one(self):
+        self.fresh()
+        self.on(author="dedicated")
+        self.by(None, "pr-loop", "start", ONE, self.snap(ONE), "--as", "author", "--cli", "codex")
+        self.edit_row(lane="WATCH")
+        self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--tools", "base")
+        self.lose()
+        self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE))
+        self.assertIn("base", self.options())
+
+    def test_a_lane_without_a_row_is_no_reason_to_drop_names(self):
+        self.on_codex(False)
+        doc = self.get("pr-loops.json")
+        del doc["loops"][ONE]
+        self.put("pr-loops.json", doc)
+        n = len(self.launches())
+        out = self.by(None, "pr-loop", "start", ONE, self.snap(ONE), "--as", "author", "--tools", "base,nonsense", rc=1)
+        self.assertIn("unknown name 'nonsense'", out)
+        self.assertEqual((len(self.launches()), ONE in self.get("pr-loops.json")["loops"]), (n, False))
+
+    def test_names_that_the_goal_lane_can_have_are_silent(self):
+        self.on_codex(True)
+        goal = self.state / "mine.goal.json"
+        goal.write_text(json.dumps({"goal": "land " + ONE}))
+        lanes = self.get("roster.json")
+        lanes["MINE"] = {"name": "MINE", "cli": "claude", "role": "worker", "status": "live", "session_id": "s",
+                         "goalFile": str(goal)}
+        self.put("roster.json", lanes)
+        self.edit_row(lane="MINE")
+        out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--tools", "base,tool:Workflow")
+        self.assertIn("OWNED", out)
+        self.assertNotIn("not used", out)
+
     def test_the_same_names_in_another_form_are_not_called_unused(self):
         self.on_codex(True)
         self.edit_lane(self.owner(), tools={"answer": ["base", "agents", "web"]})
