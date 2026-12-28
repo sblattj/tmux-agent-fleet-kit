@@ -30,8 +30,8 @@ done
 case $LIMIT in ''|0*|*[!0-9]*) echo "--limit $LIMIT: a number of seconds" >&2; exit 2 ;; esac  # the watcher counts with it
 case $CLI in
   claude) : "${ONLY:=path,control,missing,callers,desk,browser,probe,compact}" "${MODEL:=haiku}" ;;
-  codex) : "${ONLY:=path,between,control,missing,callers}" "${MODEL:=gpt-6-luna}" ;;
-  opencode) : "${ONLY:=path,between,control,goon,probe}" "${MODEL:=}" ;;  # no model: the one your opencode.json names. Not missing: the model leaves a tool alone that it does not see
+  codex) : "${ONLY:=path,between,control,waits,missing,callers}" "${MODEL:=gpt-6-luna}" ;;
+  opencode) : "${ONLY:=path,between,control,waits,goon,probe}" "${MODEL:=}" ;;  # no model: the one your opencode.json names. Not missing: the model leaves a tool alone that it does not see
   *) echo "FAIL --cli $CLI: this test knows claude, codex and opencode"; exit 2 ;;
 esac
 for b in tmux jq git python3; do command -v $b >/dev/null || { echo "FAIL $b is required"; exit 1; }; done

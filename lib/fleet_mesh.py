@@ -4776,6 +4776,10 @@ def _goal_mark(to, entry):
             from fleet_codex_goal import goal_row
             row = goal_row(to, entry.get("session_id"))
             return (row[0], row[2]) if row else (None, None)
+        if entry.get("cli") == "opencode":
+            import fleet_tools_apply
+            got = fleet_tools_apply._goal(to, entry)
+            return (None, None) if got[0] == "unread" else got
         if entry.get("cli") == "kiro":
             return "active" if kiro_goal_running(entry) else "ended", kiro_goal_runs(entry)[0]
         state, _, n_set = transcript_goal(entry.get("session_id"))
@@ -4810,7 +4814,7 @@ def _went_on(to, entry, marker, rec):
     reads active with its wait judged, or got a met:false after the message), or a blocked Codex goal or a paused Kiro
     run was resumed. Its later end is then the goal's own, and nothing is owed."""
     state, was = _goal_mark(to, entry)[0], rec.get("state")
-    if entry.get("cli") in ("codex", "kiro"):
+    if entry.get("cli") in ("codex", "kiro", "opencode"):
         return (was not in (None, "active") and state == "active"
                 or entry.get("cli") == "codex" and was == "blocked" and state == "complete")
     if marker.get("manual"):
@@ -4886,7 +4890,7 @@ def owed_now(to, entry):
         if rec.get("sid") and entry.get("session_id") != rec["sid"]:
             # a copied session keeps the old goal's rows (same mark, not active); anything else in a new one is new
             new = bool(mark) and (mark != rec.get("mark") or state == "active" != rec.get("state"))
-        elif entry.get("cli") == "codex":
+        elif entry.get("cli") in ("codex", "opencode"):
             new = bool(mark and rec.get("mark") and mark != rec["mark"])
         else:
             new = isinstance(mark, int) and isinstance(rec.get("mark"), int) and mark > rec["mark"]
@@ -5014,7 +5018,9 @@ def _drop_foreign_marker(to, marker, roster=None):
 
 def maybe_rearm(frm, to, text, entry, record_only=False):
     """Called by deliver() after the inbox line is written. Returns a log note, or None when nothing starts."""
-    if record_only or not isinstance(entry, dict) or entry.get("cli") not in ("claude", "codex", "kiro") or entry.get("transport") == "acp":
+    if record_only or not isinstance(entry, dict) or entry.get("cli") not in ("claude", "codex", "kiro", "opencode") or entry.get("transport") == "acp":
+        return None
+    if entry["cli"] == "opencode" and entry.get("opencodeApi") == "v2":
         return None
     marker = read_goal_wait(to)
     if not marker:
@@ -5057,6 +5063,8 @@ def _at_empty_prompt(to, entry):
     if entry.get("cli") == "codex":
         from fleet_codex_goal import _screen
         return _screen(pane)[0] == "empty" and not human_active(pane)
+    if entry.get("cli") == "opencode":  # its server takes the command, nothing is typed
+        return True
     if entry.get("cli") == "kiro":
         got = _read_screen(pane)
         if not got or got[0] is None or kiro_turn_running(got[0], got[2]):
@@ -5767,7 +5775,9 @@ class RearmPaused(RuntimeError):
 
 
 def _goal_rearm_codex(to, marker, wait, alert, owed=False):
+    """Codex, and OpenCode, whose goal only has to be started again when its wait stopped it (issue #1172)."""
     from fleet_codex_goal import goal_row, set_goal, turn_running
+    import fleet_tools_apply
 
     # A message to a parked lane may start this runner before delivery has reopened its Codex pane.
     start = time.time()
@@ -5789,7 +5799,7 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
                 and not lane_parking(to) and not not_own_pane(to, entry)):
             break
         if time.monotonic() >= deadline:
-            _rearm_alert(to, "the Codex lane did not have a live pane and session before the deadline", alert,
+            _rearm_alert(to, "the lane did not have a live pane and session before the deadline", alert,
                          tail=_owed_tail(to))
             return "failed: Codex pane or session unavailable"
         time.sleep(_env_float("FLEET_GOAL_REARM_POLL", 1.0))
@@ -5818,7 +5828,25 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
                 raise RuntimeError(why)
             typed.append(True)
 
+    def waited():
+        """The marker of the wait that is over goes, unless a newer one is there."""
+        try:
+            if read_goal_wait(to) == marker:
+                os.remove(goal_wait_path(to))
+        except OSError:
+            pass
+
     try:
+        got = fleet_tools_apply.after_wait(to, typing, bool(marker.get("manual")))
+        if got is None and entry.get("cli") == "opencode":
+            typing()
+            got = "skipped: its goal is %s; nothing to start" % _goal_mark(to, entry)[0]
+        if got:
+            waited()
+            log("goal-rearm %s: %s" % (to, got))
+            if "a person" in got:
+                _rearm_alert(to, got[len("skipped: "):], alert, tail="The kit leaves it stopped.")
+            return got
         previous = goal_row(to, sid)
         cond = rearm_condition(marker, "/goal " + previous[1] if previous else None)
         set_goal(to, pane, cond, max(0, deadline - time.monotonic()),
@@ -5840,12 +5868,7 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
             e = "%s; routed to AUTH%s" % (e, " (%s)" % aid if aid else "")
         _rearm_alert(to, str(e), alert, tail=_owed_tail(to))
         return "failed: %s" % e
-    try:
-        current = read_goal_wait(to)
-        if current == marker:
-            os.remove(goal_wait_path(to))
-    except OSError:
-        pass
+    waited()
     log("goal-rearm %s: verified Codex goal in %s" % (to, sid))
     return "re-armed: verified Codex goal in %s" % sid
 
@@ -6047,7 +6070,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None, owed=
         return "skipped: no goal-wait marker for %s" % to
     if wait is None:
         wait = _env_float("FLEET_GOAL_REARM_WAIT", 1800)
-    if (load_roster().get(to) or {}).get("cli") == "codex":
+    if (load_roster().get(to) or {}).get("cli") in ("codex", "opencode"):
         return _goal_rearm_codex(to, marker, wait, alert, owed)
     if (load_roster().get(to) or {}).get("cli") == "kiro":  # issue #785
         return _goal_rearm_kiro(to, marker, wait, alert, queued_wait, owed)  # issue #788: queued_wait too
@@ -6322,6 +6345,8 @@ def goal_rearm_now(to, turns=None, out=None):
             from fleet_codex_goal import goal_row
             row = goal_row(to, sid)
             state = row[0] if row else "none"
+        elif e.get("cli") == "opencode":
+            state = _goal_mark(to, e)[0]
         elif e.get("cli") == "kiro":  # issue #785
             state = "running" if kiro_goal_running(e) else "not running"
         else:

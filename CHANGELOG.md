@@ -14,6 +14,10 @@
   - On Codex and OpenCode a lane in a goal waits with its goal running on, turn after turn, so it is hardly ever free to be closed. The kit stops that goal once for the add (`/goal pause` on Codex, `/goal halt` on OpenCode), lets the open turn end, closes the lane, opens it on the same session and starts the goal again (fixes #1171, fixes #1175).
     It does so only after ROUTE's yes, while the lane waits for that tool and nobody wrote to it since. If the close doesn't come about, the goal goes on, the add keeps waiting and ROUTE hears why. A stop that can't be sent is tried five times, then ROUTE hears that too. A goal that was stopped or finished before stays that way.
   - On OpenCode too the tool arrives by closing the lane and opening it again on the same session.
+- A Codex or OpenCode lane that waits (`fleet-goal wait`) uses no turns until the answer comes (fixes #1172). Before, its goal went on turn after turn with nothing to do.
+  The kit pauses the goal when the wait is accepted and starts it again when the wait ends, in the same session, also after a park, a move to a new pane or a restart.
+  - A goal that you paused, changed or cleared yourself is left alone. If the goal can't be started again, ROUTE hears which lane it is and the command that starts it, and `fleet tick` keeps showing it.
+  - Claude, Kiro and agy lanes wait as before.
 - You can see which tools each lane has, and a lane that waits for one is no longer forgotten (refs #1163).
   - `fleet ls` shows `tools=base,agents`, `ask=T7:browser 12m` for an ask nobody has answered and `tools-pending=browser` for a tool that is on its way.
   - ROUTE is reminded of an unanswered ask every 10 minutes, and DECIDE hears of it once after the third time. An approved tool that isn't there after 30 minutes is said again every 30, with what holds it up, and so is a roles.toml that keeps lanes from starting.

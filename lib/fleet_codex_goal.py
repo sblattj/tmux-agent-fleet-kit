@@ -693,8 +693,8 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None,
         if claimed != expected_sid:
             raise RuntimeError("the Codex pane does not own the roster session")
         previous = goal_row(name, expected_sid)
-        if previous and previous[0] == "active":
-            if previous[1] == objective:
+        if previous and (previous[0] == "active" or moving and previous[0] == "paused"):  # paused: it waited when it was moved away (issue #1172)
+            if previous[:2] == ("active", objective):
                 return expected_sid
             if not moving:
                 raise RuntimeError("the session already has a different active goal")
@@ -708,7 +708,9 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None,
                 raise RuntimeError("the archived Codex session did not clear its prior goal")
 
     # A queued wake can start a turn while the native goal stays blocked. Resume that same objective in place.
-    resume_existing = bool(previous and previous[:2] == ("blocked", objective))
+    # A start asks for its goal, also one that is paused; a re-arm (before_typing) leaves a paused one to whoever paused it.
+    resume_existing = bool(previous and previous[1] == objective and (
+        previous[0] == "blocked" or previous[0] == "paused" and not moving and not before_typing))
     if resume_existing:
         command = "/goal resume"
 

@@ -6150,6 +6150,23 @@ Parts 4 to 6 below are how a launch uses the first two.
   whose Enter could still send it, and then the goal is started again. After five looks both notes go, and ROUTE hears that the goal may be stopped.
   Known limits: when only `/goal` was left of our command and a person replaces it by the same word, theirs is taken out. A goal that a human pauses while the note is there looks the same as one the kit stopped, and is started again. Between that last look and
   the key press there are a few moments (typing the command, on Codex up to some seconds when the screen is slow) in which a human's own new goal could still be hit.
+- **A lane that waits** (#1172). An accepted `fleet-goal wait` on a Codex or OpenCode goal lane stops the goal the same way, so the lane uses no turns until the
+  answer is there. The wait itself writes the note, with two more fields: `sid` (the session the goal belongs to) and `wait` (the wait marker's `at`), and starts
+  the step that sends the halt, detached; the open turn ends normally. A refused wait writes nothing, and neither does one with a goal that is
+  finished or that a human paused. On Codex a goal that a human cleared before the wait gets a note with an empty `goal`: no answer sets it again, ROUTE hears so, and `fleet goal-rearm` still can.
+  - Whatever re-arms a waiting lane starts the goal: an answer, a message that ends the wait, a wake, a hold's go, `fleet goal-rearm`; with the lane up, or with its start
+    after a park or a restart. The message is delivered as always. The halt and the re-arm take the same lock, so an answer that comes while the halt is typed waits for
+    it and then starts the goal. While the wait holds `fleet tick` doesn't start it, and neither does a lane that is only opened;
+    a start that asks for the goal (goal mode, which has to see it running) does.
+  - The goal that is there must be the noted one. When a human cleared or replaced it, or started it again, the note goes and the kit starts nothing. A fresh session or
+    another CLI has another `sid`: the note goes, and the goal its launch sets is not touched. An add that stopped the goal first starts it again itself.
+  - `over` says that the wait has ended and the start is still owed: `fleet tick` tries again. After five tries, or at once when the lane was closed
+    before the fifth, ROUTE hears which lane it is and the command that starts the goal by hand (`told`), and `fleet tick` prints that as a `TOOLS` line until the goal runs.
+  - A lane that waits again before the first wait has ended keeps the `id` of its note, and only `wait` changes: a stop that is on its way counts for the new wait. `sent` says that a stop went
+    out and wasn't seen to land. An add doesn't stop a goal that has such a note; it waits until the lane is free, which it soon is.
+  - One stop is tried for each wait. When it can't be sent, for example because a person has text in Codex's box, the lane waits with its goal running, as before #1172. One that is left in the
+    box keeps the note, with `unsent`, and `fleet tick` takes it out as above, also while the lane waits.
+  - `fleet-lifecycle scan` doesn't list a parked lane with such a note as stale (`fleet cleanup`), `fleet restore` brings one back whose pane died, and `fleet export` takes a parked one along. Claude, Kiro and agy lanes get no note and wait as before.
 - A parked lane is opened for it when it waits for this ask, or asked and has no goal file; any other gets it at its next start.
 - **Refused before anything is changed:** a lane with the desktop (it needs a fresh lane), a paused fleet, a lane without a session id,
   and all that 7 refuses. A pause, a `fleet tmux-socket restart`, a lane lock somebody holds or a roles.toml that breaks later only

@@ -62,6 +62,7 @@ import datetime
 import json
 import os
 import re
+import subprocess
 import sys
 
 ISO = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$')
@@ -648,6 +649,15 @@ def cmd_wait(args):
             fh.write('\n')
         os.rename(tmp, os.path.join(wd, name + '.json'))
         print('re-arm: the next message to %s types this goal back' % name)
+        try:  # issue #1172: Codex and OpenCode go on with a goal by themselves, so it stops until the wait is over
+            with open(os.path.join(state_root(), 'roster.json')) as fh:
+                cli = json.load(fh)[name].get('cli')
+            if cli in ('codex', 'opencode'):
+                apply = os.path.join(os.environ['FLEET_GOAL_LIB'], 'fleet_tools_apply.py')
+                subprocess.run([sys.executable, apply, 'wait-pause', name], env=dict(os.environ, FLEET_STATE=state_root()),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, ValueError, KeyError, AttributeError, subprocess.SubprocessError):
+            pass  # the wait stands; the goal only isn't stopped
 
 
 def cmd_condition(args):

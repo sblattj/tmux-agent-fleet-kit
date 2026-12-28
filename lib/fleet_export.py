@@ -210,7 +210,7 @@ LEFT = {
         goalSnapshot goalSnapshotRetry goalState goalStoppedAt idleParked laneId lastActive lastWorking launchPending
         launchWasContinuation legacyLaneSession mode nightParked opencodeApi pane parkLeft parkedAt pid port
         restorePending resume resumedAt retiredArchive retiredAt retiredFrom retiredWhy role session_id sidSince
-        startFromGoal status tools.asks tools.out transport""".split()),
+        startFromGoal status tools.asks tools.out toolsHalt toolsTyped transport""".split()),
     "call": set("answer answeredAt refreshes revisions subjectCheck table.kind table.token pr alerted hash".split()),
     "reminder": set("kind token id state resolvedAt".split()),
 }
@@ -489,9 +489,10 @@ class Export:
             if not isinstance(row, dict) or row.get("role") != "worker":
                 continue
             live = row.get("status") == "live"
-            waits = row.get("status") == "parked" and row.get("goalState") == "active" and (
+            paused = row.get("goalState") == "stopped" and "wait" in (row.get("toolsHalt") or {})  # by the kit, while it waits
+            unfinished = row.get("status") == "parked" and (row.get("goalState") == "active" or paused)
+            waits = unfinished and (
                 row.get("startFromGoal") is True or os.path.exists(os.path.join(self.state, "goal-wait", name + ".json")))
-            unfinished = row.get("status") == "parked" and row.get("goalState") == "active"
             if not (live or unfinished):
                 continue
             label = name if names.is_lane_name(name) and not key_in(name) else "(a lane whose name is not shown)"

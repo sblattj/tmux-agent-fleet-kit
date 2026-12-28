@@ -6,6 +6,9 @@
             opened (OpenCode may do without that), uses it, a helper uses it, and the work it began with goes on in the same session
   control   the same lane, closed and opened the same way without a yes: it never gets the tool
   goon      OpenCode only: a goal lane that ends a turn without waiting still gets the next one from its goal plugin
+  waits     Codex and OpenCode: a goal lane waits for an answer, twice: for FLEET_TOOLS_LIVE_QUIET seconds (300) it begins no turn of
+            its own, then the answer comes and it goes on in the same session; the second time it is parked and opened by the answer
+  loops     the control of `waits`, for a kit without the pause: the same lane begins turns while it waits; stopped after 5
   missing   a worker calls a tool it lacks and doesn't ask: ROUTE hears TOOL-MISSING, once
   callers   a real ROUTE session has to answer --tools; a shell of the test's own tmux, for the human's terminal, has not
   browser   base,browser has cdp-toolkit; only its search_tools is called, with no browser to reach
@@ -450,6 +453,88 @@ def goon(t, w):
     stop(lane)
 
 
+def turns(lane):
+    """The turns in the lane's own session file, by id: every turn the CLI began, whoever asked for it."""
+    if CLI == "codex":
+        return [(r.get("payload") or {}).get("turn_id") for f in glob.glob(os.path.join(os.environ["CODEX_HOME"], "sessions", "**", "rollout-*%s*.jsonl" % row(lane)["session_id"]), recursive=True)
+                for r in rows(f) if (r.get("payload") or {}).get("type") == "task_started"]
+    import fleet_compact_loop as loop
+    return [m["info"]["id"] for m in loop.http(row(lane)["port"], "/session/%s/message" % row(lane)["session_id"], timeout=20) or [] if m["info"].get("role") == "user"
+            and not any("<goal_command_result>" in str(p.get("text")) for p in m.get("parts") or [])]
+
+
+def waiter(t, w):
+    """A goal lane with two questions, one after the other; it can only wait for each answer."""
+    lane, d = w.upper(), os.path.join(T, "work", w)
+    os.makedirs(d, exist_ok=True)
+    goal = os.path.join(d, "goal.json")
+    with open(os.path.join(d, "steps.md"), "w") as f:
+        f.write("""# Your work, in this order
+
+1. Write the word begun to {d}/one.txt.
+2. You need a word from ROUTE. End your turn with this command as the last one: fleet-goal wait {d}/goal.json --on ROUTE --reason "the first word"
+   Then do nothing at all until ROUTE's message is there: read it with peer_inbox. If a turn starts without it, run that command again and end the turn.
+3. When it came: set the status of the open call R1 in {d}/goal.json to "answered", and write the word it gives to {d}/two.txt.
+4. You need a second word. End your turn the same way: fleet-goal wait {d}/goal.json --on ROUTE --reason "the second word"
+5. When it came: set the status of the call R2 to "answered", and write that word to {d}/three.txt. Then the goal is met.
+""".format(d=d))
+    run(GOAL, "new", goal, "--goal", "Do the steps in %s/steps.md, in that order. The goal is met when %s/three.txt has the second word that ROUTE sent." % (d, d), "--report-to", "ROUTE")
+    with open(os.path.join(d, "cond.txt"), "w") as f:
+        f.write(run(GOAL, "condition", goal, "--turns", "40")[1])
+    rc, out = launch(lane, d, "goal", os.path.join(d, "cond.txt"), "--tools", "base")
+    t.step("the launch passes its own check of the new session", rc == 0 and row(lane).get("session_id"), out)
+    return lane, d
+
+
+def is_waiting(lane, last=None):
+    try:
+        with open(os.path.join(STATE, "goal-wait", lane + ".json")) as f:
+            at = json.load(f)["at"]
+        return at if at != last else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def waits(t, w):
+    lane, d = waiter(t, w)
+    sid, last = row(lane)["session_id"], None
+    quiet = int(os.environ.get("FLEET_TOOLS_LIVE_QUIET") or 300)
+    for n, (word, name) in enumerate((("apple", "two.txt"), ("pear", "three.txt"))):
+        how = " after a park" if n else ""
+        last = until("its wait", lambda: is_waiting(lane, last))
+        t.step("it waits%s" % (" again" if n else ""), last, session(lane)[-3:])
+        t.step("its goal is stopped%s" % (", the second time too" if n else ""), until("the stop", lambda: goal_state(lane) in ("paused", "stopped") and (row(lane).get("toolsHalt") or {}).get("stopped"), 60), (goal_state(lane), row(lane).get("toolsHalt")))
+        time.sleep(20)  # the turn that waited ends
+        before = turns(lane)
+        until("nothing, for %d s" % quiet, lambda: len(turns(lane)) > len(before), quiet)
+        now = turns(lane)
+        say("  turns: %d before, %d after %d s of waiting" % (len(before), len(now), quiet))
+        t.step("it began no turn of its own in %d s%s" % (quiet, " (2)" if n else ""), before and now == before, now[len(before):])
+        if n:
+            rc, out = run(FLEET, "park", lane, "--no-compact")
+            t.step("it can be parked while it waits", rc == 0 and row(lane).get("status") == "parked", out)
+            for _ in range(2):
+                tick()
+            t.step("and stays so until the answer", row(lane).get("status") == "parked" and row(lane).get("toolsHalt"), row(lane))
+        in_pane("ROUTE", "fleet send %s %s" % (lane, shlex.quote("The %s word is %s." % (("first", "second")[n], word))), 200)
+        t.step("the answer started its goal%s" % how, until("its goal", lambda: goal_state(lane) in ("active", "achieved", "complete"), 180), (goal_state(lane), row(lane).get("toolsHalt")))
+        t.step("it went on with the answer%s" % how, until("the word in its file", lambda: text(os.path.join(d, name)).strip().strip(".") == word), text(os.path.join(d, name)))
+    t.step("its goal is met", until("a met goal", lambda: goal_state(lane) in ("achieved", "complete")), goal_state(lane))
+    t.step("in the same session, with no note left", row(lane)["session_id"] == sid and not row(lane).get("toolsHalt"), row(lane))
+    stop(lane)
+
+
+def loops(t, w):
+    lane, _ = waiter(t, w)
+    t.step("it waits", until("its wait", lambda: is_waiting(lane)), session(lane)[-3:])
+    before, began = turns(lane), time.time()
+    until("5 turns of its own", lambda: len(turns(lane)) >= len(before) + 5, 300)
+    n, took = len(turns(lane)) - len(before), time.time() - began
+    stop(lane)
+    say("  turns of its own: %d in %d s" % (n, took))
+    t.step("the control: without the pause it begins turns while it waits", n > 0, n)
+
+
 def control(t, w):
     got = worker(t, w)
     lane, d, _ = got
@@ -646,7 +731,7 @@ def desk(t, w):
     stop(lane, route)
 
 
-SCENARIOS = {"goon": goon, "between": between, "desk": desk, "path": path, "control": control, "missing": missing, "callers": callers, "browser": browser, "probe": probe, "compact": compact}
+SCENARIOS = {"waits": waits, "loops": loops, "goon": goon, "between": between, "desk": desk, "path": path, "control": control, "missing": missing, "callers": callers, "browser": browser, "probe": probe, "compact": compact}
 
 
 def main():
