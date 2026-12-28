@@ -209,6 +209,7 @@ class FilterUnitTest(Base):
         m = self.H.mentions
         self.assertEqual(m("https://github.com/acme/widget.git and https://github.com/acme/gadget/actions/runs/9.", {}),
                          ["acme/widget", "acme/gadget"])
+        self.assertEqual(m("see https://github.com/mona-cat_octo/widget/pull/4", {}), ["mona-cat_octo/widget"])  # #1179
         self.assertEqual(m("and/or the 9/11 thing, see docs/readme#intro", {}), [])
         self.assertEqual(m("PR 12 is up", {"default": "acme/docs"}), ["acme/docs"])
         self.assertEqual(m("PR 12 is up", {}), [])

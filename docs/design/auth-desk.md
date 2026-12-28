@@ -113,7 +113,7 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
 ## Git-host tokens: restore, renew, doctor (#77)
 A per-owner git-host token (GitHub CLI, one account per owner) that lapses used to need the human. Now:
 
-- `fleet auth restore git-host --host H --owner O [--ask A<n>]` (AUTH or the human) stops at the first step that works:
+- `fleet auth restore git-host --host H --owner O [--scopes LIST] [--ask A<n>]` (AUTH or the human) stops at the first step that works:
   1. **cached**: the token gh already holds for O answers `GET /user` as O. No sign-in, no slot, no DECIDE line.
   2. **browser**: the human's signed-in browser, only when it is signed in as O. The kit runs the browser step's
      `whoami` first and `confirm` only on a match, so a session signed in as another account never mints O's token.
@@ -121,6 +121,12 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
   4. **decide**: one DECIDE call (deduped on the question) when 1 to 3 did not bring the token back.
   Steps 2 and 3 each run inside `begin`/`end`. After a step says it worked, the kit probes `GET /user` itself and
   checks the active gh account did not move; the step's own word is never enough.
+  `--scopes repo,read:org` asks for a token with those rights instead of the step's own list (#1179).
+  `read:public_key` and `read:gpg_key` are always added, because `fleet auth keys` needs them. A token gh already has
+  then only counts when it has every right asked for. When it lacks one, the steps ask for a new token; the old one is
+  not revoked, and stays when the steps fail. An empty or odd list is refused. So is a list without `repo` and
+  `read:org` when O is gh's active account or its first one: gh itself saves no such token. The output and the auth log
+  say which rights were asked for, and a `WARN` names the difference when GitHub gave others.
 - `fleet auth renew [--events]` is the expiry watch. A token that is dead, or alive with an expiry inside its window
   (`renewDays`, default `FLEET_AUTH_RENEW_DAYS` or 3), is renewed through the same flow when AUTH or the human runs it.
   Any other role files one `fleet auth ask` for it instead, never a second while that ask is open. The expiry comes
@@ -174,8 +180,15 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
 - Log rows: `token-check`, `token-renew`, `token-restore` (host, owner, step, result, expiry). A token is never
   printed, logged, written to state or put in argv: it is read from gh's store into memory and sent only as the probe's
   Authorization header. A step whose output holds anything shaped like a secret fails unread.
-- **No switch window.** The active gh account never changes, not even for a moment, because other lanes run gh at the
-  same time. A step minting for the account that is already active may use `gh auth login --with-token` (token on
+- **The first account on a machine (#1179).** When gh says it has no account on H at all, the step hands the token to
+  `gh auth login --with-token`, gh saves it its own way (the keychain, or plain text in hosts.yml on a box without
+  one), and O becomes the active account. When the save does not finish, the step takes out what it wrote: the new
+  keychain entries and H's lines in hosts.yml. What it can't take out, it names. gh giving no answer, or having
+  accounts with none active, is not "no account": nothing is saved then. Nor is it when the keychain has an entry
+  gh:H already: another gh config dir, or an old login, owns that one. In a Linux keyring only O's entry and the
+  active one can be seen, through gh.
+- **No switch window.** Once gh has an account on a host, the active one never changes, not even for a moment, because
+  other lanes run gh at the same time. A step minting for the account that is already active may use `gh auth login --with-token` (token on
   stdin). For any other account it never uses login followed by `gh auth switch`: it writes the token where gh keeps a
   non-active user (the keyring entry plus the users map in hosts.yml, backed up and parse-checked first), so
   `gh auth token --user O` returns it while the active account stays put, or it fails with a reason. The kit compares

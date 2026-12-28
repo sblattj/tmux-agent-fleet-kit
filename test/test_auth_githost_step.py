@@ -132,7 +132,8 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
             m[srv.token] = {"login": srv.token_login}
             with open(p, "w") as f:
                 json.dump(m, f)
-            return self._json(200, {"access_token": srv.token, "token_type": "bearer", "scope": srv.scopes})
+            return self._json(200, {"access_token": srv.token, "token_type": "bearer",
+                                    "scope": getattr(srv, "granted", None) or srv.scopes.replace(" ", ",")})
         self._json(404, {})
 
     def do_GET(self):
@@ -640,6 +641,278 @@ class StepCase(unittest.TestCase):
             S.device_flow(FakeTab(self.srv), HOST, "alice", "repo")
         self.assertEqual(self.held("alice"), "")
         self.assertEqual(self.active(), "bob")
+
+    # ------------------------------------------------------------ the first account on a machine (#1179)
+
+    def no_account(self, hosts=None):
+        """gh with no account on HOST. hosts: the text of hosts.yml, None = no such file."""
+        for d in ("tokens", "active"):
+            for n in os.listdir(os.path.join(self.gh, d)):
+                os.remove(os.path.join(self.gh, d, n))
+        p = os.path.join(self.cfg, "hosts.yml")
+        if os.path.exists(p):
+            os.remove(p)
+        if hosts is not None:
+            with open(p, "w") as f:
+                f.write(hosts)
+        return p
+
+    def knows(self, login):
+        """GitHub answers the new token as login, without a sign-in."""
+        with open(os.path.join(self.gh, "api.json"), "w") as f:
+            json.dump({self.srv.token: {"login": login}}, f)
+
+    def stored(self):
+        return sorted(os.listdir(os.path.join(self.gh, "tokens")))
+
+    OTHER = "ghe.example.com:\n    git_protocol: https\n    users:\n        zed:\n    user: zed\n"
+
+    def test_a_first_token_is_saved_with_gh_login_and_becomes_the_active_account(self):
+        for text in (None, "", "{}\n", self.OTHER):
+            for old_gh in ("", "1"):
+                with self.subTest(hosts=text, old_gh=old_gh):
+                    self.no_account(text)
+                    self.srv.approved, os.environ["FAKE_GH_NO_JSON"] = False, old_gh
+                    r = S.device_flow(FakeTab(self.srv), HOST, "alice", S.DEFAULT_SCOPES)
+                    self.assertTrue(r["ok"], r)
+                    self.assertEqual((self.active(), self.held("alice")), ("alice", self.srv.token))
+                    self.assertNotIn(self.srv.token, self.calls(), "the token reached argv")
+
+    def test_when_gh_cannot_say_who_is_signed_in_nothing_is_asked_or_saved(self):
+        os.environ["FAKE_GH_STATUS_BROKEN"] = "1"  # bob is active, but gh can't tell
+        tab = FakeTab(self.srv)
+        with self.assertRaisesRegex(S.StepError, "gh could not say which accounts it has"):
+            S.device_flow(tab, HOST, "alice", S.DEFAULT_SCOPES)
+        self.assertEqual(tab.typed, [], "a sign-in started")
+        with self.assertRaisesRegex(S.StepError, "gh could not say which accounts it has"):
+            S.store_token(HOST, "alice", self.srv.token)
+        self.assertNotIn("auth login", self.calls())
+        self.assertEqual((self.active(), self.stored()), ("bob", ["github.com__bob"]))
+
+    def test_accounts_with_none_of_them_active_are_left_alone(self):
+        os.remove(os.path.join(self.gh, "active", HOST))
+        with self.assertRaisesRegex(S.StepError, "no active account"):
+            S.store_token(HOST, "alice", self.srv.token)
+        self.assertNotIn("auth login", self.calls())
+
+    def test_a_first_save_that_fails_half_way_leaves_nothing(self):
+        os.environ["FAKE_GH_LOGIN_HALF"] = "1"
+        for text in (None, "", self.OTHER):
+            with self.subTest(hosts=text):
+                p = self.no_account(text)
+                self.srv.approved = False
+                with self.assertRaises(S.StepError) as err:
+                    S.device_flow(FakeTab(self.srv), HOST, "alice", S.DEFAULT_SCOPES)
+                self.assertIn("nothing was kept", str(err.exception))
+                self.assertNotIn(self.srv.token, str(err.exception) + self.calls())
+                self.assertEqual(self.stored(), [], "a keychain entry was left")
+                if text is None:
+                    self.assertFalse(os.path.exists(p))
+                else:
+                    with open(p) as f:
+                        self.assertEqual(f.read(), text)
+                left = [n for n in os.listdir(self.cfg) if n != "hosts.yml"]
+                self.assertEqual(left, [], "a copy was left beside hosts.yml")
+
+    def old_entry(self, name):
+        os.makedirs(os.path.join(self.gh, "keychain"), exist_ok=True)
+        with open(os.path.join(self.gh, "keychain", name), "w") as f:
+            f.write("older")
+        return os.path.join(self.gh, "keychain", name)
+
+    def test_a_keychain_entry_from_another_config_is_never_written_over(self):
+        for name in (HOST + "__alice", HOST + "__", HOST + "__zed"):
+            with self.subTest(entry=name):
+                self.no_account("")
+                p, tab = self.old_entry(name), FakeTab(self.srv)
+                with self.assertRaisesRegex(S.StepError, "from another gh config or an old login; nothing was saved"):
+                    S.device_flow(tab, HOST, "alice", S.DEFAULT_SCOPES)
+                self.assertEqual(tab.typed, [], "a sign-in started")
+                with self.assertRaisesRegex(S.StepError, "nothing was saved"):
+                    S.store_token(HOST, "alice", self.srv.token)
+                self.assertNotRegex(self.calls(), "auth login|delete-generic-password")
+                with open(p) as f:
+                    self.assertEqual(f.read(), "older")
+                os.remove(p)
+
+    def test_a_linux_keyring_entry_from_another_config_is_never_written_over(self):
+        for name in (HOST + "__alice", HOST + "__"):
+            with self.subTest(entry=name), mock.patch.object(S, "has_keychain", return_value=False):
+                self.no_account("")
+                self.knows("alice")
+                p = self.old_entry(name)
+                with self.assertRaisesRegex(S.StepError, "nothing was saved"):
+                    S.store_token(HOST, "alice", self.srv.token)
+                self.assertNotIn("auth login", self.calls())
+                with open(p) as f:
+                    self.assertEqual(f.read(), "older")
+                os.remove(p)
+
+    def test_a_keychain_that_does_not_answer_is_not_an_empty_one(self):
+        self.no_account("")
+        with mock.patch.dict(os.environ, FAKE_SECURITY_MUTE="36"), \
+                self.assertRaisesRegex(S.StepError, "the keychain did not answer"):
+            S.store_token(HOST, "alice", self.srv.token)
+        self.assertNotIn("auth login", self.calls())
+
+    def test_what_a_failed_first_save_leaves_is_named_first(self):
+        self.no_account("")
+        self.knows("alice")
+        with mock.patch.dict(os.environ, FAKE_GH_LOGIN_HALF="1", FAKE_SECURITY_KEEPS="1"), \
+                self.assertRaises(S.StepError) as err:
+            S.store_token(HOST, "alice", self.srv.token)
+        self.assertRegex(str(err.exception), "^remove by hand: keychain gh:github.com; ")
+        self.assertNotIn("nothing was kept", str(err.exception))
+
+    def test_a_linux_keyring_entry_that_stays_is_not_called_nothing(self):
+        self.no_account("")
+        self.knows("alice")
+        with mock.patch.dict(os.environ, FAKE_GH_LOGIN_HALF="keyring"), \
+                mock.patch.object(S, "has_keychain", return_value=False), self.assertRaises(S.StepError) as err:
+            S.store_token(HOST, "alice", self.srv.token)
+        self.assertRegex(str(err.exception), "^remove by hand: keyring gh:github.com; ")
+        self.assertNotIn(self.srv.token, str(err.exception) + self.calls())
+
+    def test_a_first_save_under_another_spelling_leaves_nothing(self):
+        self.no_account("")
+        tab = FakeTab(self.srv, login="Alice")
+        with self.assertRaisesRegex(S.StepError, "GitHub spells this login alice, not Alice; correct the owner"):
+            S.device_flow(tab, HOST, "Alice", S.DEFAULT_SCOPES)
+        self.assertNotIn("auth login", self.calls())
+        with self.assertRaisesRegex(S.StepError, "nothing was kept"):
+            S.store_token(HOST, "Alice", self.srv.token)
+        self.assertEqual(self.stored(), [])
+
+    def test_a_host_in_capitals_is_the_host_gh_knows(self):
+        self.assertFalse(S.names.no_account(S.gh_bin(), S.clean_env(), "GitHub.com"), "bob is active there")
+        seen = []
+        with mock.patch.object(S, "a_confirm", side_effect=lambda o: seen.append(o.host) or {"ok": True}):
+            self.main_result("confirm", "--owner=alice", "--host=GHE.Example.com")
+        self.assertEqual(seen, ["ghe.example.com"])
+        with self.assertRaises(S.StepError):
+            S.store_token("GitHub.com", "alice", self.srv.token)
+        self.assertEqual(self.active(), "bob")
+
+    def test_the_undo_keeps_what_another_process_saved_meanwhile(self):
+        p = self.no_account(self.OTHER)
+        mine = "%s:\n    users:\n        alice:\n    user: alice\n" % HOST
+        new = "new.example.com:\n    user: eve\n"
+        with open(p, "w") as f:
+            f.write(self.OTHER + mine + new)
+        S.undo_hosts(HOST, p, (self.OTHER.encode(), 0o600))
+        with open(p) as f:
+            self.assertEqual(f.read(), self.OTHER + new)
+        with open(p, "w") as f:
+            f.write(mine + new)
+        S.undo_hosts(HOST, p, (None, 0o600))
+        with open(p) as f:
+            self.assertEqual(f.read(), new)
+        with open(p, "w") as f:
+            f.write(new + self.OTHER[:30])  # a half write cut the other host's lines
+        S.undo_hosts(HOST, p, (self.OTHER.encode(), 0o600))
+        with open(p) as f:
+            self.assertEqual(f.read(), self.OTHER + new)
+        os.remove(p)  # the whole file is gone
+        S.undo_hosts(HOST, p, (self.OTHER.encode(), 0o600))
+        with open(p) as f:
+            self.assertEqual(f.read(), self.OTHER)
+
+    def test_a_save_that_hangs_is_a_plain_failure(self):
+        self.no_account("")
+        real = subprocess.run
+
+        def run(argv, **kw):
+            if "login" in argv:
+                raise subprocess.TimeoutExpired(argv, 60)
+            return real(argv, **kw)
+        with mock.patch.object(S.subprocess, "run", side_effect=run), \
+                self.assertRaisesRegex(S.StepError, "did not finish"):
+            S.store_token(HOST, "alice", self.srv.token)
+
+    # ------------------------------------------------------------ names, hosts and scopes (#1179)
+
+    GOOD_LOGINS = ("alice", "mona-cat_octo", "octo_admin", "a", "9lives", "legacy-", "a--b", "A" * 39)
+    BAD_LOGINS = ("", "-alice", "_alice", "a b", "a/b", "../x", "a\"b", "a'b", "a\nb", "alice\n", "\nalice", "a\tb",
+                  "a;b", "$(id)", "`id`", "a\\b", "a@b", "a.b", "a:b", "a%b", "\u00e4lice", "alice\x00", "A" * 40)
+
+    def main_result(self, *argv, **env):
+        with mock.patch.dict(os.environ, env), mock.patch("sys.stdout", new_callable=io.StringIO) as so, \
+                mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            S.main(list(argv))
+        return json.loads(so.getvalue().splitlines()[-1])
+
+    def test_every_real_login_passes_and_every_unsafe_form_is_refused(self):
+        for action in ("whoami", "confirm", "mint"):
+            seen = []
+            with mock.patch.object(S, "a_" + action, side_effect=lambda o: seen.append(o.owner) or {"ok": True}):
+                for name in self.GOOD_LOGINS:
+                    self.assertTrue(self.main_result(action, "--owner=" + name).get("ok"), (action, name))
+                self.assertEqual(seen, list(self.GOOD_LOGINS))
+                for name in self.BAD_LOGINS:
+                    r = self.main_result(action, "--owner=" + name)
+                    self.assertEqual((r["ok"], r["reason"]), (False, "--owner is not a GitHub login"), (action, name))
+                    if "\x00" not in name and name:  # the way the kit hands it over
+                        r = self.main_result(action, FLEET_AUTH_STEP_OWNER=name)
+                        self.assertFalse(r["ok"], (action, name))
+                self.assertEqual(seen, list(self.GOOD_LOGINS), "a refused name reached the step")
+
+    def test_a_login_with_an_underscore_is_stored_for_a_non_active_account(self):
+        self.srv.token_login = "mona-cat_octo"
+        r = S.device_flow(FakeTab(self.srv, login="mona-cat_octo"), HOST, "mona-cat_octo", S.DEFAULT_SCOPES)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((self.active(), self.held("mona-cat_octo")), ("bob", self.srv.token))
+        self.assertFalse(S.ensure_user_in_hosts(HOST, "mona-cat_octo"))
+
+    def test_a_quoted_name_in_hosts_yml_is_not_added_twice(self):
+        with open(os.path.join(self.cfg, "hosts.yml"), "w") as f:
+            f.write('github.com:\n    users:\n        "123":\n    user: "123"\n')  # how gh writes a login of digits
+        self.assertFalse(S.ensure_user_in_hosts(HOST, "123"))
+
+    def test_an_unsafe_host_is_refused(self):
+        for h in ('github.com" -a "x', "github.com\n", "a/b", "-x", "a b", "github.com;id", "a\"b", "a:b", "ghe.example.com:8443"):
+            r = self.main_result("confirm", "--owner=alice", "--host=" + h)
+            self.assertFalse(r["ok"], h)
+            self.assertIn("--host", r["reason"], h)
+        with mock.patch.object(S, "a_confirm", side_effect=lambda o: {"ok": True, "login": o.host}):
+            self.assertEqual(self.main_result("confirm", "--owner=alice", "--host=ghe.example.com")["login"],
+                             "ghe.example.com")
+
+    def test_an_odd_or_empty_scopes_list_is_refused_without_repeating_it(self):
+        secret = "ghp_" + "Zz9" * 12
+        for s in ("", " , ", "repo;id", "repo\ngist", "--repo", "repo $(id)", "repo 'gist'", "REPO", "repo:", ":repo",
+                  "a/b", "repo " + secret, "x" * 41, " ".join("s%d" % i for i in range(60))):
+            with mock.patch.object(S, "a_confirm", side_effect=AssertionError("the step ran")):
+                r = self.main_result("confirm", "--owner=alice", "--scopes=" + s)
+            self.assertFalse(r["ok"], s)
+            self.assertIn("--scopes", r["reason"], s)
+            self.assertNotIn(secret, r["reason"])
+
+    def test_the_scopes_restore_was_asked_for_win_over_the_configured_ones(self):
+        got = []
+        with mock.patch.object(S, "a_confirm", side_effect=lambda o: got.append(o.scopes) or {"ok": True}):
+            self.main_result("confirm", "--owner=alice", "--scopes=repo", FLEET_AUTH_STEP_SCOPES="repo delete_repo")
+            self.main_result("confirm", "--owner=alice", "--scopes=repo,gist")
+            self.main_result("confirm", "--owner=alice")
+        self.assertEqual(got, ["repo delete_repo", "repo gist", S.DEFAULT_SCOPES])
+
+    def test_a_list_gh_would_not_save_is_refused_before_the_sign_in(self):
+        for owner, hosts in (("bob", True), ("alice", False)):  # the active account; the first account
+            with self.subTest(owner=owner):
+                if not hosts:
+                    self.no_account("")
+                tab = FakeTab(self.srv, login=owner)
+                with self.assertRaisesRegex(S.StepError, "gh only saves a token that has repo and read:org.*read:org"):
+                    S.device_flow(tab, HOST, owner, "repo delete_repo")
+                self.assertEqual(tab.typed, [])
+
+    def test_a_token_with_other_rights_than_asked_is_named(self):
+        self.srv.granted = "repo,gist,read:public_key,read:gpg_key"
+        r = S.device_flow(FakeTab(self.srv), HOST, "alice", "repo delete_repo")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["warn"], "the token has other rights than asked: it lacks delete_repo; it also has gist")
+        self.srv.approved, self.srv.granted = False, "repo,admin:org,read:public_key,read:gpg_key"  # normalized
+        r = S.device_flow(FakeTab(self.srv), HOST, "alice", "repo public_repo admin:org read:org")
+        self.assertNotIn("warn", r)
 
     def test_page_signed_in_as_another_account_types_no_code(self):
         tab = FakeTab(self.srv, login="mallory")
@@ -1187,6 +1460,150 @@ class StepCase(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertFalse(r.get("login"))
         self.assertIn("reason", r)
+
+
+REAL_HOST = "github.localhost"  # gh talks plain http to it, so a loopback proxy can answer for GitHub
+
+
+def real_gh():
+    """The gh package's own binary, never a wrapper earlier on PATH."""
+    dirs = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/home/linuxbrew/.linuxbrew/bin")
+    return next((p for p in (os.path.join(d, "gh") for d in dirs) if os.access(p, os.X_OK)), "")
+
+
+class RealGhAPI(http.server.BaseHTTPRequestHandler):
+    """What `gh auth login --with-token` and `gh auth status` ask of a host: the scopes header and the login."""
+    login, scopes = "", ""
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        body = json.dumps({"login": self.login, "data": {"viewer": {"login": self.login}}}).encode()
+        self.send_response(200)
+        self.send_header("X-Oauth-Scopes", self.scopes)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET
+
+
+class RealGhFirstAccountCase(unittest.TestCase):
+    """store_token with the real gh on a config dir of its own (#1179). gh never reaches a keychain here: on macOS it runs
+    in a sandbox that may not start /usr/bin/security (the case is skipped when that can't be shown to hold), elsewhere
+    with no D-Bus, so it falls back to plain text in hosts.yml. The step's own keychain tool is the fake one."""
+
+    TOK = "gho_" + "GHJKLMNPQR" * 3 + "STVWXZ"
+
+    def setUp(self):
+        gh = real_gh()
+        if not gh:
+            self.skipTest("no gh installed")
+        self.d = tempfile.mkdtemp(prefix="ghreal.")
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.cfg = os.path.join(self.d, "cfg")
+        for n in ("cfg", "fake/tokens", "fake/active"):
+            os.makedirs(os.path.join(self.d, n))
+        self.log = os.path.join(self.d, "argv.log")
+        box = []
+        if sys.platform == "darwin":
+            box = ["/usr/bin/sandbox-exec", "-p",
+                   '(version 1)(allow default)(deny process-exec (literal "/usr/bin/security"))']
+            p = subprocess.run(box + ["/usr/bin/security", "help"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               universal_newlines=True)
+            if p.returncode != 71 or "not permitted" not in p.stderr:
+                self.skipTest("the sandbox does not keep gh from the keychain here")
+        wrap = os.path.join(self.d, "gh")
+        with open(wrap, "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> %s\nexec %s "$@"\n' % (
+                shlex.quote(self.log), " ".join(shlex.quote(x) for x in box + [gh])))
+        os.chmod(wrap, 0o755)
+        self.api = type("API", (RealGhAPI,), {"login": "mona_octo", "scopes": "repo, read:org"})
+        srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), self.api)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        env = dict(NO_SCREEN, PATH="/usr/bin:/bin", HOME=self.d, GH_CONFIG_DIR=self.cfg, FLEET_AUTH_GH=wrap,
+                   FLEET_AUTH_SECURITY=os.path.join(FIX, "fake_security"), FAKE_GH_DIR=os.path.join(self.d, "fake"),
+                   HTTP_PROXY="http://127.0.0.1:%d" % srv.server_address[1], NO_PROXY="", GH_NO_UPDATE_NOTIFIER="1",
+                   DBUS_SESSION_BUS_ADDRESS="unix:path=" + os.path.join(self.d, "no-bus"))
+        p = mock.patch.dict(os.environ, env, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.hosts = os.path.join(self.cfg, "hosts.yml")
+
+    def write_hosts(self, text):
+        with open(self.hosts, "w") as f:
+            f.write(text)
+        os.chmod(self.hosts, 0o600)
+
+    OTHER = ("example.com:\n    users:\n        zed:\n            oauth_token: other\n    git_protocol: https\n"
+             "    oauth_token: other\n    user: zed\n")
+
+    def test_the_first_token_is_saved_read_back_and_active(self):
+        for text in (None, "", "{}\n", self.OTHER):
+            with self.subTest(hosts=text):
+                if os.path.exists(self.hosts):
+                    os.remove(self.hosts)
+                if text is not None:
+                    self.write_hosts(text)
+                S.store_token(REAL_HOST, "mona_octo", self.TOK)
+                self.assertEqual(S.gh_token(REAL_HOST, "mona_octo"), self.TOK)
+                self.assertEqual(S.gh_active(REAL_HOST), "mona_octo")
+                self.assertEqual(os.stat(self.hosts).st_mode & 0o777, 0o600)
+                if text == self.OTHER:
+                    self.assertEqual(S.gh_token("example.com", "zed"), "other")
+        with open(self.log) as f:
+            self.assertNotIn(self.TOK, f.read(), "the token reached argv")
+
+    def test_with_an_account_there_the_active_one_never_moves(self):
+        S.store_token(REAL_HOST, "mona_octo", self.TOK)
+        newer = self.TOK[:-1] + "G"
+        S.store_token(REAL_HOST, "mona_octo", newer)  # the active account's own token is replaced
+        self.assertEqual((S.gh_active(REAL_HOST), S.gh_token(REAL_HOST, "mona_octo")), ("mona_octo", newer))
+        self.api.login = "octo_admin"  # another one goes through the keychain (the fake), which this gh can't read
+        with self.assertRaisesRegex(S.StepError, "does not return the new token"):
+            S.store_token(REAL_HOST, "octo_admin", self.TOK)
+        with open(self.hosts) as f:
+            self.assertIn("octo_admin:", f.read())
+        self.api.login = "mona_octo"
+        self.assertEqual((S.gh_active(REAL_HOST), S.gh_token(REAL_HOST, "mona_octo")), ("mona_octo", newer))
+        with open(self.log) as f:
+            self.assertEqual(f.read().count("auth login"), 2)
+
+    def test_a_token_gh_refuses_leaves_the_config_as_it_was(self):
+        self.api.scopes = "repo"
+        for text in (None, "", self.OTHER):
+            with self.subTest(hosts=text):
+                if os.path.exists(self.hosts):
+                    os.remove(self.hosts)
+                if text is not None:
+                    self.write_hosts(text)
+                with self.assertRaisesRegex(S.StepError, "nothing was kept"):
+                    S.store_token(REAL_HOST, "mona_octo", self.TOK)
+                if text is None:
+                    self.assertFalse(os.path.exists(self.hosts))
+                else:
+                    with open(self.hosts) as f:
+                        self.assertEqual(f.read(), text)
+
+    def test_a_save_that_ends_as_someone_else_is_taken_out_again(self):
+        self.api.login = "mallory"  # gh saves the token under the login it answers as
+        with self.assertRaisesRegex(S.StepError, "does not name mona_octo.*nothing was kept"):
+            S.store_token(REAL_HOST, "mona_octo", self.TOK)
+        self.assertFalse(os.path.exists(self.hosts))
+
+    def test_a_config_gh_cannot_read_is_not_an_empty_one(self):
+        for text in ("github.localhost:\n  - [\n", "github.localhost:\n    git_protocol: ssh\n"):
+            with self.subTest(hosts=text):
+                self.write_hosts(text)
+                with self.assertRaisesRegex(S.StepError, "could not say which accounts|has accounts on .* but no active"):
+                    S.store_token(REAL_HOST, "mona_octo", self.TOK)
+                with open(self.hosts) as f:
+                    self.assertEqual(f.read(), text)
 
 
 class FakeWS:

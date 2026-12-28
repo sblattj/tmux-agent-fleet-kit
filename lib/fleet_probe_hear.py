@@ -57,10 +57,11 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 import fleet_mesh as mesh  # noqa: E402
+from fleet_githost_names import LOGIN  # noqa: E402
 
 _REPO = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}"
 _TARGET = re.compile(r"^%s$" % _REPO)
-R_URL = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})", re.I)
+R_URL = re.compile(r"https?://(?:www\.)?github\.com/(%s)/([A-Za-z0-9._-]{1,100})" % LOGIN, re.I)
 R_REF = re.compile(r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9._-]{0,99})/([A-Za-z0-9._-]{1,100})#(\d+)\b")
 R_BARE = re.compile(r"\b(?:pr|pull request|merge request|mr|build|run|pipeline|issue|ticket)\s*#?\s*(\d+)\b|(?<![\w/])#(\d+)\b",
                     re.I)

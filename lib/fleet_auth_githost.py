@@ -2,7 +2,7 @@
 
 Loaded by lib/fleet_auth.py (bind() hands it that module) for these verbs:
 
-  fleet auth restore git-host --host H --owner O [--ask A<n>]
+  fleet auth restore git-host --host H --owner O [--scopes LIST] [--ask A<n>]
         AUTH or the human. Walks the order, stopping at the first step that works:
           1. cached: the token gh holds for O on H answers GET /user as O. No sign-in, no slot, no DECIDE line.
           2. browser: the human's signed-in browser, only when it is signed in as O. The kit asks the browser step
@@ -11,7 +11,13 @@ Loaded by lib/fleet_auth.py (bind() hands it that module) for these verbs:
           3. injector: the password injector's flow (sign in, TOTP, mint or refresh a scoped token).
           4. decide: a DECIDE call (deduped on the question), only when 1 to 3 did not bring the token back.
         Steps 2 and 3 each run inside `begin`/`end` like every other sign-in. After a step says it worked the kit probes
-        GET /user itself and checks the active gh account did not move; the step's own word is never enough.
+        GET /user itself and checks the active gh account did not move; the step's own word is never enough. Only when
+        gh says it has no account on H at all does O become the active one: the machine's first account.
+        --scopes LIST (comma or space separated, like repo,read:org) asks steps 2 and 3 for a token with those rights.
+        read:public_key and read:gpg_key are always added: `fleet auth keys` needs them. A cached token then only ends
+        the run when it has every right asked for. An empty or odd list is refused, and so is one without repo and
+        read:org for gh's active or first account, whose token gh would not save. The auth log keeps the rights asked
+        for and the ones the token has, and a WARN line names any difference.
   fleet auth renew [--events]
         anyone. Checks every configured token. One that is dead, or alive with an expiry inside its renew window
         (renewDays, default FLEET_AUTH_RENEW_DAYS or 3), is renewed through the same flow when run as AUTH or the
@@ -42,7 +48,9 @@ result and expiry. A token is never printed, logged, written to a state file or 
 store into memory and sent only as the Authorization header of the probe.
 
 Step command contract (steps 2 and 3): run without a shell, stdin closed, GH_TOKEN and friends removed from its env, a
-timeout of FLEET_AUTH_STEP_SECS (default 600). The last non-empty stdout line is one JSON object:
+timeout of FLEET_AUTH_STEP_SECS (default 600). Its env has FLEET_AUTH_STEP_HOST, _OWNER and _ACTION, and with
+`restore --scopes` FLEET_AUTH_STEP_SCOPES (space separated; confirm and mint only; it wins over a list in the step's own
+argv). The last non-empty stdout line is one JSON object:
   browser whoami -> {"login": "<account the browser is signed in as>"}
   browser confirm, injector mint -> {"ok": true|false, "login"?, "expires"?, "name"?, "scopes"?, "reason"?}
 The step writes the new token into gh's store itself (or another sink gh reads) and never prints it: a step whose output
@@ -53,7 +61,8 @@ other account it must never use login followed by `gh auth switch` back. It stor
 non-active user (the keyring entry plus the users map in hosts.yml, backed up and parse-checked first), so that
 `gh auth token --user O` returns the new token while the active account stays put. If it can't do that reliably it
 fails with a clear reason. The kit compares the active account before and after, fails the step if it moved, and
-says AUTH sends ROUTE an AUTH-FIX. It never runs `gh auth switch` itself.
+says AUTH sends ROUTE an AUTH-FIX. The one exception is a host gh has no account on: there the step uses `gh auth
+login --with-token` and the owner becomes the active account. It never runs `gh auth switch` itself.
 """
 import datetime
 import json
@@ -70,6 +79,7 @@ _LIB = os.path.dirname(os.path.abspath(__file__))
 if _LIB not in sys.path:  # loaded by file path too
     sys.path.insert(0, _LIB)
 
+import fleet_githost_names as names  # noqa: E402
 import fleet_http  # noqa: E402  a request with a credential stays on its host
 
 A = None  # lib/fleet_auth.py, set by bind()
@@ -134,7 +144,7 @@ def api_base(entry):
 def _entry(d):
     if not isinstance(d, dict):
         raise A.Refused("%s: every entry is an object {host, owner, ...}" % config_path())
-    e = {"host": _name("host", d.get("host") or "github.com"), "owner": _name("owner", d.get("owner"))}
+    e = {"host": _name("host", d.get("host") or "github.com").lower(), "owner": _name("owner", d.get("owner"))}
     try:
         e["renewDays"] = float(d.get("renewDays", _env_float("FLEET_AUTH_RENEW_DAYS", RENEW_DAYS_DEFAULT)))
     except (TypeError, ValueError):
@@ -166,7 +176,7 @@ def entries():
 
 
 def find_entry(host, owner):
-    host, owner = _name("--host", host), _name("--owner", owner)
+    host, owner = _name("--host", host).lower(), _name("--owner", owner)  # gh keeps hosts in lower case
     es, _ = entries()
     for e in es:
         if e["host"] == host and e["owner"].lower() == owner.lower():
@@ -258,6 +268,24 @@ def active_login(host):
     return "(none)"
 
 
+def no_account(host):
+    """gh says it has no account on host at all; never True when gh can't say."""
+    return names.no_account(gh_bin(), _clean_env(), host, PROBE_SECS)
+
+
+def ask_scopes(e, text):
+    """`restore --scopes` as the scopes the token will be asked for: the list plus the two key scopes. Refuses an empty
+    or odd list, and one gh would not save for e, before any step runs."""
+    try:
+        asked = names.with_key_scopes(" ".join(names.parse_scopes(text))).split()
+    except ValueError as ex:
+        raise A.Refused(str(ex))
+    why = names.gh_refuses(asked)
+    if why and (active_login(e["host"]).lower() == e["owner"].lower() or no_account(e["host"])):
+        raise A.Refused(why)
+    return asked
+
+
 def _read_token(e):
     try:
         p = subprocess.run([gh_bin(), "auth", "token", "--hostname", e["host"], "--user", e["owner"]],
@@ -312,9 +340,10 @@ def _get(e, path, tok):
         return 0, type(ex).__name__, {}
 
 
-def probe(e):
+def probe(e, rights=False):
     """{result: alive | wrong-account | dead | missing | unknown, login?, expires?, reason?}. Only a 401 is dead: a
-    timeout, a 5xx or a rate limit is unknown, so a network blip never starts a sign-in."""
+    timeout, a 5xx or a rate limit is unknown, so a network blip never starts a sign-in. rights: add granted, the
+    token's scopes (None when the host names none)."""
     tok = _read_token(e)
     if not tok:
         return {"result": "missing", "reason": "gh holds no token for %s on %s" % (e["owner"], e["host"])}
@@ -332,6 +361,8 @@ def probe(e):
     if exp:
         out["expires"] = exp
         out["expiresFrom"] = "header"
+    if rights:
+        out["granted"] = _scopes(hdr)
     return out
 
 
@@ -418,7 +449,7 @@ def _scopes(hdr):
     v = (hdr or {}).get("X-OAuth-Scopes") if hdr else None
     if v is None:
         return None
-    return [x.strip() for x in str(v).split(",") if x.strip()]
+    return names.granted_scopes(str(v))
 
 
 def _unreadable_why(e, tok, fails):
@@ -545,10 +576,10 @@ def _log(event, e, **kw):
     return row
 
 
-def check(e):
+def check(e, rights=False):
     """Probe one token, keep its expiry, log a token-check row. The expiry header wins; with none, an expiry the
     mint reported earlier is kept."""
-    p = probe(e)
+    p = probe(e, rights)
     st = read_state().get(_key(e)) or {}
     if not p.get("expires") and st.get("expires") and p["result"] == "alive":
         p["expires"], p["expiresFrom"] = st["expires"], st.get("expiresFrom") or "mint"
@@ -574,9 +605,13 @@ def _argv(tmpl, e, action):
                                .replace("{action}", action)) for a in tmpl]
 
 
-def run_step(tmpl, e, action):
-    """Run a step command; return its cleaned JSON result. Output shaped like a secret is discarded unread."""
+def run_step(tmpl, e, action, scopes=()):
+    """Run a step command; return its cleaned JSON result. Output shaped like a secret is discarded unread. scopes: the
+    ones `restore --scopes` asked for, handed over in FLEET_AUTH_STEP_SCOPES."""
     env = _clean_env()
+    env.pop("FLEET_AUTH_STEP_SCOPES", None)
+    if scopes:
+        env["FLEET_AUTH_STEP_SCOPES"] = " ".join(scopes)
     env.update(FLEET_AUTH_STEP_HOST=e["host"], FLEET_AUTH_STEP_OWNER=e["owner"], FLEET_AUTH_STEP_ACTION=action)
     try:
         p = subprocess.run(_argv(tmpl, e, action), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -607,12 +642,13 @@ def run_step(tmpl, e, action):
     return out
 
 
-def _decide_call(e, mode, why):
-    """Step 4: one DECIDE call per host/owner while it is open."""
-    q = "AUTH: the %s token for %s on %s could not be %s by steps 1 to 3 (%s). Make a new one by hand?" % (
-        e["host"], e["owner"], e["host"], "renewed" if mode == "renew" else "restored", why)
+def _decide_call(e, mode, why, scopes=()):
+    """Step 4: one DECIDE call per host/owner (and list of scopes asked for) while it is open."""
+    q = "AUTH: the %s token for %s on %s%s could not be %s by steps 1 to 3 (%s). Make a new one by hand?" % (
+        e["host"], e["owner"], e["host"], " with the scopes %s" % " ".join(scopes) if scopes else "",
+        "renewed" if mode == "renew" else "restored", why)
     q = A._clean("question", q, 400)
-    head = q.split(" could not ")[0]
+    head = "".join(q.partition(" could not ")[:2])  # all of q when a long list of scopes cut it before that
     for d in A.mesh.decisions():
         if d.get("status") == "open" and str(d.get("question") or "").startswith(head):
             return d.get("id"), "already open"
@@ -622,22 +658,36 @@ def _decide_call(e, mode, why):
     return (m.group(1) if m else ""), res
 
 
-def restore(e, mode="restore", ask_id="", baseline=None):
+def restore(e, mode="restore", ask_id="", baseline=None, scopes=None):
     """Steps 1 to 4 for one host/owner. mode renew skips the cached step's early exit (the token works but is about
-    to lapse). baseline: key ids listed before (rotate lists them while the old token still works). Returns (ok, step,
-    result dict); every attempt is logged."""
+    to lapse). baseline: key ids listed before (rotate lists them while the old token still works). scopes: the list
+    `--scopes` named, None without it: a live token then only ends the run when it has them all, the steps ask for
+    them, and the result says when the token's rights differ (warn). Returns (ok, step, result dict); every attempt is
+    logged."""
     A._guard_signin("%s a git-host token" % mode)
     event = "token-renew" if mode == "renew" else "token-restore"
-    p = check(e)
+    asked = ask_scopes(e, scopes) if scopes is not None else []
+
+    def rights(v):
+        """What a log row and the result say about the rights of the token v describes."""
+        return {"scopes_asked": asked, "scopes_granted": v.get("granted")} if asked else {}
+
+    p = check(e, bool(asked))
     if p["result"] == "unknown":
         _log(event, e, step="cached", result="unknown", note="probe gave no answer, nothing minted: %s" % p.get("reason"))
         return False, "cached", p
-    if p["result"] == "alive" and mode != "renew":
-        _log(event, e, step="cached", result="ok", login=p.get("login"), expires=p.get("expires"))
-        return True, "cached", p
+    lacks = names.missing(asked, p.get("granted") or [])
+    if p["result"] == "alive" and mode != "renew" and not lacks:
+        warn = names.compare(asked, p["granted"]) if asked else ""
+        _log(event, e, step="cached", result="ok", login=p.get("login"), expires=p.get("expires"), note=warn,
+             **rights(p))
+        return True, "cached", dict(p, warn=warn, **rights(p)) if asked else p
     old_exp = p.get("expires") if p["result"] == "alive" else ""
     known = baseline if baseline is not None else _keys_before(e, p, event)
     tried = []
+    if asked and p["result"] == "alive":
+        tried.append("the token gh has works but lacks %s" % " ".join(lacks) if p["granted"] is not None
+                     else "the token gh has works but names no scopes")
     for step, flow, action in (("browser", "session", "confirm"), ("injector", "password", "mint")):
         tmpl = e.get(step)
         if not tmpl:
@@ -652,15 +702,16 @@ def restore(e, mode="restore", ask_id="", baseline=None):
                 tried.append(why)
                 continue
         before = active_login(e["host"])
+        first = before == "(none)" and no_account(e["host"])  # then the owner becomes gh's first and active account
         row, _, _ = A.begin("%s %s" % (mode, row_what(e)), ask_id=ask_id, flow=flow)
-        r = run_step(tmpl, e, action)
+        r = run_step(tmpl, e, action, asked)
         after = active_login(e["host"])
-        v = probe(e) if r.get("ok") else {"result": "not probed"}
+        v = probe(e, bool(asked)) if r.get("ok") else {"result": "not probed"}
         exp = v.get("expires") or r.get("expires") or ""
         why = ""
         if not r.get("ok"):
             why = "%s: %s" % (step, r.get("reason") or "failed")
-        elif after != before:
+        elif after != before and not (first and after.lower() == e["owner"].lower()):
             why = ("%s moved the active gh account on %s from %s to %s; the kit never switches it back: AUTH sends "
                    "ROUTE an AUTH-FIX" % (step, e["host"], before, after))
         elif v["result"] != "alive":
@@ -671,20 +722,25 @@ def restore(e, mode="restore", ask_id="", baseline=None):
         A.end(row["id"], "failed" if why else "ok", note=why or ("%s, expires %s" % (step, exp or "never")),
               verified=None if why else {"identity": v.get("login"), "identityMatch": "match", "site": e["host"]})
         if why:
-            _log(event, e, step=step, result="failed", sign_in=row["id"], note=why)
+            _log(event, e, step=step, result="failed", sign_in=row["id"], note=why, scopes_asked=asked or None)
             tried.append(why)
             continue
         _save_state(e, checkedAt=A.now_iso(), result="alive", login=v.get("login"), expires=exp or None,
                     expiresFrom=(v.get("expiresFrom") or "mint") if exp else None)
+        warn = names.compare(asked, v.get("granted")) if asked else ""
         res = {"result": "alive", "login": v.get("login"), "expires": exp, "days": days_left(exp)}
+        if asked:
+            res.update(rights(v), warn=warn)
         _log(event, e, step=step, result="ok", sign_in=row["id"], login=v.get("login"), expires=exp,
-             note=" ".join(x for x in (r.get("name"), r.get("scopes")) if x))
+             note="; ".join(x for x in (" ".join(x for x in (r.get("name"), r.get("scopes")) if x), warn) if x),
+             **rights(v))
         lost = _keys_after(e, known, step, mode)
         if lost:
             res["lostKeys"] = lost
         return True, step, res
-    qid, res = _decide_call(e, mode, "; ".join(tried) or p["result"])
-    _log(event, e, step="decide", result="called", note="%s: %s" % (qid or "no call", "; ".join(tried)))
+    qid, res = _decide_call(e, mode, "; ".join(tried) or p["result"], asked)
+    _log(event, e, step="decide", result="called", note="%s: %s" % (qid or "no call", "; ".join(tried)),
+         scopes_asked=asked or None)
     return False, "decide", {"result": p["result"], "decision": qid, "tried": tried, "res": res}
 
 
@@ -694,10 +750,11 @@ def _resolve_exe(cmd, env):
     return shutil.which(cmd, path=env.get("PATH")) or ""
 
 
-def dry_run(e):
+def dry_run(e, scopes=None):
     """What restore would do for e, resolved and nothing run: no step, no probe, no slot, no heads-up, no DECIDE
     call, no log row. Returns (all_resolved, rows); each row is {step, status, detail} with status resolved,
     missing or not configured. Any role may run it."""
+    asks = "; asks for: %s" % " ".join(ask_scopes(e, scopes)) if scopes is not None else ""
     env = _clean_env()
     rows = []
     gh = _resolve_exe(gh_bin(), env)
@@ -715,7 +772,7 @@ def dry_run(e):
         exe = _resolve_exe(argvs[0][0], env)
         rows.append({"step": step, "status": "resolved" if exe else "missing",
                      "detail": "; ".join("%s: %s" % (a, " ".join([exe or v[0]] + v[1:]))
-                                         for a, v in zip(actions, argvs)) if exe
+                                         for a, v in zip(actions, argvs)) + asks if exe
                      else "%s not found on PATH" % argvs[0][0]})
     rows.append({"step": "decide", "status": "resolved", "detail": "a DECIDE call if steps 1 to 3 all fail"})
     return all(r["status"] == "resolved" for r in rows), rows

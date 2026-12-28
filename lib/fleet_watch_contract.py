@@ -24,6 +24,7 @@ if _LIB not in sys.path:  # loaded by file path too
     sys.path.insert(0, _LIB)
 import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
+import fleet_githost_names  # noqa: E402
 import fleet_http  # noqa: F401,E402  every source's urlopen: a request with a credential stays on its host
 
 CONTRACT_VERSION = 1
@@ -609,7 +610,7 @@ def pr_sweep_errors(ps):
                                                      h.get("repos") in ("accepted", "active")):
                 errs.append("%s.repos must be a list of workspace/repo, or \"accepted\"" % where)
             if "account" in h and (h.get("kind") != "github" or not isinstance(h["account"], str)
-                                   or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", h["account"])):
+                                   or not fleet_githost_names.is_login(h["account"])):
                 errs.append("%s.account must be a GitHub login, on a github entry only" % where)
             if "owners" in h and (h.get("kind") != "github" or not isinstance(h["owners"], list) or not all(
                     isinstance(o, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", o) for o in h["owners"])):

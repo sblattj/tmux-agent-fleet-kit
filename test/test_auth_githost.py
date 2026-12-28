@@ -873,6 +873,160 @@ class GitHostCase(unittest.TestCase):
         self.assertEqual(p(""), "")
         self.assertEqual(p("soon"), "")
 
+    # ------------------------------------------------------------ chosen scopes, and the first account (#1179)
+
+    ASK = "repo,read:org,delete_repo"
+    FULL = "repo read:org delete_repo read:public_key read:gpg_key"  # the kit always adds the two key scopes
+
+    def scopes_log(self):
+        with open(os.path.join(self.gh, "scopes.log")) as f:
+            return f.read().splitlines()
+
+    def restore(self, *args, **kw):
+        return self.run_fa("restore", "git-host", "--owner", kw.pop("owner", "alice"), *args, **kw)
+
+    def test_scopes_reach_the_confirm_and_mint_steps_and_the_log(self):
+        self.token("alice", alive=False)
+        self.config(self.entry(browser=True))
+        rc, out = self.restore("--scopes", self.ASK, FAKE_BROWSER_LOGIN="alice", FAKE_MINT_SCOPES="asked")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.scopes_log(), ["whoami -", "confirm " + self.FULL])
+        self.assertIn("scopes asked for: " + self.FULL, out)
+        self.assertNotIn("WARN", out)
+        r = self.rows("token-restore")[-1]
+        self.assertEqual((r["scopes_asked"], r["scopes_granted"]), (self.FULL.split(), self.FULL.split()))
+        listed = ",".join(self.FULL.split())
+        self.assertIn("scopes_asked=%s scopes_granted=%s" % (listed, listed), self.run_fa("log")[1])
+        self.token("alice", alive=False)
+        rc, out = self.restore("--scopes=" + self.ASK, FAKE_BROWSER_LOGIN="bob", FAKE_MINT_SCOPES="asked")
+        self.assertEqual((rc, self.scopes_log()[-1]), (0, "mint " + self.FULL), out)
+        self.assert_no_token_anywhere()
+
+    def test_without_the_option_nothing_is_handed_over_or_said(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        rc, out = self.restore(FLEET_AUTH_STEP_SCOPES="admin:org", FAKE_MINT_SCOPES="gist")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.scopes_log(), ["mint -"], "a leftover value in the environment reached the step")
+        self.assertRegex(out, r"^OK alice on github.com restored via injector: alive as alice, expires \S+\n")
+        self.assertNotRegex(out, "WARN|scopes")
+        self.assertFalse([k for r in self.log() for k in r if k.startswith("scopes_")])
+
+    def test_an_odd_or_empty_list_is_refused_and_starts_nothing(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        pasted = "ghp_" + "Zz9" * 12
+        for s in ("", ",", "repo;id", "repo\ngist", "-x", "$(id)", "REPO", "a/b", "repo " + pasted):
+            for extra in ((), ("--dry-run",)):
+                rc, out = self.restore("--scopes=" + s, *extra)
+                self.assertNotEqual(rc, 0, (s, out))
+                self.assertIn("--scopes", out)
+                self.assertNotIn(pasted, out)
+        self.assertEqual((self.steps(), self.log()), ([], []))
+
+    def test_a_list_gh_would_not_save_is_refused_before_a_sign_in(self):
+        self.config(self.entry(owner="bob"), self.entry())
+        self.token("bob", alive=False)
+        rc, out = self.restore("--scopes", "repo", owner="bob")
+        self.assertNotEqual(rc, 0)
+        self.assertRegex(out, "gh only saves a token that has repo and read:org.*add read:org")
+        self.assertEqual((self.steps(), self.rows("started"), self.decisions()), ([], [], []))
+        rc, out = self.restore("--scopes", "repo", FAKE_MINT_SCOPES="asked")  # not the active account: gh checks nothing
+        self.assertEqual(rc, 0, out)
+
+    def test_a_live_token_is_kept_only_when_it_has_the_rights(self):
+        self.config(self.entry())
+        self.token("alice", scopes=["repo", "admin:org", "admin:public_key", "admin:gpg_key", "gist"])
+        rc, out = self.restore("--scopes", "repo read:org")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("via cached", out)
+        self.assertIn("WARN the token has other rights than asked: it also has admin:gpg_key admin:org admin:public_key gist",
+                      out)
+        self.assertEqual(self.steps(), [])
+        rc, out = self.restore("--scopes", self.ASK, FAKE_MINT_SCOPES="asked")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("via injector", out)
+        self.assertEqual(self.steps(), ["injector mint github.com alice"])
+
+    def test_a_live_token_that_lacks_a_right_and_no_step_is_not_ok(self):
+        self.config(self.entry(injector=False))
+        self.token("alice", scopes=["repo"])
+        rc, out = self.restore("--scopes", self.ASK)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("lacks", out)
+        q = self.decisions()[-1]["question"]
+        self.assertIn("delete_repo", q)
+
+    def test_other_rights_than_asked_are_said_and_logged(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        rc, out = self.restore("--scopes", self.ASK, FAKE_MINT_SCOPES="repo,gist,read:org,read:public_key,read:gpg_key")
+        self.assertEqual(rc, 0, out)
+        say = "the token has other rights than asked: it lacks delete_repo; it also has gist"
+        self.assertIn("WARN " + say, out)
+        self.assertIn(say, self.rows("token-restore")[-1]["note"])
+        self.token("alice", alive=False)
+        rc, out = self.restore("--scopes", self.ASK)  # a token that names no scopes
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARN the token names no rights", out)
+
+    def test_a_long_list_still_finds_its_open_call(self):
+        self.config(self.entry(injector=False))
+        self.token("alice", alive=False)
+        ask = "repo,read:org," + ",".join("scope_number_%d_long" % i for i in range(20))
+        for _ in range(2):
+            rc, out = self.restore("--scopes", ask)
+            self.assertEqual((rc, len(self.decisions())), (1, 1), out)
+        self.assertNotIn("nothing was written", out)
+        self.assertEqual(len(self.rows("token-restore")), 2)
+
+    def test_what_a_host_calls_a_scope_never_reaches_the_screen_or_the_log_unchecked(self):
+        import fleet_githost_names as N
+        pasted = "gho_" + "Zz9" * 12
+        self.assertEqual(N.granted_scopes("repo, read:org, \x1b]0;x\x07, \x1b[2J, %s, a\nb, REPO" % pasted),
+                         ["repo", "read:org"])
+        self.assertEqual(N.missing(["read:enterprise", "read:discussion"], ["admin:enterprise", "write:discussion"]), [])
+
+    def test_dry_run_names_the_scopes_from_any_role(self):
+        self.config(self.entry(browser=True))
+        rc, out = self.restore("--dry-run", "--scopes", self.ASK, role="worker", name="W1")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("asks for: " + self.FULL), 2, out)
+        self.assertEqual((self.steps(), self.log()), ([], []))
+
+    def no_account(self):
+        for d in ("tokens", "active"):
+            for n in os.listdir(os.path.join(self.gh, d)):
+                os.remove(os.path.join(self.gh, d, n))
+
+    def test_the_first_account_on_a_machine_is_restored_and_active(self):
+        for old_gh in ("", "1"):
+            with self.subTest(old_gh=old_gh):
+                self.no_account()
+                self.config(self.entry(owner="mona_octo"))
+                rc, out = self.restore(owner="mona_octo", FAKE_STEP_MODE="first", FAKE_GH_NO_JSON=old_gh)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("restored via injector: alive as mona_octo", out)
+                with open(os.path.join(self.gh, "active", HOST)) as f:
+                    self.assertEqual(f.read(), "mona_octo")
+        self.assertFalse([c for c in self.gh_calls() if "switch" in c])
+
+    def test_a_step_that_moves_a_real_active_account_still_fails(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        rc, out = self.restore(FAKE_STEP_MODE="switch")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("moved the active gh account on github.com from bob to alice", out)
+
+    def test_no_answer_from_gh_is_never_read_as_no_account(self):
+        self.no_account()
+        self.config(self.entry())
+        with open(os.path.join(self.gh, "status_broken"), "w") as f:
+            f.write("until a step ran")  # gh can't say before the step, and can after it
+        rc, out = self.restore(FAKE_STEP_MODE="first")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("moved the active gh account", out)
+
 
 if __name__ == "__main__":
     unittest.main()

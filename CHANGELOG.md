@@ -27,6 +27,12 @@
 - Right after DECIDE's chat was shortened, by hand or automatically, the kit prints its open calls (id, asker, age or STALE, the question clipped) and the answers that have not reached every asker, from the saved records (fixes #1126). It is a read: no call counts as shown, and a letter still needs a card that was shown. The list is at most 6000 characters and says how many calls are left out. When the record is missing or locked, one line says the open calls are unknown, within about 3 seconds; damaged parts are counted. Claude Code DECIDE only.
 - `fleet decisions undelivered` lists every answer that has not reached every asker (refs #1126). An answer changed after it was given has no delivery record, so it is listed on its own; the list after a shortened chat names those of the last 24 hours.
 - A goal file from another tool: README and INTERFACES now table every field `fleet-goal check` can refuse a file over (README listed only the needed ones, INTERFACES few of them), `docs/goal.example.json` is an example to copy, and a test fails when the tables and the checker disagree on which fields there are, which are needed or their types; the Rules column is not tested, nor are types on rows marked `any` (fixes #1153).
+- `fleet auth restore git-host --scopes repo,read:org` asks for a GitHub token with the rights you list (fixes #1179). Without it nothing changes.
+  - `read:public_key` and `read:gpg_key` are always added, because `fleet auth keys` needs them.
+  - A token gh already has counts only when it has every right you asked for. Otherwise a new one is asked for; the old one isn't revoked.
+  - The output, `--dry-run` and the auth log say which rights were asked for. A `WARN` line says so when GitHub gave others.
+  - An empty or odd list is refused. So is one without `repo` and `read:org` for gh's active or first account: gh doesn't save such a token.
+  - A `--scopes` you wrote into git-hosts.json is checked the same way, so an empty one there is now refused.
 
 ### Changed
 
@@ -73,6 +79,8 @@
 - The README gives one answer about Windows (refs #917). Its Limits list and the site page said there is no Windows support, while its starter step pointed to the Windows starter. All three now say the same: WSL 2 is the way in, it is not yet proven on a real Windows 11 PC, and there is no native Windows path. A test keeps them in agreement.
 - An answer you gave outside DECIDE now gets a row in `decisions-log.jsonl` too (#1128). The row says it was answered elsewhere, where, who reported it, and whether you said it about this call or it was worked out from an earlier answer (`desk.sh elsewhere ID ANSWER --where TEXT`, with `--given` or `--derived-from ID`); what the reporter leaves out reads `unknown`. It is written once, also after a crash. A changed or taken-back answer gets its own row. It is a report and never counts as an answer you typed. Older answers are not filled in
 - `fleet-goal check` prints a `FAIL` line with the place where malformed input made it crash with a traceback: a gate `id` that is a non-empty list or object while a call has `blocks`, and a lone surrogate quoted in the reason (fixes #1158).
+- The GitHub sign-in accepts every real login (fixes #1179). Names with an underscore, which GitHub gives accounts managed by a company (`mona-cat_octo`), were refused. The PR sweep's `account` setting and the probe's reading of GitHub links had the same fault.
+- The GitHub sign-in can save the first token on a machine where gh has no account yet (fixes #1179). gh saves it its own way and that account becomes the active one. If the save fails half way, it is taken out again, and the message names anything that could not be. It isn't tried when the keychain has an entry for that host already: another gh config, or an old login, owns it. In a Linux keyring only that login's entry and the active one can be seen. A machine that has an active account keeps it, as before.
 
 ## v1.0.49 (2026-12-26)
 
