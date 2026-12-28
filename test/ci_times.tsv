@@ -52,8 +52,8 @@ test_app.py	9.8
 test_artifact_tool.sh	32.0
 test_auth.py	56.9
 test_auth_claude.py	19.7
-test_auth_githost.py	66.0
-test_auth_githost_step.py	81.6
+test_auth_githost.py	68.9
+test_auth_githost_step.py	63.7
 test_auth_identity.py	13.0
 test_auth_site_wait.py	12.0
 test_auth_keys.py	10.0

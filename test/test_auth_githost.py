@@ -970,12 +970,12 @@ class GitHostCase(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("WARN the token names no rights", out)
 
-    def test_a_steps_own_warning_about_rights_is_passed_on(self):
-        self.token("alice", alive=False)
-        self.config(self.entry())
-        rc, out = self.restore(FAKE_STEP_WARN="the token has other rights than asked: it lacks gist")
-        self.assertEqual(rc, 0, out)
-        self.assertIn("WARN the token has other rights than asked: it lacks gist", out)
+    def test_what_a_host_calls_a_scope_never_reaches_the_screen_or_the_log_unchecked(self):
+        import fleet_githost_names as N
+        pasted = "gho_" + "Zz9" * 12
+        self.assertEqual(N.granted_scopes("repo, read:org, \x1b]0;x\x07, \x1b[2J, %s, a\nb, REPO" % pasted),
+                         ["repo", "read:org"])
+        self.assertEqual(N.missing(["read:enterprise", "read:discussion"], ["admin:enterprise", "write:discussion"]), [])
 
     def test_dry_run_names_the_scopes_from_any_role(self):
         self.config(self.entry(browser=True))

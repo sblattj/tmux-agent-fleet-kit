@@ -10,7 +10,9 @@ whose api.json scopes lack repo or read:org is refused, as gh does). Anything el
 FAKE_GH_STATUS_BROKEN=1: `auth status` fails the way gh does on a hosts.yml it can't read; a file status_broken does the
 same until a step ran.
 FAKE_GH_LOGIN_HALF=1: the login saves the token (its own keychain entry, the active one, and half a hosts.yml in
-GH_CONFIG_DIR), then exits 1 before the account is known."""
+GH_CONFIG_DIR), then exits 1 before the account is known. FAKE_GH_LOGIN_HALF=keyring: only the two entries, in
+keychain/, where `auth token` finds them and `auth status` doesn't, as when hosts.yml can't be written.
+The host is kept in lower case, as gh does."""
 import json
 import os
 import sys
@@ -28,6 +30,8 @@ def opt(name):
 if args[:2] == ["auth", "token"]:
     p = os.path.join(D, "tokens", "%s__%s" % (opt("--hostname") or "github.com", opt("--user")))
     if not os.path.exists(p):
+        p = p.replace("/tokens/", "/keychain/")
+    if not os.path.exists(p) or os.path.basename(p) not in os.listdir(os.path.dirname(p)):  # exact, on any disk
         sys.stderr.write("no oauth token found for %s\n" % opt("--user"))
         sys.exit(1)
     sys.stdout.write(open(p).read().strip() + "\n")
@@ -83,7 +87,7 @@ if args[:2] == ["auth", "status"] and "--json" in args:
     sys.exit(0)
 if args[:2] == ["auth", "login"] and "--with-token" in args:
     tok = sys.stdin.read().strip()
-    host = opt("--hostname") or "github.com"
+    host = (opt("--hostname") or "github.com").lower()
     try:
         who = (json.load(open(os.path.join(D, "api.json"))).get(tok) or {}).get("login")
     except (OSError, ValueError):
@@ -94,6 +98,12 @@ if args[:2] == ["auth", "login"] and "--with-token" in args:
     sc = json.load(open(os.path.join(D, "api.json")))[tok].get("scopes")
     if sc and ("repo" not in sc or not set(sc) & {"read:org", "write:org", "admin:org"}):
         sys.stderr.write("error validating token: missing required scope\n")
+        sys.exit(1)
+    if os.environ.get("FAKE_GH_LOGIN_HALF") == "keyring":
+        os.makedirs(os.path.join(D, "keychain"), exist_ok=True)
+        for acct in (who, ""):
+            with open(os.path.join(D, "keychain", "%s__%s" % (host, acct)), "w") as f:
+                f.write(tok)
         sys.exit(1)
     if os.environ.get("FAKE_GH_LOGIN_HALF"):
         for acct in (who, ""):

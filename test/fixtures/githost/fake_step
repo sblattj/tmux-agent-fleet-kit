@@ -5,7 +5,7 @@ API's token map ($FAKE_GH_DIR/api.json, expiring $FAKE_MINT_DAYS days out, defau
 $FAKE_STEP_MODE: ok (default) | fail | leak (prints the token) | switch (moves the active account) | noverify (says ok,
 writes nothing) | bad (no JSON) | first (the owner becomes the active account when there is none, as gh does).
 $FAKE_MINT_SCOPES: the minted token's scopes ("asked": the ones the kit handed over in FLEET_AUTH_STEP_SCOPES).
-$FAKE_STEP_WARN: a "warn" for the JSON line. scopes.log gets "<action> <FLEET_AUTH_STEP_SCOPES or ->" per call. $FAKE_MINT_GRANT mints a gho_ token in that grant, as gh's own login does. Every call is appended to $FAKE_GH_DIR/steps.log."""
+scopes.log gets "<action> <FLEET_AUTH_STEP_SCOPES or ->" per call. $FAKE_MINT_GRANT mints a gho_ token in that grant, as gh's own login does. Every call is appended to $FAKE_GH_DIR/steps.log."""
 import datetime
 import json
 import os
@@ -69,6 +69,4 @@ if mode == "leak":
     print("new token: " + tok)
 res = {"ok": True, "login": owner, "expires": exp.strftime("%Y-%m-%dT%H:%M:%SZ"), "name": "fleet-" + owner,
        "scopes": "repo, workflow"}
-if os.environ.get("FAKE_STEP_WARN"):
-    res["warn"] = os.environ["FAKE_STEP_WARN"]
 print(json.dumps(res))

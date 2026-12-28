@@ -657,6 +657,11 @@ class StepCase(unittest.TestCase):
                 f.write(hosts)
         return p
 
+    def knows(self, login):
+        """GitHub answers the new token as login, without a sign-in."""
+        with open(os.path.join(self.gh, "api.json"), "w") as f:
+            json.dump({self.srv.token: {"login": login}}, f)
+
     def stored(self):
         return sorted(os.listdir(os.path.join(self.gh, "tokens")))
 
@@ -709,16 +714,91 @@ class StepCase(unittest.TestCase):
                 left = [n for n in os.listdir(self.cfg) if n != "hosts.yml"]
                 self.assertEqual(left, [], "a copy was left beside hosts.yml")
 
-    def test_a_failed_first_save_keeps_a_keychain_entry_it_did_not_write(self):
+    def old_entry(self, name):
+        os.makedirs(os.path.join(self.gh, "keychain"), exist_ok=True)
+        with open(os.path.join(self.gh, "keychain", name), "w") as f:
+            f.write("older")
+        return os.path.join(self.gh, "keychain", name)
+
+    def test_a_keychain_entry_from_another_config_is_never_written_over(self):
+        for name in (HOST + "__alice", HOST + "__", HOST + "__zed"):
+            with self.subTest(entry=name):
+                self.no_account("")
+                p, tab = self.old_entry(name), FakeTab(self.srv)
+                with self.assertRaisesRegex(S.StepError, "from another gh config or an old login; nothing was saved"):
+                    S.device_flow(tab, HOST, "alice", S.DEFAULT_SCOPES)
+                self.assertEqual(tab.typed, [], "a sign-in started")
+                with self.assertRaisesRegex(S.StepError, "nothing was saved"):
+                    S.store_token(HOST, "alice", self.srv.token)
+                self.assertNotRegex(self.calls(), "auth login|delete-generic-password")
+                with open(p) as f:
+                    self.assertEqual(f.read(), "older")
+                os.remove(p)
+
+    def test_a_keychain_that_does_not_answer_is_not_an_empty_one(self):
         self.no_account("")
-        with open(os.path.join(self.gh, "api.json"), "w") as f:
-            json.dump({}, f)  # gh refuses the token before it writes anything
-        real = S.keychain_entry
-        old = "metadata of an older entry"
-        with mock.patch.object(S, "keychain_entry", side_effect=lambda h, a: old if a == "alice" else real(h, a)), \
-                self.assertRaises(S.StepError):
+        with mock.patch.dict(os.environ, FAKE_SECURITY_MUTE="36"), \
+                self.assertRaisesRegex(S.StepError, "the keychain did not answer"):
             S.store_token(HOST, "alice", self.srv.token)
-        self.assertNotIn("delete-generic-password", self.calls())
+        self.assertNotIn("auth login", self.calls())
+
+    def test_what_a_failed_first_save_leaves_is_named_first(self):
+        self.no_account("")
+        self.knows("alice")
+        with mock.patch.dict(os.environ, FAKE_GH_LOGIN_HALF="1", FAKE_SECURITY_KEEPS="1"), \
+                self.assertRaises(S.StepError) as err:
+            S.store_token(HOST, "alice", self.srv.token)
+        self.assertRegex(str(err.exception), "^remove by hand: keychain gh:github.com; ")
+        self.assertNotIn("nothing was kept", str(err.exception))
+
+    def test_a_linux_keyring_entry_that_stays_is_not_called_nothing(self):
+        self.no_account("")
+        self.knows("alice")
+        with mock.patch.dict(os.environ, FAKE_GH_LOGIN_HALF="keyring"), \
+                mock.patch.object(S, "has_keychain", return_value=False), self.assertRaises(S.StepError) as err:
+            S.store_token(HOST, "alice", self.srv.token)
+        self.assertRegex(str(err.exception), "^remove by hand: keyring gh:github.com; ")
+        self.assertNotIn(self.srv.token, str(err.exception) + self.calls())
+
+    def test_a_first_save_under_another_spelling_leaves_nothing(self):
+        self.no_account("")
+        tab = FakeTab(self.srv, login="Alice")
+        with self.assertRaisesRegex(S.StepError, "GitHub spells this login alice; run it again with --owner alice"):
+            S.device_flow(tab, HOST, "Alice", S.DEFAULT_SCOPES)
+        self.assertNotIn("auth login", self.calls())
+        with self.assertRaisesRegex(S.StepError, "nothing was kept"):
+            S.store_token(HOST, "Alice", self.srv.token)
+        self.assertEqual(self.stored(), [])
+
+    def test_a_host_in_capitals_is_the_host_gh_knows(self):
+        self.assertFalse(S.names.no_account(S.gh_bin(), S.clean_env(), "GitHub.com"), "bob is active there")
+        seen = []
+        with mock.patch.object(S, "a_confirm", side_effect=lambda o: seen.append(o.host) or {"ok": True}):
+            self.main_result("confirm", "--owner=alice", "--host=GHE.Example.com")
+        self.assertEqual(seen, ["ghe.example.com"])
+        with self.assertRaises(S.StepError):
+            S.store_token("GitHub.com", "alice", self.srv.token)
+        self.assertEqual(self.active(), "bob")
+
+    def test_the_undo_keeps_what_another_process_saved_meanwhile(self):
+        p = self.no_account(self.OTHER)
+        mine = "%s:\n    users:\n        alice:\n    user: alice\n" % HOST
+        new = "new.example.com:\n    user: eve\n"
+        with open(p, "w") as f:
+            f.write(self.OTHER + mine + new)
+        S.undo_hosts(HOST, p, (self.OTHER.encode(), 0o600))
+        with open(p) as f:
+            self.assertEqual(f.read(), self.OTHER + new)
+        with open(p, "w") as f:
+            f.write(mine + new)
+        S.undo_hosts(HOST, p, (None, 0o600))
+        with open(p) as f:
+            self.assertEqual(f.read(), new)
+        with open(p, "w") as f:
+            f.write(new + self.OTHER[:30])  # a half write cut the other host's lines
+        S.undo_hosts(HOST, p, (self.OTHER.encode(), 0o600))
+        with open(p) as f:
+            self.assertEqual(f.read(), self.OTHER + new)
 
     def test_a_save_that_hangs_is_a_plain_failure(self):
         self.no_account("")
@@ -772,7 +852,7 @@ class StepCase(unittest.TestCase):
         self.assertFalse(S.ensure_user_in_hosts(HOST, "123"))
 
     def test_an_unsafe_host_is_refused(self):
-        for h in ('github.com" -a "x', "github.com\n", "a/b", "-x", "a b", "github.com;id", "a\"b"):
+        for h in ('github.com" -a "x', "github.com\n", "a/b", "-x", "a b", "github.com;id", "a\"b", "a:b", "a:1:2"):
             r = self.main_result("confirm", "--owner=alice", "--host=" + h)
             self.assertFalse(r["ok"], h)
             self.assertIn("--host", r["reason"], h)

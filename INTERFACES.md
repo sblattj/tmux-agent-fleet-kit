@@ -5716,7 +5716,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
     ends the run only when it has them all. Refused before any step: an empty or odd list, and one without `repo` and
     `read:org` for gh's active or first account (gh would not save that token). Then `restore` also prints `scopes
     asked for: ...`, plus `WARN the token has other rights than asked: ...` when they differ, and the `token-restore`
-    row has `scopes_asked` and `scopes_granted`. A step may report such a difference itself in `warn`.
+    row has `scopes_asked` and `scopes_granted`.
     With no gh account on the host at all, the owner becomes the active one; that is the only move allowed.
     `lib/fleet_githost_names.py` holds what a login (underscore included), a host and a scope may look like.
   - `rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]` (auth or unset): replace a leaked token. A gh

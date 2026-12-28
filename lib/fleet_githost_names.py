@@ -12,7 +12,7 @@ import subprocess
 # before the short code of the enterprise (mona-cat_octo, octo_admin):
 # https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/iam-configuration-reference/username-considerations-for-external-authentication
 LOGIN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}"
-HOST = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+HOST = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?::[0-9]{1,5})?"
 
 SCOPE = r"[a-z][a-z0-9_]*(?::[a-z][a-z0-9_]*)?"
 SCOPE_CHARS = 39  # GitHub's longest is under 30; a pasted token is 40 or more
@@ -37,6 +37,8 @@ INCLUDES = {
     "user": ("read:user", "user:email", "user:follow"),
     "project": ("read:project",),
     "write:packages": ("read:packages",),
+    "write:discussion": ("read:discussion",),
+    "admin:enterprise": ("manage_runners:enterprise", "manage_billing:enterprise", "read:enterprise"),
 }
 ORG_READ = ("read:org", "write:org", "admin:org")
 
@@ -49,12 +51,23 @@ def is_host(s):
     return isinstance(s, str) and re.fullmatch(HOST, s) is not None
 
 
+def is_scope(s):
+    """A scope name, and nothing that looks like a token."""
+    return len(s) <= SCOPE_CHARS and re.fullmatch(SCOPE, s) is not None and not re.match(r"gh[a-z]_|github_pat_", s)
+
+
+def granted_scopes(text):
+    """The scopes a host says a token has, from its header or token answer. Anything that is no scope name is dropped:
+    this text reaches the terminal and the auth log."""
+    return [x for x in re.split(r"[ ,]+", text) if is_scope(x)]
+
+
 def parse_scopes(text):
     """A comma or space separated list of scopes -> [scope], in order, each once. ValueError on an empty list or an item
     that is no scope name; the message never repeats the item, which may be a token pasted in the wrong place."""
     out = []
     for i, x in enumerate((x for x in re.split(r"[ ,]+", text or "") if x), 1):
-        if len(x) > SCOPE_CHARS or not re.fullmatch(SCOPE, x) or re.match(r"gh[a-z]_|github_pat_", x):
+        if not is_scope(x):
             raise ValueError("--scopes: item %d is not a scope name (give names like repo,read:org with a comma or a "
                              "space between them)" % i)
         if x not in out:
@@ -119,7 +132,7 @@ def no_account(gh, env, host, timeout=20):
         if p.returncode == 0:
             try:
                 hosts = json.loads(p.stdout)["hosts"]
-                return isinstance(hosts, dict) and not hosts.get(host)
+                return isinstance(hosts, dict) and not any(v for k, v in hosts.items() if k.lower() == host.lower())
             except (ValueError, KeyError, TypeError):
                 return False
         p = run(subprocess.STDOUT, "--hostname", host)  # a gh too old for --json

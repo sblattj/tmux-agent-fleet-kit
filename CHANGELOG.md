@@ -9,11 +9,12 @@
   - A token gh already has counts only when it has every right you asked for. Otherwise a new one is asked for; the old one isn't revoked.
   - The output, `--dry-run` and the auth log say which rights were asked for. A `WARN` line says so when GitHub gave others.
   - An empty or odd list is refused. So is one without `repo` and `read:org` for gh's active or first account: gh doesn't save such a token.
+  - A `--scopes` you wrote into git-hosts.json is checked the same way, so an empty one there is now refused.
 
 ### Fixed
 
 - The GitHub sign-in accepts every real login (fixes #1179). Names with an underscore, which GitHub gives accounts managed by a company (`mona-cat_octo`), were refused. The PR sweep's `account` setting and the probe's reading of GitHub links had the same fault.
-- The GitHub sign-in can save the first token on a machine where gh has no account yet (fixes #1179). gh saves it its own way and that account becomes the active one. If the save fails half way, nothing of it stays. A machine that has an active account keeps it, as before.
+- The GitHub sign-in can save the first token on a machine where gh has no account yet (fixes #1179). gh saves it its own way and that account becomes the active one. If the save fails half way, it is taken out again, and the message names anything that could not be. It isn't tried when the keychain has an entry for that host already: another gh config, or an old login, owns it. A machine that has an active account keeps it, as before.
 
 ## v1.0.49 (2026-12-26)
 

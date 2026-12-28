@@ -52,7 +52,7 @@ timeout of FLEET_AUTH_STEP_SECS (default 600). Its env has FLEET_AUTH_STEP_HOST,
 `restore --scopes` FLEET_AUTH_STEP_SCOPES (space separated; confirm and mint only; it wins over a list in the step's own
 argv). The last non-empty stdout line is one JSON object:
   browser whoami -> {"login": "<account the browser is signed in as>"}
-  browser confirm, injector mint -> {"ok": true|false, "login"?, "expires"?, "name"?, "scopes"?, "reason"?, "warn"?}
+  browser confirm, injector mint -> {"ok": true|false, "login"?, "expires"?, "name"?, "scopes"?, "reason"?}
 The step writes the new token into gh's store itself (or another sink gh reads) and never prints it: a step whose output
 holds anything shaped like a secret is discarded as failed, unread. The active gh account must never change, not even
 for a moment, because other lanes run gh at the same time. A step writing the token for the account that is already
@@ -144,7 +144,7 @@ def api_base(entry):
 def _entry(d):
     if not isinstance(d, dict):
         raise A.Refused("%s: every entry is an object {host, owner, ...}" % config_path())
-    e = {"host": _name("host", d.get("host") or "github.com"), "owner": _name("owner", d.get("owner"))}
+    e = {"host": _name("host", d.get("host") or "github.com").lower(), "owner": _name("owner", d.get("owner"))}
     try:
         e["renewDays"] = float(d.get("renewDays", _env_float("FLEET_AUTH_RENEW_DAYS", RENEW_DAYS_DEFAULT)))
     except (TypeError, ValueError):
@@ -176,7 +176,7 @@ def entries():
 
 
 def find_entry(host, owner):
-    host, owner = _name("--host", host), _name("--owner", owner)
+    host, owner = _name("--host", host).lower(), _name("--owner", owner)  # gh keeps hosts in lower case
     es, _ = entries()
     for e in es:
         if e["host"] == host and e["owner"].lower() == owner.lower():
@@ -449,7 +449,7 @@ def _scopes(hdr):
     v = (hdr or {}).get("X-OAuth-Scopes") if hdr else None
     if v is None:
         return None
-    return [x.strip() for x in str(v).split(",") if x.strip()]
+    return names.granted_scopes(str(v))
 
 
 def _unreadable_why(e, tok, fails):
@@ -631,10 +631,10 @@ def run_step(tmpl, e, action, scopes=()):
     if not isinstance(res, dict):
         return {"ok": False, "reason": "%s exit %d with no JSON result line" % (action, p.returncode)}
     out = {"ok": bool(res.get("ok", action == "whoami")) and p.returncode == 0}
-    for k in ("login", "expires", "name", "scopes", "reason", "warn"):
+    for k in ("login", "expires", "name", "scopes", "reason"):
         if res.get(k):
             try:
-                out[k] = A._clean(k, res[k], 300 if k == "warn" else 120)
+                out[k] = A._clean(k, res[k], 120)
             except A.Refused:
                 return {"ok": False, "reason": "%s %s looked like a secret; discarded" % (action, k)}
     if out.get("expires"):
@@ -648,7 +648,7 @@ def _decide_call(e, mode, why, scopes=()):
         e["host"], e["owner"], e["host"], " with the scopes %s" % " ".join(scopes) if scopes else "",
         "renewed" if mode == "renew" else "restored", why)
     q = A._clean("question", q, 400)
-    head = q.split(" could not ")[0]
+    head = q.split(" could not ")[0] + " could not "
     for d in A.mesh.decisions():
         if d.get("status") == "open" and str(d.get("question") or "").startswith(head):
             return d.get("id"), "already open"
@@ -727,9 +727,9 @@ def restore(e, mode="restore", ask_id="", baseline=None, scopes=None):
             continue
         _save_state(e, checkedAt=A.now_iso(), result="alive", login=v.get("login"), expires=exp or None,
                     expiresFrom=(v.get("expiresFrom") or "mint") if exp else None)
-        warn = names.compare(asked, v.get("granted")) if asked else r.get("warn") or ""
+        warn = names.compare(asked, v.get("granted")) if asked else ""
         res = {"result": "alive", "login": v.get("login"), "expires": exp, "days": days_left(exp)}
-        if asked or warn:
+        if asked:
             res.update(rights(v), warn=warn)
         _log(event, e, step=step, result="ok", sign_in=row["id"], login=v.get("login"), expires=exp,
              note="; ".join(x for x in (" ".join(x for x in (r.get("name"), r.get("scopes")) if x), warn) if x),
