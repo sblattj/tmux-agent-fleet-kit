@@ -6146,8 +6146,8 @@ Parts 4 to 6 below are how a launch uses the first two.
   note goes and the next run tries again. The mark's `stops` counts those tries, and after five ROUTE hears once that the goal couldn't be stopped and the tool
   comes at the next start. The row's `toolsTyped` `{pane, text}` is written before the first key goes into Codex's box; after a failed try it
   says what is left there (all of it when the screen can't be read). The next run takes that out, only when the box holds exactly that and nobody types; anything
-  else is a person's and stays. As long as our command may be in the box, also with more typed around it, `toolsHalt` stays too, with `unsent`: a person's Enter
-  could still send it, and then the goal is started again. After five looks both notes go, and ROUTE hears that the goal may be stopped.
+  else is a person's and stays. Until the box is empty `toolsHalt` stays too, with `unsent`: what is there can be our command with a person's edits,
+  whose Enter could still send it, and then the goal is started again. After five looks both notes go, and ROUTE hears that the goal may be stopped.
   Known limits: when only `/goal` was left of our command and a person replaces it by the same word, theirs is taken out. A goal that a human pauses while the note is there looks the same as one the kit stopped, and is started again. Between that last look and
   the key press there are a few moments (typing the command, on Codex up to some seconds when the screen is slow) in which a human's own new goal could still be hit.
 - A parked lane is opened for it when it waits for this ask, or asked and has no goal file; any other gets it at its next start.

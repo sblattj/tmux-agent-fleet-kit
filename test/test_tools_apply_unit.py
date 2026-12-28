@@ -2237,7 +2237,7 @@ class CodexBox(Case):
                 self.box, self.human = text, False
                 ap._untype("A", self.get())
                 self.assertEqual((self.box, self.keys), (text, []))
-                self.assertEqual("toolsTyped" in self.get(), "/goal pause" in text, "ours is still in it")
+                self.assertIn("toolsTyped", self.get(), "it can be ours with their edits, which they could undo")
                 with mock.patch.object(ap.codex, "_poll", lambda check, seconds: check()):
                     self.assertEqual(self.type(), [])
                 self.assertEqual((self.box, self.keys), (text, []))
@@ -2270,10 +2270,12 @@ class CodexBox(Case):
         ap.goal_back("A")
         self.assertEqual((self.box, self.words), ("/goal pause", []))
         self.assertIn("toolsHalt", self.get(), "it can still be sent")
-        self.box, self.human = "/goal pausex", False  # one more character, and nobody at the keys for a while
-        ap.goal_back("A")
-        self.assertEqual((self.box, self.keys), ("/goal pausex", []))
-        self.assertIn("toolsHalt", self.get(), "they can take it away again")
+        self.human = False
+        for text in ("/goal pausex", "/goal paus", "/goal xpause"):  # an edit, and nobody at the keys for a while
+            self.box = text
+            ap.goal_back("A")
+            self.assertEqual((self.box, self.keys), (text, []))
+            self.assertTrue(self.get()["toolsHalt"].get("unsent"), "they can undo it")
         self.box, self.goal[0] = "", "stopped"  # and so they did, and pressed Enter
         ap.tick()
         self.assertEqual(self.spawned, ["A"])

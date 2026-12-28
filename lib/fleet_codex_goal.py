@@ -546,25 +546,24 @@ def _submit(pane, command, wait, permitted, before_typing=None, running=False, e
 
 
 def own_text(pane, command):
-    """What an unsent `command` of ours has left in the box: all of it, only its first word, "" for nothing of ours. None when nobody can
-    say yet: the screen doesn't show it, or somebody typed on around it, and could take that away again and press Enter."""
+    """What an unsent `command` of ours has left in the box: all of it, only its first word, "" when the box is empty. None when nobody can
+    say yet: the screen doesn't show it, or there is other text, which can be ours with somebody's edits, and they could undo those."""
     visible, clipped = _draft(pane)
     if not visible:
         return "" if _box_empty(pane, True) else None
-    if clipped or " " in command and mesh._squash(command) in visible and visible != mesh._squash(command):
-        return None
-    return {mesh._squash(command): command, command.split(" ", 1)[0]: command.split(" ", 1)[0]}.get(visible, "")
+    word = command.split(" ", 1)[0]
+    return None if clipped else {mesh._squash(command): command, word: word}.get(visible)
 
 
 def take_out(pane, text, permitted):
-    """Clears `text` that an earlier _submit left in the box. -> cleared; gone when it isn't there any more, so that what is there
-    is a person's and stays; None when nobody can tell yet (own_text), or somebody types there."""
+    """Clears `text` that an earlier _submit left in the box. -> cleared; gone when the box is empty; None when nobody can tell
+    yet (own_text) or somebody types there. Text that isn't exactly ours is a person's and stays."""
     with mesh._PaneLock(pane) as locked:
         if not locked or not permitted() or mesh.human_active(pane):
             return None
         got = own_text(pane, text)
         if got != text:
-            return None if got is None else "gone"
+            return "gone" if got == "" else None
         ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "C-u"))
         return "cleared" if ok and _poll(lambda: _box_empty(pane, True), 1) else None
 
