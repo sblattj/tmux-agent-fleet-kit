@@ -347,24 +347,26 @@ def _type(lane, row, word, look):
 
 
 def _goal_command(lane, row, word, until, look):
-    """/goal WORD, and up to BACK_WAIT for the state it should bring. look() comes right before it, and raises to send nothing."""
+    """/goal WORD, and up to BACK_WAIT for the state it should bring. look() comes right before it, and raises to send nothing.
+    No error leaves here: whoever asked has a note to take back or a try to count."""
     def send():  # OpenCode's answer comes only when a turn is over: nobody waits for it
         try:
             oc._ask(row.get("port"), "/session/%s/command" % row.get("session_id"), time.monotonic() + 60, body={"command": "goal", "arguments": word})
         except oc.ServerError:
             pass
-    if row.get("cli") == "codex":
-        _type(lane, row, "pause" if word == "halt" else word, look)
-    else:
-        try:
+    try:
+        if row.get("cli") == "codex":
+            _type(lane, row, "pause" if word == "halt" else word, look)
+        else:
             look()
-        except RuntimeError:
-            return False
-        threading.Thread(target=send, daemon=True).start()
-    end = time.monotonic() + BACK_WAIT
-    while _goal(lane, row)[0] != until and time.monotonic() < end:
-        time.sleep(0.1)
-    return _goal(lane, row)[0] == until
+            threading.Thread(target=send, daemon=True).start()
+        end = time.monotonic() + BACK_WAIT
+        while _goal(lane, row)[0] != until and time.monotonic() < end:
+            time.sleep(0.1)
+        return _goal(lane, row)[0] == until
+    except Exception as e:  # noqa: BLE001
+        mesh.log("tools-apply %s: /goal %s: %s: %s" % (lane, word, type(e).__name__, e))
+        return False
 
 
 def _may_halt(lane, row, m):

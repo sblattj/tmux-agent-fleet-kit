@@ -1881,6 +1881,83 @@ class GoalLoop(Served):
                 ap.run("A")
         return began
 
+    ERRORS = (ap.Wait("its state can't be read"), subprocess.TimeoutExpired("fleet-lifecycle", 60), KeyError("turn"))
+
+    def test_a_last_look_that_fails_stops_nothing_and_uses_nothing_up(self):
+        n = len(self.messages)
+        for e in self.ERRORS:
+            with self.subTest(type(e).__name__):
+                del self.messages[n:]
+                self.sent.clear(), self.opened.clear()
+                self.up["A"], self.turn, self.ends = True, "open", 2
+                self.goal_is({"goalId": "g"})
+                self.put(A=self.row(more=dict(self.oc, mode="goal")))
+                fails = []
+
+                def facts(lane):
+                    if fails:
+                        raise fails.pop()
+                    return self.facts(lane)
+                with mock.patch.object(ap, "_die", lambda at: at == "halt" and fails.append(e)), mock.patch.object(ap, "_facts", facts), \
+                        mock.patch.object(ap.mesh, "log") as log, mock.patch.object(ap, "BACK_WAIT", 0.1):
+                    self.assertEqual(ap.run("A"), 1)
+                self.assertEqual((fails, self.goal(), self.sent, self.opened, self.to("ROUTE")), ([], "active", [], [], []))
+                self.assertNotIn("toolsHalt", self.get())
+                self.assertFalse(self.get()["toolsPending"].get("halted"))
+                self.assertIn("Wait" if self.oc["cli"] != "codex" and isinstance(e, ap.Wait) else str(e) if isinstance(e, ap.Wait) else type(e).__name__,
+                              " ".join(c.args[0] for c in log.call_args_list))
+                self.assertEqual(ap.run("A"), 0)
+                self.assertEqual((self.states(), self.opened), ({"T7": "approved"}, ["A"]))
+                self.runs()
+
+    def test_an_error_right_after_the_stop_was_sent(self):
+        n = len(self.messages)
+        for e in self.ERRORS:
+            with self.subTest(type(e).__name__):
+                del self.messages[n:]
+                self.sent.clear()
+                self.up["A"], self.turn, self.ends = True, "open", 2
+                self.goal_is({"goalId": "g"})
+                self.put(A=self.row(more=dict(self.oc, mode="goal")))
+                real, calls = ap._goal, []
+
+                def goal(*a):
+                    if calls:
+                        calls.append(1)
+                    if len(calls) == 3:  # the last look was the second
+                        end = time.monotonic() + 5
+                        while self.goal() != "stopped" and time.monotonic() < end:
+                            time.sleep(0.01)
+                        raise e
+                    return real(*a)
+                with mock.patch.object(ap, "_die", lambda at: at == "halt" and calls.append(1)), mock.patch.object(ap, "_goal", goal):
+                    self.assertEqual(ap.run("A"), 1)
+                self.assertGreater(len(calls), 2)
+                self.runs()
+
+    def test_a_start_that_fails_counts_as_a_try(self):
+        for e in self.ERRORS:
+            with self.subTest(type(e).__name__):
+                self.sent.clear()
+                self.noted(stopped=True)
+                self.goal_is({"goalId": "g", "stopped": True})
+                real, calls, told = ap._goal, [], len(self.to("ROUTE"))
+
+                def goal(*a):
+                    calls.append(1)
+                    if len(calls) % 2 == 0:  # the look right before it is sent
+                        raise e
+                    return real(*a)
+                with mock.patch.object(ap, "_goal", goal):
+                    for n in range(1, ap.BACK_TRIES):
+                        ap.goal_back("A")
+                        self.assertEqual(self.get()["toolsHalt"]["tries"], n)
+                    ap.goal_back("A")
+                self.assertNotIn("toolsHalt", self.get())
+                self.assertEqual((self.goal(), self.sent), ("stopped", []))
+                self.assertLessEqual(len(self.to("ROUTE")) - told, 1)
+                self.assertTrue([x for x in self.to("ROUTE") if "/goal resume" in x])
+
     def test_a_stop_that_lands_late(self):
         self.deaf = ("halt",)
         with mock.patch.object(ap, "BACK_WAIT", 0.1):
