@@ -1,8 +1,9 @@
 """Who really started this command, read from its process ancestry (issues #165, #1034).
 
-Two users, one resolver: `fleet outbox` (who may approve or send, lib/fleet_outbox.py require_sender) and every way to
-record a decision answer (lib/fleet_mesh.py answer_fence). resolve_caller() is the outbox's rule, answer_caller() the
-one for answers. Python 3.9+, stdlib only.
+Three users, one resolver: `fleet outbox` (who may approve or send, lib/fleet_outbox.py require_sender), every way to
+record a decision answer (lib/fleet_mesh.py answer_fence) and a lane's tools (who may choose or add them).
+resolve_caller() is the outbox's rule, answer_caller() the one for answers, tools_caller() the one for tools.
+Python 3.9+, stdlib only.
 """
 import calendar
 import json
@@ -209,7 +210,7 @@ def _live_lanes(table):
     for name, e in (roster.items() if isinstance(roster, dict) else ()):
         if not isinstance(e, dict) or e.get("status") in GONE:
             continue
-        who = (e.get("name") or name, (e.get("role") or "").lower())
+        who = (e.get("name") or name, str(e.get("role") or "").lower())
         pid = e.get("pid")
         if isinstance(pid, int) and pid > 1 and pid in table:
             by_pid[pid] = who
@@ -446,3 +447,200 @@ def _answer_caller():
     if server and server in fleet_servers:
         return "fleet-pane"
     return "terminal" if any(commands[p][0] for p in chain if p in commands) else "no-terminal"
+
+
+# ---- who may choose or add a lane's tools ----------------------------------------------------------------------
+#
+# ROUTE, or the human in their own shell, a pane of the fleet's tmux server included. Stricter than the answer rule:
+# what can't be told apart is refused, never called the human. The differences from the rules above:
+#   - a parked or finished row still names its lane while the lane's old process runs (_live_lanes skips those rows);
+#   - the human's shell has a terminal and none of the kit's servers, panes or timers above it;
+#   - a damaged roster row refuses everyone but a ROUTE that its own good row proves, so ROUTE can still mend it.
+
+def tools_caller():
+    """("route", its lane name) or ("human", "terminal" or "fleet-pane"); NotAllowed for anyone else. A WARN line on
+    stderr when ROUTE passes beside a damaged roster row."""
+    try:
+        return _tools_caller()
+    except (OSError, subprocess.SubprocessError) as e:
+        if isinstance(e, NotAllowed):
+            raise
+        raise NotAllowed("the processes above this command can't be read (%s), so it can't be told who started it"
+                         % (e or type(e).__name__))
+
+
+def _kit_program(argv):
+    """Does this process run one of the kit's timers, web servers or its info pane? Every word counts, so an option of
+    the interpreter hides nothing. The text after `-c` is another command's."""
+    for i, word in enumerate(argv):
+        if i and word in ("-c", "-m"):
+            break
+        name, verbs = os.path.basename(word), argv[i + 1:]
+        if name == "fleet_burn_pane.py" or (name == "fleet_schedule.py" and {"run", "job"} & set(verbs)) \
+                or (name in SERVERS and {"serve", "alias"} & set(verbs)):
+            return name
+    return None
+
+
+def _all_lanes():
+    """([(name, row)], [(key, row)]): every good roster row, whatever its status, two with one name included, and every
+    damaged one. No roster yet is no lanes. One that can't be read raises."""
+    p = os.path.join(state_dir(), "roster.json")
+    try:
+        with open(p) as f:
+            roster = json.load(f)
+    except FileNotFoundError:
+        if os.path.islink(p):
+            raise NotAllowed("the roster can't be read (a link to a file that is gone), so it can't be told which lane "
+                             "this is")
+        return [], []
+    except (ValueError, RecursionError) as e:
+        raise NotAllowed("the roster can't be read (%s), so it can't be told which lane this is" % e)
+    if not isinstance(roster, dict):
+        raise NotAllowed("the roster can't be read, so it can't be told which lane this is")
+    good, damaged = [], []
+    for name, e in roster.items():
+        if not isinstance(e, dict) or type(e.get("pid")) not in (int, type(None)) or not all(
+                isinstance(e.get(k), (str, type(None))) for k in ("name", "role", "status", "pane", "at")):
+            damaged.append((name, e))
+        else:
+            good.append((e.get("name") or name, e))
+    return good, damaged
+
+
+def _damaged_text(damaged):
+    names = ", ".join(ascii(n) for n, _ in damaged)
+    return "damaged roster row %s: look at it in %s, then mend it there, or archive it with `fleet forget NAME`" % (
+        names, os.path.join(state_dir(), "roster.json"))
+
+
+def _may_be_this_session(key, row, route, pane_id, chain):
+    """Does anything left in a damaged row point at this ROUTE session: its name, its pane or a process above it?"""
+    row = row if isinstance(row, dict) else {}
+    # any whole number in a damaged pid counts: "123", 123.0, [123]. Not pid 1, which is above everyone
+    pids = {int(n) for n in re.findall(r"\d{1,12}", str([row.get("pid"), row.get("adopted")]), re.ASCII)} - {0, 1}
+    return route in (key, row.get("name")) or str(row.get("role")).lower() == "route" \
+        or (pane_id is not None and row.get("pane") == pane_id) or bool(pids & set(chain))
+
+
+def _warn(text):
+    """One line on stderr. A closed or broken stderr loses it: never the caller's answer, never its stdout. Not with
+    print: what a broken stderr leaves in the buffer makes Python exit 120."""
+    try:
+        if sys.stderr:
+            os.write(sys.stderr.fileno(), ("WARN %s\n" % text).encode("utf-8", "replace"))
+    except (OSError, ValueError):
+        pass
+
+
+def _is_row_process(pid, entry):
+    """Is pid the process this row recorded? A live row's always is. An ended row's pid may be another process by now:
+    one that started after the row was written. An adopted session is always newer than its row, so its own record
+    (pid and start time) decides."""
+    if entry.get("pid") != pid:
+        return False
+    if adoption.adoption_ok(entry, pid):
+        return True
+    at, start = parse_iso(entry.get("at")), adoption.proc_start(pid)
+    return entry.get("status") not in GONE + ("done",) or at is None or start is None or start <= at
+
+
+def _still_owns_pane(entry, pane_pid):
+    """Is a pane still the row's, though the row's process is dead? Yes when the pane's process was there before the row
+    was written. A new tmux server gives the same pane ids out again, but its panes are newer than the row."""
+    record = entry.get("adopted") if isinstance(entry.get("adopted"), dict) else {}
+    at = parse_iso((record.get("at") if record.get("pane") == entry.get("pane") else None) or entry.get("at"))
+    start = adoption.proc_start(pane_pid)
+    return at is None or start is None or start <= at
+
+
+def _launch_script_lane(argv):
+    """NAME when the process runs a lane's launch script, `<state>/launch/NAME.sh`, else None."""
+    launch = os.path.realpath(os.path.join(state_dir(), "launch"))
+    for word in argv[:3]:
+        if word.endswith(".sh") and os.path.realpath(os.path.dirname(word) or ".") == launch:
+            return os.path.basename(word)[:-3]
+    return None
+
+
+def _is_route(name, entry, pid, pane_id, script_lane, chain, table):
+    """Does the caller really run in this ROUTE row's session? pid: the row's process above the caller, else None."""
+    if (entry.get("role") or "").lower() != "route" or entry.get("status") in GONE + ("done",):
+        return False
+    if entry.get("pane"):
+        if pane_id != entry["pane"]:
+            return False
+    elif _tmux_server(chain, table):
+        return False
+    if pid is None:  # a CLI whose pid the roster doesn't have: its pane and launch script name it
+        return not entry.get("pid") and bool(entry.get("pane")) and script_lane == name
+    if adoption.adoption_ok(entry, pid, table):
+        return True
+    return _pid_matches_registration(pid, entry, table) and (not entry.get("pane") or script_lane == name)
+
+
+def _tools_caller():
+    table = _proc_table()
+    chain = _chain(os.getpid(), table)
+    commands = _commands(chain)
+    why = _unattended([_script(commands[p][1]) for p in chain if p in commands])
+    if why:
+        raise NotAllowed(why)
+    # not the tmux server: its command line is the first pane's it was started with
+    kit = next((k for k in (_kit_program(commands[p][1]) for p in chain
+                            if p in commands and os.path.basename((table[p][1].split() or [""])[0])
+                            not in ("tmux", "tmux:")) if k), None)
+    if kit:
+        raise NotAllowed("it runs under %s, not in the human's own shell" % kit)
+    lanes, damaged = _all_lanes()
+    server, pane = _tmux_server(chain, table), _pane_proc(chain, table)
+    pane_id = _pane_id(pane, server) if pane else None
+    scripts = {p: _launch_script_lane(commands[p][1]) for p in chain if p in commands}
+    script_lane = next((n for n in scripts.values() if n), None)
+    # from the good rows: _live_lanes can't take a damaged one
+    fleet_servers = _fleet_servers([e["pid"] for _, e in lanes if e.get("status") not in GONE
+                                    and (e.get("pid") or 0) > 1 and e["pid"] in table], table)
+    in_fleet = bool(server) and server in fleet_servers
+    # every lane the ancestry shows, by its process, its launch script or its pane: one that isn't ROUTE is enough
+    found = []  # (name, row, the row's process above the caller or None)
+    for name, e in lanes:
+        pid = next((p for p in chain if _is_row_process(p, e)), None)
+        here = pid or name == script_lane or (
+            pane_id and (in_fleet or not fleet_servers) and e.get("status") not in GONE + ("done",)
+            and e.get("pane") == pane_id and (e.get("pid") is None or e["pid"] in table or _still_owns_pane(e, pane)))
+        if here:
+            found.append((name, e, pid))
+    if script_lane and script_lane not in [n for n, _, _ in found]:
+        found.append((script_lane, {}, None))
+    if pane and (in_fleet or not fleet_servers):
+        if pane_id is None and lanes:
+            raise NotAllowed("its tmux pane can't be told, so it can't be told which lane this is")
+    # a damaged row may be the caller's own, so it refuses everyone but the ROUTE its own good row proves
+    if damaged and (len(damaged) > 1 or len(found) != 1
+                    or not _is_route(*found[0], pane_id, script_lane, chain, table)
+                    or _may_be_this_session(*damaged[0], found[0][0], pane_id, chain)):
+        raise NotAllowed("it can't be told which lane this is. " + _damaged_text(damaged))
+    for name, entry, pid in found:
+        if not _is_route(name, entry, pid, pane_id, script_lane, chain, table):
+            role = str(entry.get("role") or "none").lower()
+            raise NotAllowed("it runs under lane %s (role %s)%s" % (
+                name, role, ", which can't be shown to be the live ROUTE session" if role == "route" else ""))
+    above = chain
+    if found:
+        above = chain[:chain.index(server)] if server else chain
+    elif in_fleet:
+        above = chain[:chain.index(server)]  # the server keeps the settings of whoever started it, often a lane
+    envs = _launch_envs(above)
+    roles = {r.strip("'\";").lower() for text in envs.values() for r in ENV_ROLE.findall(text)} - {""}
+    other = sorted(roles - ({"route"} if found else set()))
+    if other:
+        raise NotAllowed("a process above it was launched as role %s" % other[0])
+    if any(side.strip("'\";") for text in envs.values() for side in ENV_SIDE.findall(text)):
+        raise NotAllowed("it runs under a side run")
+    if found:
+        if damaged:
+            _warn(_damaged_text(damaged))
+        return "route", found[0][0]
+    if not any(commands[p][0] for p in chain if p in commands):
+        raise NotAllowed("it has no terminal, so it is a script or an app, not the human's own shell")
+    return "human", "fleet-pane" if in_fleet else "terminal"

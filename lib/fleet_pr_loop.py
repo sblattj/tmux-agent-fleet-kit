@@ -5,12 +5,12 @@ A PR loop is a standing worker lane per pull request that loops until nothing on
 read-only work (re-review, verify a claimed fix at its sha, draft the exact reply / stamp / resolve) and opens one
 DECIDE call per post with the draft attached; it never posts, approves or resolves on the code host by itself.
 
-  fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run]
+  fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--tools ANSWER] [--no-proof] [--dry-run]
         register the loop and launch its lane through the goal-lane path (fleet-goal new + condition, then
         fleet launch --cli C <lane> goal <condition file>). An existing live or parked loop is not launched twice.
         Only ROUTE or the human's shell (bin/fleet role_guard). No --cli: roles.toml [cli] worker (issue #316), or
         claude when that default is kiro or agy (pr-loop runs claude, codex, opencode) or unset.
-  fleet pr-loop sweep [FILE|-] [--as reviewer|author] [--cli C] [--dir D] [--no-proof] [--ticket-re RE]
+  fleet pr-loop sweep [FILE|-] [--as reviewer|author] [--cli C] [--dir D] [--tools ANSWER] [--no-proof] [--ticket-re RE]
         read PR snapshots (JSONL, one per PR), evaluate each, start a loop for every PR that waits on us and has no
         loop; wake a parked one. One line per PR: START | LIVE | WAKE | SKIP | OWNED | FAIL. No prompt, no rollup to
         DECIDE. OWNED (issue #277): a live worker lane opened the PR (the PR ledger's opener), so no loop starts.
@@ -77,6 +77,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1388,7 +1389,7 @@ def _write_goal(key, role, lane, url, host="github", host_name=None, doc=None):
     return goal, cond
 
 
-def launch_argv(lane, cli, cond, dir_=None, no_proof=False, yes=False):
+def launch_argv(lane, cli, cond, dir_=None, no_proof=False, yes=False, tools=None, kept=False, unanswered=False):
     a = [fleet_bin(), "launch", "--cli", cli]
     src = getattr(cli, "source", None)  # issue #754: a default (DefaultCli) is not a flag
     if src in ("roles.toml", "kit", "fallback"):
@@ -1402,7 +1403,22 @@ def launch_argv(lane, cli, cond, dir_=None, no_proof=False, yes=False):
         a.append("--no-proof")
     if yes:  # issue #147: past the cost-mode spend cap a launch needs --yes
         a.append("--yes")
+    if tools:  # issue #1135
+        a += ["--tools", ",".join(tools)] + (["--tools-saved"] if kept else [])
+    elif unanswered:  # issue #1168: start() has asked whoever can answer
+        a.append("--tools-unanswered")
     return a + [lane, "goal", cond]
+
+
+def tool_answer(key, row, lane):
+    """(the tool answer the registry keeps for this PR's lane, what to say when it can't be read). No answer, no --tools."""
+    import fleet_launch_tools as T
+    saved = (row or {}).get("tools")
+    if saved is None:
+        return None, None
+    if not isinstance(saved, list) or T.damaged({"answer": saved}):
+        return None, "%s: the saved tools of %s can't be read in the registry, so it starts with everything" % (key, lane)
+    return saved, None
 
 
 def _repos():
@@ -1429,25 +1445,107 @@ def _guard(verb):
         raise PermissionError("role %s can't pr-loop %s" % (role, verb))
 
 
-def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None, out=print, yes=False, cfg=None):
+def tool_notes(r):
+    """What a launch said about names of the answer it could not follow. Its output is read only when it fails."""
+    return [ln for ln in (r.stderr or "").splitlines() if ln.startswith(("note: tools: dropped: ", "note: tools: can't read "))]
+
+
+def asked_cli(cli):
+    """The CLI somebody asked for, None for the box's default: that one never replaces the CLI a PR's row keeps."""
+    return None if isinstance(cli, DefaultCli) else cli
+
+
+def check_tools(cli, tools, dir_):
+    import fleet_launch_tools
+    return fleet_launch_tools.check_kept(cli, tools, dir_)
+
+
+class NoAnswer(ValueError):
+    """ROUTE started a PR's own lane without a tool answer (issue #1168). Nothing was launched or written."""
+
+
+def need_answer(key, cur, lane):
+    """Raise NoAnswer when starting LANE, a lane of this PR's own, takes an answer that nobody gave."""
+    import fleet_launch_tools as T
+    if tool_answer(key, cur, lane) == (None, None) and T.asked_by_route():
+        raise NoAnswer("its lane %s was not started: it has no tool answer (--tools)" % lane)
+
+
+def how_to_answer(argv):
+    """What ROUTE reads after a NoAnswer: the names, and the whole command to run again. argv: without --tools."""
+    import fleet_launch_tools as T
+    return "\n".join(["say what the lane may need:"] + T.answer_table("worker") + [
+        "then run this, with your names for base,agents:",
+        "  " + shlex.join(["fleet", "pr-loop"] + argv + ["--tools", "base,agents"]), "not sure? --tools all"] + (
+            ["The snapshots came on stdin: pipe the same ones in again."] if "-" in argv else []))
+
+
+def options(*names):
+    """The options that were given, as words of a command."""
+    out = []
+    for flag, v in names:
+        # a value that starts with a dash is only read as one behind the equals sign
+        out += [flag] if v is True else ["%s=%s" % (flag, v)] if str(v or "").startswith("-") else [flag, str(v)] if v else []
+    return out
+
+
+NOT_USED = "note %s: %s has its tools already, so --tools is not used"
+
+
+def tools_for(key, cli, tools, dir_, lane, say):
+    """The names of --tools, checked for CLI. A PR's own LANE that nothing launches again (live or parked, and any
+    that is there while PR lanes are on) gets none of them, so names that its CLI doesn't have are no reason to refuse:
+    they are dropped here, with a note."""
+    try:
+        return check_tools(cli, tools, dir_)
+    except ValueError:
+        status = lane_status(lane)
+        if not (status in ("live", "parked") or status and _lanes().checks_on()) or _lanes().shared_role(lane):
+            raise
+        say(NOT_USED % (key, lane))
+        return None
+
+
+def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None, out=print, yes=False, cfg=None,
+          tools=None):
     """Register and launch a loop. Returns (verb, lane): START, LIVE (exists, not relaunched), DRY. Raises on
     failure; a failed launch registers nothing. A PR off prSweep.repos raises PermissionError (issue #354)."""
     parse_key(key)
     allow_gate(key, cfg)
     if role not in ROLES:
         raise ValueError("--as must be reviewer or author")
-    cli = cli or default_cli()
+    given, cli = asked_cli(cli), cli or default_cli()  # given: None when it is only the box's default
     if cli not in CLIS:
         raise ValueError("--cli must be claude, codex or opencode")
     lanes = _lanes() if _lanes().checks_on() else None  # issue #496
     reg = _read(strict=bool(lanes))
-    cur = reg["loops"].get(key)
+    cur = lanes.find(reg["loops"], key)[1] if lanes else reg["loops"].get(key)
+    # issue #1157: an unfinished handoff is finished first, with what was given here, and the rest from its row
+    finishes = bool(lanes and cur and cur.get("handoff") and cur.get("state") != "done")
+    has = (cur or {}).get("cli")
+    if not given and has in CLIS and has != cli:  # the PR keeps its CLI; the same one stays the default, with its source
+        cli = has
     if lanes:
         if not dry_run:
             _guard("start")
         key, cur = lanes.find(reg["loops"], key)[0] or key, lanes.find(reg["loops"], key)[1]
-        verb, lane = lanes.place(key, role, cur, reg["loops"], dry_run)
+        verb, lane = lanes.place(key, role, cur, reg["loops"], True)
+        if tools is not None:
+            tools = tools_for(key, cli, tools, dir_, cur["handoff"]["to"] if finishes else lane, out)
+        elif not finishes:  # an unfinished move has its answer, or nobody who could give one
+            if verb not in ("LIVE", "PARKED") and not lanes.shared_role(lane) and not lane_status(lane):
+                need_answer(key, cur, lane)
+        verb, lane = lanes.place(key, role, cur, reg["loops"], dry_run, start_dir=dir_, cli=given, no_proof=no_proof,
+                                 yes=yes, tools=tools, say=out)
+        shared = lanes.shared_role(lane)
+        if tools and shared:
+            out("note %s: %s is a shared lane, so --tools is only kept for a lane of this PR's own" % (key, lane))
         if verb in ("LIVE", "PARKED"):
+            if tools and not shared:
+                if not finishes:  # the handoff's own launch had it, or finish() said that there was none
+                    out(NOT_USED % (key, lane))
+            elif tools and not dry_run:
+                edit_registry(lambda d: d["loops"][key].update(tools=tools))
             return verb, lane
         if verb:
             if dry_run:
@@ -1455,18 +1553,28 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
                 return "DRY", lane
             if ev:
                 edit_registry(lambda d: _apply_eval(d["loops"][key], ev))
-            return "START", lanes.take(key, verb, lane, start_dir=dir_, cli=cli, no_proof=no_proof, yes=yes)
+            # its lane is started from the row, now or at a later try; one that runs already doesn't change a kept answer
+            if tools and (shared or not lane_status(lane) or not cur.get("tools")):
+                edit_registry(lambda d: d["loops"][key].update(tools=tools))
+            return "START", lanes.take(key, verb, lane, start_dir=dir_, cli=given, no_proof=no_proof, yes=yes, tools=tools,
+                                       say=out)
     else:
         taken = {e.get("lane"): k for k, e in reg["loops"].items() if isinstance(e, dict)}
         lane = (cur or {}).get("lane")
         if not lane or lane == DESK:  # issue #355: a loop WATCH holds goes to a new lane when the work is heavy
             lane = lane_for(key, taken)
+        if tools is not None:
+            tools = tools_for(key, cli, tools, dir_, lane if cur and cur.get("state") != "done" else None, out)
     status = lane_status(lane)
     _, bound = poller_context(key, cur)
     if bound and ev:
         require_same_server(cur, ev)
     if cur and cur.get("state") != "done" and status in ("live", "parked"):
+        if tools:
+            out(NOT_USED % (key, lane))
         return ("LIVE" if status == "live" else "PARKED"), lane
+    if tools is None and not lanes:  # a lane of an earlier round that is over is no answer: what starts here is new
+        need_answer(key, cur, lane)
     url = (ev or {}).get("url") or (cur or {}).get("url") or ""
     host = (ev or {}).get("host") or (cur or {}).get("host") or "github"
     host_name = server_key = None
@@ -1483,30 +1591,44 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
             server_key = _hosts().server_key(binding)
         except _hosts().HostError as error:
             raise ValueError(str(error)) from error
+    kept = tools is None
+    if kept:
+        tools, lost = tool_answer(key, cur, lane)
+        if lost and not (lanes and lanes.shared_role(lane)):
+            out(lost)
     if dry_run:
         out("would run: fleet-goal new %s/%s.goal.json --goal <pr-loop goal for %s> --report-to ROUTE" % (
             loop_dir(), lane, key))
         out("would run: fleet-goal condition %s/%s.goal.json --report-to ROUTE --turns %d" % (
             loop_dir(), lane, GOAL_TURNS))
         out("would run: %s" % " ".join(["fleet"] + launch_argv(lane, cli, "%s/%s.cond.txt" % (
-            loop_dir(), lane), dir_, no_proof, yes)[1:]))
+            loop_dir(), lane), dir_, no_proof, yes, None if lanes and lanes.shared_role(lane) else tools, kept)[1:]))
         out("goal: %s" % goal_doc(key, role, lane, url, host, host_name)["goal"])
         return "DRY", lane
     _guard("start")
     if lanes:
-        launched = lanes.open_lane(key, {"as": role, "url": url, "host": host, "hostName": host_name}, lane, dir_, cli,
-                                   no_proof, yes)
+        launched = lanes.open_lane(key, {"as": role, "url": url, "host": host, "hostName": host_name, "tools": tools},
+                                   lane, dir_, cli, no_proof, yes, kept)
         _goal = lanes.goal_path(lane)
+        if not lanes.shared_role(lane):  # what the lane has is what the row says, also when it ran already
+            cli = lanes.runs_on(lane) or cli
+            if not launched:
+                lanes.say_unused(out, key, lane, given, dir_, no_proof, yes, None if kept else tools)
+                tools = lanes.lane_answer(lane) or (cur or {}).get("tools")
     else:
         _goal, cond = _write_goal(key, role, lane, url, host, host_name)
-        r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes), stdin=subprocess.DEVNULL, timeout=900)
+        r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes, tools, kept, True), stdin=subprocess.DEVNULL, timeout=900)
         if r.returncode != 0:
             raise RuntimeError("fleet launch %s: %s" % (lane, (r.stderr.strip() or r.stdout.strip())[-400:]))
+        for ln in tool_notes(r):
+            out("%s: %s" % (key, ln))
     entry = {"key": key, "as": role, "lane": lane, "cli": cli, "host": host, "goal": _goal, "createdAt": now_iso(),
              "state": WAITING, "next": "refresh the snapshot and run one loop pass",
              "reasons": [{"code": "started", "text": "loop started; first pass pending"}], "actions": []}
     if bound and url:
         entry["url"] = url
+    if tools:
+        entry["tools"] = tools
     if host_name:
         entry["hostName"] = host_name
     if server_key:
@@ -2101,9 +2223,13 @@ def cmd_start(a):
     elif not a.as_:
         _die("start: --as reviewer|author is required without a snapshot (FILE or -)", 2)
     try:
-        verb, lane = start(a.key, a.as_ or ev["as"], a.cli, a.dir, a.no_proof, a.dry_run, ev=ev, yes=a.yes)
+        verb, lane = start(a.key, a.as_ or ev["as"], a.cli, a.dir, a.no_proof, a.dry_run, ev=ev, yes=a.yes, tools=a.tools)
     except PermissionError as e:
         _die(str(e), 3 if str(e).startswith("REFUSED") else 1)
+    except NoAnswer as e:
+        _die("pr-loop start %s: %s\n%s" % (a.key, e, how_to_answer(["start", a.key] + ([a.file] if a.file else []) + options(
+            ("--as", a.as_), ("--ticket-re", a.ticket_re), ("--cli", a.cli), ("--dir", a.dir), ("--no-proof", a.no_proof),
+            ("--yes", a.yes), ("--dry-run", a.dry_run)))))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
         _die("pr-loop start %s: %s" % (a.key, e))
     if verb == "DRY":
@@ -2126,7 +2252,7 @@ def cmd_sweep(a):
     if not _repos().allow_list(cfg):
         print("REFUSED sweep: %s" % _repos().NO_LIST)
         sys.exit(3)
-    fails = 0
+    fails, unanswered = 0, 0
     for s in snaps:
         ev = evaluate(with_acks(s), a.as_, a.ticket_re, review_drafts=cfg.get("reviewDrafts"))
         key = ev["key"]
@@ -2150,12 +2276,17 @@ def cmd_sweep(a):
                 continue
             owner = owner_lane(ev)
             if owner and _lanes().checks_on():  # issue #817: a row the shared lane holds moves to it, or its gh is refused
-                owner = _lanes().adopt_for_goal(key, owner) or owner
+                has = _lanes().find(reg, key)[1] or {}
+                to, on = (has.get("handoff") or {}).get("to") or owner, has.get("cli")
+                on = to == owner and _lanes().runs_on(owner) or asked_cli(a.cli) or (on if on in CLIS else a.cli)
+                tools = a.tools and tools_for(key, on, a.tools, a.dir, to, print)
+                owner = _lanes().adopt_for_goal(key, owner, start_dir=a.dir, cli=asked_cli(a.cli), no_proof=a.no_proof,
+                                                yes=a.yes, tools=tools, say=print) or owner
             if owner:  # issue #277: the lane that opened it lands it; a loop lane would race it on the same branch
                 print("OWNED %s lane=%s as=%s state=%s next=%s" % (key, owner, ev["as"], ev["state"],
                                                                    json.dumps(ev["next"])))
                 continue
-            verb, lane = start(key, ev["as"], a.cli, a.dir, a.no_proof, False, ev=ev, yes=a.yes, cfg=cfg)
+            verb, lane = start(key, ev["as"], a.cli, a.dir, a.no_proof, False, ev=ev, yes=a.yes, cfg=cfg, tools=a.tools)
             if verb != "START":
                 was = (cur or {}).get("state")
                 edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
@@ -2175,9 +2306,18 @@ def cmd_sweep(a):
                 _die(str(e))
             fails += 1
             print("FAIL %s %s" % (key, e))
+        except NoAnswer as e:
+            fails, unanswered = fails + 1, unanswered + 1
+            print("FAIL %s %s" % (key, e))
         except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError) as e:
             fails += 1
             print("FAIL %s %s" % (key, e))
+    if unanswered:
+        both = options(("--as", a.as_), ("--ticket-re", a.ticket_re), ("--cli", asked_cli(a.cli)), ("--dir", a.dir),
+                       ("--no-proof", a.no_proof), ("--yes", a.yes))
+        print(how_to_answer(["sweep", a.file or "-"] + both + options(("--config", a.config))))
+        print("It starts only the PRs that have no lane yet, all with these names, and changes no shared lane." + (
+            "" if a.config else " For one PR alone: fleet pr-loop start KEY %s --tools NAMES" % shlex.join([a.file or "-"] + both)))
     sys.exit(1 if fails else 0)
 
 
@@ -2530,6 +2670,7 @@ def main(argv):
     p.add_argument("--cli", default=None, choices=CLIS)
     p.add_argument("--dir")
     p.add_argument("--no-proof", action="store_true")
+    p.add_argument("--tools", metavar="ANSWER", help="as in fleet launch --tools; kept for every later start (issue #1135)")
     p.add_argument("--yes", action="store_true", help="launch past the cost-mode spend cap (issue #147)")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_start)
@@ -2539,6 +2680,7 @@ def main(argv):
     p.add_argument("--cli", default=None, choices=CLIS)
     p.add_argument("--dir")
     p.add_argument("--no-proof", action="store_true")
+    p.add_argument("--tools", metavar="ANSWER", help="as in fleet launch --tools; kept for every later start (issue #1135)")
     p.add_argument("--yes", action="store_true", help="launch past the cost-mode spend cap (issue #147)")
     p.add_argument("--config", help="watch.json or a bare prSweep block for prSweep.repos (default "
                                     "$FLEET_STATE/watch.json; issue #354)")

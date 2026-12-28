@@ -880,7 +880,8 @@ def push(doc, x):
         os.makedirs(P.scratch(r["id"]), exist_ok=True)
         brief = write_brief(r["id"], doc, x)
         log_once("probe-start", r["target"], "call probe %s queued for %s" % (r["id"], x["id"]), [mesh.orch_name()])
-        line = P.request_line(r["id"], r["target"], brief, r["cli"]) + "\nFrom a live call through INBOX, item " + x["id"]
+        line = P.request_line(r["id"], r["target"], brief, r["cli"]) + "\nFrom a live call through INBOX, item " + x["id"] \
+            + "\n" + P.launch_line(r["id"], brief, r["cli"])
         x.pop("faults", None)
         send_once(doc, x, "request", mesh.orch_name(), line, "call-probe-request-" + x["id"])
     else:
@@ -1351,7 +1352,7 @@ class Pass:
         idle = P.idle_for(r, act, now)
         if idle is None:
             self.remind(r)
-        elif idle > C.STALL_SEC:
+        elif idle > C.STALL_SEC and not P.tool_wait(r, P.now_epoch()):
             stop(r["id"], r.get("lastSeenAt"))
 
     def remind(self, r):
@@ -1360,8 +1361,9 @@ class Pass:
             x = item_of(doc, r["callItem"])
             if not x["finding"]:
                 send_once(doc, x, "reminder", mesh.orch_name(), "PROBE-REMINDER %s was asked for %d minutes ago and has "
-                          "no lane yet.\n%s" % (r["id"], C.STALL_SEC // 60, P.request_line(
-                              r["id"], r["target"], P.brief_path(r["id"]), r["cli"])), "call-probe-reminder-" + x["id"])
+                          "no lane yet.\n%s\n%s" % (r["id"], C.STALL_SEC // 60, P.request_line(
+                              r["id"], r["target"], P.brief_path(r["id"]), r["cli"]),
+                              P.launch_line(r["id"], P.brief_path(r["id"]), r["cli"])), "call-probe-reminder-" + x["id"])
 
     def close(self, call_id):
         """The lines a whole call gets, and whether a later pass has anything left to do for it."""

@@ -57,6 +57,8 @@ OUTBOX_ALL = ("preview", "cards", "approve", "mark-sent", "send")
 # denied; any other role: all four. roles/<role>.{guard,kiro,opencode,agy}.json carry the same sets
 # (test/test_role_rule_sets_agree.py).
 OUTBOX_VERBS = {"decide": ("send",), "outbox": ("preview", "cards", "approve", "mark-sent"), "inbox": OUTBOX_ALL + ("stage",)}
+# issue #1135: only ROUTE answers a lane that asks for a tool. An accident guard: fleet tools checks who really calls
+TOOLS_ANSWER = r"\b(?:fleet|tafk)\W+tools\W+(?:add|deny)(?![\w-])"
 # other commands a role may not run: INBOX never stages or sends a whosaid draft (issue #345)
 ROLE_DENY = {"inbox": (r"(?:^|[^\w.-])whosaid\W+drafts\W+(?:send|stage)(?![\w-])",)}
 ALLOW_IDS = ("allow_once", "allow-once", "accept", "allow")
@@ -122,7 +124,7 @@ def role_rule(role, command):
         verbs = "|".join(OUTBOX_VERBS.get(role, OUTBOX_ALL))
         if re.search(r"\b(?:fleet|tafk)\W+outbox\W+(?:%s)(?![\w-])" % verbs, command or "", re.I):
             return "reject", "role:%s guard outbox %s" % (role, verbs)
-        for pat in ROLE_DENY.get(role, ()):
+        for pat in ROLE_DENY.get(role, ()) + (() if role == "route" else (TOOLS_ANSWER,)):
             if re.search(pat, command or "", re.I):
                 return "reject", "role:%s guard %s" % (role, pat)
         return "allow", "role:%s approve" % role

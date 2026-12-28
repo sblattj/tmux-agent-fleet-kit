@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""fleet tools: a lane asks for a tool it was started without, ROUTE or the human answers (lib/fleet_tools_ask.py, #1135)."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import fleet_tools_ask  # noqa: E402
+
+sys.exit(fleet_tools_ask.main(sys.argv[1:]))

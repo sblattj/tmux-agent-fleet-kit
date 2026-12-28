@@ -137,7 +137,7 @@ class Fullscreen(Base):
 
     def test_a_broken_roles_file_keeps_the_default(self):
         self.roles("claude_fullscreen = [\n")
-        env = self.lane_env()["env"]
+        env = self.lane_env("--role", "route")["env"]  # a desk: no worker starts from a file that can't be read (#1135)
         self.assertEqual({k: env.get(k) for k in BLOCK}, BLOCK)
 
 

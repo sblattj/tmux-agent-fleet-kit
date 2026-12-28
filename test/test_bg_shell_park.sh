@@ -272,6 +272,10 @@ printf '{"loops": {"o/r#1": {"lane": "loopA", "state": "waiting-on-us"}, "o/r#2"
 out=$(FLEET_NOW=$later "$FLEET" night on --dry-run 2>&1)
 t "control: night would park the idle loop lane" has "$out" "would park pr-loop lane loopA" || printf '    %s\n' "$out"
 t "night leaves the loop lane with a background shell up" has "$out" "loopB stays up: a background command still runs"
+jq '.loopA.tools = {answer: ["base"], out: ["web"], asks: [{id: "T1", names: ["web"], why: "x", at: "2026-01-01T00:00:00Z", state: "open"}]}' \
+  "$FLEET_STATE/roster.json" > "$T/r.json" && cp "$T/r.json" "$FLEET_STATE/roster.json"
+out=$(FLEET_NOW=$later "$FLEET" night on --dry-run 2>&1)
+t "and one that waits for a tool (#1163)" has "$out" "loopA stays up: it asked for a tool nobody has answered" || printf '    %s\n' "$out"
 
 echo "FAILS=$FAILS"
 [ "$FAILS" = 0 ]

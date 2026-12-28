@@ -40,6 +40,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_goal_owner  # noqa: E402
+import fleet_launch_tools  # noqa: E402
 import fleet_pause as fp  # noqa: E402
 import fleet_rows  # noqa: E402
 
@@ -425,8 +426,37 @@ def detach(argv):
     return 0
 
 
+def roles_broken(desktop=True):
+    """What to say when roles.toml would keep a running worker or probe from starting again, or None. For a stop of the
+    whole fleet, asked before the first lane goes down: it would stay down until someone mends the file. DESKTOP=False leaves out lanes
+    that have the desktop: fleet restart --all never stops one."""
+    bad = fleet_launch_tools._broken()
+    if not bad:
+        return None
+    import fleet_mesh as mesh
+    rows, hit = mesh.load_roster(), {}
+    for f in fp._facts():
+        row = rows.get(f["name"]) or {}
+        role = row.get("role") or "worker"
+        if not desktop and "desktop" in str(row.get("needs") or "").split(","):
+            continue
+        if f.get("paneAlive") and role in bad:
+            hit[f["name"]] = bad[role]
+    if not hit:
+        return None
+    why = list(dict.fromkeys(ln for e in hit.values() for ln in str(e).splitlines()))
+    return "\n".join(["roles.toml may hide an [mcp_deny] entry, so these lanes would not start again: %s" % ", ".join(sorted(hit))]
+                     + ["  " + ln[:300] for ln in why[:5]]
+                     + ["  Mend that, check it with fleet roles check, then run this again. One desk can restart as it is: "
+                        "fleet desks restart DESK"])
+
+
 def cmd_prepare(a, argv):
     me, cut = fp.caller(), set(names(a.cut))
+    broken = roles_broken()
+    if broken:
+        print("FAIL nothing was stopped now: %s" % broken, file=sys.stderr)
+        return 1
     if a.dry_run:
         rec = read_record()
         items = fp.scan() + no_return()
@@ -471,6 +501,11 @@ def cmd_prepare(a, argv):
             print("  Run it again to look again, or fleet %s to go on working. To cut them all the same: fleet prepare-restart --cut %s" % (
                 "restore" if rec else "resume", ",".join(sorted({i["name"] for i in rest if i["kind"] not in NEVER_CUT} | cut)) or "NAME"))
             return fp.NOT_SAFE
+        broken = roles_broken()  # the wait above can be long
+        if broken:
+            print("FAIL nothing was stopped now, and the fleet stays paused (fleet %s to go on working): %s" % (
+                "restore" if rec else "resume", broken))
+            return 1
         if rec is None:
             try:
                 rec = make_record(me, items, cut)

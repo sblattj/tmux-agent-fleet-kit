@@ -3734,7 +3734,8 @@ def _pr_sweep_forward(line, m, out, desk, orch, probe_c):
     if key in seen:
         _skip(out, "PR-SWEEP %s (already forwarded)" % path, "already forwarded")
         return
-    msg = "PR-SWEEP %s pending: %s file=%s -> run `fleet pr-loop sweep %s` decidedBy: decide:probe" % (
+    msg = "PR-SWEEP %s pending: %s file=%s -> run `fleet pr-loop sweep %s --tools NAMES` (you say NAMES: base,agents and " \
+        "what these PRs need besides; not sure: all; a shared lane takes none) decidedBy: decide:probe" % (
         n, keys, path, path)
     res = mesh.deliver(desk, orch, msg)
     row = probe_c.log_row("pr-sweep-forward", mesh.now(), "watch", verbatim=msg, relayed_to=[orch])

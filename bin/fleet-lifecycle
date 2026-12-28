@@ -111,13 +111,18 @@
 # a row (roles.toml, 3) with no progress, or whose first OpenCode request is already past the point it compacts at. An
 # OpenCode v1 lane's goal loop is halted; the row gets `stalled`; ROUTE and DECIDE get one line each (issue #975,
 # lib/fleet_compact_loop.py; also from fleet tick --hooks-only, stderr under --json; FLEET_TICK_NO_COMPACT_LOOP=1 skips it).
+# `WARN TOOL-MISSING NAME TOOL: ...` once per such lane and tool it was started without, called all the same, and has not
+# asked for; ROUTE gets the line (issue #1163, lib/fleet_tools_watch.py; the same skip).
+# `TOOLS told ROUTE: ...` when an ask for a tool has had no answer for 10 minutes, an add has been on its way for 30, or
+# roles.toml has kept lanes from starting for 30; again after as long (issue #1163; also from fleet tick --hooks-only).
 # `WARN REPEAT-LOOP NAME: ...` per such lane whose latest calls are the same one with the same result, [compact_loop] repeats
 # times or more in a row (roles.toml, 4) with no file change; ROUTE and DECIDE get one line each, nothing is stopped (#982).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); keep-shell = a claude worker that would be park but has a
 # background command running in its session (Claude status `shell`, issue #390; fleet park refuses it without --force,
-# cleanup skips it); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
+# cleanup skips it); keep-tool-ask / keep-tool-add = a worker that would be park but has asked for a tool nobody
+# answered yet, or has one on its way (issue #1163; cleanup skips it too); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
 # replaced by the four desks): `fleet forget` it; - = nothing. Workers are parked by goal state; route, decide and listen (#230) never are.
 # A watch/learn/auth/browse/outbox/inbox desk is parked (action park, `fleet park NAME`) only when roles.toml sets idle_park for its role
 # (issue #143), it is live and idle that long, and no unread inbox line is under 3600 s old; a message reopens it, and so
@@ -1285,6 +1290,36 @@ def before_idle_compact(name, e, last):
     return last
 
 
+def tools_wait(name, e):
+    """"ask" while nobody has answered a tool the lane asked for, "add" while one is on its way, else "" (issue #1163)."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or not (e.get("toolsPending") or e.get("tools")):
+        return ""
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    import fleet_tools_watch
+    return fleet_tools_watch.holds(e, NOW, name)
+
+
+def tools_answered(e):
+    """When a probe's ask was last answered; 0 for any other lane."""
+    if e.get("role") != "probe" or not tools_to_say(e, True):
+        return 0
+    import fleet_tools_watch
+    return fleet_tools_watch.answered(e, NOW)
+
+
+def tools_to_say(e, any_ask=False):
+    """Does a reminder about this lane's asks have something to do? any_ask: has it a record of tools at all?"""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or not (e.get("toolsPending") or e.get("tools")):
+        return False
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    import fleet_tools_watch
+    return any_ask or fleet_tools_watch.to_say(e)
+
+
 def facts(name, e, act):
     pane = e.get("pane") or ""
     alive = acp_alive(name) if e.get("transport") == "acp" else pane_is_live(name, e, act)
@@ -1295,7 +1330,7 @@ def facts(name, e, act):
     launched = max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt")))
     un, young = inbox(name, e)  # before the turn: a line read by now has its turn open, or done, by the next line
     own, turn = own_activity(name, e, launched)
-    last = max(to_epoch(e.get("lastActive")), before_idle_compact(name, e, own))
+    last = max(to_epoch(e.get("lastActive")), before_idle_compact(name, e, own), tools_answered(e))
     midturn = turn if alive or e.get("cli") == "opencode" else False  # an OpenCode server answers for itself just now
     if not alive:
         turn = False
@@ -1310,7 +1345,7 @@ def facts(name, e, act):
     shell = bool(alive and role == "worker" and e.get("cli") == "claude" and lane_bg_shell(e))
     if alive and desk_idle_park_secs(role):
         shell = desk_command_runs(e, launched)
-    action = "-"
+    action, tools = "-", tools_wait(name, e)
     if status == "live" and role == "worker":
         if gs == "none":
             action = "orchestrator-decides"
@@ -1321,6 +1356,8 @@ def facts(name, e, act):
                                                 # its goal ended on GOAL WAIT: idle until an answer or a wake (#273)
         if action == "park" and shell:
             action = "keep-shell"               # issue #390: a park would kill the background command
+        if action == "park" and tools:
+            action = "keep-tool-" + tools       # issue #1163: it has asked for a tool, or one is on its way to it
     elif status == "live" and alive and not turn and young == 0 and last and desk_idle_park_secs(role) \
             and NOW - last >= desk_idle_park_secs(role) \
             and not desk_cron_wake_due(name, role, last) and not pane_owner().paneless_adopted(e):
@@ -1328,12 +1365,13 @@ def facts(name, e, act):
                                                 # #782: not on the tick its cron wake is due (the park would cut that turn);
                                                 # #836: never a desk adopted by pid, which has no pane to park
     elif status == "live" and role == "probe" and alive and last and NOW - last > probe_limits()[0]:
-        action = "park-stalled"
+        # issue #1166: one that waits for a tool it asked for isn't stalled
+        action = "keep-tool-" + tools if tools else "park-stalled"
     elif role in RETIRED_ROLES and not alive:  # the four desks replaced these; a live one is left alone, as
         action = "forget"                       # `fleet forget` without --force refuses a live pane
     return {"name": name, "cli": e.get("cli"), "role": role, "tier": e.get("model") or "-", "status": status,
             "pane": pane, "paneAlive": alive, "goalUnread": e.get("session_id") in GOAL_UNREAD, "goalState": gs, "goalStoppedAt": int(since) if gs == "stopped" else 0,
-            "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell,
+            "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell, "toolsWait": tools,
             "turnOpen": bool(turn), "turn": {True: "open", False: "idle", "waiting": "dialog"}.get(turn, "unknown"),  # #1053
             "launchedAt": int(launched), "goalCompletedAt": completed,
             "session_id": e.get("session_id"), "sides": sides_by_parent().get(name, []),
@@ -1379,6 +1417,7 @@ def cmd_all_facts(args):
             f["paneAlive"] = state in (po.OWN, po.PANELESS)
         fs.append(f)
         f["shell"] = bool(f["paneAlive"] and f["cli"] == "claude" and claude_bg_shell(f.get("session_id")))
+        f["goalWait"] = bool(goal_wait(name))  # issue #1161
         if args == ["files"]:  # issue #1062: for fleet idle-compact only, which reads the transcripts
             find = {"claude": claude_file, "codex": codex_file, "kiro": kiro_msgs, "agy": agy_file}.get(f["cli"])
             f["file"] = find(f["session_id"]) if find and f.get("session_id") else None
@@ -1758,6 +1797,48 @@ def rearm_tick(args):
             print(ln, file=sys.stderr if "--json" in args else sys.stdout)
 
 
+def tools_tick(args):
+    """Issue #1163: remind ROUTE of the asks and adds that wait, and of a broken roles.toml (lib/fleet_tools_watch.py
+    remind). Issue #1161: go on with an add of a tool that was cut off, else start the next one whose lane can be closed
+    now (lib/fleet_tools_apply.py tick): one per run, detached. Skipped with FLEET_TICK_READONLY=1; their lines go to
+    stderr under --json. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or os.environ.get("FLEET_TICK_READONLY") == "1":
+        return
+    rows = [e for e in load_roster().values() if isinstance(e, dict)]
+    pending = any(e.get("toolsPending") for e in rows)
+    if pending or any(tools_to_say(e) for e in rows) or os.path.lexists(os.path.join(STATE, "roles-broken.json")):
+        tools_run(args, lib, "fleet_tools_watch.py", "remind", 60)
+    if pending or any(e.get("toolsHalt") for e in rows):  # a goal that is stopped, also by its lane's wait (#1172)
+        tools_run(args, lib, "fleet_tools_apply.py", "tick", 110)
+
+
+def tools_run(args, lib, script, verb, limit):
+    try:
+        p = subprocess.run([sys.executable, os.path.join(lib, script), verb], capture_output=True, text=True,
+                           timeout=limit, env=dict(os.environ, FLEET_STATE=STATE))
+    except (OSError, subprocess.SubprocessError) as e:
+        print("WARN tools tick: %s" % e, file=sys.stderr)
+        return
+    if p.returncode:
+        print("WARN tools tick: %s" % ((p.stderr.strip().splitlines() or ["rc=%d" % p.returncode])[-1]), file=sys.stderr)
+    for ln in p.stdout.splitlines():
+        if ln.startswith("TOOLS "):
+            print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+
+
+def tools_of(e):
+    """What the lane was started without, and each name it ever asked for or that is on its way to it (issue #1163)."""
+    rec = e.get("tools") if isinstance(e.get("tools"), dict) else {}
+    asks = rec.get("asks") if isinstance(rec.get("asks"), list) else []
+    if os.environ["FLEET_KIT_LIB"] not in sys.path:
+        sys.path.insert(0, os.environ["FLEET_KIT_LIB"])
+    import fleet_tools_watch
+    coming = fleet_tools_watch.waits(e)[1]
+    coming += ["web"] if "agents" in coming else []  # agents brings it
+    return {"out": rec.get("out"), "asked": [a.get("name") for a in asks if isinstance(a, dict)] + coming}
+
+
 def compact_loop_tick(args):
     """Issue #975: the live worker lanes that compact again and again with no progress (lib/fleet_compact_loop.py): an
     OpenCode lane's goal loop is stopped, the row marked stalled, ROUTE and DECIDE told once. Skipped with
@@ -1779,7 +1860,7 @@ def compact_loop_tick(args):
             lanes.append({"name": name, "cli": cli, "session_id": sid, "port": e.get("port"), "dir": e.get("dir"),
                           "opencodeApi": e.get("opencodeApi"), "file": f(sid) if f else None,
                           "since": max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt"))),
-                          "stalled": bool(e.get("stalled"))})
+                          "stalled": bool(e.get("stalled")), "laneId": e.get("laneId"), "tools": tools_of(e)})
         if not lanes:
             return
         p = subprocess.run([sys.executable, os.path.join(lib, "fleet_compact_loop.py"), "tick"], text=True,
@@ -1789,7 +1870,7 @@ def compact_loop_tick(args):
             print("WARN compact-loop tick: %s" % ((p.stderr.strip().splitlines() or ["rc=%d" % p.returncode])[-1]),
                   file=sys.stderr)
         for ln in p.stdout.splitlines():
-            if ln.startswith(("WARN COMPACT-LOOP ", "WARN REPEAT-LOOP ")):
+            if ln.startswith(("WARN COMPACT-LOOP ", "WARN REPEAT-LOOP ", "WARN TOOL-MISSING ")):
                 print(ln, file=sys.stderr if "--json" in args else sys.stdout)
     except Exception as e:  # bookkeeping: never breaks the tick
         print("WARN compact-loop tick: %s" % e, file=sys.stderr)
@@ -1801,6 +1882,7 @@ def cmd_tick(args):
         return
     compact_loop_tick(args)
     rearm_tick(args)
+    tools_tick(args)
     tick_hooks(args)
     pr_ledger_tick(args)
     relay_tick(args)
@@ -1819,6 +1901,7 @@ def cmd_tick_hooks(args):
         print(ln)
     compact_loop_tick(args)  # issue #975: a compaction loop ran 2 hours while ROUTE did not tick
     rearm_tick(args)  # issue #902: ROUTE may not tick for a long time; this job runs every 2 minutes
+    tools_tick(args)  # issue #1161
     relay_tick(args)
     after_turn(args)
 
@@ -1911,7 +1994,7 @@ def cmd_facts(args):
 def left_open_probes(fs):
     """Issue #493: probes whose lane is parked while their row is still open, past the stall limit. An earlier cleanup
     parked the lane and its `fleet probe stalled --apply` failed; until the row is closed the repo stays BUSY."""
-    lanes = {f["name"]: f for f in fs if f["role"] == "probe" and f["status"] != "live"}
+    lanes = {f["name"]: f for f in fs if f["role"] == "probe" and f["status"] != "live" and not f["toolsWait"]}
     if not lanes:
         return []
     lib = os.environ.get("FLEET_KIT_LIB") or ""
@@ -1934,7 +2017,7 @@ def cmd_scan(args):
     fs = [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
     quiet = [f for f in fs if f["status"] == "live" and f["role"] == "worker" and f["paneAlive"]
              and f["goalState"] == "none" and f["lastActive"] and NOW - f["lastActive"] > QUIET
-             and not pr_loop_waiting(f["name"]) and not f["bgShell"] and not f["turnOpen"]]
+             and not pr_loop_waiting(f["name"]) and not f["bgShell"] and not f["turnOpen"] and not f["toolsWait"]]
     dead = [{"name": f["name"], "pane": f["pane"]} for f in fs if f["status"] == "live" and not f["paneAlive"]]
     stalled = [f for f in fs if f["action"] == "park-stalled"]
     # (7) a finished worker row: parked or done, pane gone, goal stopped/achieved/none, silent longer than STALE.
@@ -1943,8 +2026,11 @@ def cmd_scan(args):
     for f in fs:
         if f["role"] != "worker" or f["status"] not in ("parked", "done") or f["paneAlive"]:
             continue
-        if f["goalState"] not in ("stopped", "achieved", "none"):
+        if f["goalState"] not in ("stopped", "achieved", "none") or (f["toolsWait"] and f["status"] != "done"):
+            # a parked lane's row holds its ask (#1163); in one that is done nobody can answer it any more
             continue
+        if f["status"] == "parked" and (r[f["name"]].get("toolsHalt") or {}).get("wait") and goal_wait(f["name"]):
+            continue  # issue #1172: its goal is stopped because it waits, it isn't finished
         last = max(f["lastActive"], to_epoch(r[f["name"]].get("parkedAt")))
         if last and NOW - last > STALE:
             stale.append({"name": f["name"], "status": f["status"], "age": age(last)})
@@ -2623,10 +2709,18 @@ def cmd_restoreplan(args):
                 action, why = "skip", "not a standing desk; fleet tick looks after its jobs and starts it when one needs it"
             else:
                 action, why = "desk", "desk pane dead"
+        elif role in ("worker", "probe") and isinstance(e.get("toolsPending"), dict) and e["toolsPending"].get("step") not in (None, "waiting", "live") \
+                and status != "done" \
+                and not (e["toolsPending"].get("laneId") and e.get("laneId") and e["toolsPending"]["laneId"] != e["laneId"]) \
+                and not e.get("nightParked"):  # issue #1161: that code knows how far it is, and tells the lane
+            # (issue #1163: an add from before the lane was opened again isn't one of these, the next tick sees to it)
+            action, why = "tools", "a new tool was on its way when this stopped (step %s)" % e["toolsPending"]["step"]
         elif alive:
             action, why = ("clear", "live again; restore marker cleared") if pend else ("skip", "live")
         elif pend and status in ("parked", "done"):
             action, why = "reopen", "parked by an earlier restore that did not finish"
+        elif pend and status == "live" and role == "worker":  # issue #1161: no start worked, so its row still says live
+            action, why = "restore", "an earlier restore could not open it"
         elif status != "live":
             action, why = "skip", "status " + status
         elif name in was_live:
@@ -2635,6 +2729,9 @@ def cmd_restoreplan(args):
             action, why = "skip", "role " + role
         elif gs == "active":
             action, why = "restore", "goal active, pane dead"
+        elif (e.get("toolsHalt") or {}).get("wait") and e["toolsHalt"].get("sid") == e.get("session_id") and (gs == "stopped" or gs == "none" and e.get("session_id") in GOAL_UNREAD):
+            # issue #1172: the kit stopped it, and starts it again. OpenCode can't say so any more when it is down
+            action, why = "restore", "its goal is stopped while it waits, pane dead"
         else:
             action, why = "skip", "goal " + gs
         need_handoff = False
@@ -2967,8 +3064,10 @@ cmd_park() {
   fi
   # side runs follow the parent (issue #18); a failure here warns and never blocks the park
   # issue #505: the move to 1.0 may give up below because the lane is busy, so there they end after the pane
-  [ "${FLEET_PARK_IF_IDLE:-}" = 1 ] || park_sides "$name" $keep
+  # issue #1161: so may a park that brings a lane a new tool
+  [ "${FLEET_PARK_IF_IDLE:-}${FLEET_PARK_TOOLS_ADD:-}" != "" ] || park_sides "$name" $keep
   if [ "$(roster_get "$name" transport)" = acp ]; then  # issue #291: no pane (and no /compact to type); the host ends it
+    tools_add_may_close "$name"
     local arc=0  # issue #494: 0 ended, 3 nothing was running, else something still runs or can't be confirmed
     res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name" --tree $keep) || arc=$?
     case $arc in 0|3) ;; *)
@@ -2996,6 +3095,7 @@ cmd_park() {
       echo "FAIL $name is busy (${v:-no reason given}); not parked" >&2
       exit 75
     fi
+    tools_add_may_close "$name"
     tm send-keys -t "$pane" C-c 2>/dev/null || true
     sleep "$PARK_CC_GAP"
     tm send-keys -t "$pane" C-c 2>/dev/null || true
@@ -3012,7 +3112,7 @@ cmd_park() {
   elif lane_alive "$name" "$pane"; then
     die "can't tell whether pane $pane is still $name's, so it was not closed; not parked"
   fi
-  [ "${FLEET_PARK_IF_IDLE:-}" != 1 ] || park_sides "$name" $keep
+  [ "${FLEET_PARK_IF_IDLE:-}${FLEET_PARK_TOOLS_ADD:-}" = "" ] || park_sides "$name" $keep
   if [ -n "$keep" ]; then  # and a side run kept since the first read
     kept=$(kept_sides "$name") || die "can't tell which side runs of $name to keep, so its leftover processes were not ended; not parked"
     skip="$skip $kept"
@@ -3045,12 +3145,22 @@ $(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($3, 1, 1
     '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + $capture + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
   [ -z "$(roster_get "$name" parkLeft)" ] || roster_merge "$name" '{"parkLeft":null}'
   rm -f "${STATE:?}/parking/${name:?}"
-  rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # issue #1024: a reopen writes it again
+  rm -f "${STATE:?}/launch/${name:?}.mcp.json" "${STATE:?}/launch/${name:?}.tools.md"  # issue #1024: a reopen writes it again
   flog "$name parked pane=$pane goal=$gs${ended:+ leftover=${ended# }}"
   echo "OK parked $name goal=$gs resume=${res:-none}${ended:+ (ended leftover pid ${ended# })}"
   park_unmet_notice "$name" "$gs" "$night"
   # issue #84: a parked lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the park
   python3 "$HERE/../lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
+}
+
+tools_add_may_close() { # name -> issue #1161: a park for a new tool looks once more right before it closes the lane, since all
+  # of the above takes seconds; a lane that got busy stays as it is (exit 75)
+  local why
+  [ "${FLEET_PARK_TOOLS_ADD:-}" = 1 ] || return 0
+  why=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_tools_apply.py" closeable "$1" 2>/dev/null) && return 0
+  rm -f "${STATE:?}/parking/${1:?}"
+  echo "FAIL $1: ${why:-it could not be checked}; not parked" >&2
+  exit 75
 }
 
 park_unmet_notice() { # name goal-state night -> issue #975: one passive line to DECIDE when a worker that a call of the
@@ -3341,6 +3451,10 @@ cmd_reopen() {
           and (.begun == [$e.at, $e.resumedAt] or ($e.launchPending == true and .session_id == $e.session_id))' "$STATE/restart/rolling.json" >/dev/null 2>&1; then
     export FLEET_REOPEN_SAME_SESSION=1
   fi
+  # issue #1161: a lane that is opened for a new tool, whoever opens it, keeps its conversation, and nobody is there for --yes
+  if [ "$fresh" = 0 ] && jq -e --arg n "$name" '.[$n].toolsPending.step | . != null and . != "waiting"' "$STATE/roster.json" >/dev/null 2>&1; then
+    export FLEET_REOPEN_SAME_SESSION=1 FLEET_REOPEN_NO_SPEND_GUARD=1
+  fi
   # issue #827: nor a desk while a fleet desks up holds the desks layout lock (#228). This reopen would hold the desk's
   # lane lock while its own desks up waits on the layout lock, and the running desks up needs that lane lock to start
   # the desk: it fails. The message waits in the inbox; that desks up, or the next wake, brings the desk back.
@@ -3436,7 +3550,10 @@ cmd_reopen() {
   # Keep the lane's tool set: a lane launched before the worker tool block has no blockedTools
   # in the roster and had every tool, so it keeps all of them.
   if [ "$(jq -r --arg n "$name" '.[$n] | has("blockedTools")' "$ROSTER" 2>/dev/null)" = true ]; then
-    keep=$(roster_get "$name" keepTools); [ -z "$keep" ] || set -- "$@" --keep-tools "$keep"
+    # but for a tool that waits for the reopen after this one (for_the_next in lib/fleet_launch_tools.py)
+    keep=$(jq -r --arg n "$name" '.[$n] | (.laneId as $id | .toolsPending | if type == "object" and (.step == "back" or .step == "telling")
+        and ((.laneId // $id) == ($id // .laneId)) then .more else null end
+      | . // [] | map(ltrimstr("tool:"))) as $later | (.keepTools // "") | split(",") - $later | join(",")' "$ROSTER"); [ -z "$keep" ] || set -- "$@" --keep-tools "$keep"
   else
     set -- "$@" --keep-tools all
   fi
@@ -3507,6 +3624,7 @@ cmd_reopen() {
   fi
   [ "$rebuild" = 0 ] || FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_pr_lanes.py" rebuilt "$name" || flog "$name rebuilt, but its session mark was not written"
   roster_merge "$name" "$live"
+  [ "$(roster_get "$name" restorePending)" != true ] || roster_merge "$name" '{"restorePending":null}'  # it is open: no later restore owes it a start
   flog "$name reopened fresh=$fresh"
 }
 
@@ -3524,6 +3642,13 @@ other lane: fleet reopen NAME.
 EOF
 }
 
+restore_closed() { # name no-proof-flag -> park what is left of a dead lane and open it again; sets cmd_restore's `failed`
+  if FLEET_ROLE= FLEET_PARK_REOPENS=1 bash "$HERE/fleet-lifecycle" park "$1" --no-compact --force && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$1" $2; then
+    roster_merge "$1" '{"restorePending":null}'; echo "OK restored $1 session $(roster_get "$1" session_id)"
+  else echo "FAIL $1 not restored"; failed="$failed $1"
+  fi
+}
+
 cmd_restore() {
   local reads=
   case "$#:$*" in
@@ -3538,7 +3663,7 @@ cmd_restore() {
       FLEET_STATE="$STATE" exec python3 "$HERE/../lib/fleet_restart.py" restore "$@"
     fi ;;
   esac
-  local dry=0 json= np= plan fb n failed= desks ref ddir rc
+  local dry=0 json= np= plan fb n failed= desks ref ddir rc toolrc
   while [ $# -gt 0 ]; do
     case $1 in
       --dry-run) dry=1; shift ;;
@@ -3609,21 +3734,32 @@ cmd_restore() {
   fi
 
   echo "== lanes (live worker, goal active or live before fleet tmux-socket restart, pane dead: park, then reopen on its own session id)"
-  for n in $(printf '%s\n' "$plan" | jq -r 'select(.action == "restore" or .action == "reopen" or .action == "clear") | .name'); do
+  for n in $(printf '%s\n' "$plan" | jq -r 'select(.action == "restore" or .action == "reopen" or .action == "clear" or .action == "tools") | .name'); do
     case $(printf '%s\n' "$plan" | jq -r --arg n "$n" 'select(.name == $n) | .action') in
       restore)
         if [ "$dry" = 1 ]; then echo "would run: fleet park $n --no-compact; fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
         # the marker makes a rerun finish a lane whose park worked but whose reopen did not
         roster_merge "$n" '{"restorePending":true}'
-        if FLEET_ROLE= FLEET_PARK_REOPENS=1 bash "$HERE/fleet-lifecycle" park "$n" --no-compact --force && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
-          roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
-        else echo "FAIL $n not restored"; failed="$failed $n"
-        fi ;;
+        restore_closed "$n" "$np" ;;
       reopen)
         if [ "$dry" = 1 ]; then echo "would run: fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
         if FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
           roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
         else echo "FAIL $n not restored"; failed="$failed $n"
+        fi ;;
+      tools)  # issue #1161
+        if [ "$dry" = 1 ]; then echo "would go on with the new tool for $n: reopen it if it is down, look, tell it  (session $(roster_get "$n" session_id))"; continue; fi
+        toolrc=0; FLEET_ROLE= FLEET_STATE=$STATE FLEET_BIN=$fb python3 "$HERE/../lib/fleet_tools_apply.py" run "$n" $np || toolrc=$?
+        if FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_tools_apply.py" up "$n"; then
+          roster_merge "$n" '{"restorePending":null}'
+          if [ "$toolrc" = 0 ]; then echo "OK restored $n session $(roster_get "$n" session_id)"
+          else echo "OK $n runs; its new tool comes later (fleet tick)"; fi  # for the reason above
+        elif [ "$toolrc" = 0 ] && [ "$(pyh restoreplan | jq -r --arg n "$n" 'select(.name == $n) | .action')" = restore ]; then
+          roster_merge "$n" '{"restorePending":true}'; restore_closed "$n" "$np"  # its add is over, but it was live and isn't now
+        elif [ "$toolrc" = 0 ]; then echo "OK $n: its new tool is settled; not opened again ($(pyh restoreplan | jq -r --arg n "$n" 'select(.name == $n) | .reason'))"
+        else
+          roster_merge "$n" '{"restorePending":true}'  # a rerun opens it, also once its add is over
+          echo "FAIL $n not restored"; failed="$failed $n"
         fi ;;
       clear)
         if [ "$dry" = 1 ]; then echo "would clear the restore marker of live $n"; else roster_merge "$n" '{"restorePending":null}'; fi ;;
@@ -3739,12 +3875,12 @@ cmd_retire() { # issue #710: close a parked or stopped worker's dead wait; it st
   mkdir -p "$d" || die "could not make $d"
   jq --arg n "$name" '.[$n]' "$ROSTER" > "$d/roster-entry-before.json" || die "could not archive $name's roster row"
   rm -f "${STATE:?}/goal-wait/.${name:?}.owed"  # issue #902: nothing is owed to a retired lane
-  rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # issue #1024: the direct servers' env values go with the lane
+  rm -f "${STATE:?}/launch/${name:?}.mcp.json" "${STATE:?}/launch/${name:?}.tools.md"  # issue #1024: the direct servers' env values go with the lane
   [ ! -e "$marker" ] || mv "$marker" "$d/goal-wait.json" || die "could not archive $marker"
   [ ! -e "$landing" ] || mv "$landing" "$d/landing-screen.txt" || die "could not archive $landing"
   before=$status
   roster_merge "$name" "$(jq -n --arg at "$at" --arg why "$why" --arg was "$before" --arg d "$d" \
-    '{status:"done", launchPending:false, retiredAt:$at, retiredWhy:$why, retiredFrom:$was, retiredArchive:$d}')"
+    '{status:"done", launchPending:false, retiredAt:$at, retiredWhy:$why, retiredFrom:$was, retiredArchive:$d}')"  # an add on its way: fleet tick ends it and closes its ask (#1161)
   flog "$name retired (was $before): $why (archived to $d)"
   echo "OK retired $name (was $before; marker archived to $d); reopen it to resume"
 }
@@ -3792,6 +3928,8 @@ cmd_cleanup() {
     ( cmd_park "$n" ) || echo "WARN could not park $n" >&2
   done
   for n in $(printf '%s' "$scan" | jq -r '.stalledProbes[].name'); do
+    # the scan is older than this moment, and a probe that has asked for a tool since, or got its answer, isn't stalled (#1166)
+    if [ -n "$(python3 "$HERE/../lib/fleet_tools_watch.py" holds "$n" 2>/dev/null)" ]; then echo "$n waits for a tool or has its answer now: left alone"; continue; fi
     ( cmd_park "$n" --no-compact ) || echo "WARN could not park stalled probe $n" >&2
   done
   for n in $(printf '%s' "$scan" | jq -r '.idleDesks[].name'); do

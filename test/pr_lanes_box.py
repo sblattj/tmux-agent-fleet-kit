@@ -1,4 +1,5 @@
 """A scratch fleet for the pr-lanes tests: real bin/fleet, made-up state, and stand-ins for the launcher, codex and gh."""
+import http.server
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,7 +19,8 @@ OUTSIDE = "example/outside#4"
 SHA, NEXT = "a" * 40, "b" * 40
 AUTHORED, REVIEWED = "prs-authored", "prs-reviewed"
 
-# Records each launch and writes the roster row the real launcher writes. `reopen` is the kit's own.
+# Records each launch and writes the roster row the real launcher writes. `reopen` is the kit's own. The row says codex,
+# whose wake a stand-in takes, or opencode once opencode() has put up a server for that one's.
 LAUNCHER = r'''#!/usr/bin/env python3
 import fcntl, json, os, sys, time, uuid
 from pathlib import Path
@@ -46,6 +49,8 @@ with (s / "fake.lock").open("a") as lock:
     row = roster.get(name) or {}
     row.update(name=name, cli="codex", role="worker", mode=mode, status="live",
                session_id=what if mode == "resume" else str(uuid.uuid4()))
+    if (s / "opencode-port").exists() and "--cli" in args and args[args.index("--cli") + 1] == "opencode":
+        row.update(cli="opencode", port=int((s / "opencode-port").read_text()))
     if "--dir" in args:
         row["dir"] = args[args.index("--dir") + 1]
     if mode == "goal" and what.endswith(".cond.txt"):
@@ -195,6 +200,25 @@ class Box:
             dst = self.root / rel
             if tag in str(rel).encode() or (dst.is_file() and not dst.is_symlink() and tag in dst.read_bytes()):
                 raise AssertionError("the old root is still named in %s" % rel)
+
+    def opencode(self):
+        """A server that takes the wakes of OpenCode lanes, so that a lane started with that CLI is on record with it."""
+        from loopback_httpd import ThreadingServer
+
+        class Taken(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+        server = ThreadingServer(("127.0.0.1", 0), Taken)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        (self.state / "opencode-port").write_text(str(server.server_address[1]))
 
     # ---- state
     def put(self, name, value):

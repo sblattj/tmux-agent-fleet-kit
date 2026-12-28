@@ -390,16 +390,14 @@ def turn_running(pane):
     return state == "other" and _running_rows(lines, y)
 
 
-def _composer_empty(pane):
-    """An empty input box, also while a turn runs."""
-    got = mesh._read_screen(pane)
+def _box_empty(pane, running=False):
+    """Nothing is typed in the composer; with `running` also while a turn is open (issue #1175: a pause has to go then)."""
+    got = mesh._read_screen(pane) if running else None
     if not got or not got[0] or got[3]:
-        return False
-    screen, x, y, _ = got
-    state, lines, x, y = classify(screen, x, y)
-    # classify() calls a running turn "other"; the placeholder must still be Codex's dim one, not a person's text
+        return not running and _screen(pane)[0] == "empty"
+    state, lines, x, y = classify(*got[:3])
     return state == "empty" or (state == "other" and x == 2 and lines[y] == PLACEHOLDER and _running_rows(lines, y)
-                                and not mesh._solid(mesh.screen_cells(screen.split("\n")[y])[2:]))
+                                and not mesh._solid(mesh.screen_cells(got[0].split("\n")[y])[2:]))
 
 
 def _draft(pane):
@@ -431,6 +429,7 @@ def _poll(check, seconds):
 
 
 CLEARED_OWN = "cleared the kit's own unsent command"
+CLEARED_PART = "cleared its partial Codex draft"
 
 
 def _note(msg):
@@ -441,7 +440,7 @@ def _note(msg):
         pass
 
 
-def _wait_taken(pane, command, permitted, wait):
+def _wait_taken(pane, command, permitted, wait, running=False):
     """Issue #567: after Enter, wait until the box no longer holds exactly `command`. Codex 0.174 draws a working
     composer before a new or resumed session is ready (codex-rs/tui/src/startup_draft.rs) and can drop an Enter there:
     one that comes right after a burst of keys is held as a pasted newline and dropped when nothing follows
@@ -460,9 +459,9 @@ def _wait_taken(pane, command, permitted, wait):
             return "human"  # their keys now: the box is theirs, never cleared here
         state, lines, _, _ = _screen(pane)
         holding[0] = any("Waiting for startup" in line for line in lines)
-        if state == "empty":
+        if state == "empty" or running and _box_empty(pane, True):
             return "empty"
-        if _composer_empty(pane):
+        if _box_empty(pane, True):
             return "taken"
         visible, clipped = _draft(pane)
         if not visible:
@@ -486,7 +485,7 @@ def _wait_taken(pane, command, permitted, wait):
         time.sleep(0.15)
 
 
-def _submit(pane, command, wait, permitted, before_typing=None, mid_turn=False):
+def _submit(pane, command, wait, permitted, before_typing=None, running=False, entering=None):
     if any(ord(c) < 32 or ord(c) == 127 for c in command):
         raise RuntimeError("Codex slash commands require a single line without control characters")
 
@@ -494,8 +493,7 @@ def _submit(pane, command, wait, permitted, before_typing=None, mid_turn=False):
         if not permitted():
             raise RuntimeError("the pane no longer belongs to this lane or the lane is parking")
         state = _check_blocked(pane, _screen(pane)[0], permitted, skip)
-        idle = state == "empty" or (mid_turn and _composer_empty(pane))
-        return idle and not mesh.human_active(pane)
+        return (state == "empty" or running and _box_empty(pane, True)) and not mesh.human_active(pane)
 
     def landed(text):
         if not permitted() or mesh.human_active(pane):
@@ -523,11 +521,13 @@ def _submit(pane, command, wait, permitted, before_typing=None, mid_turn=False):
             ok, _ = mesh._deliver_text(pane, rest, paste=False)
             if not ok or not _poll(lambda: landed(command), draw_wait):
                 raise RuntimeError("Codex did not display the typed slash command")
+            if entering:  # from here on it may have gone out; before, nothing has
+                entering()
             ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "Enter"))
             if not ok:
                 raise RuntimeError("could not submit the Codex slash command")
             entered = True
-            _wait_taken(pane, command, permitted, draw_wait)
+            _wait_taken(pane, command, permitted, draw_wait, running)
         except RuntimeError as error:
             # The composer was empty under our lock. Clear only a visible, unclipped prefix of our typing.
             if permitted() and not mesh.human_active(pane):
@@ -537,14 +537,37 @@ def _submit(pane, command, wait, permitted, before_typing=None, mid_turn=False):
                     visible.startswith(prefix) and mesh._squash(attempted).startswith(visible))
                 if not clipped and mine:
                     ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "C-u"))
-                    if ok and _poll(lambda: _composer_empty(pane) if mid_turn else _screen(pane)[0] == "empty", 1):
+                    if ok and _poll(lambda: _box_empty(pane, running), 1):
                         if entered:
                             _note("%s: Codex left our %s unsent; cleared it" % (pane, prefix))
                             raise RuntimeError(f"{error}; {CLEARED_OWN}") from error
-                        raise RuntimeError(f"{error}; cleared its partial Codex draft") from error
+                        raise RuntimeError(f"{error}; {CLEARED_PART}") from error
                 elif entered and visible:
                     _note("%s: the input box holds other text after our %s; left as it is" % (pane, prefix))
             raise
+
+
+def own_text(pane, command):
+    """What an unsent `command` of ours has left in the box: all of it, only its first word, "" when the box is empty. None when nobody can
+    say yet: the screen doesn't show it, or there is other text, which can be ours with somebody's edits, and they could undo those."""
+    visible, clipped = _draft(pane)
+    if not visible:
+        return "" if _box_empty(pane, True) else None
+    word = command.split(" ", 1)[0]
+    return None if clipped else {mesh._squash(command): command, word: word}.get(visible)
+
+
+def take_out(pane, text, permitted):
+    """Clears `text` that an earlier _submit left in the box. -> cleared; gone when the box is empty; None when nobody can tell
+    yet (own_text) or somebody types there. Text that isn't exactly ours is a person's and stays."""
+    with mesh._PaneLock(pane) as locked:
+        if not locked or not permitted() or mesh.human_active(pane):
+            return None
+        got = own_text(pane, text)
+        if got != text:
+            return "gone" if got == "" else None
+        ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "C-u"))
+        return "cleared" if ok and _poll(lambda: _box_empty(pane, True), 1) else None
 
 
 REPLACE = ("Replace current goal", "Keep the current goal")
@@ -571,16 +594,16 @@ def codex_home(name):
     return Path(override or os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
 
 
-def read_goal_row(db, sid):
+def read_goal_row(db, sid, unread=None):
     try:
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
             return conn.execute("select status, objective, goal_id from thread_goals where thread_id=?", (sid,)).fetchone()
     except sqlite3.Error:
-        return None
+        return unread
 
 
-def goal_row(name, sid):
-    return read_goal_row(codex_home(name) / "goals_1.sqlite", sid)
+def goal_row(name, sid, unread=None):
+    return read_goal_row(codex_home(name) / "goals_1.sqlite", sid, unread)
 
 
 def _processes(root):
@@ -659,11 +682,11 @@ def pane_session(name, pane):
 
 def _type_clear(name, pane, sid, wait, confirm, permitted, mid_turn=False):
     try:
-        _submit(pane, "/goal clear", wait, permitted, mid_turn=mid_turn)
+        _submit(pane, "/goal clear", wait, permitted, running=mid_turn)
     except RuntimeError as err:  # issue #701: first submit of a named resume, as in set_goal
         if CLEARED_OWN not in str(err):
             raise
-        _submit(pane, "/goal clear", wait, permitted, mid_turn=mid_turn)
+        _submit(pane, "/goal clear", wait, permitted, running=mid_turn)
     if not _poll(lambda: goal_row(name, sid) is None, confirm):
         raise RuntimeError("the Codex session did not clear its prior goal")
 
@@ -693,15 +716,17 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None,
         if claimed != expected_sid:
             raise RuntimeError("the Codex pane does not own the roster session")
         previous = goal_row(name, expected_sid)
-        if previous and previous[0] == "active":
-            if previous[1] == objective:
+        if previous and (previous[0] == "active" or moving and previous[0] == "paused"):  # paused: it waited when it was moved away (issue #1172)
+            if previous[:2] == ("active", objective):
                 return expected_sid
             if not moving:
                 raise RuntimeError("the session already has a different active goal")
             _type_clear(name, pane, expected_sid, wait, confirm, permitted)
 
     # A queued wake can start a turn while the native goal stays blocked. Resume that same objective in place.
-    resume_existing = bool(previous and previous[:2] == ("blocked", objective))
+    # A start asks for its goal, also one that is paused; a re-arm (before_typing) leaves a paused one to whoever paused it.
+    resume_existing = bool(previous and previous[1] == objective and (
+        previous[0] == "blocked" or previous[0] == "paused" and not moving and not before_typing))
     if resume_existing:
         command = "/goal resume"
 

@@ -177,26 +177,27 @@ def claude_transcript(sid):
 # ------------------------------------------------------------------ the native script
 def native_script(name, noproof):
     """The tmux transport's window script for this lane, from fleet reopen NAME --native-script (it calls the launcher
-    with --dry-run --transport tmux and the reopen's own flags, so today's danger, role and env flags all come along)."""
+    with --dry-run --transport tmux and the reopen's own flags, so today's danger, role and env flags all come along).
+    Returned with the text an OpenCode script's config names in launch/NAME.tools.md, which a dry run doesn't write."""
     argv = [fleet_bin(), "reopen", name, "--native-script"] + (["--no-proof"] if noproof else [])
     env = dict(os.environ, FLEET_ROLE="")
     p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env)
     if p.returncode != 0:
         die("could not build the native resume script for %s: %s" % (name, (p.stderr or p.stdout).strip()[-400:]))
-    body, on = [], False
-    for line in p.stdout.splitlines():
-        if line.startswith("## script "):
-            on = True
-            continue
-        if on and line.startswith("## "):
-            break
-        if on:
-            body.append(line)
+    def section(head):
+        body, on = [], False
+        for line in p.stdout.splitlines():
+            if on and line.startswith("## "):
+                break
+            if on:
+                body.append(line)
+            on = on or line.startswith(head)
+        return "\n".join(body)
+    body = section("## script ")
     if not body:
         die("fleet reopen %s --native-script printed no script" % name)
     # Codex's native launcher already disables the daemon, so the writer is released when its pane exits.
-    return "\n".join(body) + "\n"
-
+    return body + "\n", section("## tools text ")
 
 
 # ------------------------------------------------------------------ handoff (caller side)
@@ -211,7 +212,7 @@ def take_over(name, sid, cli, stop, noproof):
     if live and not stop:
         die("%s's ACP host is live and holds the writer lock on session %s; handoff refused "
             "(fleet acp handoff %s --stop ends the host first)" % (name, sid, name))
-    script = native_script(name, noproof)  # before anything stops: a failure here changes nothing
+    script, tools = native_script(name, noproof)  # before anything stops: a failure here changes nothing
     if live:
         try:
             H.request(name, {"verb": "stop"}, 30.0)
@@ -233,6 +234,11 @@ def take_over(name, sid, cli, stop, noproof):
     with open(sh, "w") as f:
         f.write(script)
     os.chmod(sh, 0o700)
+    if tools:
+        md = os.path.join(state_dir(), "launch", name + ".tools.md")
+        os.makedirs(os.path.dirname(md), exist_ok=True)
+        with open(os.open(md, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(tools + "\n")
     write_handoff(name, state="starting", sessionId=sid, cli=cli, pid=None, pidStart=None, pane=None, tuiRc=None, forks=None,
                   reopen=None, since=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     return sh, down

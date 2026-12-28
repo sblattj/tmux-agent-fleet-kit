@@ -33,6 +33,50 @@
   - The output, `--dry-run` and the auth log say which rights were asked for. A `WARN` line says so when GitHub gave others.
   - An empty or odd list is refused. So is one without `repo` and `read:org` for gh's active or first account: gh doesn't save such a token.
   - A `--scopes` you wrote into git-hosts.json is checked the same way, so an empty one there is now refused.
+- A Claude, Codex or OpenCode lane can start with only the tools it needs (refs #1135): `fleet launch --tools base,agents`, or `tools` in the goal file. The lane gets exactly that set, its row says what it has, and one line in its instructions says what was left out. A launch from your own shell without an answer starts as before, and the lane's row says `unanswered`. Kiro and agy check and record the answer, and start with everything.
+  - On OpenCode, a lane whose answer has no `skills` gets the names of your `.claude` skills and how to read one, instead of every description, so its first request is smaller. `--tools base,skills` keeps the full list.
+- A lane that was started without a tool can ask for it (refs #1135): `fleet tools ask NAME --why TEXT`. ROUTE, or you in your own shell, answers with `fleet tools add LANE NAME[,NAME]` or `fleet tools deny ID --why TEXT`, and the lane hears it, also when it waits on ROUTE. Nobody else can answer, and nothing in `[mcp_deny]` or blocked for the role can be asked for or added. Until an added tool is there, nothing says that the lane has it. `fleet tools LANE` shows what it was given, what is left out and what it asked for.
+- A tool you add with `fleet tools add` now reaches the running lane by itself (refs #1161). The kit closes the lane once its turn is over and nothing runs in it, opens it again on the same session and goal, looks whether the tool is there, and only then tells the lane.
+  - A lane that waits for the answer (`fleet-goal wait ... --on ROUTE --reason "tools T7"`) is closed with its background commands. `fleet tools add LANE NAME --now` does that for a lane that isn't waiting; Codex lanes need it, since Codex doesn't show such commands. Neither ever ends a turn.
+  - If the tool isn't there afterwards, or the lane doesn't open with it, the lane runs on the tools it had, the ask is open again and ROUTE hears why.
+  - An add that is cut off, by a crash or a restart, is finished by the next `fleet tick` or restore. A paused fleet, a lane with the desktop and a lane without a session refuse an add that needs a reopen.
+  - On Codex and OpenCode a lane in a goal waits with its goal running on, turn after turn, so it is hardly ever free to be closed. The kit stops that goal once for the add (`/goal pause` on Codex, `/goal halt` on OpenCode), lets the open turn end, closes the lane, opens it on the same session and starts the goal again (fixes #1171, fixes #1175).
+    It does so only after ROUTE's yes, while the lane waits for that tool and nobody wrote to it since. If the close doesn't come about, the goal goes on, the add keeps waiting and ROUTE hears why. A stop that can't be sent is tried five times, then ROUTE hears that too. A goal that was stopped or finished before stays that way.
+  - On OpenCode too the tool arrives by closing the lane and opening it again on the same session.
+- A Codex or OpenCode lane that waits (`fleet-goal wait`) uses no turns until the answer comes (fixes #1172). Before, its goal went on turn after turn with nothing to do.
+  The kit pauses the goal when the wait is accepted and starts it again when the wait ends, in the same session, also after a park, a move to a new pane or a restart.
+  - A goal that you paused, changed or cleared yourself is left alone. If the goal can't be started again, ROUTE hears which lane it is and the command that starts it, and `fleet tick` keeps showing it.
+  - Claude, Kiro and agy lanes wait as before.
+- You can see which tools each lane has, and a lane that waits for one is no longer forgotten (refs #1163).
+  - `fleet ls` shows `tools=base,agents`, `ask=T7:browser 12m` for an ask nobody has answered and `tools-pending=browser` for a tool that is on its way.
+  - ROUTE is reminded of an unanswered ask every 10 minutes, and DECIDE hears of it once after the third time. An approved tool that isn't there after 30 minutes is said again every 30, with what holds it up, and so is a roles.toml that keeps lanes from starting.
+  - ROUTE hears once when a lane, or a subagent of it, calls a tool it was started without and has not asked for. That holds for the newer Codex models too, which call their tools from a script (fixes #1174).
+  - `fleet tick`, `fleet cleanup` and `fleet night` never park a lane that waits for a tool.
+  - An approved tool isn't lost any more when its record in the roster is damaged or gone. The kit reads a damaged part from the rest of the row, and `fleet tools add LANE NAME --now` brings back an ask whose record is gone, says that the tool is there already, or opens the ask again.
+  - `fleet move` refuses to take a lane that was given the browser to a CLI that can't give it, before anything is closed.
+- A probe can be given more than its basics, only read-only tools from a fixed list, and can ask for one (refs #1166).
+  - `fleet launch --role probe --tools base,web`: `web` (Claude, OpenCode 1), `advisor` (Claude) and `mcp:NAME` for a server that mcp.json lists for probes, or `all` of these. Any other name is refused, and the shell, edit, write, subagent and sending tools stay denied. A probe you launch yourself without an answer starts as before, and `fleet ls` shows `tools=unanswered`.
+  - A probe asks with `probe_tool_ask` and ROUTE answers with `fleet tools add` or `deny`. While it waits it is not stopped as stalled; after a yes it gets the tool with its session and its question kept.
+  - When nobody answers in 30 minutes, the probe finishes without the tool and says in its report what it could not check. ROUTE is reminded at 10 and 20 minutes and hears once that the ask is closed.
+- `[mcp_deny]` now also holds for Codex and OpenCode workers (refs #1135). **This changes existing setups:** a server you listed there for `worker` or `default` is off in every such lane from its next start, with or without a tool answer. A list that names none of the lane's servers changes nothing, and desks start as before.
+- A mistake in roles.toml that could hide a `[mcp_deny]` entry now stops worker and probe starts, instead of starting them without the block (refs #1135). ROUTE and DECIDE get one message with the line to mend. Desks start as before, and other mistakes in the file change nothing.
+- **ROUTE has to say which tools a new worker or probe may need** (fixes #1168). `fleet launch` without `--tools` or the goal file's `tools` is refused there before anything is created, with the names, a command to copy and `not sure? --tools all`. So are ROUTE's `fleet pr-loop start` and `sweep` for a PR that needs a lane of its own.
+  - Your own shell, the timers, shared PR lanes and every lane that starts again are not asked.
+  - A probe request and a PR sweep line to ROUTE now carry the command with `--tools NAMES` to fill in.
+  - The role texts of ROUTE, DECIDE, workers and probes say how to answer, how to ask, and what each line about tools wants.
+- A lane keeps its tool answer however it starts again (refs #1135): reopen, `--fresh`, a move to another CLI and back, restore, `fleet restart --all`, export and import, and a PR's lane that a sweep or the timer starts.
+  - `fleet pr-loop start` and `sweep` take `--tools`. The PR keeps the answer for its own lane; a lane shared by several PRs is never narrowed by it.
+  - A saved answer that can't be read never counts as a short one: the lane starts with everything, and that is said.
+  - `fleet restart --all` and `fleet prepare-restart` refuse before the first stop while a mistake in roles.toml could hide an `[mcp_deny]` entry, and name the lanes and the line. Before, the workers were left out or could not start again.
+- Groundwork for the same (refs #1135):
+  - `lib/fleet_tools.py` turns an answer such as `base,agents` into the exact tool set of a worker or a probe on each CLI. The role's denies, the tools that ask a human and `[mcp_deny]` go on last, so no answer can lift them.
+  - `fleet roles mcp-deny --strict worker|probe` fails with the line that is wrong where plain `mcp-deny` prints an empty list: a file that can't be read, or a mistake that could hide a `[mcp_deny]` entry. It also reads a `probe` key for probes.
+- Lean probes: a probe can start on its role text, a short rules file from the kit and your own short rules, instead of all your home instruction files and the shared fleet rules (#1130). Copy `docs/probe-rules.example.md` to `~/.config/fleet/probe-rules.md` and put your rules in it to turn it on. Claude and OpenCode 1.x; Kiro and OpenCode 2.x start as before.
+  - The read-only limits do not change. Without that file a probe starts as it did; with it empty, unreadable or cut short too, and the launch says so. The lane's `OK` line ends with `start=lean` or `start=full`.
+  - `lean_probe = "off"` in roles.toml turns it off.
+  - Measured on one box: a probe's first request, its question included, is about 12,300 tokens on Claude instead of 33,000, and about 3,800 on OpenCode instead of 13,000. Yours depend on how long your home files are.
+- A probe's brief asks it to say, next to every "not found", what it searched, where and with which pattern (#1130).
+- An opt-in live test for asked-for tools, to run before a release (fixes #1170): `FLEET_TOOLS_LIVE=1 test/test_tools_live.sh --cli claude`, `codex` or `opencode`. Real lanes that lack a tool ask for it, get it and go on, and a lane that gets no yes stays without it. It says for each step how many tries passed.
 
 ### Changed
 
@@ -81,6 +125,8 @@
 - `fleet-goal check` prints a `FAIL` line with the place where malformed input made it crash with a traceback: a gate `id` that is a non-empty list or object while a call has `blocks`, and a lone surrogate quoted in the reason (fixes #1158).
 - The GitHub sign-in accepts every real login (fixes #1179). Names with an underscore, which GitHub gives accounts managed by a company (`mona-cat_octo`), were refused. The PR sweep's `account` setting and the probe's reading of GitHub links had the same fault.
 - The GitHub sign-in can save the first token on a machine where gh has no account yet (fixes #1179). gh saves it its own way and that account becomes the active one. If the save fails half way, it is taken out again, and the message names anything that could not be. It isn't tried when the keychain has an entry for that host already: another gh config, or an old login, owns it. In a Linux keyring only that login's entry and the active one can be seen. A machine that has an active account keeps it, as before.
+- `fleet pr-loop start` and `sweep` use the options you give them for a PR whose move to its lane was interrupted (fixes #1157). A lane that couldn't start with one CLI was tried again with that same CLI, whatever `--cli`, `--dir`, `--no-proof`, `--yes` or `--tools` said. The CLI that works is now the one a later start or sweep without `--cli` uses, and an option that no launch could use is named in the output.
+- A probe's search no longer says `(no matches)` when its path matched no file, such as `test/*.ts` (paths are taken word for word) or a typo (fixes #1131). It says that nothing was searched, and why. The probe's log, diff, show, blame and read tools no longer give an empty answer either. A path a probe may not read is refused as before.
 
 ## v1.0.49 (2026-12-26)
 

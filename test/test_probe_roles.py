@@ -138,8 +138,7 @@ class TestProbeRoleFiles(unittest.TestCase):
         self.assertNotIn("\u2014", md)  # no em dash
         self.assertIsNone(re.search(r"happy|squarely", md, re.I))
         self.assertTrue(md.startswith("# Role: probe\n"))
-        for verb in P.MCP_TOOLS:
-            self.assertIn(verb[0], md)
+        self.assertEqual([verb[0] for verb in P.MCP_TOOLS if verb[0] not in md], [])
 
     def test_claude_denies_shell_writes_and_mesh_writes(self):
         self.assertTrue(claude_blocks_writes(j("probe.claude.json")))

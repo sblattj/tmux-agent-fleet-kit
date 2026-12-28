@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fleet-goal: create, validate and turn a living goal file into a /goal condition.
 #   fleet-goal new <goal.json> --goal "<text>" [--report-to NAME] [--complexity N] [--parent REF] [--bundle-reason R]
-#                                    [--decision Qn[,Qn]]
+#                                    [--decision Qn[,Qn]] [--tools a,b]
 #   fleet-goal condition <goal.json> [--report-to NAME] [--turns N]
 #   fleet-goal check <goal.json>        first line "OK" or "FAIL <path>: <why>"; exit 0/1. After OK, one
 #                                       "NOT DONE: Q1 is open and blocks G1 ..." line per open call that blocks a phase
@@ -27,6 +27,8 @@
 # Optional keepTools: ["Workflow"|"ScheduleWakeup"|"ReportFindings"|"Artifact"|"all"] keeps those tools in a
 # claude worker lane, which fleet launch otherwise leaves out (set "Workflow" when the goal permits a workflow;
 # "all" is the first three, never "Artifact", #976).
+# Optional tools: ["base", "web", "mcp:docs"]: the worker's tool answer, read at its first launch only (fleet launch
+# --tools, INTERFACES.md "Lean tools"). `new` takes --tools a,b. Whether this box has a server is checked at launch.
 # Optional costTag: a string without spaces; a worker launched in goal mode exports it as FLEET_COST_TAG and the OTEL
 # attribute fleet.cost_tag (roles.toml cost_tag is for desks, #143).
 # Optional complexity: a whole number 1..10; with cost mode on, a worker goal at or above roles.toml
@@ -52,7 +54,7 @@ SELF=$0
 while [ -L "$SELF" ]; do
   _l=$(readlink "$SELF"); case $_l in /*) SELF=$_l ;; *) SELF=$(dirname "$SELF")/$_l ;; esac
 done
-FLEET_GOAL_LIB=$(dirname "$SELF")/../lib  # `wait` and the check for the real records read it
+FLEET_GOAL_LIB=$(dirname "$SELF")/../lib  # `wait`, a `tools` answer and the check for the real records read it
 export FLEET_GOAL_LIB
 
 exec python3 - "$@" <<'PY'
@@ -60,6 +62,7 @@ import datetime
 import json
 import os
 import re
+import subprocess
 import sys
 
 _lib = os.path.realpath(os.environ['FLEET_GOAL_LIB'])
@@ -107,6 +110,14 @@ def parse_flags(rest, allowed):
         else:
             die('unknown arg ' + a)
     return out
+
+
+def tool_names():
+    """What a worker's tool answer may name, mcp:NAME aside: lib/fleet_tools.py has the one table."""
+    if os.environ['FLEET_GOAL_LIB'] not in sys.path:
+        sys.path.insert(0, os.environ['FLEET_GOAL_LIB'])
+    import fleet_tools
+    return ['all'] + list(fleet_tools.GROUPS) + list(fleet_tools.CLAUDE_ONLY)
 
 
 def validate(path, keep=None):
@@ -187,6 +198,14 @@ def _validate(path, keep):
     for i, t in enumerate(kt):
         if t not in KEEP_TOOLS:
             return 'keepTools[%d]: must be one of %s' % (i, '|'.join(KEEP_TOOLS))
+    if 'tools' in d:
+        tl = d['tools']
+        if not isinstance(tl, list) or not tl:
+            return 'tools: must be a non-empty list of names, like ["base", "web"] (not sure? ["all"])'
+        good = tool_names()
+        for i, t in enumerate(tl):
+            if not isinstance(t, str) or not (t in good or re.match(r'^mcp:[^\s,]([^,]*[^\s,])?$', t)):
+                return 'tools[%d]: must be one of %s or mcp:NAME (not sure? all)' % (i, ', '.join(good))
     ct = d.get('costTag')
     if 'costTag' in d and (not isinstance(ct, str) or not ct or re.search(r'[\s,=]', ct)):
         return 'costTag: must be a non-empty string without spaces, commas or ='
@@ -247,7 +266,7 @@ def gate_ids(d):
 def cmd_new(args):
     if not args:
         die('usage: fleet-goal new <goal.json> --goal "<text>" [--report-to NAME] [--complexity N] [--parent REF]'
-            ' [--bundle-reason R] [--decision Qn[,Qn]]')
+            ' [--bundle-reason R] [--decision Qn[,Qn]] [--tools a,b]')
     path, rest = args[0], args[1:]
     decs, kept, i = [], [], 0
     while i < len(rest):  # --decision repeats, so it is taken out before parse_flags
@@ -260,7 +279,7 @@ def cmd_new(args):
             kept.append(rest[i])
             i += 1
     rest = kept
-    fl = parse_flags(rest, ('--goal', '--report-to', '--complexity', '--parent', '--bundle-reason'))
+    fl = parse_flags(rest, ('--goal', '--report-to', '--complexity', '--parent', '--bundle-reason', '--tools'))
     extra = {}
     if decs:
         ids = []
@@ -276,6 +295,12 @@ def cmd_new(args):
         if not ids:
             die('--decision needs call ids like Q123')
         extra['authorizedBy'] = ids
+    if '--tools' in fl:
+        extra['tools'] = [x.strip() for x in fl['--tools'].split(',')]
+        good = tool_names()
+        bad = [x for x in extra['tools'] if x not in good and not re.match(r'^mcp:\S', x)]
+        if bad:
+            die('--tools: unknown name %r; take %s or mcp:NAME (not sure? all)' % (bad[0], ', '.join(good)))
     if '--complexity' in fl:
         if not re.match(r'^(10|[1-9])$', fl['--complexity']):
             die('--complexity must be a whole number from 1 to 10')
@@ -619,7 +644,17 @@ def cmd_wait(args):
         wd = os.path.join(state_root(), 'goal-wait')
         if not os.path.isdir(wd):
             os.makedirs(wd)
-        tmp = os.path.join(wd, '.%s.%d.tmp' % (name, os.getpid()))
+        tmp, cli, of = os.path.join(wd, '.%s.%d.tmp' % (name, os.getpid())), None, None
+        try:  # issue #1172: Codex's re-arm types the goal, but not over one that a person cleared or changed since
+            with open(os.path.join(state_root(), 'roster.json')) as fh:
+                row = json.load(fh)[name]
+            cli = row.get('cli')
+            if cli == 'codex':
+                sys.path.insert(0, os.environ['FLEET_GOAL_LIB'])
+                import fleet_codex_goal
+                of = fleet_codex_goal.goal_row(name, row.get('session_id'))
+        except Exception:
+            pass  # not known: the re-arm goes on as before
         with open(tmp, 'w') as fh:
             m = {'lane': name, 'goal': os.path.abspath(path), 'calls': ids, 'at': now(),
                  'reportTo': d.get('reportTo') or '', 'goalMtime': os.path.getmtime(path)}
@@ -627,6 +662,8 @@ def cmd_wait(args):
                 m['holds'] = dict((i, holds[i]) for i in ids if i in holds)
                 if all(i in holds and str(reasons.get(i)).strip().lower() == 'fleet resume' for i in ids):
                     m['resume'] = True  # issue #1053: fleet resume itself re-arms it
+            if of:
+                m['codexGoal'] = [row.get('session_id'), of[-1]]
             if loop_key:  # issues #272, #273: a wake for this loop re-arms; tick parks while the loop still waits
                 m.update({'prLoop': loop_key, 'prLoopState': loop_state})
             if shared:  # issue #496
@@ -635,6 +672,13 @@ def cmd_wait(args):
             fh.write('\n')
         os.rename(tmp, os.path.join(wd, name + '.json'))
         print('re-arm: the next message to %s types this goal back' % name)
+        try:  # issue #1172: Codex and OpenCode go on with a goal by themselves, so it stops until the wait is over
+            if cli in ('codex', 'opencode'):
+                apply = os.path.join(os.environ['FLEET_GOAL_LIB'], 'fleet_tools_apply.py')
+                subprocess.run([sys.executable, apply, 'wait-pause', name], env=dict(os.environ, FLEET_STATE=state_root()),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, ValueError, KeyError, AttributeError, subprocess.SubprocessError):
+            pass  # the wait stands; the goal only isn't stopped
 
 
 def cmd_condition(args):

@@ -21,10 +21,13 @@
   fleet roles claude-window             the CLAUDE_CODE_AUTO_COMPACT_WINDOW a Claude launch exports (issue #603): the
                                         Claude threshold plus Claude's 33000 autocompact buffer, so the lane compacts
                                         at the threshold (on a model whose window is smaller, at its window minus 33000)
-  fleet roles mcp-deny ROLE             the JSON list of MCP server names [mcp_deny] leaves out of ROLE's Claude lanes
+  fleet roles mcp-deny ROLE             the JSON list of MCP server names [mcp_deny] leaves out of ROLE's lanes
                                         (issue #920; [] when none); the launcher merges it as deniedMcpServers
   fleet roles keep-tools ROLE           the JSON list of what [keep_tools] brings back for a Claude desk (issue #920;
                                         [] when none); the launcher then doesn't turn those off
+  fleet roles mcp-deny --strict ROLE    the same list for a worker or a probe, but a file that can't be read or a mistake
+                                        that could hide a [mcp_deny] entry is an error: exit 1, nothing on stdout, one
+                                        `roles.toml:LINE: key K: why` line each. It also takes the key `probe`
   fleet roles check [--json]            validate the file: exit 0 valid or no file, 1 with one
                                         `roles.toml:LINE: key K: why` line per bad key (issue #676)
   (`fleet doctor roles` runs the same check next to the install findings.)
@@ -71,6 +74,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
                                                  # Claude lane moves a longer shell command to the background
   claude_background_tasks = "off"                # issue #1099: on (kit default) | off: the same for a subagent; off for
                                                  # either: as your own settings say
+  lean_probe = "off"                             # issue #1130: on (kit default) | off: probes start on short rules, not
+                                                 # the home files, once <config dir>/probe-rules.md exists
   tmux_rgb = "on"                                # issue #855: off (kit default) | on: 24-bit color for xterm-256color
                                                  # viewers (mosh, Blink): terminal-features xterm-256color:RGB, on a
                                                  # fleet tmux server of its own only
@@ -112,7 +117,7 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
   threshold = 150000
 
-  [mcp_deny]             # issue #920: MCP servers this box leaves out of a Claude role's lanes (merged into the lane's
+  [mcp_deny]             # issue #920: MCP servers this box leaves out of a role's lanes (merged into the lane's
   decide = ["oss-search"]  # --settings as deniedMcpServers); a role key or default; the fleet server can't be listed
 
   [keep_tools]           # issue #920: tools the kit turns off for a Claude desk that this box wants back there; a desk
@@ -176,6 +181,7 @@ The parser reads the TOML subset above (tables, strings, a string list, comments
 import json
 import os
 import re
+import stat
 import sys
 sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
 import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
@@ -290,7 +296,7 @@ TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_
        "account_rollover_at",
        "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "tmux_ctrl_z", "tmux_rgb", "tmux_mouse",
        "claude_fullscreen", "claude_background_ms", "claude_background_tasks", "info_pane_tint", "info_lane_order",
-       "artifact_tool", "decide_was_this_you", "pr_merge_check")
+       "artifact_tool", "decide_was_this_you", "pr_merge_check", "lean_probe")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
 # issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
@@ -317,7 +323,8 @@ KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens
            "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`", "tmux_ctrl_z": "block",
             "tmux_rgb": "off", "tmux_mouse": "off", "claude_fullscreen": "on", "claude_background_ms": 2000,
             "claude_background_tasks": "on", "info_pane_tint": "#18202e", "info_lane_order": "working-first",
-            "artifact_tool": "off", "decide_was_this_you": "on", "pr_merge_check": "off"}
+            "artifact_tool": "off", "decide_was_this_you": "on", "pr_merge_check": "off",
+            "lean_probe": "on"}
 # issue #726: info_pane_tint, the colours tmux takes for the info pane's focus background (lowercased; none is off)
 TINT_NAMES = tuple(b + c for b in ("", "bright") for c in ("black", "red", "green", "yellow", "blue", "magenta", "cyan",
                                                             "white"))
@@ -530,7 +537,8 @@ def _validate_night_keys(top, s):
     deska_burn_pane (issue #659: deska_info_pane, its new name, and info_pieces_off); issue #647: tmux_prefix2; issue
     #796: tmux_ctrl_z; issue #855: tmux_rgb; issue #726: info_pane_tint; issue #898: info_lane_order;
     issue #976: artifact_tool; issue #1093: decide_was_this_you; issue #1071: tmux_mouse, claude_fullscreen;
-    issue #1099: claude_background_ms, claude_background_tasks; issue #1110: pr_merge_check."""
+    issue #1099: claude_background_ms, claude_background_tasks; issue #1110: pr_merge_check;
+    issue #1130: lean_probe."""
     k = "tmux_prefix2"
     if k in top:
         v, n = top[k]
@@ -587,6 +595,12 @@ def _validate_night_keys(top, s):
         if v not in ("on", "off"):
             raise RolesError(n, k, "on or off (a Claude lane moves a long subagent to the background, or as your own "
                                    "Claude settings say)")
+        s[k] = v
+    k = "lean_probe"  # issue #1130
+    if k in top:
+        v, n = top[k]
+        if v not in ("on", "off"):
+            raise RolesError(n, k, "on or off (probes start on short rules instead of the home files, or with all of them)")
         s[k] = v
     k = "tmux_rgb"  # issue #855
     if k in top:
@@ -1055,7 +1069,7 @@ def validate(doc):
         s["cache"] = {k: v for k, (v, _) in t.items()}
     if "mcp_deny" in doc:
         t = doc["mcp_deny"]
-        _role_keys(t, "mcp_deny", ROLES)
+        _role_keys(t, "mcp_deny", ROLES + ("probe",))
         for k, (v, n) in t.items():
             if not isinstance(v, list) or not all(isinstance(x, str) and _MCP_NAME.match(x) for x in v):
                 raise RolesError(n, "mcp_deny.%s" % k, "a list of MCP server names, e.g. [\"oss-search\"]")
@@ -1169,7 +1183,7 @@ def _per_role(s, setting, role):
 
 
 def mcp_deny(role, settings=None):
-    """Issue #920: the MCP server names [mcp_deny] leaves out of ROLE's Claude lanes (role key, else default), [] when
+    """Issue #920: the MCP server names [mcp_deny] leaves out of ROLE's lanes (role key, else default), [] when
     none. Deduped, file order kept."""
     s = load(warn=False)[0] if settings is None else settings
     v = _per_role(s, "mcp_deny", role) or []
@@ -1180,6 +1194,131 @@ def keep_tools(role, settings=None):
     """Issue #920: what [keep_tools] brings back for a Claude desk (its key, else default), [] when none."""
     s = load(warn=False)[0] if settings is None else settings
     return list(dict.fromkeys(_per_role(s, "keep_tools", role) or [])) if role in KEEP_TOOLS_ROLES else []
+
+
+STRICT_ROLES = ("worker", "probe")
+STRICT_KEEP = MCP_KEEP + ("fleet-probe",)  # the fleet's own servers, in any spelling
+_MENTIONS_DENY = re.compile(r"mcp[^A-Za-z0-9]*deny", re.I)
+# Not allowed in the file at all: control characters (a UTF-16 file is full of them), and what str.splitlines takes for
+# the end of a line where TOML doesn't.
+_ODD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]|\r(?!\n)")
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|' + r"'[^']*'")
+# A line, its quoted strings emptied: `key = value`, where only one whole list has brackets.
+_STRICT_LINE = re.compile(r'(?:[A-Za-z0-9_.-]+|"")\s*=(?:[^\[\]]*|\s*\[[^\[\]]*\])')
+
+
+def norm_server(name):
+    """Server names are compared like this: Claude and OpenCode both rewrite the odd characters of a name."""
+    return re.sub(r"[^a-z0-9]", "_", name.lower())
+
+
+class McpDenyError(Exception):
+    """mcp_deny_strict can't vouch for the list. findings: the RolesErrors, or one string when the file can't be read."""
+
+    def __init__(self, file, findings):
+        self.file, self.findings = file, findings
+        Exception.__init__(self, "\n".join(
+            "%s:%s: key %s: %s" % (file, e.line, e.key, e.why) if isinstance(e, RolesError) else "%s: %s" % (file, e)
+            for e in findings))
+
+
+def _read_strict(p):
+    """The text of roles.toml, "" when there is none. A link to nowhere is not "none": the human meant a file."""
+    try:
+        if stat.S_ISFIFO(os.stat(p).st_mode):
+            raise McpDenyError(p, ["can't read: it is a pipe"])
+        with open(p, encoding="utf-8", newline="") as f:
+            return f.read()
+    except FileNotFoundError:
+        d = os.path.abspath(p)
+        while d != os.path.dirname(d):
+            if os.path.islink(d) and not os.path.exists(d):
+                raise McpDenyError(p, ["can't read: %s is a link to a file that is gone" % d])
+            d = os.path.dirname(d)
+        return ""
+    except (OSError, ValueError) as e:  # not UTF-8 is a ValueError
+        raise McpDenyError(p, ["can't read: %s" % e])
+
+
+def _about_keep_tools(value):
+    """Does this list name something [keep_tools] takes? Then it is a mistake there, not [mcp_deny]'s list."""
+    return any(x.strip(" \t\"'") in KEEP_TOOLS for x in value.strip("[] \t").split(","))
+
+
+def _mcp_deny_findings(text, role=None):
+    """(the raw [mcp_deny] table, every RolesError that could hide or change one of its entries).
+
+    Its own check, not a filter over validate_lenient, which drops what it can't use. A bad header anywhere counts: its
+    keys go nowhere, and it may be the misspelled [mcp_deny]. So does any line that is neither a header nor one whole
+    `key = value`, any mention of the name outside its table, and any line that may be the table under a wrong name with
+    no header: a dotted key, a `{...}` value, and above the first header a role's key or an unknown key with a list.
+    Under another good table it is a worker's, a probe's or the default list that isn't about [keep_tools] tools: no
+    table but these two takes a list per role."""
+    odd = _ODD_CHARS.search(text)
+    if odd:
+        return {}, [RolesError(text.count("\n", 0, odd.start()) + 1, ascii(odd.group()),
+                               "this character can't be in the file: it can hide a line")]
+    found = []
+    doc = parse(text, found)
+    listed = doc.get("mcp_deny", {})
+    # a stray `default` list hides nothing from a role with a list of its own; without a role, from any of the two
+    has_deny = "default" in listed or all(r in listed for r in ((role,) if role else STRICT_ROLES))
+    lines, table, bad = [_strip_comment(raw) for raw in text.splitlines()], None, []
+    for n, s in enumerate(lines, 1):
+        errors = [e for e in found if e.line == n]
+        header = s.startswith("[")
+        if header:
+            table = None if errors else s.strip("[] \t")
+        if errors and (header or table == "mcp_deny" or _MENTIONS_DENY.search(s)):
+            bad += errors
+        elif s and not header and ('"""' in s or "'''" in s or "\\" in s.split("=", 1)[0]
+                                   or not _STRICT_LINE.fullmatch(_QUOTED.sub('""', s))):
+            bad.append(RolesError(n, s, "not one whole `key = value` line, so it may be a broken table header"))
+        elif s and not header:
+            key, _, value = (x.strip() for x in s.partition("="))
+            bare = key.strip("\"'")
+            if "." in key or value.startswith("{") or (table is None and bare not in TOP and (
+                    value.startswith("[") or bare in ROLES + ("probe", "default"))):
+                bad.append(RolesError(n, key, "this may be a misspelled [mcp_deny]: the list goes in that table, one "
+                                              "key per role"))
+            elif table not in (None, "mcp_deny") and value.startswith("[") and value.strip("[], \t") and (
+                    bare in STRICT_ROLES or (bare == "default" and not has_deny)) and not _about_keep_tools(value):
+                bad.append(RolesError(n, "%s.%s" % (table, bare), "this may be [mcp_deny]'s list without its header: "
+                                                                  "the list goes in that table, one key per role"))
+    for t, keys in doc.items():
+        for k, (_, n) in keys.items():
+            if t != "mcp_deny" and _MENTIONS_DENY.search(k):
+                bad.append(RolesError(n, k, "the list goes in a [mcp_deny] table, one key per role"))
+    deny = doc.get("mcp_deny", {})
+    keep = [norm_server(x) for x in STRICT_KEEP]
+    for k, (v, n) in deny.items():
+        if k not in ROLES + ("probe", "default"):
+            why = "unknown role (roles: %s, or default)" % ", ".join(ROLES + ("probe",))
+        elif not isinstance(v, list) or not all(
+                isinstance(x, str) and _MCP_NAME.fullmatch(x) and not x.lower().startswith("mcp:") for x in v):
+            why = "a list of MCP server names, e.g. [\"oss-search\"], without mcp: in front"
+        elif any(norm_server(x) in keep for x in v):
+            why = "the fleet's own server (the mesh) stays on"
+        else:
+            continue
+        bad.append(RolesError(n, "mcp_deny.%s" % k, why))
+    return deny, sorted(bad, key=lambda e: e.line)
+
+
+def mcp_deny_strict(role):
+    """mcp_deny for a worker or a probe that fails closed: McpDenyError when the file can't be read or parsed, or when a
+    mistake could hide a [mcp_deny] entry. A mistake elsewhere in the file is not an error here."""
+    if role not in STRICT_ROLES:
+        raise ValueError("--strict is for %s" % " and ".join(STRICT_ROLES))
+    p = path()
+    text = _read_strict(p)
+    try:
+        deny, bad = _mcp_deny_findings(text, role)
+    except ValueError as e:  # e.g. a number too long to read
+        raise McpDenyError(p, ["can't read: %s" % e])
+    if bad:
+        raise McpDenyError(p, bad)
+    return list(dict.fromkeys((deny.get(role) or deny.get("default") or ([], 0))[0]))
 
 
 def _cli_value(s, setting, role, cli):
@@ -1662,15 +1801,31 @@ def retired_line(names, desks):
 def check():
     """(ok, lines): lines name the file, then each finding as `roles.toml:LINE: key K: why`."""
     p = path()
+    stops, who = [], {}  # first what stops worker and probe starts (mcp_deny_strict), then the rest
+    for role in STRICT_ROLES:
+        try:
+            mcp_deny_strict(role)
+        except McpDenyError as e:
+            if not isinstance(e.findings[0], RolesError):
+                return False, str(e).splitlines() + ["no worker or probe starts until this is mended"]
+            for x in e.findings:
+                if (x.line, x.key, x.why) not in who:
+                    stops.append(x)
+                who.setdefault((x.line, x.key, x.why), []).append(role)
+    stops.sort(key=lambda x: x.line)
     if not os.path.exists(p):
         return True, ["no %s: the kit defaults apply" % p]
     try:
         with open(p) as f:
             _, findings, doc = read(f.read())
-    except (OSError, UnicodeDecodeError) as e:
+    except (OSError, ValueError) as e:
         return False, ["%s: can't read: %s" % (p, e)]
-    if findings:  # issue #676: every bad key, each ignored on its own while the rest of the file applies
-        return False, ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why) for e in findings] + retired_warnings(p, doc)
+    if stops or findings:  # issue #676: every bad key, each ignored on its own while the rest of the file applies
+        lines = ["%s:%s: key %s: %s; no %s starts until this is mended" % (
+            p, e.line, e.key, e.why, " or ".join(who[(e.line, e.key, e.why)])) for e in stops]
+        seen = {e.line for e in stops}
+        lines += ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why) for e in findings if e.line not in seen]
+        return False, lines + retired_warnings(p, doc)
     return True, ["%s: valid" % p] + retired_warnings(p, doc) + _cache_warnings_safe()
 
 
@@ -1814,9 +1969,18 @@ def main(argv):
         print("\t".join(cols))
         return 0
     if verb == "mcp-deny":  # issue #920: the JSON list the launcher merges into a Claude lane's deniedMcpServers
-        if len(rest) != 1:
-            sys.stderr.write("usage: fleet roles mcp-deny ROLE\n")
+        strict = "--strict" in rest
+        rest = [a for a in rest if a != "--strict"] if strict else rest
+        if len(rest) != 1 or (strict and rest[0].lower() not in STRICT_ROLES):
+            sys.stderr.write("usage: fleet roles mcp-deny %s\n" % ("--strict worker|probe" if strict else "ROLE"))
             return 2
+        if strict:
+            try:
+                print(json.dumps(mcp_deny_strict(rest[0].lower())))
+                return 0
+            except McpDenyError as e:
+                sys.stderr.write("%s\n" % e)
+                return 1
         s, _, _ = load()
         print(json.dumps(mcp_deny(rest[0].lower(), s)))
         return 0

@@ -131,8 +131,8 @@ def _markdown(d, tops, deep):
             if os.path.isdir(p):
                 if deep:
                     yield from walk(p, rel + n + "/", above | {real})
-            elif n.endswith(".md"):
-                yield rel + n[:-3], p
+            elif n.lower().endswith(".md"):  # a Mac's disk doesn't tell .MD from .md, nor does OpenCode there
+                yield rel + (n[:-3] or n), p
 
     for top in tops:
         yield from walk(os.path.join(d, top), "", frozenset())
@@ -143,12 +143,97 @@ def front(path):
     m = re.match(r"\s*---[ \t]*\r?\n([\s\S]*?)\r?\n---", _text(path) or "")
     out = {}
     for line in (m.group(1).splitlines() if m else ()):
-        k = re.match(r"""["']?([A-Za-z_]+)["']?\s*:\s*(.*?)\s*$""", line)
+        k = re.match(r"""["']?([A-Za-z_]+)["']?\s*:(.*)""", line)
         if k:
-            v = k.group(2)
+            v = k.group(2).strip()
             q = re.match(r"""(["'])(.*?)\1""", v)
-            out[k.group(1)] = q.group(2) if q else re.sub(r"\s+#.*$", "", v)
+            out[k.group(1)] = q.group(2) if q else re.sub(r"(?<!\s)\s+#.*$", "", v)
     return out
+
+
+NAME = re.compile(r"""(["']?)name\1([\s\ufeff]*):(.*)""")  # any blank: OpenCode's second reading takes them all
+# what else a line of YAML can start with that may turn out to be the key `name`
+HIDDEN = re.compile(r"""\?|\{|<<|&\S|!(?!\[)\S*(?:\s|$)|\*\S+\s*:|\[.*\]\s*:|"[^"]*\\""")
+# lines that end with no quote, bracket or tag open, so a `name:` line below them is a key of its own. Every other line
+# only costs one more name, so this list stays short.
+_VALUE = r"""(?:[|>][+-]?|"[^"\\]*"|'[^']*'|\[[^][{}"'#]*\]|\{[^][{}"'#]*\})[ \t]*(?:[ \t]\#.*)?"""
+_KEY = r"""(?:[\w.][\w./*-]*|"[\w./* -]+"|'[\w./* -]+')[ \t]*:"""
+_WORD = r"""[^][\s"'{}&!*|>?%@`#,:-]"""
+PLAIN = re.compile(r"""%s(?:[ \t]+(?:%s|%s.*)?)?|[ \t]+(?:-[ \t]+)?(?:%s(?:[ \t]+|$))?(?:%s|%s(?:[^:]|:(?![ \t]|$))*)?"""
+                   % (_KEY, _VALUE, _WORD, _KEY, _VALUE, _WORD))
+
+
+def maybe_names(path, name):
+    """(names, sure): every name OpenCode 1 may give the agent of a markdown file, for a rule on each. Python has no YAML
+    reader, so this doesn't try to be one: any line that could be the name counts, and the path's own name (name) too,
+    unless there is one such line and all above it are PLAIN. Not sure: a name can be written there in a way this doesn't
+    see, and the file may have rules."""
+    try:
+        with open(path, "rb") as f:
+            text = f.read().decode("utf-8", "replace").lstrip("\ufeff")
+    except OSError:
+        return [name], True  # OpenCode can't read it either
+    m = re.match(r"\s*---(?!-)([^\n]*)(?:\n|$)", text)
+    if not m:
+        return [name], True
+    if m.group(1).strip():
+        return [name], False  # another language than YAML
+    head = re.split(r"(?m)^---", text[m.end():], maxsplit=1)[0]
+    lines = [x for x in re.split(r"\r\n|\n|\r", head) if x.strip(" \t") and x[0] != "#"]
+    names, sure, plain, first = [], True, True, True
+    for n, x in enumerate(lines):
+        note = x.lstrip(" \t")[0] == "#"
+        if first and x[0] in " \t" and not note:
+            sure = False
+        if x[0] == "\t":
+            x = x.lstrip(" \t")  # a tab is no indent in YAML: the key is a top-level one
+        if HIDDEN.match(x):
+            sure = False
+        first = first and note
+        k = NAME.match(x)
+        if not k:
+            plain = plain and (bool(names) or note or PLAIN.fullmatch(x) is not None)
+            continue
+        gap, value = k.group(2), k.group(3)
+        # no key without a blank behind the colon or with an odd one before it, unless OpenCode reads it again
+        plain = plain and value[:1] in ("", " ", "\t") and not gap.strip(" \t")
+        got = _scalar(value)
+        rest = (lines[i] for i in range(n + 1, len(lines)))
+        below = next((y for y in rest if ":" in value or y.lstrip(" \t")[0] != "#"), "-")
+        if not got or below[0] in " \t":
+            sure = False
+        names += got
+    if len(names) != 1 or not plain:
+        names.append(name)
+    rules = re.search(r"permission|tools|\\[uxU\r\n]|!!|(?m:^[ \t]*\?)", head)
+    return list(dict.fromkeys(names)), sure or not rules
+
+
+def _scalar(v):
+    """What a one-line YAML value may be read as: none when that takes a YAML reader. OpenCode reads a file that is no valid
+    YAML a second time, with every value that has a colon in it as it stands, its comment included."""
+    raw = v.strip(" \t")
+    q = re.fullmatch(r"""(?:"([^"\\]+)"|'((?:[^']|'')+)')(?:[ \t]+#.*)?""", raw)
+    if q:
+        return [q.group(1) or q.group(2).replace("''", "'")]
+    v = re.sub(r"(?<![ \t])[ \t]+#.*$", "", raw)
+    if any(c == "\ufeff" or c.isspace() and c != " " for c in raw):
+        return []
+    if not v or v[0] in "-?:,[]{}#&*!|>'\"%@`.~+" or re.search(r":( |$)", v):
+        return []
+    if v.lower() in ("null", "true", "false"):
+        return []
+    if re.fullmatch(r"0[xXoObB][\da-fA-F_]*|\d[\d_.,:eETZtz+ -]*", v) and not re.fullmatch(r"[1-9]\d{0,14}", v):
+        return []  # a number or a date, which YAML writes in its own way
+    return [v] + ([raw] if raw != v and ":" in raw else [])
+
+
+def agent_names(name, head, gen=""):
+    """What OpenCode calls the agent of a markdown file. v1 lets its front matter (head) name it, v2 always uses the path
+    (name). A generation nobody knows: both."""
+    if not head.get("name"):
+        return [name]
+    return {"v1": [head["name"]], "v2": [name]}.get(gen, [name, head["name"]])
 
 
 def _managed(env):

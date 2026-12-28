@@ -58,19 +58,23 @@ def _left(end):
     return left
 
 
-def _ask(port, path, end, directory=None, missing=None, body=None, absent=None):
+def _ask(port, path, end, directory=None, missing=None, body=None, absent=None, method=None, connected=None):
     """The JSON at path, by the deadline end (time.monotonic), or ServerError. It talks to 127.0.0.1 over its own socket, so
     proxy settings don't apply and a redirect is only another status that is not 200. missing: the reason for a 404.
-    body: POST this as JSON instead of a GET. absent: the answer for a route this version doesn't have (a 404, or its web page)."""
+    body: POST this as JSON instead of a GET (method: another one, PATCH). absent: the answer for a route this version doesn't have (a 404, or its web page).
+    connected: called once the connection stands, right before anything is sent; without that call nothing went out."""
     data = b"" if body is None else json.dumps(body).encode("ascii")
+    method = method or ("GET" if body is None else "POST")
     try:
         if directory is not None:
             path += "?directory=" + quote(directory, safe="")
         with socket.create_connection(("127.0.0.1", int(port)), timeout=_left(end)) as sock:
+            if connected:
+                connected()
             sock.sendall(("%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAccept: application/json\r\nConnection: close\r\n%s\r\n"
-                          % ("GET" if body is None else "POST", path, int(port),
+                          % (method, path, int(port),
                              "Content-Type: application/json\r\nContent-Length: %d\r\n" % len(data) if data else "")).encode("ascii") + data)
-            with http.client.HTTPResponse(_Wire(sock, end), method="GET" if body is None else "POST") as r:
+            with http.client.HTTPResponse(_Wire(sock, end), method=method) as r:
                 r.begin()
                 status, reply = r.status, r.read() if r.status == 200 else b""
                 page = r.status == 200 and (r.getheader("Content-Type") or "").lower().startswith("text/html")

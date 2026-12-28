@@ -617,6 +617,8 @@ class PollerCLI(unittest.TestCase):
         def fixture_port(match):
             return ports.setdefault(match[0], "http://127.0.0.1:PORT%d" % (len(ports) + 1))
         text = json.dumps(result).replace(str(self.state), "<state>")
+        # The captures are older than the word that says that nobody gave a tool answer (issue #1168).
+        text = text.replace(r'\"--tools-unanswered\", ', "")
         return json.loads(re.sub(r"http://127\.0\.0\.1:[0-9]+", fixture_port, text))
 
     def assert_legacy_parity(self, label, run):

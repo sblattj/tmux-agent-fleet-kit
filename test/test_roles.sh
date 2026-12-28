@@ -22,6 +22,7 @@ for r in $ROLES; do
   case $r in route) w=$want_orch ;; decide|watch|learn|auth|browse|listen|outbox|inbox) w=$want_desk ;; worker) w=$want_work ;; esac
   w=$(jq -cn --argjson w "$w" --arg v "$(ob_denied "$r")" '$w + [$v | split(" ")[] as $x | ("fleet","tafk") | "Bash(\(.) outbox \($x):*)"]')
   [ "$r" != inbox ] || w=$(jq -cn --argjson w "$w" --argjson o "$want_inbox" '$w + $o')  # issue #345
+  [ "$r" = route ] || w=$(jq -c '(index("Bash(tafk park:*)") + 1) as $i | .[:$i] + [("add", "deny") as $x | ("fleet", "tafk") | "Bash(\(.) tools \($x):*)"] + .[$i:]' <<< "$w")  # issue #1135
   t "$r.claude.json parses with only permissions.deny and hooks (the five desks: plus a short skills listing, and advisor off but on route and auth, #920 #930 #937)" jq -e --arg r "$r" '({SLASH_COMMAND_TOOL_CHAR_BUDGET: "3000"} as $s | ($s + {CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1"}) as $a | {route: $s, auth: $s, decide: $a, outbox: $a, inbox: $a}[$r]) as $e | (keys == (if $e then ["env","hooks","permissions"] else ["hooks","permissions"] end)) and (.permissions|keys == ["deny"]) and .env == $e' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json settings deny is only AskUserQuestion (#88; decide, outbox and inbox also deny the Agent tool, Task its -p name)" jq -e --arg r "$r" '.permissions.deny == (if ["decide","outbox","inbox"] | index($r) then ["AskUserQuestion","Agent","Task"] else ["AskUserQuestion"] end)' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json has no rule that turns off the dangerous-rm waiver (#88)" python3 "$G" check "$ROOT/roles/$r.claude.json"
@@ -31,7 +32,7 @@ for r in $ROLES; do
   [ "$r" != decide ] || t "decide.claude.json waits for the stopped-turn signal (StopFailure, asyncRewake, #374)" jq -e '(.hooks.StopFailure|length == 1) and (.hooks.StopFailure[0].hooks[0]|.asyncRewake == true and .timeout == 777600 and (.command|test("fleet_stopped.py\" hook ")))' "$ROOT/roles/decide.claude.json"
   t "$r.claude.json records PR opens in the PR ledger (PostToolUse Bash, exit 0, issue #213)" jq -e '(.hooks.PostToolUse[2].matcher == "Bash") and (.hooks.PostToolUse[2].hooks[0].command|test("fleet_pr_ledger.py\" hook") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json adds skill add-ons via fleet_skill_local.py --hook (PostToolUse Skill, exit 0, issue #82)" jq -e '(.hooks.PostToolUse[1].matcher == "Skill") and (.hooks.PostToolUse[1].hooks[0].command|test("fleet_skill_local.py\" local --hook") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
-  t "$r.guard.json deny list is exact (the old --settings list minus AskUserQuestion, plus the outbox denies of #503)" jq -e --argjson w "$w" '.deny == ($w - ["AskUserQuestion"])' "$ROOT/roles/$r.guard.json"
+  t "$r.guard.json deny list is exact (the old --settings list minus AskUserQuestion, plus the outbox denies of #503 and the tools denies of #1135)" jq -e --argjson w "$w" '.deny == ($w - ["AskUserQuestion"])' "$ROOT/roles/$r.guard.json"
   t "control: $r guard list != a perturbed list" bash -c '! jq -e --argjson w "$1" ".deny == (\$w + [\"X\"])" "$2" >/dev/null' _ "$w" "$ROOT/roles/$r.guard.json"
   [ "$r" != listen ] || t "listen.claude.json arms the live-call watch: fleet_live_nudge.py hook on SessionStart startup|resume (issue #134, LISTEN since #208)" jq -e '(.hooks.SessionStart|length == 1) and (.hooks.SessionStart[0].matcher == "startup|resume") and (.hooks.SessionStart[0].hooks[0].command|test("fleet_live_nudge.py\" hook$"))' "$ROOT/roles/listen.claude.json"
   [ "$r" != learn ] || t "learn.claude.json logs each prompt for attested seen/review: fleet_learn_turns.py hook on UserPromptSubmit, exit 0 (issue #275)" jq -e '(.hooks.UserPromptSubmit|length == 1) and (.hooks.UserPromptSubmit[0].hooks[0].command|test("fleet_learn_turns.py\" hook") and endswith("exit 0"))' "$ROOT/roles/learn.claude.json"
@@ -448,6 +449,7 @@ t "#920 --env beats the desk's advisor switch and skills budget in the settings"
 t "#920 --env: the budget given is exported" has "$out" 'export SLASH_COMMAND_TOOL_CHAR_BUDGET=9000'
 t "#920 --env: the advisor value given is exported" has "$out" 'export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0'
 t "#920 --env beats DECIDE's advisor switch too" set_ok "$(dry --cli claude --role decide --dir "$T" --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0 N1 desk)" '.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "0"'
+: > "$rf920"  # a worker does not start on a [mcp_deny] with a mistake in it (#1135)
 # the settings env reaches the commands a desk runs: an ACP lane it launches starts from that env, so it is unset there. The desk's
 # settings name what they set there in FLEET_DESK_TRIM: a reopen clears FLEET_ROLE before it launches, so the role can't tell
 strips() { printf '%s\n' "$1" | grep '^unset CLAUDE_CODE_CHILD_SESSION ' | grep -q 'SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL FLEET_DESK_TRIM'; }
@@ -574,7 +576,7 @@ t "--role listener launch: no roster entry" bash -c '! jq -e "has(\"LST\")" "$1"
 for f in route.md route.codex.toml inbox.md inbox.codex.toml decide.md decide.codex.toml; do  # issue #967
   t "#967 roles/$f hands no browser task to the retired BROWSE desk" bash -c '! grep -q "to BROWSE" "$1"' _ "$ROOT/roles/$f"
 done
-t "#967 roles/route.md points browser work at a browser worker lane or a browser job" grep -q "needs browser.*fleet browser-job request" "$ROOT/roles/route.md"
+t "#967 roles/route.md points browser work at a browser worker lane or a browser job" grep -q "tools base,browser.*fleet browser-job request" "$ROOT/roles/route.md"
 
 # #973: the compaction steer keeps state persisted nowhere else and ends with the reload line
 for k in "shown-number map" "standing instructions" "read but not yet handled" "Reload the desk skill, then run fleet decisions queue --receipt before acting."; do

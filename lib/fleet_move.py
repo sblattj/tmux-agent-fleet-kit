@@ -74,7 +74,8 @@ def owned_panes(name, snap=None):
 
 def launch_files(name):
     return [state() / "launch" / (name + suffix) for suffix in
-            (".sh", ".txt", ".launch.json", ".agy-settings.json", ".mcp.json")] + [
+            (".sh", ".txt", ".launch.json", ".agy-settings.json", ".mcp.json",
+             ".tools.md")] + [
                 state() / "handoff" / (name + suffix) for suffix in (".md", ".goal.txt")
             ]
 
@@ -182,6 +183,12 @@ def move_plan(name, args):
     needs = row.get("needs") or ""
     if cli != "claude" and needs:
         raise Refused(f"{name} needs {needs}, supported on Claude Code; reopen it on Claude with fleet reopen {name}")
+    import fleet_tools_watch
+    if cli != "claude" and fleet_tools_watch.wants_browser(row):
+        why = no_browser(name, cli, row)
+        if why:
+            raise Refused(f"{name} was given the browser, and {cli} can't give it here: {why}. Nothing was closed or changed; "
+                          f"reopen it on {row.get('cli')} with fleet reopen {name}, or set the browser up for {cli} first")
     goal = row.get("goalFile")
     if not goal or not sid or not Path(row.get("dir") or "/dev/null").is_dir():
         raise Refused(f"{name} needs a goal file, saved session ID and existing working directory; see fleet ls")
@@ -193,6 +200,17 @@ def move_plan(name, args):
     if len(condition) > (3980 if cli == "kiro" else 4000):
         raise Refused("the goal condition and handoff path are too long; shorten the goal file path or its gate IDs")
     return rows, row, history, saved, cli, condition
+
+
+def no_browser(name, cli, row):
+    """Why a launch of the lane on CLI could not give it the browser, or None. The launcher's own dry run says so, since a
+    real start only drops a saved browser with a note."""
+    mcp = read(state() / "launch" / (name + ".launch.json"), {}).get("mcp") or {}  # the move takes these and the env along
+    flags = [x for flag, key in (("--mcp", "add"), ("--mcp-only", "only")) if mcp.get(key) for x in (flag, mcp[key])]
+    p = subprocess.run([BIN / "fleet", "launch", "--dry-run", "--cli", cli, "--dir", row.get("dir") or ".", "--needs", "browser",
+                        "--saved-env", "--tools-unanswered", *flags, name, "prompt", "x"], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+    m = re.search(r"--needs browser for [^:]*: (.*)", p.stderr)
+    return m[1].strip().rstrip(".") if p.returncode and m else None
 
 
 def settings(row):

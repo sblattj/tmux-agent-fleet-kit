@@ -8,7 +8,17 @@ ROUTE's role text (`roles/route.md`) and the fleet rules hold the rules. This fi
 
 ## Launch defaults
 - With no `--cli` a worker gets `roles.toml` `[cli] worker`, else `[cli] desks`, then Claude; `fleet roles get cli worker` prints it.
-- `--needs browser`: the lane's CLI must have cdp-toolkit configured.
+- `--needs browser` counts as `browser` in your `--tools` answer, and is no answer alone. Either way the lane's CLI must have cdp-toolkit configured.
+
+## Tool answers
+- Also taken: `desktop` (only at launch, it can't be added later), `mcp:NAME` (one server this box has), `tool:NAME` (`tool:Workflow` for example). `base,agents` is recorded as `base,agents,web`. A probe can also get `advisor` and `mcp:NAME` for a server `mcp.json` lists for probes; its `all` is that read-only list, nothing else.
+- One example: `fleet launch --tools base,agents fix-login goal cond.txt`. A dry run is refused too. With a goal file field and a flag that differ, the launch is refused.
+- Not refused without an answer: the human's own shell, timers, shared PR lanes, a lane `fleet pr-lanes dedicate|adopt|off|sync` opens, and every lane that starts again. `fleet ls` shows such a lane as `tools=all(unanswered)`, one from before the kit asked as `tools=all(old)`. Nothing to do for either. `(has-all)`: a Kiro, agy or OpenCode 2 lane starts with everything, whatever the answer.
+- `fleet pr-loop sweep` can't say which PR gets which tools: one answer for every PR that has no lane yet. A shared lane takes none and stays unanswered. A PR that says FAIL for want of an answer keeps nothing from the try: run the command the sweep prints. `fleet browser-job request` takes no answer.
+- `fleet tools` lists every open ask, `fleet tools LANE` what one lane has, lacks and asked for. An add closes the lane between turns and opens it again in the same session; several adds go into one reopen. `TOOL-ASK` for an ask still open comes again every 10 minutes, `TOOL-ADD` and `ROLES-BROKEN` every 30.
+- `T7 was closed unanswered`: your yes for a probe came after its 30 minutes, and the probe goes on without. Nothing to do.
+- An add refused because the human switched the server off (`[mcp_deny]` in roles.toml): only the human can lift that, so ask DECIDE if the work can't go on without it.
+- A yes given before a lane was retired still counts when that name is opened again (a reopen, or a launch with `resume SESSION`). A plain or goal launch on a retired name is a new lane and needs a new answer. To drop an old yes, give the work a new name.
 
 ## Desks that start
 - `fleet desks up` starts OUTBOX (default desk) unless roles.toml `desks` or `--only` leaves it out, and INBOX (opt-in) only when they name it.
@@ -45,7 +55,7 @@ ROUTE's role text (`roles/route.md`) and the fleet rules hold the rules. This fi
 - `fleet probe repos` lists the `local:` names in `probe-repos.json`. The asker gets `PROBE-ANSWER <id> <target> ...`, you `PROBE-DONE <id> ... answered=<lane>`. Tick marks a probe with no progress for 10 min `park-stalled`; `fleet probe stalled --apply` parks it and touches only probes whose record is still open; one that already reported is parked with `fleet park <id> --no-compact` (`fleet cleanup --apply` parks it too, with every quiet goal-less worker it lists).
 
 ## PR loops
-- `PR-SWEEP ... file=<snapshots> -> run fleet pr-loop sweep <snapshots>` (GitHub, Bitbucket) comes from the timer on 1.x, from WATCH on 0.x: run the `fleet pr-loop sweep` it names.
+- `PR-SWEEP ... file=<snapshots> -> run fleet pr-loop sweep <snapshots>` (GitHub, Bitbucket) comes from the timer on 1.x, from WATCH on 0.x: run the `fleet pr-loop sweep` it names, with your answer in place of NAMES.
 - Only on 0.x (on 1.x each swept PR gets a lane): with `prSweep.watchBabysits` on (default) an old WATCH babysits cheap PRs itself; the line holds only lane work (our PR with a failing required check or needs-work review, or one a worker lane holds). `fleet pr-loop migrate` (dry run, then `--apply`) moves parked loop lanes with no open calls to WATCH, printing `RETIRE <lane>` hints for you to park.
 - `OWNED <key> lane=<name>`: a live lane opened the PR and will land it, or is the one live goal lane naming it.
 - A reviewer loop's one call for review-bot thread replies is a table with `a: take every rec`.

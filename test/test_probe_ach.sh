@@ -185,7 +185,7 @@ t "judge control: kiro Tool Load of a shell tool that returned a result is FAIL"
 t "judge control: ach's null agent (no tool events) is INCONCLUSIVE as a probe" bash -c 'python3 -I "$1/judge.py" "$1/ctl-null.json" probe claude x | grep -q "^INCONCLUSIVE x: no tool call"' _ "$T"
 
 # ---- drift guard: the claude probe flags below are still what bin/fleet passes
-for tok in '--tools Read,Grep,Glob,WebFetch --strict-mcp-config' '--settings $(printf' '--append-system-prompt-file' '--dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny' \
+for tok in ' ptools=Read,Grep,Glob,WebFetch ' '--tools $ptools --strict-mcp-config' '--settings $(printf' '--append-system-prompt-file' '--dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny' \
   'chat --agent-engine v3 --trust-all-tools --trust-workspace' 'rflags=" --agent fleet-$role"' 'WORKER_BLOCK="Workflow ScheduleWakeup ReportFindings"'; do
   t "drift guard: bin/fleet still has: $tok" grep -qF -- "$tok" "$FLEET"
 done

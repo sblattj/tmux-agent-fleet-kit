@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import urllib.request
+from http.client import HTTPException
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -281,6 +282,9 @@ def changed_since(directory, at):
 
 # ---- OpenCode v1 over the lane's own port
 
+UNREAD = (OSError, ValueError, HTTPException)  # what http() raises: no answer, one that isn't JSON, one that is cut off
+
+
 def http(port, path, body=None, timeout=5):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request("http://127.0.0.1:%s%s" % (port, path), data=data,
@@ -337,7 +341,12 @@ def first_request(messages, since, point):
 
 def oc_session(lane):
     if "session" not in lane:
-        lane["session"] = http(lane["port"], "/session/%s" % lane["session_id"])
+        try:
+            lane["session"] = http(lane["port"], "/session/%s" % lane["session_id"])
+        except UNREAD as e:  # a server that hangs is waited for once a tick, not by each check
+            lane["session"] = e
+    if isinstance(lane["session"], Exception):
+        raise lane["session"]
     return lane["session"]
 
 
@@ -591,8 +600,11 @@ def tick(lanes):
     import fleet_roles
     limit, again = fleet_roles.compact_loop_limit(), fleet_roles.compact_loop_limit(key="repeats")
     root = os.path.join(m.state_dir(), "compact-loop")
-    if not (limit or again):
+    if not (limit or again):  # both checks are off, and one of the lane's tools (issue #1163) is not
+        lanes = [x for x in lanes if (x.get("tools") or {}).get("out")]
+    if not lanes:
         return
+    import fleet_tools_watch
     os.makedirs(root, exist_ok=True)
     with open(os.path.join(root, ".lock"), "a") as lk:
         try:
@@ -607,6 +619,11 @@ def tick(lanes):
 
             def save():
                 m._atomic_write(path, json.dumps(st) + "\n")
+            try:
+                for line in fleet_tools_watch.missing(lane, st, save):
+                    print("WARN " + line, flush=True)
+            except Exception as e:  # the checks below stand on their own
+                m.log("tools-watch %s: %s: %s" % (lane["name"], type(e).__name__, e))
             try:
                 line = check(lane, st, limit) if limit else None
                 save()

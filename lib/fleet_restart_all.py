@@ -49,6 +49,7 @@ if HERE not in sys.path:
 import fleet_move as mv  # noqa: E402
 import fleet_pause as fp  # noqa: E402
 import fleet_restart as fr  # noqa: E402
+import fleet_roles  # noqa: E402
 from fleet_left_running import agent_pid, commands, trees  # noqa: E402
 
 GO_ON = 7200  # seconds: a run that died is gone on with this long; after that only its stopped lanes are carried over
@@ -125,6 +126,11 @@ def cant(mesh, n, e, f):
         return "has no saved conversation yet"
     if mv.pending(n):
         return "its CLI move is not finished: fleet move %s --recover" % n
+    if (e.get("role") or "worker") in fleet_roles.STRICT_ROLES:
+        try:
+            fleet_roles.mcp_deny_strict(e.get("role") or "worker")
+        except fleet_roles.McpDenyError as x:
+            return "roles.toml may hide an [mcp_deny] entry, so it would not start again: %s" % " ".join(str(x).split())[:300]
     return kiro_signed_out(e) if e.get("cli") == "kiro" else None
 
 
@@ -1164,6 +1170,10 @@ def main(argv):
             return 2
         if os.path.lexists(fp.record_path()):
             print("FAIL a computer restart is open (%s): fleet restore brings that fleet back first" % fp.record_path(), file=sys.stderr)
+            return 1
+        broken = fr.roles_broken(desktop=False)
+        if broken:
+            print("FAIL nothing was stopped now: %s" % broken, file=sys.stderr)
             return 1
         if a.dry_run:
             return dry_run(a, me)

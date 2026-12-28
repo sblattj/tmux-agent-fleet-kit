@@ -250,6 +250,15 @@ class Export(Case):
         for word in (str(self.old.home), "11111111-2222", "%99", "4242", "session_id", "history", "a" * 32, "b" * 32, "old-lane"):
             self.assertNotIn(word, text)
 
+    def test_a_goal_that_the_kit_stopped_for_the_wait_travels(self):
+        self.old.fill()
+        self.old.lane("codex-waits", waits=True, row={"cli": "codex", "goalState": "stopped", "toolsHalt": {"id": "x", "wait": AT, "sid": "11111111-2222-3333-4444-555555555555"}})
+        self.old.lane("codex-other", waits=True, row={"cli": "codex", "goalState": "stopped", "toolsHalt": {"id": "x", "wait": AT, "sid": "another"}})
+        self.old.lane("codex-paused", waits=True, row={"cli": "codex", "goalState": "stopped"})  # by a person
+        doc, _ = self.export()
+        self.assertEqual([x["row"]["name"] for x in doc["lanes"]], ["ask-first", "codex-waits", "fix-login"])
+        self.assertNotIn("toolsHalt", json.dumps(doc))
+
     def test_all_parked_adds_the_unfinished_ones_only(self):
         self.old.fill()
         doc, _ = self.export("--all-parked")
