@@ -117,6 +117,123 @@ class Case(unittest.TestCase):
         return [t for w, t in self.told if w == who]
 
 
+class CodexTurns(Case):
+    """Issue #1175: Codex's goal begins the next turn by itself, also after `fleet-goal wait`. The rows are cut from a real
+    session of Codex 0.177.4. SID's wait began at second 100."""
+    SID = "01a2bc33-e3ef-72c0-a3fb-e40aa4868e56"
+    GOAL = '<codex_internal_context source="goal">\nContinue working toward the active thread goal.'
+
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.dir, "codex")
+        p = mock.patch.dict(os.environ, {"CODEX_HOME": self.home})
+        p.start()
+        self.addCleanup(p.stop)
+        self.kid = subprocess.Popen(["sleep", "300"])  # the lane's process: nothing runs under it
+        self.addCleanup(self.kid.wait)
+        self.addCleanup(self.kid.kill)
+        self.row = {"cli": "codex", "session_id": self.SID, "pid": self.kid.pid, "at": self.at(0), "resumedAt": None}
+        self.write(self.turn(10), self.end(99.5))
+
+    def at(self, s):
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(1798453800 + s)) + ".%03dZ" % (s % 1 * 1000)
+
+    def r(self, s, p, **more):
+        return dict({"timestamp": self.at(s), "type": "event_msg" if p["type"].startswith("t") else "response_item", "payload": p}, **more)
+
+    def turn(self, s, trigger="goal"):
+        return self.r(s, {"type": "task_started", "turn_id": "t%s" % s, "turn_attribution": {"turn_id": "t%s" % s, "turn_trigger": trigger}})
+
+    def end(self, s):
+        return self.r(s, {"type": "task_complete"})
+
+    def said(self, s, text=GOAL, client=False, by="harness"):
+        return self.r(s, {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+                          "internal_chat_message_metadata_passthrough": {"content_item_metadata": [{"provenance": {"type": by, "hook": False}}]}},
+                      metadata={"client_authored": client})
+
+    def write(self, *rows, sid=SID, meta=None):
+        d = os.path.join(self.home, "sessions", "2026", "12", "28")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "rollout-2026-12-28T02-30-47-%s.jsonl" % sid), "a") as f:
+            for r in ([self.r(0, dict({"type": "meta"}, **meta))] if meta else []) + list(rows):
+                f.write(json.dumps(r) + "\n")
+
+    def own(self, *between):
+        self.write(self.turn(101), self.said(101.1), *between)
+        self.write(self.end(120), self.turn(120), self.said(120.1), self.end(140))
+
+    def why(self):
+        return ap.newer_turn(self.row, self.at(100))
+
+    def test_its_goals_own_turns_are_nobodys(self):
+        self.assertIsNone(self.why())
+        self.own()
+        self.assertIsNone(self.why())
+
+    def test_a_message_in_between(self):
+        self.own()
+        self.write(self.turn(150, "user"), self.said(150.1, "go on with part 2", by="user"), self.end(160))
+        self.assertIn("a new turn", self.why())
+
+    def test_a_message_into_a_turn_of_its_own(self):
+        self.own(self.said(110, "go on with part 2", by="user"))
+        self.assertIn("a new turn", self.why())
+
+    def test_the_goals_words_from_somebody_else(self):
+        self.own(self.said(110, by="user"))
+        self.assertIn("a new turn", self.why())
+
+    def test_what_has_no_mark_counts(self):
+        for bad in (self.r(130, {"type": "task_started", "turn_id": "x"}), self.turn(130, "schedule"),
+                    self.r(130, {"type": "message", "role": "user", "content": [{"type": "input_text", "text": self.GOAL}]}),
+                    self.said(130, client=True), self.said(130, client=None), self.said(130, by="unknown"),
+                    self.r(130, {"type": "task_started", "turn_attribution": "goal"})):
+            with self.subTest(bad=bad):
+                shutil.rmtree(self.home)
+                self.write(self.turn(10), self.end(99.5))
+                self.own(bad)
+                self.assertTrue(self.why())
+
+    def test_a_turn_of_its_own_that_was_broken_off(self):
+        self.own(self.r(110, {"type": "turn_aborted", "reason": "interrupted"}))
+        self.assertIn("a new turn", self.why())
+
+    def test_a_session_file_that_cant_be_read(self):
+        self.own()
+        f = os.path.join(self.home, "sessions", "2026", "12", "28", "rollout-2026-12-28T02-30-47-%s.jsonl" % self.SID)
+        os.chmod(f, 0)
+        if os.geteuid():
+            self.assertIn("can't be read", self.why())
+        os.unlink(f)
+        self.assertIn("can't be found", self.why())
+
+    def test_a_command_that_a_turn_of_its_own_left_running(self):
+        self.own()
+        self.row["pid"] = os.getpid()  # its child, self.kid, began long after the wait
+        self.assertIn("command", self.why())
+        self.row["pid"] = 2 ** 30
+        self.assertIn("can't", self.why())
+
+    def test_a_helper_that_still_runs(self):
+        self.own()
+        meta = {"id": "help-1", "session_id": self.SID, "parent_thread_id": self.SID}
+        self.write(self.turn(125), sid="help-1", meta=meta)
+        self.assertIn("helper", self.why())
+        self.write(self.end(139), sid="help-1")
+        self.assertIsNone(self.why())
+        self.write(self.turn(125), sid="other", meta={"id": "other", "session_id": "somebody-else"})
+        self.assertIsNone(self.why())
+
+    def test_a_turn_of_its_own_that_begins_right_before_the_close(self):
+        self.own()
+        looks = [{"turn": "idle"}, {"turn": "open"}]
+        with mock.patch.object(ap, "_facts", lambda lane: looks.pop(0)), mock.patch.object(ap.mesh, "restart_idle", lambda *a, **k: (True, None)), \
+                mock.patch.object(ap, "agreed", lambda lane, row, m, f, up=True: self.why()):
+            self.assertEqual(("it is in a turn", None), ap.closeable("m1", self.row, {"names": ["web"]}))
+        self.assertEqual([], looks)
+
+
 class OpenCode(Case):
     def setUp(self):
         super().setUp()

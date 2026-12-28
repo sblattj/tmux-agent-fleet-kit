@@ -6129,6 +6129,10 @@ Parts 4 to 6 below are how a launch uses the first two.
   live, a ROUTE hold of it names the ask (`tools T7`) or `tools reopen`, and no turn began since that wait. A lane woken for
   something else has not agreed; for a lane that isn't running the wait alone is enough. Any other Claude lane is closed when it has no background command and no side run; the other
   CLIs don't show such a command, so there ROUTE says `--now`. All of it is read again last, and the park looks once more right before it closes.
+  Codex's goal begins turns by itself, also after `fleet-goal wait`. Those don't count as new work (#1175): the turn has `turn_trigger: goal` and
+  everything that went into it the provenance `harness` or `agents_md`, both Codex's own marks (typed text has `user`). A message in or between them, a
+  turn that was broken off and a row without the marks do count. After such turns a helper that still runs, or a process under the lane that
+  began after its wait, holds the close. Codex leaves no pause between two of them, so the close comes when the model has ended the goal (`blocked`, or `complete`).
 - A parked lane is opened for it when it waits for this ask, or asked and has no goal file; any other gets it at its next start.
 - **Refused before anything is changed:** a lane with the desktop (it needs a fresh lane), a paused fleet, a lane without a session id,
   and all that 7 refuses. A pause, a `fleet tmux-socket restart`, a lane lock somebody holds or a roles.toml that breaks later only

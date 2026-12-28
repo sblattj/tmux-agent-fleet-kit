@@ -155,6 +155,47 @@ def _claude_turn(r):
         ("<command-name>/compact", "<local-command-caveat>", "<local-command-stdout>Compacted")))
 
 
+def _codex_input(rows):
+    """(time, did Codex's own goal do it) of each turn and each text that went into the session. Codex marks its own ones; the
+    words are no mark, since anybody can paste them. What has no mark, and a turn that was broken off, is somebody else's."""
+    for r in rows:
+        p = r.get("payload")
+        kind = p.get("type") if isinstance(p, dict) else None
+        if kind in ("task_started", "turn_started"):
+            yield r.get("timestamp"), (p.get("turn_attribution") or {}).get("turn_trigger") == "goal"
+        elif kind == "message" and p.get("role") == "user":
+            by = [x["provenance"] for x in (p.get("internal_chat_message_metadata_passthrough") or {}).get("content_item_metadata") or []]
+            yield r.get("timestamp"), (r.get("metadata") or {}).get("client_authored") is False and bool(by) and all(
+                b.get("type") in ("harness", "agents_md") and not b.get("hook") for b in by)
+        elif kind == "turn_aborted":
+            yield r.get("timestamp"), False
+
+
+def _codex_left(row, home, since):
+    """What the lane's own turns since its wait left running, or None. Its word that it waits is older than they are."""
+    sid, began = row["session_id"], mesh._iso_epoch(row.get("resumedAt") or row.get("at")) or 0
+    for f in glob.glob(os.path.join(glob.escape(home), "sessions", "**", "rollout-*.jsonl"), recursive=True):
+        rows = _rows(f) if os.path.getmtime(f) >= began else iter(())
+        meta = next(rows, {}).get("payload") or {}
+        if meta.get("session_id") == sid and meta.get("id") != sid:
+            marks = [r for r in rows if (r.get("payload") or {}).get("type") in ("task_started", "task_complete", "turn_aborted")]
+            if marks and marks[-1]["payload"]["type"] == "task_started" and mesh._iso_epoch(marks[-1].get("timestamp")) >= began:
+                return "a helper of it still runs"
+    now, ps = time.time(), subprocess.run(["ps", "-axo", "pid=,ppid=,etime="], capture_output=True, text=True, timeout=10).stdout
+    kids, age = {}, {}
+    for pid, up, t in (x.split() for x in ps.splitlines() if len(x.split()) == 3):
+        kids.setdefault(up, []).append(pid)
+        age[pid] = sum(int(n) * k for n, k in zip(reversed(re.split("[-:]", t)), (1, 60, 3600, 86400)))
+    todo = [str(row.get("pid"))]
+    if todo[0] not in age:
+        return "whether a command of it still runs can't be told"
+    for pid in todo:
+        todo += kids.get(pid, [])
+        if pid != todo[0] and now - age[pid] > since + 1:
+            return "a command from after its wait began still runs in it"
+    return None
+
+
 def newer_turn(row, at):
     """Why the lane's wait no longer speaks for it, or None: something began a turn since. What can't be read is a reason."""
     since, cli, sid = mesh._iso_epoch(at), row.get("cli") or "claude", row.get("session_id")
@@ -165,26 +206,25 @@ def newer_turn(row, at):
             path = mesh._claude_transcript(sid)
             if not path:
                 return "its transcript can't be found"
-            times = [r.get("timestamp") for r in _rows(path) if _claude_turn(r)]
+            came = [(r.get("timestamp"), False) for r in _rows(path) if _claude_turn(r)]
         elif cli == "codex":
             home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
             files = glob.glob(os.path.join(glob.escape(home), "sessions", "**", "rollout-*%s.jsonl" % glob.escape(sid)), recursive=True)
             if not files:
                 return "its transcript can't be found"
-            times = [r.get("timestamp") for f in files for r in _rows(f)
-                     if isinstance(r.get("payload"), dict) and r["payload"].get("type") in ("task_started", "turn_started")]
+            came = [x for f in files for x in _codex_input(_rows(f))]
         elif cli == "opencode" and row.get("opencodeApi") != "v2":
             got = oc._ask(row.get("port"), "/session/%s/message" % sid, time.monotonic() + 10)
-            times = [m["info"]["time"]["created"] / 1000 for m in got if m["info"]["role"] == "user"]
+            came = [(m["info"]["time"]["created"] / 1000, False) for m in got if m["info"]["role"] == "user"]
         else:
             return "%s doesn't show whether it has worked since its wait began" % cli
-    except (OSError, oc.ServerError, KeyError, TypeError, AttributeError) as e:
-        return "its transcript can't be read (%s)" % type(e).__name__
-    for t in times:
-        t = t if isinstance(t, (int, float)) else mesh._iso_epoch(t)
-        if t is None or t >= since:
+        came = [(t if isinstance(t, (int, float)) else mesh._iso_epoch(t), own) for t, own in came]
+        if any(t is None or (t >= since and not own) for t, own in came):
             return "it has had a new turn since its wait began"
-    return None
+        # what is left is its own goal's: nobody wrote to it, but such a turn can have begun something after its word that it waits
+        return _codex_left(row, home, since) if cli == "codex" and any(t >= since for t, _ in came) else None
+    except (OSError, oc.ServerError, KeyError, TypeError, AttributeError, ValueError, subprocess.TimeoutExpired) as e:
+        return "its transcript can't be read (%s)" % type(e).__name__
 
 
 def agreed(lane, row, m, facts, up=True):
