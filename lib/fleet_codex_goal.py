@@ -566,16 +566,16 @@ def codex_home(name):
     return Path(override or os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
 
 
-def read_goal_row(db, sid):
+def read_goal_row(db, sid, unread=None):
     try:
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
             return conn.execute("select status, objective, goal_id from thread_goals where thread_id=?", (sid,)).fetchone()
     except sqlite3.Error:
-        return None
+        return unread
 
 
-def goal_row(name, sid):
-    return read_goal_row(codex_home(name) / "goals_1.sqlite", sid)
+def goal_row(name, sid, unread=None):
+    return read_goal_row(codex_home(name) / "goals_1.sqlite", sid, unread)
 
 
 def _processes(root):

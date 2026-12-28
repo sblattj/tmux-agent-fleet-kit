@@ -1651,6 +1651,10 @@ class GoalLoop(Served):
             json.dump({"goals": [dict(entry, sessionID="ses_1")] if entry else []}, fh)
         os.replace(f + ".new", f)
 
+    def unreadable(self):
+        with open(ap.goal_state.state_file(self.dir, "ses_1"), "w", encoding="utf-8") as f:
+            f.write("{")
+
     def goal(self):
         return ap.goal_state.file_state(self.dir, "ses_1")
 
@@ -1848,10 +1852,105 @@ class GoalLoop(Served):
         ap.goal_back("A")
         self.assertEqual((self.goal(), self.sent), ("active", ["resume"]), "an id that couldn't be read is no other goal")
 
+    def test_a_human_right_before_the_stop_is_sent(self):
+        """The add waits for an empty input box, and in that time somebody sends a message or sets a goal of their own."""
+        for name, act in (("message", lambda: self.said("do this first")), ("goal", lambda: self.goal_is({"goalId": "theirs"})),
+                          ("pause", lambda: self.goal_is({"goalId": "g", "stopped": True}))):
+            with self.subTest(name):
+                self.put(A=self.row(more=dict(self.oc, mode="goal")))
+                self.goal_is({"goalId": "g"})
+                n, self.turn = len(self.messages), "open"
+                with mock.patch.object(ap, "_die", lambda at: at == "halt" and act()):
+                    self.assertEqual(ap.run("A"), 1)
+                self.assertEqual((self.goal(), self.sent, self.opened, self.to("ROUTE")), ("stopped" if name == "pause" else "active", [], [], []))
+                self.assertNotIn("toolsHalt", self.get())
+                self.assertEqual(self.states(), {"T7": "coming"})
+                del self.messages[n:]
+
+    def noted(self, **k):
+        self.put(A=self.row(more=dict(self.oc, mode="goal", toolsPending=None, toolsHalt=dict({"id": "x", "at": 1.0, "goal": "g"}, **k))))
+
+    def ticks(self, n):
+        """-> how many runs they began"""
+        began = 0
+        for _ in range(n):
+            self.spawned.clear()
+            ap.tick()
+            if self.spawned:
+                began += 1
+                ap.run("A")
+        return began
+
+    def test_a_stop_that_lands_late(self):
+        self.deaf = ("halt",)
+        with mock.patch.object(ap, "BACK_WAIT", 0.1):
+            self.assertEqual(ap.run("A"), 1)
+            self.assertEqual(self.goal(), "active")
+            self.assertTrue(self.get()["toolsHalt"], "it was sent, and nobody saw it land")
+            self.goal_is({"goalId": "g", "stopped": True})
+            self.ticks(1)
+        self.runs()
+
+    def test_a_stop_that_never_lands_is_told_once(self):
+        self.deaf = ("halt",)
+        with mock.patch.object(ap, "BACK_WAIT", 0.1):
+            ap.run("A")
+            self.ticks(9)
+        self.assertEqual((self.goal(), self.sent), ("active", ["halt"]))
+        self.assertEqual(len([x for x in self.to("ROUTE") if "may be stopped" in x and "/goal resume" in x]), 1)
+        self.assertNotIn("toolsHalt", self.get())
+
+    def test_a_goal_that_cannot_be_read_is_not_a_goal_that_is_gone(self):
+        real = time.monotonic
+        with mock.patch.object(ap.time, "monotonic", lambda: real() * 20):
+            self.noted()
+            self.unreadable()
+            ap.goal_back("A")
+            self.assertEqual((self.sent, self.to("ROUTE")), ([], []))
+            self.assertTrue(self.get()["toolsHalt"])
+            self.goal_is({"goalId": "g", "stopped": True})
+            ap.goal_back("A")
+            self.assertEqual((self.goal(), self.sent), ("active", ["resume"]))
+            self.assertNotIn("toolsHalt", self.get())
+            self.sent.clear()
+            self.noted()
+            self.unreadable()
+            self.ticks(9)
+        self.assertEqual((self.sent, len(self.to("ROUTE")), self.spawned), ([], 1, []))
+        self.assertIn("may be stopped", self.to("ROUTE")[0])
+        self.assertNotIn("toolsHalt", self.get())
+
+    def test_a_goal_that_is_over_ends_the_note(self):
+        for entry in (None, {"goalId": "g", "terminalState": "completed"}, {"goalId": "theirs"}, {"goalId": "theirs", "stopped": True}):
+            with self.subTest(entry):
+                self.noted()
+                self.goal_is(entry)
+                ap.goal_back("A")
+                self.assertEqual((self.sent, self.to("ROUTE")), ([], []))
+                self.assertNotIn("toolsHalt", self.get())
+
+    def test_a_dead_lane_with_the_note_starts_no_run(self):
+        self.noted()
+        self.goal_is({"goalId": "g", "stopped": True})
+        self.up["A"] = False
+        self.assertEqual(self.ticks(5), 0)
+        self.assertEqual((self.sent, bool(self.get()["toolsHalt"])), ([], True))
+        self.up["A"] = True
+        ap.goal_back("A", up=True)  # its next start
+        self.assertEqual((self.goal(), self.sent), ("active", ["resume"]))
+
+    def test_a_close_refused_at_the_last_moment_is_told_once(self):
+        with mock.patch.object(ap, "_call", lambda *a, **k: (75, "FAIL A: it is in a turn; not parked")):
+            for _ in range(4):
+                self.assertEqual(ap.run("A"), 1)
+        self.assertEqual((self.opened, len(self.to("ROUTE"))), ([], 1))
+        self.assertIn("it is in a turn; not parked", self.to("ROUTE")[0])
+        self.runs()
+
     def test_a_state_that_cannot_be_read_for_a_moment(self):
         self.put(A=self.row(more=dict(self.oc, mode="goal", toolsHalt={"id": "x", "at": 1.0, "goal": "g"})))
         self.goal_is({"goalId": "g", "stopped": True})
-        real, blind = ap._goal, [None, None]
+        real, blind = ap._goal, [("unread", None)] * 2
         with mock.patch.object(ap, "_goal", lambda *a: blind.pop() if blind else real(*a)):
             ap.goal_back("A")
         self.assertEqual((self.goal(), self.sent), ("active", ["resume"]))
@@ -1882,7 +1981,6 @@ class GoalLoop(Served):
             self.assertEqual(ap.run("A"), 1)
             self.assertIn("could not be stopped", self.to("ROUTE")[0])
             self.assertEqual((self.goal(), self.opened), ("active", []))
-            self.assertNotIn("toolsHalt", self.get())
             self.sent.clear()
             self.put(A=self.row(more=dict(self.oc, mode="goal")))
             self.deaf = ("resume",)
@@ -1909,7 +2007,7 @@ class CodexGoalLoop(GoalLoop):
         open(os.path.join(home, "sessions", "rollout-ses_1.jsonl"), "w").close()
         for p in (mock.patch.dict(os.environ, {"CODEX_HOME": home}), mock.patch.object(ap, "_rows", lambda f: iter([r for m in self.messages for r in m])),
                   mock.patch.object(ap, "_codex_left", lambda *a: None), mock.patch.object(ap.codex, "_submit", self.typed),
-                  mock.patch.object(ap.codex, "goal_row", lambda lane, sid: self.status and (self.status, "x", self.which))):
+                  mock.patch.object(ap.codex, "goal_row", lambda lane, sid, unread=None: unread if self.blind else self.status and (self.status, "x", self.which))):
             p.start()
             self.addCleanup(p.stop)
         self.put(A=self.row(more=dict(self.oc, mode="goal")))
@@ -1922,15 +2020,20 @@ class CodexGoalLoop(GoalLoop):
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
             "internal_chat_message_metadata_passthrough": {"content_item_metadata": [{"provenance": {"type": "harness" if kind else "user"}}]}})])
 
+    def unreadable(self):
+        self.blind = True
+
     def goal_is(self, entry):
-        self.status = entry and ("paused" if entry.get("stopped") else "active")
+        self.blind = False
+        self.status = entry and ("paused" if entry.get("stopped") else "complete" if entry.get("terminalState") else "active")
         self.which = (entry or {}).get("goalId")
 
     def goal(self):
         return {"paused": "stopped"}.get(self.status, self.status)
 
-    def typed(self, pane, command, wait, permitted, running=False):
+    def typed(self, pane, command, wait, permitted, before_typing=lambda: None, running=False):
         self.assertTrue(permitted() and running)
+        before_typing()
         word, status = self.words[command.split()[1]]
         self.sent.append(word)
         if word not in self.deaf:
@@ -1960,6 +2063,20 @@ class CodexGoalLoop(GoalLoop):
                 self.put(A=self.row(more=dict(self.oc, mode="goal")))
                 self.assertEqual(ap.run("A"), 0)
                 self.assertEqual((self.status, self.sent, self.opened), (status, [], ["A"]))
+
+    def test_a_goal_set_while_the_start_waits_for_the_box(self):
+        self.noted()
+        self.goal_is({"goalId": "g", "stopped": True})
+        real = self.typed
+
+        def later(*a, **k):
+            self.goal_is({"goalId": "theirs", "stopped": True})
+            return real(*a, **k)
+        with mock.patch.object(ap.codex, "_submit", later), mock.patch.object(ap, "BACK_WAIT", 0.1):
+            ap.goal_back("A")
+            ap.goal_back("A")
+        self.assertEqual((self.goal(), self.sent), ("stopped", []))
+        self.assertNotIn("toolsHalt", self.get())
 
     def test_an_enter_that_a_new_session_drops_is_typed_again(self):
         real, lost = self.typed, []
