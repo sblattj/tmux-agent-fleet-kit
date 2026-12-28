@@ -24,6 +24,11 @@
   "switches": {
     "teams": false,
     "messages": false,
-    "outlook": false
+    "outlook": false,
+    "email": false
+  },
+  "email": {
+    "account": "me@example.com",
+    "auth": {"token": "cmd:/path/to/print-gmail-access-token"}
   }
 }

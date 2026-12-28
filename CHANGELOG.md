@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- The kit can send an email through your own Gmail account, on your own `send NUMBER` for its card (refs #1003). Off by default, and nothing changes until you turn it on in outbox.json.
+  - The card shows the account, every To and Cc address, the subject, the text and whether it is a reply. A change of any of them needs a new card and a new `send NUMBER`.
+  - One approval makes one request. It counts as sent only when that same email is found in Sent; anything unsure is unclear, asks you, and is never tried again by itself.
+  - Bcc and attachments are refused when the draft is added. docs/design/outbox-desk.md, "Email through Gmail", says how to turn it on.
+
+### Changed
+
+- `send NUMBER` for an email the kit doesn't send is refused at once in DECIDE, with the reason and the copy command, and nothing is recorded (refs #1003).
+
 ## v1.0.49 (2026-12-26)
 
 ### Added

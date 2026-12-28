@@ -60,6 +60,8 @@ def what(m):
             [Path(path).name for path in m.get("attachments") or []]]
     if m.get("channelTarget"):  # issue #1047; only then, so what was copied before the upgrade still counts
         seen.append(m["channelTarget"])
+    if m.get("email"):  # issue #1003: its addresses are in the threadId; the subject is only here
+        seen.append(m.get("topic"))
     return hashlib.sha256(json.dumps(seen).encode()).hexdigest()
 
 
@@ -181,12 +183,18 @@ def card(result, m, how, why, unclear=None):
         lines.append("%s: %s%s" % (label, text, "  (WARNING: %d hidden or look-alike character%s shown as \\ codes)"
                                    % (odd, "" if odd == 1 else "s") if odd else ""))
     field("App", result["app"])
-    field("To", result["destination"])
-    target = result.get("channelTarget")
+    target, mail = result.get("channelTarget"), result.get("email")
+    if mail:  # issue #1003: every address, and whether it is a reply, as bound to the approval
+        field("From", mail["account"])
+        field("To", ", ".join(mail["to"]))
+        field("Cc", ", ".join(mail["cc"]) or "none")
+        field("Reply", ob.living.gmail.reply_line(mail))
+    else:
+        field("To", result["destination"])
     if target:  # issue #1047: a new post and a reply never look alike
         field("Goes to", ob.channel.goes_to(target))
         field("Channel", target["channelId"])
-    else:
+    elif not mail:
         field("Thread", result["threadId"] or "none")
     if result.get("members"):  # issue #948: the exact members, as bound to the approval
         field("Members", ", ".join(result["members"]))
@@ -286,6 +294,7 @@ def unclear_card(a, cfg):
               "destination": row.get("destination") or m.get("chat") or "unknown",
               "threadId": row.get("threadId") or m.get("threadId"),
               "channelTarget": row.get("channelTarget") or m.get("channelTarget"), "chatId": row.get("chatId"), "mentions": row.get("mentions"),
+              **({"email": row["email"], "subject": row.get("subject")} if row.get("email") else {}),
               "attachments": [x["name"] for x in row["attachments"]] if row.get("attachments") is not None
               else [Path(path).name for path in m.get("attachments") or []],
               "text": text, "maskedCount": masked, **({"held": pressed} if pressed else {})}
@@ -526,8 +535,9 @@ def describe(mid, m, approvals, blocked, cfg):
         return {**entry, "state": "not verified"}
     if cfg:
         app = m.get("app") or ("teams" if m.get("source") == "adapter" and cfg["adapter"]["format"] == "whosaid" else None)
-        if way(cfg, app, m)[0] == "copy":
-            return {**entry, "state": "copy"}
+        how, why = way(cfg, app, m)
+        if how == "copy":
+            return {**entry, "state": "copy", **({"why": why} if app == "email" else {})}
     live = [r for r in rows if r.get("version") and not r["used"] and not r.get("voided")
             and r["version"] == shown.get("version") and r.get("revision") == m.get("sendRevision")
             and shown.get("way") == "send"]
@@ -665,6 +675,22 @@ def held_send(number, state_dir):
         if held_answer(e):
             return "Send %s can't be used: the text of draft %s may already be posted. Type %s." % (
                 number, plain(e["id"])[0], held_answer(e))
+    return None
+
+
+def email_not_sent(draft_id, state_dir):
+    """Issue #1003: why `send N` can't be used for the card of an email the kit doesn't send, else None. Any other draft,
+    and one whose state can't be read, is left to approve, which checks the same and more."""
+    try:
+        with open(os.path.join(state_dir, "outbox", "ledger.json"), encoding="utf-8") as f:
+            if json.load(f)[draft_id].get("app") != "email":
+                return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+    for e in (ask_status(state_dir) or {}).get("drafts", []):
+        if isinstance(e, dict) and e.get("id") == draft_id and e.get("state") == "copy":
+            return "draft %s is an email, and it isn't sent from here: %s. Run fleet outbox copy %s, paste it into your mail " \
+                "app, then type sent %s." % (plain(draft_id)[0], e.get("why") or "email sending is off", plain(draft_id)[0], tag(e))
     return None
 
 
