@@ -63,6 +63,7 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   own, refuse, ...),
                                                                   the question on one line clipped to the width (#953);
                                                                   --json adds the summary and the options as answered
+  fleet decisions undelivered           answers that have not reached every asker, one line each: id, lanes (read-only)
   fleet decisions learn [<id>]                                    learn this: one LEARN row with the human's words
   fleet decisions intake ["<WATCH lines>"|-]                      DECIDE: FYI lines to ROUTE alone; TASK-CANDIDATE
                                                                   lines become calls (ROUTE hears only after a yes);
@@ -4439,7 +4440,7 @@ def state_text(snap):
 
 HELP_FLAGS = ("-h", "--help")
 COMMANDS = ("serve", "tui", "pick", "retry", "upkeep", "revise", "overtaken", "join", "snooze", "topic", "state", "queue",
-            "lessons", "ll", "lc", "lr", "chat", "refresh-call", "ask", "find", "recent", "learn", "intake", "forward",
+            "lessons", "ll", "lc", "lr", "chat", "refresh-call", "ask", "find", "recent", "undelivered", "learn", "intake", "forward",
             "report", "desk",
             "desk-path", "doctor", "refresh")
 
@@ -4748,6 +4749,12 @@ def main(argv):
                 raise ValueError("usage: state [--json]")
             snap = snapshot()
             print(json.dumps(snap, indent=2) if "--json" in rest else state_text(snap))
+            return 0
+        if cmd == "undelivered":  # issue #1126: answers that have not reached every asker (read-only, any role)
+            if rest:
+                raise ValueError("undelivered: unknown argument %s; usage: undelivered" % rest[0])
+            import fleet_decide_after_compact
+            print(fleet_decide_after_compact.undelivered_text())
             return 0
         if cmd == "recent":  # issue #953: answered calls, newest first (read-only, any role)
             as_json, limit, width = recent_args(rest)
