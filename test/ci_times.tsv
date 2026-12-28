@@ -718,4 +718,5 @@ test_probe_tools.py	60.0
 test_probe_tool_ask.sh	300.0
 test_tools_refused.py	200.0
 test_tools_refused_restart.sh	240.0
+test_tools_live.sh	0.1
 test_tools_role_text.py	3.0

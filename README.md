@@ -2752,6 +2752,7 @@ python3 test/test_signin_view.py              # fleet signin-view and fleet auth
 bash test/test_show_hold_iterm_excalidraw.sh  # fleet show --hold redraws for a late client or a resize, FLEET_GFX=iterm, Excalidraw export, --section, --sections, --full (#857)
 python3 -m unittest test/test_release_gate.py  # fleet release-gate: legs in parallel, pass, fail, crash, sha mismatch, missing linux leg, timeout, refusals, one leg is not a release pass, the real mac leg, the playbook
 FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli claude   # launches 2 real lanes: the probe can't shell or write, a worker can
+FLEET_TOOLS_LIVE=1 test/test_tools_live.sh --cli claude    # real lanes without a tool ask for it, get it and go on; also --cli codex, opencode (model calls; run it before a release)
 FLEET_PROBE_ACH=1 test/test_probe_ach.sh                  # the same bar through ach on claude, opencode and kiro (model calls)
 bash test/test_probe_opencode_tools.sh                     # OpenCode offers the fleet-probe verbs to fleet-probe only (FLEET_PROBE_OC_LIVE=1: live)
 bash test/test_goal.sh        # fleet-goal and the desk helper (incl. decisions log), with a broken-file control

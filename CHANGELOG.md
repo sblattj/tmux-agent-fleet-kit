@@ -43,6 +43,7 @@
   - `lean_probe = "off"` in roles.toml turns it off.
   - Measured on one box: a probe's first request, its question included, is about 12,300 tokens on Claude instead of 33,000, and about 3,800 on OpenCode instead of 13,000. Yours depend on how long your home files are.
 - A probe's brief asks it to say, next to every "not found", what it searched, where and with which pattern (#1130).
+- An opt-in live test for asked-for tools, to run before a release (fixes #1170): `FLEET_TOOLS_LIVE=1 test/test_tools_live.sh --cli claude`, `codex` or `opencode`. Real lanes that lack a tool ask for it, get it and go on, and a lane that gets no yes stays without it. It says for each step how many tries passed.
 
 ### Fixed
 
