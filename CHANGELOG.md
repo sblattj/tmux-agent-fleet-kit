@@ -18,6 +18,11 @@
   - `fleet outbox backups` lists them. `fleet outbox restore COPY` shows what one would bring back; `--apply` does it.
   - A restore joins a copy into the live list, and the live row wins. Nothing it brings back can be sent without a new card and a new typed send.
 - README, "Two fleets on one machine": the four settings that keep a second fleet of the same user apart, with an example to copy, and what both share (fixes #1137).
+- An agy lane or desk in tmux now asks the same role guard as Claude before each tool call (refs #436). A command its role denies is refused on its own, inside a compound command and in `sh -c`, and so are a desk's file writes and edits.
+  - Lanes that already run get it at their next start. `fleet doctor` names the ones without it.
+  - The launch, the installer and `fleet doctor` check that the guard answers. A launch stops when it doesn't.
+  - agy lets a call through when its hook times out. The guard answers "denied" well before that, but this is an accident guard, not a security boundary. README, known limits, says what is left.
+  - agy over ACP is unchanged: the lane host already answers each call there.
 
 ### Changed
 

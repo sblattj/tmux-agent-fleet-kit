@@ -100,11 +100,11 @@ out=$(dry --cli agy --role auth AUTHX prompt "$T/prompt.txt")
 has "installed agent: the lane agent copies it" "$(agent_of "$out")" "INSTALLED BODY"
 out=$(dry --cli agy --role auth --no-mcp AUTHX prompt "$T/prompt.txt")
 has "--no-mcp, mesh installed: plain --agent fleet-auth" "$out" "--agent fleet-auth "
-hasnt "--no-mcp, mesh installed: no --add-dir" "$out" "--add-dir"
+hasnt "--no-mcp, mesh installed: no lane agent" "$out" "-direct"
 out=$(dry --cli agy --role auth --mcp-only gws AUTHX prompt "$T/prompt.txt")
 eq "--mcp-only gws: the lane agent lists gws only" "$(servers_of "$(agent_of "$out")" | jq -c 'map(.name)')" '["gws"]'
 out=$(dry --cli agy --role route R1 prompt "$T/prompt.txt")
-hasnt "route (no servers), mesh installed: no lane agent" "$out" "--add-dir"
+hasnt "route (no servers), mesh installed: no lane agent" "$out" "-direct"
 
 # ---- (4) no fleet server in the agy home: a warning, and the mesh rides in the lane agent first
 rm -f "$MESHCFG"
