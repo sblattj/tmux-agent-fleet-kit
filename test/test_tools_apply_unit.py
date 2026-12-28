@@ -1252,6 +1252,12 @@ class Lanes(Case):
         m = self.get()["toolsPending"]
         self.assertEqual((m["names"], m["now"]), (["tool:Workflow"], False))
 
+    def test_an_earlier_lanes_add_takes_nothing_from_a_start(self):
+        import fleet_launch_tools as launch
+        for step in ("back", "telling"):
+            for mine, its, want in (("L1", "L1", ["web"]), ("L2", "L1", []), ("L2", None, ["web"]), (None, "L1", ["web"])):
+                self.assertEqual(launch.for_the_next({"laneId": mine, "toolsPending": {"step": step, "laneId": its, "more": ["web"]}}), want)
+
     def test_a_name_for_the_next_reopen_can_be_denied(self):
         r = self.row("telling", more_=["agents"], moreIds=["T8"], adds=("web", "agents"))
         r["toolsPending"]["more"] = r["toolsPending"].pop("more_")

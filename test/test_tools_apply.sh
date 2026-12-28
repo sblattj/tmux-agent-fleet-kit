@@ -362,6 +362,17 @@ eq "a new lane with a retired one's name: control, that add is still in the row"
 rm -f "${FLEET_STATE:?}/inbox/${N:?}.jsonl" "${FLEET_STATE:?}/inbox/ROUTE.jsonl" "${T:?}/windows"; ready "$N"; prompt_ "$N"; A0=$A; A=$N; job; A=$A0
 eq "it gets nothing that was approved for the other, and nobody is told" "none [] 0 0 0" "$(step "$N") $(row "$N" .tools.adds) $(windows) $(count "$N") $(count ROUTE)" || cat "$T/tick.out"
 "$FLEET" park "$N" --no-compact --force >/dev/null 2>&1
+for how in reopen restore; do  # and that add takes nothing from what the new lane was given
+  start --cli claude "$N" prompt "$T/p.txt"; ready "$N"; prompt_ "$N"; status_ "$N" busy; add_ "$N" tool:Artifact
+  edit --arg n "$N" '.[$n].toolsPending |= (. + {step: "telling", more: ["tool:Workflow"], moreIds: [], moreWhy: ""})'
+  "$FLEET" park "$N" --no-compact --force >/dev/null 2>&1; "$FLEET" retire "$N" --why "not needed" --force >/dev/null 2>&1
+  start --cli claude --keep-tools Workflow "$N" prompt "$T/p.txt"; ready "$N"; prompt_ "$N"
+  eq "$how: control, a new lane that keeps a tool, and the earlier add is in its row" "0 live Workflow telling false" "$RC $(row "$N" .status | tr -d '"') $(row "$N" .keepTools | tr -d '"') $(step "$N") $(A=$N; own)"
+  if [ $how = reopen ]; then "$FLEET" park "$N" --no-compact --force >/dev/null 2>&1; "$FLEET" reopen "$N" --no-proof >/dev/null 2>&1
+  else tmux -L "$SOCK" kill-pane -t "$(row "$N" .pane | tr -d '"')"; FLEET_RESTORE_WAS_LIVE=$N restore_; fi
+  eq "$how: it still has that tool" "live Workflow" "$(row "$N" .status | tr -d '"') $(row "$N" .keepTools | tr -d '"')" || cat "$T/restore.out"
+  "$FLEET" park "$N" --no-compact --force >/dev/null 2>&1; "$FLEET" retire "$N" --why "not needed" --force >/dev/null 2>&1
+done
 
 # a tool that is added while the lane goes back to the set it had is not in that start, which it could break as well: it comes with the next
 back_() { # LANE NAME: as a run leaves the row that was killed after another tool's start failed, NAME added since

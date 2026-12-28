@@ -468,8 +468,11 @@ def damaged(rec):
 
 def for_the_next(row):
     """The names of an add that this start leaves out: the lane is on its way back to the set it had, or to the one that was
-    seen, and what came meanwhile waits for the reopen after it (`more`, lib/fleet_tools_apply.py). It could break this start."""
+    seen, and what came meanwhile waits for the reopen after it (`more`, lib/fleet_tools_apply.py). It could break this start. The
+    record of an earlier lane of this name takes nothing from this one."""
     m = row.get("toolsPending")
+    if isinstance(m, dict) and m.get("laneId") and row.get("laneId") and m["laneId"] != row["laneId"]:
+        return []
     return m.get("more") or [] if isinstance(m, dict) and m.get("step") in ("back", "telling") else []
 
 
