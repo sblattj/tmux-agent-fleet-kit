@@ -467,7 +467,7 @@ class Email(LivingBase):
         self.nothing_went_out()
 
     def test_a_plain_refusal_sends_nothing(self):
-        for how in ("refuse-400", "refuse-429"):
+        for how in ("refuse-400", "refuse-401", "refuse-403", "refuse-404", "refuse-429"):
             with self.subTest(how):
                 self.gmail.reset()
                 self.gmail.how = how
@@ -534,6 +534,18 @@ class Email(LivingBase):
                 self.refused("m%d" % n)
                 self.assertEqual((self.gmail.posts, self.gmail.gets), ([], []))
                 self.assertEqual(self.row("m%d" % n)["state"], "verified")
+
+    def test_the_switch_turned_off_while_the_token_is_fetched(self):
+        """The last look at outbox.json is right before the POST: what the token command does here, the human could do."""
+        script = self.root / "off.sh"
+        script.write_text('sed \'s/"email": true/"email": false/\' "$1" > "$1.new" && mv "$1.new" "$1"\ncat "$2"\n')
+        self.configure(token="cmd:/bin/sh %s %s %s" % (script, self.config, self.root / "token"))
+        self.email()
+        self.approved()
+        self.assertIn("turned off", self.send("m1", rc=1))
+        self.assertIs(json.loads(self.config.read_text())["switches"]["email"], False)
+        self.nothing_went_out()
+        self.assertEqual(self.row("m1")["state"], "verified")
 
     # ---- off by default
 
@@ -639,6 +651,7 @@ class Email(LivingBase):
         self.fleet("add", "m1", "--chat", PAT, "--text-file", "-", text="New words")
         row = self.row("m1")
         self.assertEqual((row["email"]["cc"], row["topic"]), ([LEE], SUBJECT))
+        self.assertEqual(json.loads(row["threadId"][len("email:"):]), [ME, [PAT], [LEE], None, None])  # its place has it all
         self.fleet("add", "m1", "--chat", "Pat", "--text-file", "-", text="New words", rc=1)
         self.fleet("add", "m1", "--chat", PAT, "--app", "teams", "--text-file", "-", text="New words", rc=1)
         self.fleet("add", "m1", "--chat", PAT, "--topic", "two\nlines", rc=1)
