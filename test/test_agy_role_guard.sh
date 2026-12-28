@@ -104,6 +104,11 @@ mkfifo "$T/slow"; exec 7<>"$T/slow"
 eq "input that never ends" "$(FLEET_AGY_GUARD_SECONDS=1 python3 "$G" hook worker < "$T/slow" 2>/dev/null | verdict)" deny
 eq "a limit set to 0 is still a limit" "$(FLEET_AGY_GUARD_SECONDS=0 perl -e '$p = fork; exec @ARGV unless $p; $SIG{ALRM} = sub { kill 9, $p }; alarm 25; waitpid $p, 0' python3 "$G" hook worker < "$T/slow" 2>/dev/null | verdict)" deny
 exec 7>&-
+# input that comes in pieces, slowly: the guard waits for the rest and then judges the whole call
+slowly() { local c; c=$(cmdcall "$1"); printf '%s' "${c:0:40}"; sleep 1; printf '%s' "${c:40}"; }
+eq "slow input: a denied command" "$(slowly 'fleet park X' | runhook "$hj")" deny
+has "slow input: denied by its rule, not by the time limit" "$(slowly 'fleet park X' | sh -c "$(hookcmd "$hj")" 2>/dev/null)" "Bash(fleet park:*)"
+eq "slow input: anything else" "$(slowly 'echo ok' | runhook "$hj")" none
 eq "text for a running task in a shape the guard can't read" "$(call manage_task '{"Action":"send_input","Input":["fleet park X"]}' | runhook "$hj")" deny
 # a damaged guard file of the role, in a copy of the kit: no rules must not read as no objection, and check must see it
 mkdir -p "$T/kit/roles"; cp -R "$SRC/lib" "$T/kit/lib"; cp "$SRC"/roles/*.guard.json "$T/kit/roles/"
@@ -153,6 +158,13 @@ has "doctor: a worker lane is fixed by park and reopen" "$(fixes)" "park, then r
 python3 "$G" hooks-json route > "$hj"; eq "doctor: a hook of another role is a finding" "$(doc)" '[["ok",false],["stale",true]]'
 python3 "$G" hooks-json worker | sed "s#$SRC/lib#/gone/lib#" > "$hj"; eq "doctor: a hook whose script is gone is a finding" "$(doc)" '[["ok",false],["stale",true]]'
 : > "$hj"; eq "doctor: an empty hook file is a finding" "$(doc)" '[["ok",false],["stale",true]]'
+# a time limit that is no usable number: NaN, and a whole number too large for a float
+for odd in NaN "$(printf '9%.0s' $(seq 400))"; do
+  python3 "$G" hooks-json worker | sed "s/\"timeout\": 30/\"timeout\": $odd/" > "$hj"
+  has "doctor: the odd time limit is in the file (${odd:0:5})" "$(cat "$hj")" "\"timeout\": ${odd:0:5}"
+  eq "doctor: an odd time limit is a finding (${odd:0:5})" "$(doc)" '[["ok",false],["stale",true]]'
+done
+python3 "$G" hooks-json worker > "$hj"; eq "doctor: the hook file as written is fine again" "$(doc)" '[["ok",false]]'
 for odd in '.["fleet-role-guard"].PreToolUse[0].matcher = "nothing"' '.["fleet-role-guard"].PreToolUse[0].hooks[0].command = 5' \
   '.["fleet-role-guard"].PreToolUse[0].hooks[0].command = "python3 /k/fleet_agy_guard.py hook"' '.["fleet-role-guard"].PreToolUse[0].hooks[0].command |= sub(" [|][|] printf.*"; "")' \
   '.["fleet-role-guard"].PreToolUse[0].hooks[0].timeout = 1'; do
