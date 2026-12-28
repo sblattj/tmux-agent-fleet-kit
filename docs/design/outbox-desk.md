@@ -813,8 +813,8 @@ the builtin off, `stage` opens nothing and the way out is a copy.
 
 ### Email through Gmail (#1003)
 
-The kit can send an email through the human's own Gmail account: one request per `send N`, and `sent` only once that same
-email is found in Sent. Off by default. A draft for it names everything the email will carry:
+The kit can send an email through the human's own Gmail account: at most one request to send per `send N`, and `sent` only once
+that same email is found in Sent. Off by default. A draft for it names everything the email will carry:
 
     fleet outbox add ID --app email --account me@example.com --to pat@example.com --to lee@example.com \
       --cc kim@example.com --chat "pat@example.com, lee@example.com" --topic "Subject" --text-file F
@@ -839,9 +839,12 @@ answers). Its subject must be the thread's own (`Re: ...`), or Gmail puts it in 
   other mail, and never guesses by subject or time.
 - **Not sent or unclear.** "Not sent" only when no byte of the request had left, or Gmail refused it with a complete error
   answer (400, 401, 403, 404, 429). Everything else that isn't found in Sent is delivery-unclear: a lost or odd answer, a
-  timeout, a redirect, a 5xx. The kit never sends it again by itself; DECIDE asks.
+  timeout, a redirect, a 5xx. The kit never sends it again by itself; DECIDE asks. An approval asks Gmail to send once:
+  after a refusal the draft needs a new card. The one retry other apps have counts here only when Gmail was never asked,
+  for example because the token didn't resolve.
 - **Expired sign-in.** A token that doesn't resolve or that Gmail refuses sends nothing and asks AUTH.
-- **Privacy.** Addresses, subject, text and token are never in an argv, a log or an error, and no answer of Gmail's is
+- **Privacy.** Addresses, subject, text and token are never in the sender's argv, the outbox log or an error (whoever runs
+  `fleet outbox add` gives it the addresses as options), and no answer of Gmail's is
   shown. The token is read from its command's stdout and stays in the sender's memory.
 
 To turn it on, in outbox.json:
@@ -853,7 +856,8 @@ To turn it on, in outbox.json:
 `email.auth.token` is a `cmd:` or `keychain:` reference; the command prints a short-lived OAuth access token on its first
 line. The narrowest scopes are `gmail.send` and `gmail.metadata`. With these the token can send any email as that account
 and read the headers and labels of all its mail, never a text. Google refuses the search by Message-ID to `gmail.metadata`,
-so a send whose answer was lost then stays unclear; `gmail.readonly` in its place settles those too, but can read all mail.
+so a send whose answer was lost then stays unclear; `gmail.readonly` in its place settles those
+too, unless Gmail gave the email another Message-ID, but it can read all mail.
 
 `stage ID` on a draft that is already staged runs nothing and exits 1 ("already staged"). `stage ID --replace` runs
 `adapter.replace` to put it back in its chat (whosaid format default: `adapter.stage` plus `--replace`; `replace` needs

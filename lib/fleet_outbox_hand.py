@@ -106,7 +106,9 @@ def same_place(a, b):
         return True
     if a.get("thread") and b.get("thread"):
         if a.get("app") == b.get("app") == "email":  # issue #1003: another Cc doesn't make it another place
-            return ob.living.gmail.share_somebody(a["thread"], b["thread"])
+            shared = ob.living.gmail.share_somebody(a["thread"], b["thread"])
+            if shared is not None:
+                return shared
         return a["thread"] == b["thread"] or a.get("app") == b.get("app") and recipient(a) == recipient(b)
     if a.get("members") and b.get("members"):
         return ob.replies.member_set(a["members"]) == ob.replies.member_set(b["members"])

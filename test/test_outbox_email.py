@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "lib"))
 import fleet_gmail_send  # noqa: E402
+import fleet_outbox_living  # noqa: E402
 import loopback_httpd  # noqa: E402
 from outbox_living_base import LivingBase  # noqa: E402
 
@@ -193,7 +194,7 @@ class Email(LivingBase):
         args += ["--reply-thread", reply[0], "--reply-message", reply[1]] if reply else []
         args += ["--topic", subject] if subject is not None else []
         out = self.fleet("add", mid, "--app", "email", "--chat", chat or ", ".join(to), "--account", account, *args, *extra,
-                         "--text-file", "-", text=text, rc=rc)
+                         *(("--text-file", "-") if text is not None else ()), text=text, rc=rc)
         if rc == 0 and verify:
             self.fleet("verify", mid)
         return out
@@ -250,6 +251,8 @@ class Email(LivingBase):
         card = self.approved()
         for line in ("From: " + ME, "To: %s, %s" % (PAT, LEE), "Cc: " + KIM, "Subject: " + SUBJECT, "Reply: no, a new email"):
             self.assertIn(line, card.splitlines())
+        self.assertNotIn("one person", card)
+        self.assertIsNone(fleet_outbox_living.chat_kind("gmail:%s:%s" % (fleet_gmail_send.API, ME)))  # Gmail's own address too
         self.assertIn("OK sent", self.send("m1"))
         m = self.one()
         got = m["msg"]
@@ -540,6 +543,25 @@ class Email(LivingBase):
                 self.assertIn("not sent, nothing typed", out)
                 self.assertNotIn("SERVER-SAYS", out + self.said())
                 self.assertEqual((len(self.gmail.posts), self.row("m-" + how)["state"]), (1, "verified"))
+                self.assertIn("needs a new preview and a new send", out)
+                self.gmail.how = "ok"  # Gmail was asked once, so this approval is done, even though nothing went out
+                self.refused("m-" + how)
+                self.assertEqual((len(self.gmail.posts), self.gmail.box), (1, []))
+                self.approved("m-" + how)
+                self.send("m-" + how)
+                self.assertEqual((len(self.gmail.posts), self.row("m-" + how)["state"]), (2, "sent"))
+
+    def test_a_send_that_never_asked_gmail_may_go_again(self):
+        """The token was the trouble, so no request to send was made: the same approval still counts, once."""
+        (self.root / "token").write_text("another-value")
+        self.email()
+        self.approved()
+        self.assertIn("still counts for one retry", self.send("m1", rc=1))
+        self.nothing_went_out()
+        (self.root / "token").write_text(TOKEN)
+        self.send("m1")
+        self.one()
+        self.assertEqual(self.row("m1")["state"], "sent")
 
     def test_any_change_after_the_approval_voids_it(self):
         base = dict(to=(PAT,), cc=(LEE,), reply=(THREAD, PARENT))
@@ -670,6 +692,22 @@ class Email(LivingBase):
         self.assertEqual(shown["delivery"]["way"], "copy")
         self.assertIn("--account", shown["delivery"]["reason"])
 
+    def test_copy_only_emails_hold_each_other_as_before(self):
+        """Two drafts from before this feature, same words, different people: one doesn't hold the other."""
+        for n, (one, two) in enumerate((("thr-A", "thr-B"), ("pat@example.com", "kim@example.com"))):
+            for block in ({}, None):
+                with self.subTest(one, block=block):
+                    self.configure(switch=False, builtin=() if block == {} else ("email",), **({"email": {}} if block == {} else {}))
+                    a, b = "a%d%s" % (n, block is None), "b%d%s" % (n, block is None)
+                    text = "Same words %s %s" % (n, block is None)
+                    self.add(a, text, app="email", thread=one, chat="Pat")
+                    self.add(b, text, app="email", thread=two, chat="Kim")
+                    self.fleet("verify", a)
+                    self.fleet("verify", b)
+                    self.fleet("copy", a, desk="human")
+                    self.assertEqual(self.preview(b)["delivery"]["way"], "copy")
+                    self.assertIn("is on the clipboard", self.fleet("copy", b, desk="human"))
+
     # ---- what a draft may hold
 
     def test_what_a_draft_may_not_hold(self):
@@ -699,6 +737,13 @@ class Email(LivingBase):
         self.assertIn("--app email", self.fleet("add", "bad", "--app", "teams", "--chat", PAT, "--to", PAT, "--account", ME,
                                                 "--text-file", "-", text="x", rc=1))
 
+    def test_only_real_line_ends_become_line_ends(self):
+        """What the card shows as one line with a mark in it arrives as one line with that mark."""
+        mail = {"account": ME, "to": [PAT], "cc": [], "replyThread": None, "replyMessage": None}
+        raw = fleet_gmail_send.message(mail, "Hi", "one\u2028still one\u2029still\ntwo\r\nthree\rfour", "<1@example.com>")
+        self.assertEqual(email.message_from_bytes(raw).get_payload(decode=True).decode(),
+                         "one\u2028still one\u2029still\r\ntwo\r\nthree\r\nfour\r\n")
+
     def test_a_subject_that_looks_encoded_arrives_as_written(self):
         for n, subject in enumerate(("=?utf-8?q?Hi=0ABcc:_kim@example.com?=", "x" * 200, "\u00e9" * 200)):
             with self.subTest(subject=subject[:20]):
@@ -714,6 +759,9 @@ class Email(LivingBase):
         self.fleet("add", "m1", "--chat", PAT, "--text-file", "-", text="New words")
         row = self.row("m1")
         self.assertEqual((row["email"]["cc"], row["topic"]), ([LEE], SUBJECT))
+        self.add("m2", "old words \u202e turned", "--separate", app="email", thread=None, chat=PAT)  # its text was never checked for an email
+        self.assertIn("reading order", self.email("m2", text=None, rc=1))
+        self.assertIsNone(self.row("m2").get("email"))
         self.assertEqual(json.loads(row["threadId"][len("email:"):]), [ME, [PAT], [LEE], None, None])  # its place has it all
         self.fleet("add", "m1", "--chat", "Pat", "--text-file", "-", text="New words", rc=1)
         self.fleet("add", "m1", "--chat", PAT, "--app", "teams", "--text-file", "-", text="New words", rc=1)
@@ -739,8 +787,10 @@ class Email(LivingBase):
         for secret in (TOKEN, PAT, "the numbers are in the sheet", SUBJECT):
             self.assertNotIn(secret, mine)
         self.assertNotIn(TOKEN, self.said() + out)
-        log = (self.odir / "log.jsonl").read_text() if (self.odir / "log.jsonl").exists() else ""
-        self.assertNotIn("the numbers are in the sheet", log)
+        log = (self.odir / "log.jsonl").read_text()
+        self.assertIn('"event": "sent"', log)
+        for private in ("the numbers are in the sheet", "@example.com", "Quarterly"):
+            self.assertNotIn(private, log)
 
     def test_the_unclear_card_names_all_of_it(self):
         self.gmail.how, self.gmail.hidden = "drop", 10 ** 6

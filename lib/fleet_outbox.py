@@ -914,7 +914,7 @@ def save_draft(a):
         d = load_ledger()
         living.refuse_damaged(d, a.id)
         cur = d.get(a.id)
-        why = living.gmail.add_problem(cur, metadata, a, text, d.get(a.join))
+        why = living.gmail.add_problem(cur, metadata, a, hand.local_text(cur) if mail and cur and text is None else text, d.get(a.join))
         if why:
             raise Fail("%s; nothing was written" % why)
         if not cur and a.id in whosaid_ids:
@@ -3874,7 +3874,7 @@ def cmd_send(a):
                 why += " (failed step: %s)" % step["failed"]
             if tab_note(step, refused=True):
                 why += ". " + tab_note(step, refused=True)
-            again = not living.refused_every_time(why) and (not ap.get("channelTarget") or channel.may_retry(out))
+            again = not living.refused_every_time(why) and living.may_go_again(settings["command"], out) and (not ap.get("channelTarget") or channel.may_retry(out))
             kept, notice = living.record_not_delivered(a.id, ap["approval"], noted, reason=why, retry=again)
             living.ask_auth(settings["command"], out)  # issue #709: a Jira token that didn't resolve or was refused
             if notice:

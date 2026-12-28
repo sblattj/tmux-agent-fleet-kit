@@ -47,7 +47,8 @@ NotSent = jira.NotSent
 BUILTIN = "builtin:gmail"  # stands for this file in the settings an approval is bound to, so a moved kit changes nothing
 NOT_SENT, UNCLEAR = 3, 4
 API = "https://gmail.googleapis.com"
-CONNECT_TIMEOUT, ANSWER_TIMEOUT, PROOF_WAIT = 10, 25, 30  # seconds; with the token's 10 below the outbox's 120
+CONNECT_TIMEOUT, ANSWER_TIMEOUT, READ_TIMEOUT, PROOF_WAIT = 10, 25, 10, 30  # seconds. Token 10, account 20, send 35, proof
+# 30 and its last read 20 stay below the outbox's 120. A server that drips can take longer: then the kit ends it as unclear.
 MOST_ADDRESSES, MOST_SUBJECT, MOST_ANSWER = 50, 250, 1 << 20
 
 REASONS = {
@@ -149,8 +150,11 @@ def place(thread):
 
 
 def share_somebody(a, b):
-    """Two threadIds of emails with a recipient in common: the same text to both would reach that person twice."""
+    """Two threadIds of emails with a recipient in common: the same text to both would reach that person twice. True too when
+    only one names its addresses, None when neither does: those are drafts to copy, compared as they always were."""
     a, b = place(a), place(b)
+    if not a and not b:
+        return None
     return not (a and b) or bool({*a[1], *a[2]} & {*b[1], *b[2]})
 
 
@@ -248,6 +252,14 @@ def reason_of(out):
     return REASONS.get(code_of(out))
 
 
+def may_go_again(out):
+    """The one retry an approval has after `not sent` is only for a run that never asked Gmail to send."""
+    try:
+        return json.loads(out.splitlines()[-1])["asked"] is False
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
 def code_of(out):
     try:
         code = json.loads(out.splitlines()[-1]).get("reason")
@@ -343,7 +355,7 @@ def message(mail, subject, text, message_id):
     if mail["replyMessage"]:
         lines += ["In-Reply-To: " + mail["replyMessage"], "References: " + mail["replyMessage"]]
     lines += ["MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "Content-Transfer-Encoding: base64", ""]
-    body = "\r\n".join(text.splitlines()) + "\r\n"
+    body = re.sub(r"\r\n?|\n", "\r\n", text.rstrip("\r\n")) + "\r\n"  # only these end a line; the card shows any other mark
     coded = base64.b64encode(body.encode("utf-8")).decode("ascii")
     lines += [coded[i:i + 76] for i in range(0, len(coded), 76)]
     return ("\r\n".join(lines) + "\r\n").encode("ascii")
@@ -358,14 +370,14 @@ def limit(name, most):
     return most
 
 
-def connected(api):
+def connected(api, wait):
     """An open connection to Gmail only: http.client follows no redirect and takes no proxy from the environment."""
     u = urllib.parse.urlsplit(api)
     conn = (http.client.HTTPSConnection(u.hostname, u.port, timeout=CONNECT_TIMEOUT, context=ssl.create_default_context())
             if u.scheme == "https" else http.client.HTTPConnection(u.hostname, u.port, timeout=CONNECT_TIMEOUT))
     try:
         conn.connect()
-        conn.sock.settimeout(limit("FLEET_GMAIL_SEND_TIMEOUT", ANSWER_TIMEOUT))
+        conn.sock.settimeout(limit("FLEET_GMAIL_SEND_TIMEOUT", wait))
     except BaseException:
         conn.close()
         raise
@@ -385,7 +397,7 @@ def answered(conn):
 
 
 def get(api, path, authorization):
-    conn = connected(api)
+    conn = connected(api, READ_TIMEOUT)
     try:
         conn.request("GET", "/gmail/v1/users/me/" + path, headers={
             "Authorization": authorization, "Accept": "application/json", "User-Agent": jira.USER_AGENT})
@@ -412,7 +424,7 @@ def post(api, authorization, payload):
     """One POST, never repeated. The id Gmail gave the email, or None when the answer doesn't prove anything. Raises NotSent
     while no byte of the request has left, or when Gmail's own complete error object says it refused."""
     try:
-        conn = connected(api)
+        conn = connected(api, ANSWER_TIMEOUT)
     except Exception:
         raise NotSent("no-answer")
     try:
@@ -493,6 +505,7 @@ def proven(api, authorization, mail, subject, message_id, gid):
 
 
 def main(argv):
+    asked = False
     try:
         if len(argv) != 1:
             raise NotSent("not-approved")
@@ -513,12 +526,15 @@ def main(argv):
             jira.write(folder, "started", "")
         except FileExistsError:
             return UNCLEAR  # another run of this very snapshot may have sent it; only the human can say
+        asked = True
         gid = post(api, authorization, payload)
     except NotSent as e:
-        print(json.dumps({"ok": False, "sent": False, "reason": str(e)}))
+        print(json.dumps({"ok": False, "sent": False, "reason": str(e), "asked": asked and str(e) != "no-answer"}))
         return NOT_SENT
-    except Exception:  # post() lets out nothing but NotSent, so nothing was sent
-        print(json.dumps({"ok": False, "sent": False, "reason": "failed"}))
+    except Exception:
+        if asked:  # post() lets out nothing but NotSent; should it ever, nobody knows what was sent
+            return UNCLEAR
+        print(json.dumps({"ok": False, "sent": False, "reason": "failed", "asked": False}))
         return NOT_SENT
     try:
         gid = proven(api, authorization, mail, subject, message_id, gid)

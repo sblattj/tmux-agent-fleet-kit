@@ -215,7 +215,8 @@ def log_names(m):
     mid = m.get("id")
     if m.get("orphan"):
         mid = "compose:" + hashlib.sha256(mid.encode("utf-8", "replace")).hexdigest()[:12]
-    return mid, None if adapter_label(m) else m.get("chat"), m["sha"] if is_hash(m.get("sha")) else None
+    # issue #1003: an email's chat is its To addresses
+    return mid, None if adapter_label(m) or m.get("email") else m.get("chat"), m["sha"] if is_hash(m.get("sha")) else None
 
 
 def listed(m, d):
@@ -753,6 +754,8 @@ def bound_chat(cfg, app, m):
 
 def chat_kind(chat):
     """"one person" or "a group" for a chat id of the kit's own sender. Another sender's ids say nothing about that."""
+    if isinstance(chat, str) and chat.startswith("gmail:"):  # issue #1003: To and Cc are on the card
+        return None
     where = messages.target(chat)
     return (where and {"person": "one person", "group": "a group"}[where[0]]) or outlook.kind(chat) or jira.kind(chat)
 
@@ -792,6 +795,11 @@ def why_not_sent(command, out, text="", err=""):
 
 def refused_every_time(why):
     return any(x in why for x in SAME_EVERY_TIME)
+
+
+def may_go_again(command, out):
+    """Issue #1003: an approval of an email asks Gmail once. After any answer, a refusal too, it takes a new card."""
+    return own_sender(command) is not gmail or gmail.may_go_again(out)
 
 
 def ask_auth(command, out):
