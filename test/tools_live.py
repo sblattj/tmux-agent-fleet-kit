@@ -411,8 +411,8 @@ def between(t, w):
     in_pane("ROUTE", "fleet tools add %s %s" % (lane, TOY))
     until("a close", lambda: row(lane).get("pid") != was.get("pid"), 90)
     now = row(lane)
-    t.step("it isn't closed for the tool, its goal isn't stopped, and the add goes on waiting",
-           now.get("pid") == was.get("pid") and now.get("toolsPending") and not now["toolsPending"].get("halted"), now.get("toolsPending"))
+    t.step("it isn't closed for the tool, the kit doesn't stop its goal, and the add goes on waiting",
+           now.get("pid") == was.get("pid") and now.get("toolsPending") and not now["toolsPending"].get("halted") and not now.get("toolsHalt"), now)
     say("  what holds it: %s; waits said again: %d; goal: %s" % ((now.get("toolsPending") or {}).get("waits"), len([c for c in session(lane) if "fleet-goal wait" in c["input"]]) - waits, goal_state(lane)))
     in_pane("ROUTE", "fleet tools add %s %s --now" % (lane, TOY))
     yes = time.time()
@@ -501,7 +501,7 @@ def missing(t, w):
 
 
 def callers(t, w):
-    """Who has to say --tools: the caller is told apart by what runs above it, so ROUTE's command comes out of a real session."""
+    """Who has to say --tools: ROUTE's command comes out of a real session, the human's out of a shell."""
     d = os.path.join(T, "work", w)
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "say.txt"), "w") as f:
