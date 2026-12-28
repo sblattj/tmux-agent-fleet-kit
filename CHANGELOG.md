@@ -28,6 +28,15 @@
 - Groundwork for the same (refs #1135):
   - `lib/fleet_tools.py` turns an answer such as `base,agents` into the exact tool set of a worker or a probe on each CLI. The role's denies, the tools that ask a human and `[mcp_deny]` go on last, so no answer can lift them.
   - `fleet roles mcp-deny --strict worker|probe` fails with the line that is wrong where plain `mcp-deny` prints an empty list: a file that can't be read, or a mistake that could hide a `[mcp_deny]` entry. It also reads a `probe` key for probes.
+- Lean probes: a probe can start on its role text, a short rules file from the kit and your own short rules, instead of all your home instruction files and the shared fleet rules (#1130). Copy `docs/probe-rules.example.md` to `~/.config/fleet/probe-rules.md` and put your rules in it to turn it on. Claude and OpenCode 1.x; Kiro and OpenCode 2.x start as before.
+  - The read-only limits do not change. Without that file a probe starts as it did; with it empty, unreadable or cut short too, and the launch says so. The lane's `OK` line ends with `start=lean` or `start=full`.
+  - `lean_probe = "off"` in roles.toml turns it off.
+  - Measured on one box: a probe's first request, its question included, is about 12,300 tokens on Claude instead of 33,000, and about 3,800 on OpenCode instead of 13,000. Yours depend on how long your home files are.
+- A probe's brief asks it to say, next to every "not found", what it searched, where and with which pattern (#1130).
+
+### Fixed
+
+- A probe's search no longer says `(no matches)` when its path matched no file, such as `test/*.ts` (paths are taken word for word) or a typo (fixes #1131). It says that nothing was searched, and why. The probe's log, diff, show, blame and read tools no longer give an empty answer either. A path a probe may not read is refused as before.
 
 ## v1.0.49 (2026-12-26)
 

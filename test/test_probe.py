@@ -1351,6 +1351,7 @@ class TestRouteQueueAndAnswer(Base):
         with open(P.brief_path(pid)) as f:
             brief = f.read()
         self.assertIn("worker-7", brief)
+        self.assertIn('Next to every "not found", say what you searched, where, and the pattern.', brief)
         self.assertIn("answer", brief)
         self.as_role("probe", pid)
         nr, _ = P.report(pid, False, "added in one commit", ["PROJ-1: add app"], answer="abc123 PROJ-1: add app")

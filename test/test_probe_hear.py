@@ -407,6 +407,7 @@ class ProblemHearTest(Base):
             brief = f.read()
         self.assertIn("Find likely causes and fixes for this problem.", brief)
         self.assertIn("up to 3 solutions", brief)
+        self.assertIn('Next to every "not found", say what you searched', brief)
         self.assertIn("You cannot write, and you must not try", brief)
         self.assertIn("DONE 1 probe asks", r.stdout)
 

@@ -72,6 +72,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
                                                  # Claude lane moves a longer shell command to the background
   claude_background_tasks = "off"                # issue #1099: on (kit default) | off: the same for a subagent; off for
                                                  # either: as your own settings say
+  lean_probe = "off"                             # issue #1130: on (kit default) | off: probes start on short rules, not
+                                                 # the home files, once <config dir>/probe-rules.md exists
   tmux_rgb = "on"                                # issue #855: off (kit default) | on: 24-bit color for xterm-256color
                                                  # viewers (mosh, Blink): terminal-features xterm-256color:RGB, on a
                                                  # fleet tmux server of its own only
@@ -290,7 +292,7 @@ TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_
        "account_rollover_at",
        "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "tmux_ctrl_z", "tmux_rgb", "tmux_mouse",
        "claude_fullscreen", "claude_background_ms", "claude_background_tasks", "info_pane_tint", "info_lane_order",
-       "artifact_tool", "decide_was_this_you")
+       "artifact_tool", "decide_was_this_you", "lean_probe")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
 # issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
@@ -317,7 +319,7 @@ KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens
            "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`", "tmux_ctrl_z": "block",
             "tmux_rgb": "off", "tmux_mouse": "off", "claude_fullscreen": "on", "claude_background_ms": 2000,
             "claude_background_tasks": "on", "info_pane_tint": "#18202e", "info_lane_order": "working-first",
-            "artifact_tool": "off", "decide_was_this_you": "on"}
+            "artifact_tool": "off", "decide_was_this_you": "on", "lean_probe": "on"}
 # issue #726: info_pane_tint, the colours tmux takes for the info pane's focus background (lowercased; none is off)
 TINT_NAMES = tuple(b + c for b in ("", "bright") for c in ("black", "red", "green", "yellow", "blue", "magenta", "cyan",
                                                             "white"))
@@ -530,7 +532,7 @@ def _validate_night_keys(top, s):
     deska_burn_pane (issue #659: deska_info_pane, its new name, and info_pieces_off); issue #647: tmux_prefix2; issue
     #796: tmux_ctrl_z; issue #855: tmux_rgb; issue #726: info_pane_tint; issue #898: info_lane_order;
     issue #976: artifact_tool; issue #1093: decide_was_this_you; issue #1071: tmux_mouse, claude_fullscreen;
-    issue #1099: claude_background_ms, claude_background_tasks."""
+    issue #1099: claude_background_ms, claude_background_tasks; issue #1130: lean_probe."""
     k = "tmux_prefix2"
     if k in top:
         v, n = top[k]
@@ -581,6 +583,12 @@ def _validate_night_keys(top, s):
         if v not in ("on", "off"):
             raise RolesError(n, k, "on or off (a Claude lane moves a long subagent to the background, or as your own "
                                    "Claude settings say)")
+        s[k] = v
+    k = "lean_probe"  # issue #1130
+    if k in top:
+        v, n = top[k]
+        if v not in ("on", "off"):
+            raise RolesError(n, k, "on or off (probes start on short rules instead of the home files, or with all of them)")
         s[k] = v
     k = "tmux_rgb"  # issue #855
     if k in top:

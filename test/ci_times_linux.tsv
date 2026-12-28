@@ -249,6 +249,7 @@ test_launch_long_text.sh	68.8
 test_launch_long_text_cli_goals.sh	165.2
 test_launch_node_path.sh	114.9
 test_lc_tui.py	14.0
+test_lean_probe.py	25.0
 test_learn.sh	32.0
 test_learn_adds_kept.py	59.1
 test_learn_call_lines.py	0.8
@@ -404,6 +405,7 @@ test_pr_sweep_repos.py	0.2
 test_privacy.sh	0.4
 test_probe.py	7.0
 test_probe_ach.sh	0.0
+test_probe_empty_answers.py	4.5
 test_probe_hear.py	12.1
 test_probe_hear_work.py	6.3
 test_probe_live.sh	0.0
