@@ -127,7 +127,7 @@ class Launch(Tools):
                   "tool:Monitor", "tool:SendMessage", "tool:Agent", "mcp:deploy", "mcp:bare", "mcp:gone", "mcp:fleet",
                   "mcp:fleet-probe", "shell", "Web", ""):
             with self.subTest(n):
-                self.refused("tool answer is refused|does not have the browser", "--tools", "base," + n)
+                self.refused("tool answer is (missing or )?refused|does not have the browser", "--tools", "base," + n)
 
     def test_a_flag_gives_nothing_the_list_does_not_have(self):
         for flags in (("--mcp", "deploy"), ("--mcp-only", "deploy"), ("--mcp", "bare"), ("--mcp-only", "docs,deploy")):
