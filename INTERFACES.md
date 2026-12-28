@@ -47,7 +47,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_RULES_KEEP_SAVED | empty | `1`: the names and scope saved in `rules.env` win over the environment, which only fills a missing one (#540). `fleet update` sets it for its rules refresh; not for interactive use |
 | FLEET_NAME | set by the launcher inside each window | the lane's own name (fleet_mesh.py reads it as the sender) |
 | FLEET_GOAL_FILE | reserved by the launcher | absolute goal path from the condition on launch or the matching CLI and session's roster entry on resume. The path appears in the lane's first prompt. The launcher clears any inherited value and ignores old overrides saved in a launch record. |
-| FLEET_CLAUDE_BIN / FLEET_CODEX_BIN / FLEET_OPENCODE_BIN | `claude` / `codex` / `opencode` on PATH | binaries (tests point them at stubs). Resolution (`lib/fleet_cli_bin.sh`, all five CLIs): the variable (a name or a path), then PATH, then, for a bare name only, `~/.<cli>/bin/<name>` and `~/.local/bin/<name>`. Park refuses a live lane whose binary does not resolve (exit 1, nothing changed) and records the resolved absolute path in `resume` (issue #125) |
+| FLEET_CLAUDE_BIN / FLEET_CODEX_BIN / FLEET_OPENCODE_BIN | `claude` / `codex` / `opencode` on PATH | binaries (tests point them at stubs). Resolution (`lib/fleet_cli_bin.sh`, all five CLIs): the variable (a name or a path), then PATH without a kit's `lib/pr-shim` (issue #1127), then, for a bare name only, `~/.<cli>/bin/<name>` and `~/.local/bin/<name>`. Park refuses a live lane whose binary does not resolve (exit 1, nothing changed) and records the resolved absolute path in `resume` (issue #125) |
 | FLEET_CODEX_UI_WAIT | `30` | seconds a codex start waits for its UI to draw (never more than `FLEET_PROOF_TIMEOUT`); a screen with no startup progress fails here (issue #679) |
 | FLEET_CODEX_UI_MAX | `120` | the hard bound, in seconds, for a codex start whose screen still shows startup progress (`Waiting for startup`, MCP servers booting, loading): it keeps waiting past `FLEET_CODEX_UI_WAIT` up to this (issue #679) |
 | FLEET_REOPEN_WAIT | `180` | seconds a sender (`peer_send`, `fleet send`) waits on a message's automatic reopen (`fleet reopen NAME --for-message`, run by `deliver` in `lib/fleet_mesh.py`). A reopen that takes longer is not killed: it goes on in its own session, logging to `$FLEET_STATE/log/reopen/`, the send reports it as still running, and a follower sends the lane one inbox pointer once it is live again (issue #679) |
@@ -3700,6 +3700,22 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     on stderr, exit 1, and with `$FLEET_STATE` a directory one JSON row appended to `$FLEET_STATE/tmux-guard.jsonl`
     (`at`, `lane`, `cmd`, `argv`, `target`, `reason`, `tmux_tmpdir`, `cwd`, `parent`); a write failure is ignored.
     `lib/pr-shim/zdotdir/after.zsh` keeps the dir first unless both switches are 0.
+  - The lane checks for other CLIs (`lib/pr-shim/codex`, and `opencode`, a symlink to it; issue #1127): the real CLI is
+    the next one on PATH outside every kit's `lib/pr-shim`, execed with the same args, stdin and PATH; none:
+    `NAME: command not found`, exit 127. When that one is a wrapper that starts the next one on PATH itself, the search
+    goes on after it: `FLEET_CLI_SHIM` holds the dirs already used, and they are skipped when the wrapper became this
+    process, when its script is this one's parent, or after 5 starts in a row. A session that a compiled CLI starts,
+    up to 5 deep, searches from the start. Nothing is added outside a lane, with `FLEET_RM_DIALOG_GATE=off`, or when codex's first
+    word is a subcommand that runs no model (`login`, `mcp`, `--version` and the like). Otherwise
+    `lib/fleet_lane_checks.py` says what to add:
+    - `codex BIN`: two lines, each the value of a `-c`. The first is `hooks.PreToolUse` with one `Bash` hook (10 s) that
+      runs `fleet_role_guard.py hook lane`; codex adds it to the user's own hooks. The second is `hooks.state` with that
+      hook's trust. Key and hash come from this codex (`codex app-server`, `hooks/list`), asked again to see it is
+      trusted, 30 s at most each time.
+    - `opencode` (v1): the new `OPENCODE_CONFIG_CONTENT`, the one in the environment (comments are fine) with `lib/fleet_lane_guard_opencode.js`
+      last in `plugin`, once. `fleet_opencode_compact.py merge` does the same for every OpenCode lane the kit launches.
+    Exit 1 or no output: the CLI is not started, one line on stderr, exit 1.
+  - `fleet_role_guard.py hook lane` is `hook <role>` with only the delete and tmux checks.
   - The decoy `TMUX` (issue #680): on a fleet with its own socket (`FLEET_TMUX_SOCKET` resolved non-empty) and
     `FLEET_TMUX_GUARD` not 0, the lane script, after the `FLEET_TMUX_SOCKET_PATH` line, sets
     `FLEET_LANE_TMUX_DIR=/tmp/fleet-lt-<uid>/<lane>` (`.../@<socket>/<lane>` when the socket isn't `fleet`; mode 700) and `TMUX=$FLEET_LANE_TMUX_DIR/no-fleet-server,<pid>,<idx>`

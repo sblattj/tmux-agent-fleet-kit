@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# codex on every fleet lane's PATH, and opencode, a symlink to it (issue #1127): a session that a lane or its helper
+# starts by hand (`codex exec`, `opencode run`) gets the lane checks of lib/fleet_role_guard.py `hook lane`. The kit's own
+# launch has its role's hook already and never comes through here (lib/fleet_cli_bin.sh skips this dir).
+#
+# - The real CLI is the next one on PATH that isn't a kit's, found at call time. It gets the same args, stdin, cwd and
+#   PATH: this directory stays on it, so the tmux guard still covers the commands it runs.
+# - That one can be a wrapper of yours that runs the next one on PATH itself, which is this file again. FLEET_CLI_SHIM
+#   (process id, name, how many in a row, the dirs already used, the last one's CLI last) tells: when the wrapper
+#   became this process or a `timeout` that started it, or its script is this one's parent (`timeout` and the like in
+#   between don't count), the search goes on after those dirs. A session that the CLI itself starts searches from the
+#   start. After 5 in a row it is taken for a wrapper too, or one that starts it in some other way would never end.
+# - Outside a lane, or with the checks turned off, the real CLI is exec'd with nothing added.
+# - codex: two `-c` values in front of the args (lib/fleet_lane_checks.py says which), so nothing is written and any
+#   CODEX_HOME works. A subcommand that runs no commands of a model is exec'd untouched.
+# - opencode: one plugin more in OPENCODE_CONFIG_CONTENT. An OpenCode lane has it there already.
+# - When the check can't be added the CLI is not started: exit 1 and the reason on stderr.
+_me=${BASH_SOURCE[0]}  # every name here starts with _: an exported one of yours goes to the CLI as it was
+_here=$(cd "${_me%/*}" 2>/dev/null && pwd -P) || _here=
+_name=${_me##*/}
+
+_find() {  # DIRS: set _real to the first $_name on PATH in none of these dirs and in no kit's
+  local IFS=: d u path=
+  for d in $PATH:; do
+    case ${d%/} in */lib/pr-shim) continue ;; esac
+    for u in $1; do  # by -ef, as in gh here (issue #617)
+      [ -n "$d" ] && [ -n "$u" ] && [ "$d" -ef "$u" ] && continue 2
+    done
+    path=$path$d:
+  done
+  _real=$(PATH=${path%:} type -P "$_name" 2>/dev/null)
+}
+
+_args() { tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline" || ps -ww -o args= -p "$1" 2>/dev/null; }
+
+_runs() {  # PID SCRIPT PID2: does this process run that script (`bash SCRIPT ...`), or a program that PID2 became?
+  local a w pid=$1 k
+  for k in 1 2 3 4 5; do
+    a="$(_args "$pid") "
+    w=${a%% *}
+    case ${w##*/} in timeout|gtimeout|time|nice|ionice|env|stdbuf|caffeinate|setsid|nohup) ;; *) break ;; esac
+    [ "$pid" = "$3" ] && return 0  # the script exec'd it
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -cd 0-9)
+    [ -n "$pid" ] || return 1
+  done
+  a=${a#* }
+  while :; do  # the interpreter's options, some with a word of their own; after -c comes text, not a script
+    w=${a%% *}
+    case $w in --*) ;; -*c*) return 1 ;; -*) ;; *) break ;; esac
+    a=${a#* }
+    case $a in "$2 "*) return 0 ;; esac  # python's -O has no word of its own, bash's has
+    case $w in --rcfile|--init-file|-O|-W|-X|-*o) a=${a#* } ;; esac
+  done
+  case $a in "$2 "*) return 0 ;; esac
+  return 1
+}
+
+case $- in *f*) _glob= ;; *) _glob=1; set -f ;; esac  # PATH is split, never globbed
+_used=$_here _row=0
+IFS=: read -r _pid _was _n _dirs <<<"${FLEET_CLI_SHIM:-}"
+if [ "$_was" = "$_name" ]; then
+  _row=$((10#0${_n//[!0-9]/} + 1))
+  if [ "$_pid" = $$ ] || [ "$_pid" = ask ] || _runs $PPID "${_dirs##*:}/$_name" "$_pid" || [ $_row -gt 5 ]; then _used=$_here:$_dirs; fi
+fi
+_find "$_used"
+if [ -z "$_real" ] && [ "$_pid" != $$ ] && [ $_row -gt 5 ] && [ $_row -lt 20 ]; then _find "$_here"; fi  # real sessions, that deep
+[ -z "$_glob" ] || set +f
+if [ -z "$_real" ]; then
+  printf '%s: command not found\n' "$_name" >&2
+  exit 127
+fi
+_mark=$_name:$_row:$_used:${_real%/*}
+export FLEET_CLI_SHIM=$$:$_mark
+[ -n "${FLEET_NAME:-}" ] || exec "$_real" "$@"
+[ "$(printf '%s' "${FLEET_RM_DIALOG_GATE:-}" | tr A-Z a-z)" = off ] && exec "$_real" "$@"
+
+if [ "$_name" = codex ]; then
+  case ${1:-} in  # the first word only: later on the same word can be a flag's value
+    --version|-V|--help|-h|login|logout|mcp|plugin|completion|update|doctor|features|debug|execpolicy|help|queue|archive|unarchive|delete)
+      exec "$_real" "$@" ;;
+  esac
+fi
+if [ "$_name" = opencode ]; then case ${1:-} in --version|-v|--help|-h) exec "$_real" "$@" ;; esac; fi
+if [ "$_name" = codex ]; then _out=$(FLEET_CLI_SHIM=ask:$_mark python3 "$_here/../fleet_lane_checks.py" codex "$_real" </dev/null)
+else _out=$(python3 "$_here/../fleet_lane_checks.py" "$_name"); fi
+if [ $? != 0 ] || [ -z "$_out" ]; then
+  printf 'fleet: %s not started: the lane checks could not be added to it (issue #1127)\n' "$_name" >&2
+  exit 1
+fi
+if [ "$_name" = codex ]; then exec "$_real" -c "${_out%%$'\n'*}" -c "${_out#*$'\n'}" "$@"; fi
+export OPENCODE_CONFIG_CONTENT=$_out
+exec "$_real" "$@"

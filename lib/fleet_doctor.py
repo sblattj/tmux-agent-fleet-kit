@@ -1473,7 +1473,8 @@ def cli_bin(cli):
     """The binary a lane of cli would run (lib/fleet_cli_bin.sh order): FLEET_<CLI>_BIN, PATH, ~/.<cli>/bin, ~/.local/bin."""
     import shutil
     name = os.environ.get("FLEET_%s_BIN" % cli.upper()) or ("kiro-cli" if cli == "kiro" else cli)
-    hit = shutil.which(name)
+    hit = shutil.which(name, path=os.pathsep.join(
+        d for d in os.environ.get("PATH", "").split(os.pathsep) if not d.rstrip("/").endswith("/lib/pr-shim")))
     if hit or "/" in name:
         return hit
     for d in (os.path.join(home(), "." + cli, "bin"), os.path.join(home(), ".local", "bin")):

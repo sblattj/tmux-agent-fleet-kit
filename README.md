@@ -105,7 +105,7 @@ The desks are the default (issue #9): every installer ends with `fleet desks up 
 - `fleet relay send-file worker-1@bravo ./call-0001 --wait 120` carries files or whole directories over the relay's 64 KiB per-message cap (#335): one transfer is cut into sealed chunks of about 58 KB, the far fleet asks again for any chunk lost on the way, checks every hash, and only then moves the files into its drop dir in one rename (`$FLEET_STATE/relay/files/<from fleet>/<transfer id>/`, file names kept), so a lane never sees half a transfer. The receiving lane gets a `RELAY-FILE` line with the path; the sender gets `DELIVERED` (or `RELAY-FILE-ACK` in its inbox). No relay change: both relays carry the chunks as ordinary messages. See "Fleet to fleet: sending files".
 - `rules/AGENTS.fleet.md` holds the fleet operating rules. They're a layer on top of your home instructions, the way a subclass extends a base class (see [The rules layer](#the-rules-layer-agentsfleetmd)).
 - `skills/` has five skills: running the decisions desk, launching a goal lane, checking a peer before relaying, refuting claims before opening a call, retiring the fleet into handoffs.
-- `.claude-plugin/` (its `plugin.json` carries the MCP servers) and `hooks/hooks.json` make this checkout the Claude Code plugin `fleet` (marketplace `fleet-kit`): the skills load as `fleet:<name>`, with the fleet-mesh and pinned cdp-toolkit MCP servers and the skill add-on hook (#79), plus the rm-dialog gate, a PreToolUse(Bash) hook that denies the command shapes behind Claude's dangerous-removal prompt, with a rewrite (#373).
+- `.claude-plugin/` (its `plugin.json` carries the MCP servers) and `hooks/hooks.json` make this checkout the Claude Code plugin `fleet` (marketplace `fleet-kit`): the skills load as `fleet:<name>`, with the fleet-mesh and pinned cdp-toolkit MCP servers and the skill add-on hook (#79), plus the rm-dialog gate, a PreToolUse(Bash) hook that denies the command shapes behind Claude's dangerous-removal prompt, with a rewrite (#373). In a lane it also refuses a recursive delete on an unchecked variable and a tmux kill that names no server (#1127); `codex exec` and `opencode run` started in a lane, and OpenCode v1 lanes, get those two checks as well.
 
 ## The rules layer (AGENTS.fleet.md)
 
@@ -1490,6 +1490,13 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   gets the same from `BASH_ENV=<kit>/lib/pr-shim/bash-env.sh`, which bash reads after the login profile (your own
   `BASH_ENV` runs first); there a stub dir ahead of the shim does end up behind your profile's dirs (issue #673). `FLEET_PR_SHIM=0` (at launch or in the
   lane) turns the recording off; it doesn't turn off the PR lanes check.
+- The same dir has a `codex` and an `opencode` (issue #1127). A `codex exec` or `opencode run` that a lane or its helper
+  starts has no role, so these add the two checks every lane has: a recursive delete on an unchecked variable, and a
+  tmux kill that names no server. Codex gets them as two `-c` values, trusted for that run only; OpenCode (v1) as one
+  more plugin in `OPENCODE_CONFIG_CONTENT`. Your config files aren't changed and any `CODEX_HOME` works. When the checks
+  can't be added, the CLI isn't started and says why. Outside a lane, or with `FLEET_RM_DIALOG_GATE=off`, the real CLI
+  runs as you typed it. A wrapper of your own on PATH works as long as it starts the next CLI itself and passes input and output through. The kit's own
+  launch, reopen and resume go straight to the real CLI.
 - A box can put its own command dir on every lane's PATH (issue #755): make `$FLEET_CONFIG_DIR/lane-bin` (default
   `~/.config/fleet/lane-bin`) and put executables in it, say a wrapper that turns a build's cloud CLI sign-in into a
   `fleet auth ask` instead of opening the human's browser. Each launch, reopen and resume that finds the dir puts it
