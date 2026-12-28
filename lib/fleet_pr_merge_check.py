@@ -121,6 +121,10 @@ class Lane:
         return self.grants[key]
 
 
+# one per process, so a command that is read more than once reads each grant once
+lane_of = functools.lru_cache(maxsize=None)(Lane)
+
+
 @functools.lru_cache(maxsize=None)
 def open_prs(repo):
     """{number: (base, head)} from GitHub. The registry keeps no base branch."""
@@ -582,7 +586,7 @@ def look(command, cwd=None):
         if not any((a.ws[0] == "gh" and MERGEISH.search(" ".join(a.ws))) or (a.ws[0] == "git" and "push" in a.ws)
                    for a in acts if a not in (OPEN, CLOSE)):
             return None, None
-        lane = Lane(name)
+        lane = lane_of(name)
         if not lane.is_pr_lane():
             return None, None
         if not on:

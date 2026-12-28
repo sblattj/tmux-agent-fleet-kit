@@ -486,6 +486,18 @@ class MergeCheck(Box, unittest.TestCase):
         self.refused(['cd "$WT" && git push origin feature/new'], "can't read which branch")
         self.assertLess(time.monotonic() - began, 9.5)  # Claude gives this hook 10 s
 
+    def test_a_granted_push_over_two_lines_with_a_slow_gh(self):
+        """A command with a CR is read more than once; its grant is read once."""
+        self.set('"on"')
+        self.start(TWO)  # its other PR has no grant and another base, so gh is asked
+        self.put("open-prs.json", [{"number": 12, "baseRefName": "main", "headRefName": "feature/a"},
+                                   {"number": 13, "baseRefName": "next", "headRefName": "feature/b"}])
+        self.grant_pr()
+        (self.bin / "gh").write_text(GH.replace("#!/bin/sh\n", "#!/bin/sh\nsleep 4\n"))
+        (self.state / "gh-calls").unlink(missing_ok=True)
+        self.silent(["git status\r\ngit push origin HEAD:main\r\n"])
+        self.assertEqual(len(self.lines("gh-calls")), 1)
+
     def test_a_removed_directory_does_not_refuse_a_normal_push(self):
         self.set('"on"')
         gone = self.root / "gone"
