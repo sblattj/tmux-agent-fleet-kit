@@ -237,7 +237,8 @@ def perform(name, path, args, fd):
     os.replace(path / "prepare.json", marker)
     stage = path / "roster.json"
     rows[name] = {**old, "pane": None, "pid": None, "port": None}
-    for key in ("resume", "goalState", "goalStoppedAt", "lastActive", "kiroHome"):
+    # toolsHalt says why the kit stopped the goal of the session that is left behind (#1172)
+    for key in ("resume", "goalState", "goalStoppedAt", "lastActive", "kiroHome", "toolsHalt", "toolsTyped"):
         rows[name].pop(key, None)
     if saved:
         rows[name].update(saved)

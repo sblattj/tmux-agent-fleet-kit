@@ -5,6 +5,7 @@
 #      and so it does when a restart of the whole fleet closed and opened it, which leaves out the first prompt of other lanes
 #  (2) a goal a person paused stays paused when its lane is opened again, by `fleet reopen` and by a message
 #  (3) a waiting lane whose pane died comes back by `fleet restore` still waiting, with no turn of its own
+#  (4) a waiting lane is moved to the other CLI and back: each move works at the first try, and its goal runs
 # GOAL_WAIT_TEST_KIT runs another tree. Exit 1 on any FAIL.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -39,7 +40,7 @@ eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2
 waitfor() { local i; for i in $(seq 1 300); do "$@" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 
 export FLEET_CODEX_BIN=$HERE/stubs/codex-goal FLEET_OC_COMPACT_PLUGIN_DIR=$HERE/stubs/opencode-compact-plugin
-printf '#!/usr/bin/env bash\nexport FLEET_STATE=%q XDG_DATA_HOME=%q\nexec python3 %q "$@"\n' "$FLEET_STATE" "$XDG_DATA_HOME" "$HERE/stubs/opencode-server" > "$T/bin/opencode"
+printf '#!/usr/bin/env bash\nexport FLEET_STATE=%q XDG_DATA_HOME=%q\n[ "$1" != export ] || { cat "$FLEET_STATE/oc-export.json"; exit; }\nexec python3 %q "$@"\n' "$FLEET_STATE" "$XDG_DATA_HOME" "$HERE/stubs/opencode-server" > "$T/bin/opencode"
 # ROUTE: it runs what the test puts in $T/route/cmd below its own process, since only ROUTE may add a tool
 cat > "$T/bin/route" <<STUB
 #!/usr/bin/env bash
@@ -162,5 +163,21 @@ for cli in codex opencode; do
   done
   "$FLEET" stop "$L" >/dev/null 2>&1
 done
+
+# ---- (4)
+printf '{"messages": [{"info": {"role": "user"}, "parts": [{"type": "text", "text": "do it"}]}, {"info": {"role": "assistant"}, "parts": [{"type": "text", "text": "worked"}]}]}\n' > "$FLEET_STATE/oc-export.json"
+moves() { # LANE HOW CLI: parked while it waits, then moved
+  "$FLEET" park "$1" --no-compact --force > "$T/park.out" 2>&1; eq "move $2: parked while it waits" 0 $? || cat "$T/park.out"
+  # shellcheck disable=SC2086
+  "$FLEET" move "$1" $2 > "$T/move.out" 2>&1; eq "move $2: done at the first try" 0 $? || cat "$T/move.out"
+  eq "move $2: on its CLI, without the other session's note" "[\"$3\",\"live\",null]" "$(field "$1" '| [.cli, .status, .toolsHalt]')"
+  t "move $2: its goal runs" waitfor is_ "$1" active; }
+L=GWRM$$
+start opencode "$L"; S=$(sid "$L"); waits opencode "$L"
+moves "$L" "--cli codex" codex
+waits codex "$L"
+printf '{"type":"response_item","payload":{"type":"message","role":"assistant","content":"Codex work."}}\n' >> "$CODEX_HOME/sessions/rollout-stub-$(sid "$L").jsonl"
+moves "$L" --back opencode; eq "move --back: in its old session" "$S" "$(sid "$L")"
+"$FLEET" stop "$L" >/dev/null 2>&1
 
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAILED"; exit 1; }

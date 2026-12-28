@@ -48,6 +48,7 @@
 - A Codex or OpenCode lane that waits (`fleet-goal wait`) uses no turns until the answer comes (fixes #1172). Before, its goal went on turn after turn with nothing to do.
   The kit pauses the goal when the wait is accepted and starts it again when the wait ends, in the same session, also after a park, a move to a new pane or a restart.
   - A goal that you paused, changed or cleared yourself is left alone. If the goal can't be started again, ROUTE hears which lane it is and the command that starts it, and `fleet tick` keeps showing it.
+  - A waiting lane that `fleet move` takes to another CLI, or back, goes on there with its goal running.
   - Claude, Kiro and agy lanes wait as before.
 - You can see which tools each lane has, and a lane that waits for one is no longer forgotten (refs #1163).
   - `fleet ls` shows `tools=base,agents`, `ask=T7:browser 12m` for an ask nobody has answered and `tools-pending=browser` for a tool that is on its way.

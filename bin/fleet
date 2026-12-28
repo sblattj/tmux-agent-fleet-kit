@@ -3917,7 +3917,13 @@ proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms] [pane] [m
     arm_after=$(min "${FLEET_OC_ARM_AFTER:-15}" "$PROOF_T")
     if ! poll 'opencode_goal_on "$port" "$sid" "$dir"' "$arm_after"; then
       more=$((PROOF_T - arm_after))   # no arm (a resume): the proof keeps its old total
-      if [ -z "$want" ] && opencode_goal_arm "$name" "$port" "$sid"; then more=$PROOF_T; fi
+      if [ -z "$want" ] && opencode_goal_arm "$name" "$port" "$sid"; then more=$PROOF_T
+      elif [ -n "$want" ] && [ -n "${FLEET_MOVE_STAGE:-}" ]; then # a move back to a session whose goal was stopped, so by a wait (#1172)
+        flog "$name goal not active after the move back; sending /goal resume over the command route"
+        ( curl -sS --max-time 30 -o /dev/null -X POST -H 'content-type: application/json' -d '{"command": "goal", "arguments": "resume"}' \
+            "http://127.0.0.1:$port/session/$sid/command" >/dev/null 2>&1 & )
+        more=$PROOF_T
+      fi
       poll 'opencode_goal_on "$port" "$sid" "$dir"' "$more" || die "opencode goal for $name not active after $((arm_after + more))s"
     fi
   fi
