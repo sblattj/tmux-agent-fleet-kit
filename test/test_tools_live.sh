@@ -45,7 +45,7 @@ done
 unset TMUX TMUX_PANE CODEX_CONFIG SLASH_COMMAND_TOOL_CHAR_BUDGET ENABLE_CLAUDEAI_MCP_SERVERS
 
 T=$(mktemp -d /tmp/toolslive.XXXXXX) || { echo "FAIL mktemp"; exit 1; }  # short: a tmux socket's path has a limit
-T=$(cd "$T" && pwd -P)
+T=$(cd "$T" && pwd -P) || { echo "FAIL the run's folder"; exit 1; }
 trap 'rm -rf "${T:?}"' EXIT  # until cleanup below takes over: nothing runs yet, and no login is copied
 trap 'exit 130' INT TERM HUP
 . "$HERE/live_home.sh"
@@ -154,9 +154,8 @@ KID=
 # its command line: that is how the cleanup and the watcher find it when this shell is gone
 aside() { local rc; "$@" & KID=$!; wait "$KID"; rc=$?; KID=; return $rc; }
 cleanup() {
-  local rc=$?
+  local rc=$? looked
   trap - EXIT; trap '' INT TERM HUP
-  [ -z "$KID" ] || kill "$KID" 2>/dev/null
   if [ -n "$KEEP" ]; then
     mkdir -p "$KEEP" && for x in state/roster.json state/tools-log.jsonl state/inbox state/log state/launch trace.jsonl out work nohost-home/.claude/projects codex/sessions xdg/data/opencode/log dump; do
       [ ! -e "$T/$x" ] || { mkdir -p "$KEEP/$(dirname "$x")"; cp -R "$T/$x" "$KEEP/$(dirname "$x")/"; }
@@ -164,12 +163,15 @@ cleanup() {
     tmux -L "$FLEET_TMUX_SOCKET" list-panes -a -F '#{pane_id} #{window_name}' 2>/dev/null | while read -r p n; do
       tmux -L "$FLEET_TMUX_SOCKET" capture-pane -p -J -S -200 -t "$p" > "$KEEP/pane-$n.txt"; done
   fi
+  # cut off: the driver goes with what it runs, so before anything else ends it, since such a command doesn't name $T/ itself
+  [ -z "$KID" ] || reap_run_procs "$T"
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
   if [ -s "$T/tmux.refused" ]; then echo "FAIL something asked for another tmux server, and was refused:"; sort -u "$T/tmux.refused" | head -5; rc=1; fi
   if grep -s '^refused' "$T/mesh.starts"; then echo "FAIL a fleet MCP server came up without the run's own settings, and was refused (above)"; rc=1; fi
-  bash "$T/look" >> "$T/panes.seen"  # what the watcher saw, and what is there now
+  bash "$T/look" >> "$T/panes.seen"; looked=$?  # what the watcher saw, and what is there now
   if grep -vxFf "$T/panes.before" "$T/panes.seen" | grep -F "$(basename "$T")" | sort -u | cut -c1-300 | grep .; then
     echo "FAIL a pane of this run was on your own fleet's tmux server (above)"; rc=1
+  elif [ "$looked" -gt 128 ]; then echo "FAIL your own fleet's tmux server gave no answer in 5 s: nobody knows if a pane of this run is on it"; rc=1
   else echo "PASS no pane of this run was seen on your own fleet's tmux server"; fi
   reap_run_procs "$T"
   for x in "$T"/state/launch/*.sh; do  # the kit gives each lane a folder outside of the run's: gone when nothing is in it
