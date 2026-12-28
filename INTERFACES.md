@@ -6155,7 +6155,8 @@ Parts 4 to 6 below are how a launch uses the first two.
   again when its yes is gone from the row too (`add-reopened`).
   Finding out what holds the adds up takes 12 s each and 30 s in all at most; an add past that is said without it. One whose
   record is gone or damaged, so that nothing brings the tool, is said as that.
-  A record from an earlier lane of the same name counts for nothing here, and the next run drops it. An add that is there, but that the lane
+  A record from an earlier lane of the same name counts for nothing here, and the next tick drops it, also while the lane is in a
+  turn. An ask whose tool this lane's own start left out stays on its way, and ROUTE is reminded of it. An add that is there, but that the lane
   could not be told of yet, is said as that. An ask that is on its way counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
   `FLEET_TICK_READONLY=1` send none.
 - `$FLEET_STATE/tools-remind.json` (`{KEY: {last, n, decide}}`) says what was sent. It is written before the message, under

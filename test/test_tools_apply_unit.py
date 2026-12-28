@@ -96,7 +96,7 @@ class Case(unittest.TestCase):
                      "at": "2026-01-01T00:00:00Z", "blockedTools": "", "keepTools": "", "toolsPending": m,
                      "tools": {"answer": ["base"], "by": "flag", "at": "2026-01-01T00:00:00Z", "adds": list(adds),
                                "out": ["web", "agents"], "asks": [
-                                   {"id": i, "name": n, "state": "coming", "why": "w", "by": "A"} for i, n in zip(ids, names)]}},
+                                   {"id": i, "name": n, "state": "coming", "why": "w", "by": "A", "at": "2026-01-01T00:00:00Z"} for i, n in zip(ids, names)]}},
                     **(more or {}))
 
     def path(self):
@@ -1320,6 +1320,59 @@ class Lanes(Case):
         old["laneId"] = "L1"  # the control: its own
         self.assertIn("TOOL-ADD A: browser is approved", self.remind({"A": old}))
         self.assertEqual((watch.waits(old)[1], watch.wants_browser(old)), (["browser"], True))
+
+    def test_a_lane_opened_again_without_its_tool_is_reminded_of(self):
+        """Its start left the tool out, so the end of the earlier lane's record is not the end of its ask."""
+        self.up["A"] = True
+        for ids in (("T7",), ("T9",)):  # an ask of that record, and one it doesn't carry
+            with self.subTest(ids=ids):
+                r = self.row()
+                r["laneId"], r["toolsPending"]["ids"] = "L2", list(ids)
+                self.assertIn("TOOL-ADD A: web", self.remind({"A": r}))
+                ap.run("A")
+                now = self.get()
+                self.assertEqual((now["toolsPending"], self.states()), (None, {"T7": "coming"}))
+                self.assertIn("fleet tools add A web --now", self.remind({"A": now}))
+                asks.add("A", "web", "", True)  # what the reminder says, and it carries the ask
+                self.assertEqual((self.get()["toolsPending"]["names"], self.get()["toolsPending"]["ids"]), (["web"], ["T7"]))
+
+    def test_an_earlier_record_that_nothing_ends_hides_no_lane(self):
+        def row(out=("web", "agents"), tools=None, **mark):
+            r = self.row()
+            r["laneId"], r["tools"]["out"] = "L2", list(out)
+            r["tools"].update(tools or {})
+            r["toolsPending"].update(mark)
+            return r
+        self.up["A"] = True
+        other = {"id": "T8", "name": "agents", "state": "open"}  # damaged: no why
+        cases = [row(tools={"answer": 5}), row(tools={"answer": 5}, out=["agents"]), row(names=None, tools={"adds": []}),
+                 row(names=None, tools={"adds": []}, out=["agents"])]
+        cases.append(row())
+        cases[-1]["tools"]["asks"].append(other)
+        cases.append(row(tools={"adds": []}))
+        cases[-1]["toolsPending"] = {}
+        cases.append(dict(row(), nightParked=True))
+        for i, r in enumerate(cases):
+            with self.subTest(i=i):
+                self.assertIn("TOOL-ADD A: web", self.remind({"A": r}))
+        self.assertEqual(self.remind({"A": row(out=["agents"])}), "")  # the control: it is there, and the tick ends the record
+
+    def test_an_add_that_came_since_the_look_is_not_dropped(self):
+        r = self.row()
+        r["laneId"] = "L2"
+        self.put(A=r)
+        seen = ap._mark(r)
+        asks.add("A", "web", "")
+        new = self.get()["toolsPending"]
+        self.assertEqual(new["laneId"], "L2")
+        ap._drop("A", seen, "a new lane has this name")
+        self.assertEqual((self.get()["toolsPending"], self.states()), (new, {"T7": "coming"}))
+
+    def test_the_tick_says_what_becomes_of_a_retired_lanes_add(self):
+        self.put(A=self.row(status="done"))
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            ap.tick()
+        self.assertEqual(said.getvalue(), "TOOLS A: its add ends, the lane is retired\n")
 
     def test_one_lanes_damaged_asks_hold_nobody_up(self):
         for bad in (5, True, 1.5, "x", {"a": 1}):

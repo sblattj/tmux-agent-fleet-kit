@@ -316,6 +316,13 @@ again "$A"; ask_ "$A" web; add_ "$A" web; "$FLEET" park "$A" --no-compact --forc
 OUT=$("$FLEET" retire "$A" --why "not needed" --force 2>&1); eq "a lane is retired with an add on its way" 0 "$?" || printf '%s\n' "$OUT"
 job; eq "the 2-minute job ends that add: its ask is over, nothing is opened" "none approved 0 0" "$(step "$A") $(state_ "$A" "$ID") $(windows) $(said ROUTE "Not added")"
 "$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; eq "the lane is back for the rest" "live $S" "$(row "$A" .status | tr -d '"') $(sid "$A")"
+again "$A"; ask_ "$A" mcp:usersrv; add_ "$A" mcp:usersrv; "$FLEET" park "$A" --no-compact --force >/dev/null 2>&1
+"$FLEET" retire "$A" --why "not needed" --force >/dev/null 2>&1
+cp "$FLEET_CLAUDE_JSON" "$T/claude.json.was"; jq 'del(.mcpServers.usersrv)' "$T/claude.json.was" > "$FLEET_CLAUDE_JSON"
+"$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; cp "$T/claude.json.was" "$FLEET_CLAUDE_JSON"; rm -f "${T:?}/windows"; job
+eq "opened again before that job, and without the tool: the add ends, its ask does not" "live none coming 0" "$(row "$A" .status | tr -d '"') $(step "$A") $(state_ "$A" "$ID") $(windows)"
+FLEET_NOW=$(( $(date +%s) + 7200 )) python3 "$KIT/lib/fleet_tools_watch.py" remind >/dev/null 2>&1
+eq "and ROUTE is reminded, with the command" 1 "$(said ROUTE "fleet tools add $A mcp:usersrv --now")"
 
 # a tool that is added while the lane goes back to the set it had is not in that start, which it could break as well: it comes with the next
 back_() { # LANE NAME: as a run leaves the row that was killed after another tool's start failed, NAME added since

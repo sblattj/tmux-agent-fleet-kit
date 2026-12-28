@@ -61,6 +61,17 @@ def waits(row):
         _names(m.get("names"), m.get("more"), [a.get("name") for a in asks if a.get("state") == COMING])
 
 
+def _ends(row):
+    """Does its row hold an earlier lane's add that the next tick ends, and is each tool on its way there by now?"""
+    import fleet_tools_apply as apply
+    try:
+        m = apply._mark(row) if _worker(row) else None
+        return bool(m) and apply._earlier(row, m) and not apply.asks._lost(
+            apply.asks._tools("", row), [a for a in _asks(row) if a.get("state") == COMING])
+    except Exception:  # noqa: BLE001  the tick can't read it either, so nothing ends it
+        return False
+
+
 def _add(row):
     """What the reminder goes by: the add as lib/fleet_tools_apply.py reads it, or a stand-in with `lost` when names are on
     their way by the row and there is no such record, so nothing brings them."""
@@ -72,7 +83,7 @@ def _add(row):
         m = apply._mark(row) if _worker(row) and _mark(row) else None
     except Exception:  # noqa: BLE001  one lane's damaged record never keeps the others' reminders back
         m = None
-    if m or not names or isinstance(row.get("toolsPending"), dict) and not _mark(row):  # an earlier lane's: the next tick ends it
+    if m or not names or _ends(row):
         return m
     times = [a.get("answeredAt") or a.get("at") for a in _asks(row) if a.get("state") == COMING]
     return {"id": "lost", "lost": True, "names": names, "at": max(times, key=epoch, default=None)}

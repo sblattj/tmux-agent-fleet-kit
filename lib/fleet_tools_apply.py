@@ -676,14 +676,19 @@ def _over(row):
 
 
 def _drop(lane, m, why):
-    """The add ends and nobody is told. What was approved stays so, and a next start here brings it."""
+    """The add ends and nobody is told. What was approved stays so, and a next start here brings it. In a lane that was opened
+    again it had its start: an ask whose tool that one left out stays on its way, so ROUTE is reminded of it."""
     def edit(row, tools, now):
+        if (now.get("id"), now.get("laneId")) != (m.get("id"), m.get("laneId")):
+            return  # a new one since the look
+        lost = asks._lost(tools, tools["asks"]) if _earlier(row, now) else {}
         for a in tools["asks"]:
-            if a["id"] in now["ids"] + (now.get("moreIds") or []) and a["state"] == asks.COMING:
+            if a["id"] in now["ids"] + (now.get("moreIds") or []) and a["state"] == asks.COMING and a["id"] not in lost:
                 a["state"] = asks.APPROVED
         now["step"] = None
-    _edit(lane, edit)
-    asks._log("add-dropped", lane, ids=m["ids"], names=m["names"], why=why)
+        return True
+    if _edit(lane, edit):
+        asks._log("add-dropped", lane, ids=m["ids"], names=m["names"], why=why)
 
 
 def _run(lane, fd, no_proof):
@@ -926,7 +931,7 @@ def tick():
             continue
         if ready:
             spawn(lane)
-            print("TOOLS %s: %s" % (lane, "an earlier lane's add ends" if _earlier(row, m) else "going on with its add" if m["step"] != "waiting" else "bringing it %s" % asks._s(m["names"])))
+            print("TOOLS %s: %s" % (lane, "an earlier lane's add ends" if _earlier(row, m) else "its add ends, the lane is retired" if _over(row) else "going on with its add" if m["step"] != "waiting" else "bringing it %s" % asks._s(m["names"])))
             return
 
 
