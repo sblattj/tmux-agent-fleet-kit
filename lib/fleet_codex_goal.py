@@ -585,6 +585,39 @@ def _leave_replace_menu(pane, permitted):
             _note("%s: Codex asked whether to replace its goal; kept the one it has" % pane)
 
 
+PAUSED_ASK = ("Resume paused goal?", "Leave paused", "esc back")
+PAUSED_ASK_WAIT = 5  # Codex draws an empty box first and the question a moment later
+
+
+def _leave_paused_menu(name, pane, sid, wait, permitted):
+    """Issue #1172: Codex asks "Resume paused goal?" over its input box when a session whose goal is paused starts with
+    no prompt, as a move back does. Esc leaves the goal paused, so the box is free and the old goal gets no turn. Returns
+    once the question is answered, or the box has stayed empty for PAUSED_ASK_WAIT; the caller's own typing says the rest."""
+    if (goal_row(name, sid) or [None])[0] != "paused":
+        return
+    free = None
+
+    def settled():
+        nonlocal free
+        state = _screen(pane)[0]
+        if state == "empty":
+            free = free or time.monotonic()
+            return time.monotonic() - free >= PAUSED_ASK_WAIT
+        free = None
+        _check_blocked(pane, state, permitted)
+        with mesh._PaneLock(pane) as locked:
+            if not locked or not permitted() or mesh.human_active(pane):
+                return False
+            text = " ".join((mesh._pane_text(pane) or "").split())
+            if _screen(pane)[0] == "empty" or not all(t in text for t in PAUSED_ASK):
+                return False
+            mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "Escape"))
+        _note("%s: Codex asked whether to resume its paused goal; left it paused" % pane)
+        return _poll(lambda: _screen(pane)[0] == "empty", 2)
+
+    _poll(settled, max(wait, PAUSED_ASK_WAIT + 1))
+
+
 def codex_home(name):
     try:
         with open(os.path.join(mesh.state_dir(), "launch", name + ".launch.json")) as f:
@@ -995,6 +1028,8 @@ def main(argv):
         else:
             condition_file, confirm, *saved = extra
             expected = saved[0] if saved and saved[0] else None
+            if expected:
+                _leave_paused_menu(name, pane, expected, float(wait), owned)
             if _rename(pane, name, float(wait), float(wait), owned, sid=expected) and expected:
                 _check_named(pane, name, expected, 2)
             print(set_goal(name, pane, Path(condition_file).read_text(), float(wait), float(confirm), owned,

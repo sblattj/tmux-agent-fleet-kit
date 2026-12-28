@@ -123,7 +123,22 @@ except (OSError, ValueError):
     person_at = time.monotonic() + 1
 
 
+def _paused():
+    with sqlite3.connect(home / "goals_1.sqlite") as db:
+        return db.execute("select 1 from thread_goals where thread_id=? and status='paused'", (sid,)).fetchone()
+
+
+# issue #1172: Codex 0.177.4 asks this when a session with a paused goal is resumed without a prompt
+ask = (state / "stub-codex.goal-menu").exists() and argv[-2:] == ["resume", sid] and bool(_paused())
+if ask:
+    (state / f"{name}.goalmenu").touch()
+
+
 def draw():
+    if ask:
+        print("\x1b[2J\x1b[H  >_ OpenAI Codex\r\n\r\n  Resume paused goal?\r\n\r\n\u203a 1. Resume goal   Mark it active and continue when idle\r\n"
+              "  2. Leave paused  Keep it paused; use /goal resume later\r\n\r\n  enter select \u00b7 esc back\x1b[5;3H", end="", flush=True)
+        return
     if update:
         (state / f"{name}.menu").touch()
         print("\x1b[2J\x1b[H  Update available \u00b7 0.174.0 \u2192 9.0.0\r\n"
@@ -207,6 +222,14 @@ while True:
     data = decode.decode(raw)
     with (state / f"{name}.keys").open("a") as keys:
         keys.write(data)
+    if ask:
+        if "\r" in data or data == "\x1b":
+            if "\r" in data:
+                with sqlite3.connect(home / "goals_1.sqlite") as db:
+                    db.execute("update thread_goals set status='active' where thread_id=?", (sid,))
+            ask = False
+            draw()
+        continue
     if update:
         with (state / f"{name}.menukeys").open("a") as menukeys:
             menukeys.write(data)  # only what reached the update menu

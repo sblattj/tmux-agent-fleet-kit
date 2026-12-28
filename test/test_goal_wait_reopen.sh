@@ -179,5 +179,15 @@ waits codex "$L"
 printf '{"type":"response_item","payload":{"type":"message","role":"assistant","content":"Codex work."}}\n' >> "$CODEX_HOME/sessions/rollout-stub-$(sid "$L").jsonl"
 moves "$L" --back opencode; eq "move --back: in its old session" "$S" "$(sid "$L")"
 "$FLEET" stop "$L" >/dev/null 2>&1
+# the way back into a Codex session: its goal is paused, and Codex asks about it before it takes any text
+: > "$FLEET_STATE/stub-codex.goal-menu"
+L=GWRB$$
+start codex "$L"; S=$(sid "$L"); waits codex "$L"
+printf '{"type":"response_item","payload":{"type":"message","role":"assistant","content":"Codex work."}}\n' >> "$CODEX_HOME/sessions/rollout-stub-$S.jsonl"
+moves "$L" "--cli opencode" opencode
+waits opencode "$L"
+moves "$L" --back codex; eq "move --back to codex: in its old session" "$S" "$(sid "$L")"
+t "move --back to codex: its question about the paused goal was drawn" test -e "$FLEET_STATE/$L.goalmenu"
+"$FLEET" stop "$L" >/dev/null 2>&1
 
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAILED"; exit 1; }
