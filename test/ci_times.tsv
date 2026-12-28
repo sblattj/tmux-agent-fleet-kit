@@ -711,7 +711,7 @@ test_launch_tools_answer.sh	300.0
 test_launch_tools_other_clis.sh	300.0
 test_tools_ask_add.sh	213.0
 test_tools_apply.sh	350.0
-test_tools_apply_unit.py	7.0
+test_tools_apply_unit.py	65.0
 test_tools_carried.sh	415.0
 test_tools_ls_tick.sh	150.0
 test_probe_tools.py	60.0

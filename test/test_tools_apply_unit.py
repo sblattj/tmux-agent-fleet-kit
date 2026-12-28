@@ -1860,7 +1860,7 @@ class GoalLoop(Served):
                 self.put(A=self.row(more=dict(self.oc, mode="goal")))
                 self.goal_is({"goalId": "g"})
                 n, self.turn = len(self.messages), "open"
-                with mock.patch.object(ap, "_die", lambda at: at == "halt" and act()):
+                with mock.patch.object(ap, "_die", lambda at: at == "halt" and act()), mock.patch.object(ap, "BACK_WAIT", 0.1):
                     self.assertEqual(ap.run("A"), 1)
                 self.assertEqual((self.goal(), self.sent, self.opened, self.to("ROUTE")), ("stopped" if name == "pause" else "active", [], [], []))
                 self.assertNotIn("toolsHalt", self.get())
