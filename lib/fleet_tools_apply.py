@@ -16,7 +16,8 @@ roster row says how far that is, and is written before each step, so a run that 
   telling  a check has looked; the lane, or ROUTE, is being told, and then `toolsPending` goes
 
 A run goes by what it sees, not by the step alone: a lane that still runs was not closed, so it is asked again whether it
-may be. An OpenCode 1 lane whose tool is only held back by a permission gets it in its running session.
+may be. `live` is for a tool that only a permission holds back, and never happens on a normal install: the deny-all rule of the
+kit's own fleet-probe agent rules it out (_live_plan).
 """
 import glob
 import json

@@ -6152,8 +6152,9 @@ Parts 4 to 6 below are how a launch uses the first two.
   `open` again and ROUTE hears why. After three tries ROUTE and DECIDE hear it once, also that a lane doesn't start at all.
 - `fleet tools deny ID` takes back a yes until the lane is being closed, or given that tool in its running session; from then on it is refused. One that
   waits for the next reopen (`more`) can still be denied. An ask that a wider name answers (`web`, by `agents`) is in `adds` and in the mark by its own name too, so a deny of the wider one leaves it on its way; it can't be denied itself while the wider one brings it. A lane without an answer has the tools in both, never `all`; a deny of its ask for `all` takes back the tools nobody said yes to by name, also after another deny opened that ask again. A name the last start left out can be added again, also when a wider one stayed.
-- **OpenCode 1, held back by a permission only:** the tool is allowed in the running session (`PATCH /session/ID`), without a
-  reopen and also in a turn. Such a rule wins over every config, so none is sent when its pattern could also match a permission
+- **OpenCode 1:** the tool arrives by closing the lane and opening it again on the same session, like on the other CLIs. The code
+  also has a way without that, for a tool that only a permission holds back: a rule in the running session (`PATCH /session/ID`). On a normal
+  install it is never taken, because the kit's own `fleet-probe` agent has a deny-all rule. It was never seen live. Such a rule wins over every config, so none is sent when its pattern could also match a permission
   the worker's role file sets (`bash`, `question`, ...), any other rule that isn't a plain allow, or a tool of another server: then it
   takes the reopen. The server shows the kit's rules and the human's as one, so the human's own config files, agents and `--env` are
   read as well: a rule of theirs for the same tool, or one that can't be told, takes the reopen too. It stays in the session: if the tool doesn't work after all, ROUTE hears that the session may still allow it. Its subagents may not get it. A server OpenCode has not started needs the reopen.

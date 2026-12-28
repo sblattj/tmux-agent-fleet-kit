@@ -11,7 +11,7 @@
   - A lane that waits for the answer (`fleet-goal wait ... --on ROUTE --reason "tools T7"`) is closed with its background commands. `fleet tools add LANE NAME --now` does that for a lane that isn't waiting; Codex lanes need it, since Codex doesn't show such commands. Neither ever ends a turn.
   - If the tool isn't there afterwards, or the lane doesn't open with it, the lane runs on the tools it had, the ask is open again and ROUTE hears why.
   - An add that is cut off, by a crash or a restart, is finished by the next `fleet tick` or restore. A paused fleet, a lane with the desktop and a lane without a session refuse an add that needs a reopen.
-  - On OpenCode 1 a tool that only a permission held back is given in the running session, without a reopen.
+  - On OpenCode too the tool arrives by closing the lane and opening it again on the same session.
 - You can see which tools each lane has, and a lane that waits for one is no longer forgotten (refs #1163).
   - `fleet ls` shows `tools=base,agents`, `ask=T7:browser 12m` for an ask nobody has answered and `tools-pending=browser` for a tool that is on its way.
   - ROUTE is reminded of an unanswered ask every 10 minutes, and DECIDE hears of it once after the third time. An approved tool that isn't there after 30 minutes is said again every 30, with what holds it up, and so is a roles.toml that keeps lanes from starting.
