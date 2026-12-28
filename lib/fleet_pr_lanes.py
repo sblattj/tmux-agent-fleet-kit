@@ -1051,7 +1051,7 @@ def receipts_quiet(key):
 
 
 def flip(key, hid, launched, cli=None):
-    """Write 4. Returns False when the PR closed first, which cancels the handoff. cli: what the launch used."""
+    """Write 4. Returns False when the PR closed first, which cancels the handoff. cli: what the new lane runs on."""
     L = loops()
 
     def move(calls):
@@ -1091,7 +1091,7 @@ def flip(key, hid, launched, cli=None):
             h["step"] = "moved"
             h.pop("hold", None)
             mark_session(doc, to, launched)
-            keep_cli(row, launched, cli)
+            keep_cli(row, cli)
             return True
         return f
     with receipts_after_decisions(key) as (calls, appeared):
@@ -1126,9 +1126,9 @@ def mark_session(doc, lane, launched):
             s[lane] = now_iso()
 
 
-def keep_cli(row, launched, cli):
+def keep_cli(row, cli):
     """The CLI that worked is the one a later start uses, not the one that failed (issue #1157)."""
-    if launched and cli:
+    if cli:
         row["cli"] = str(cli)
 
 
@@ -1155,15 +1155,17 @@ def reason(e):
     return (str(e) or type(e).__name__).encode("utf-8", "replace").decode("utf-8")
 
 
-def finish(key, start_dir=None, cli=None, no_proof=False, yes=False, tools=None, say=None):
+def finish(key, start_dir=None, cli=None, no_proof=False, yes=False, tools=None, say=None, note=False):
     """Take KEY's handoff from wherever it is to its end. Returns the owner. The options are for its launch; what is not
-    given comes from the row. say: hears which of them reached no launch (issue #1157)."""
+    given comes from the row. say: hears which of them reached no launch (issue #1157). note: print it when the lane
+    launched here has no tool answer (issue #1168)."""
     with working("PR " + key):
         k, row = sound(registry(), key)
         h = row.get("handoff")
         if not h:
             return row["lane"]
         launched, use = False, cli or row.get("cli")
+        own = not h.get("live") and h["to"] != loops().DESK and not shared_role(h["to"])
         if h.get("live"):
             why = live_lane_refusal(h["to"]) if h["step"] == "begun" else None
             if why:  # it stopped meanwhile: the PR stays where it was, and nothing is launched for it
@@ -1172,7 +1174,7 @@ def finish(key, start_dir=None, cli=None, no_proof=False, yes=False, tools=None,
         elif h["to"] != loops().DESK:
             try:
                 place = start_dir or lane_dir(row, lane_entry(h.get("from")))
-                if tools and not shared_role(h["to"]) and h["to"] not in roster():
+                if tools and own and h["to"] not in roster():
                     # the lane is started from the row, now or at a later try
                     k, row = edit(lambda doc: keep_tools(doc, k, tools))
                 launched = open_lane(k, row, h["to"], place, use, no_proof, yes)
@@ -1181,25 +1183,47 @@ def finish(key, start_dir=None, cli=None, no_proof=False, yes=False, tools=None,
                 raise
             except Exception as e:  # whatever went wrong, it is a failed try of this PR
                 failed_launch(k, h, reason(e))
+        if launched and note:
+            noted(h["to"])
+        # the CLI the lane runs on, also when an earlier try that launched it never got to write it down
+        ran = (lane_entry(h["to"]).get("cli") or (launched and use)) if launched or own else None
         if h["step"] == "begun":
-            if not flip(k, h["id"], launched, use):
+            if not flip(k, h["id"], launched, ran):
                 raise Refused("%s was merged or closed first; the handoff is cancelled" % k)
             k, row = sound(registry(), k)
             h = row["handoff"]
-        elif launched:
+        elif launched or ran and ran != row.get("cli"):
             def started(doc):
-                mark_session(doc, h["to"], True)
-                keep_cli(sound(doc, k)[1], True, use)
+                if launched:
+                    mark_session(doc, h["to"], True)
+                keep_cli(sound(doc, k)[1], ran)
             edit(started)
-        given = [o for o, v in (("--cli", cli), ("--dir", start_dir), ("--no-proof", no_proof), ("--yes", yes),
-                                ("--tools", tools and not shared_role(h["to"]))) if v]
-        if say and given and not launched:
-            say("note %s: this start launched nothing, %s has the PR already, so %s %s not used" % (
-                k, h["to"], ", ".join(given), "is" if len(given) == 1 else "are"))
+        if say and not launched:
+            say_unused(say, k, h["to"], cli, start_dir, no_proof, yes, tools)
         wake_owner(k, row, h)
         drop_handoff(k, h["id"])
         log("%s is with %s (was %s)" % (k, h["to"], h.get("from") or "new"))
         return h["to"]
+
+
+def lane_answer(lane):
+    """The tool answer LANE was launched with, None when nobody gave one."""
+    has = lane_entry(lane).get("tools")
+    has = has.get("answer") if isinstance(has, dict) else None
+    return has if isinstance(has, list) else None
+
+
+def say_unused(say, key, lane, cli=None, start_dir=None, no_proof=False, yes=False, tools=None):
+    """Say which options a start was given that LANE, which runs already, does not have."""
+    has = lane_entry(lane)
+    given = [o for o, v in (
+        ("--cli", cli and str(cli) != has.get("cli")),
+        ("--dir", start_dir and os.path.realpath(start_dir) != os.path.realpath(has.get("dir") or "/")),
+        ("--no-proof", no_proof), ("--yes", yes),
+        ("--tools", tools and not shared_role(lane) and tools != lane_answer(lane))) if v]
+    if given:
+        say("note %s: this start launched nothing, %s has the PR already, so %s %s not used" % (
+            key, lane, ", ".join(given), "is" if len(given) == 1 else "are"))
 
 
 def keep_tools(doc, key, tools):
@@ -1739,11 +1763,11 @@ def cmd_adopt(a):
         doc = registry()
         row = sound(doc, k)[1]
         if row.get("handoff"):
-            return noted(finish(k))
+            return finish(k, note=True)
         to = target_for(s, row["as"], k, doc["loops"])
         if to == row["lane"]:
-            return noted(revive(k))
-        return noted(move(k, to, "adopt", row["lane"], code_facts(k, row, [lane_entry(row["lane"]).get("dir")])))
+            return revive(k, note=True)
+        return move(k, to, "adopt", row["lane"], code_facts(k, row, [lane_entry(row["lane"]).get("dir")]), note=True)
     return each(plan, go)
 
 
@@ -1800,13 +1824,13 @@ def cmd_off(_a):
         if h and h["step"] == "begun" and h["to"] in SHARED.values():
             drop_handoff(k, h["id"])
         elif h:
-            finish(k)
+            finish(k, note=True)
         row = sound(registry(), k)[1]
         if row["lane"] not in SHARED.values() or row.get("state") == "done":
             return row["lane"]
         to = L.DESK if babysits else dedicated_name(k, doc["loops"])
         code = code_facts(k, row, [lane_entry(row["lane"]).get("dir")])
-        return noted(move(k, to, "pr-lanes off", row["lane"], code))
+        return move(k, to, "pr-lanes off", row["lane"], code, note=True)
     code = each([k for k, r in sorted(rows.items()) if waits(r)], go)
 
     def close(doc):  # in one step under the lock, so that no PR gets in between the last look and the end
@@ -1897,9 +1921,9 @@ def places(a, old):
 
 def noted(owner):
     """Say it when a PR's own lane was started without a tool answer (issue #1168): these verbs don't ask for one."""
-    if owner not in SHARED.values() and (lane_entry(owner).get("tools") or {}).get("answer") == "unanswered":
+    has = lane_entry(owner).get("tools")
+    if owner not in SHARED.values() and isinstance(has, dict) and has.get("answer") == "unanswered":
         print("note: %s has no tool answer, so it starts as before; fleet ls shows tools=all(unanswered)" % owner)
-    return owner
 
 
 def cmd_dedicate(a):
@@ -1913,9 +1937,7 @@ def cmd_dedicate(a):
     def check(k, row):
         if not is_boss() and not heavy(row):
             raise Refused("%s has no failing check or needs-work review on record; ask ROUTE for anything else" % k)
-    owner = move(k, to, why, old, code_facts(k, row, places(a, old)), check)
-    print("OK %s is with %s" % (k, owner))
-    noted(owner)
+    print("OK %s is with %s" % (k, move(k, to, why, old, code_facts(k, row, places(a, old)), check, note=True)))
 
 
 def dedicate_live(a):

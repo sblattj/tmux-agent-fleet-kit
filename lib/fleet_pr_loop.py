@@ -1482,8 +1482,20 @@ def options(*names):
     """The options that were given, as words of a command."""
     out = []
     for flag, v in names:
-        out += [flag] if v is True else [flag, str(v)] if v else []
+        # a value that starts with a dash is only read as one behind the equals sign
+        out += [flag] if v is True else ["%s=%s" % (flag, v)] if str(v or "").startswith("-") else [flag, str(v)] if v else []
     return out
+
+
+def tools_for(cli, tools, dir_, lane):
+    """The names of --tools, checked for CLI. A PR's own LANE that is there already gets none of them, so names that its
+    CLI doesn't have are no reason to refuse: the caller says that they are not used."""
+    try:
+        return check_tools(cli, tools, dir_)
+    except ValueError:
+        if lane_status(lane) and not _lanes().shared_role(lane):
+            return tools
+        raise
 
 
 NOT_USED = "note %s: %s has its tools already, so --tools is not used"
@@ -1497,7 +1509,7 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     allow_gate(key, cfg)
     if role not in ROLES:
         raise ValueError("--as must be reviewer or author")
-    given, cli = asked_cli(cli), cli or default_cli()
+    given, cli = asked_cli(cli), cli or default_cli()  # given: None when it is only the box's default
     if cli not in CLIS:
         raise ValueError("--cli must be claude, codex or opencode")
     lanes = _lanes() if _lanes().checks_on() else None  # issue #496
@@ -1505,15 +1517,17 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     cur = lanes.find(reg["loops"], key)[1] if lanes else reg["loops"].get(key)
     # issue #1157: an unfinished handoff is finished first, with what was given here, and the rest from its row
     finishes = bool(lanes and cur and cur.get("handoff") and cur.get("state") != "done")
-    if tools is not None:
-        kept_cli = cur.get("cli") if lanes and cur and cur.get("state") != "done" else None
-        tools = check_tools(given or kept_cli or cli, tools, dir_)
+    has = (cur or {}).get("cli")
+    if not given and has in CLIS and has != cli:  # the PR keeps its CLI; the same one stays the default, with its source
+        cli = has
     if lanes:
         if not dry_run:
             _guard("start")
         key, cur = lanes.find(reg["loops"], key)[0] or key, lanes.find(reg["loops"], key)[1]
-        if tools is None and not finishes:  # an unfinished move has its answer, or nobody who could give one
-            verb, lane = lanes.place(key, role, cur, reg["loops"], True)
+        verb, lane = lanes.place(key, role, cur, reg["loops"], True)
+        if tools is not None:
+            tools = tools_for(cli, tools, dir_, cur["handoff"]["to"] if finishes else lane)
+        elif not finishes:  # an unfinished move has its answer, or nobody who could give one
             if verb not in ("LIVE", "PARKED") and not lanes.shared_role(lane) and not lane_status(lane):
                 need_answer(key, cur, lane)
         verb, lane = lanes.place(key, role, cur, reg["loops"], dry_run, start_dir=dir_, cli=given, no_proof=no_proof,
@@ -1542,6 +1556,8 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         lane = (cur or {}).get("lane")
         if not lane or lane == DESK:  # issue #355: a loop WATCH holds goes to a new lane when the work is heavy
             lane = lane_for(key, taken)
+        if tools is not None:
+            tools = tools_for(cli, tools, dir_, lane if (cur or {}).get("state") != "done" else None)
     status = lane_status(lane)
     _, bound = poller_context(key, cur)
     if bound and ev:
@@ -1587,6 +1603,11 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         launched = lanes.open_lane(key, {"as": role, "url": url, "host": host, "hostName": host_name, "tools": tools},
                                    lane, dir_, cli, no_proof, yes, kept)
         _goal = lanes.goal_path(lane)
+        if not lanes.shared_role(lane):  # what the lane has is what the row says, also when it ran already
+            cli = lanes.lane_entry(lane).get("cli") or cli
+            if not launched:
+                lanes.say_unused(out, key, lane, given, dir_, no_proof, yes, None if kept else tools)
+                tools = lanes.lane_answer(lane) or (cur or {}).get("tools")
     else:
         _goal, cond = _write_goal(key, role, lane, url, host, host_name)
         r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes, tools, kept, True), stdin=subprocess.DEVNULL, timeout=900)
@@ -2248,7 +2269,8 @@ def cmd_sweep(a):
                 continue
             owner = owner_lane(ev)
             if owner and _lanes().checks_on():  # issue #817: a row the shared lane holds moves to it, or its gh is refused
-                tools = a.tools and check_tools(asked_cli(a.cli) or (cur or {}).get("cli") or a.cli, a.tools, a.dir)
+                to = ((cur or {}).get("handoff") or {}).get("to") or owner
+                tools = a.tools and tools_for(asked_cli(a.cli) or (cur or {}).get("cli") or a.cli, a.tools, a.dir, to)
                 owner = _lanes().adopt_for_goal(key, owner, start_dir=a.dir, cli=asked_cli(a.cli), no_proof=a.no_proof,
                                                 yes=a.yes, tools=tools, say=print) or owner
             if owner:  # issue #277: the lane that opened it lands it; a loop lane would race it on the same branch

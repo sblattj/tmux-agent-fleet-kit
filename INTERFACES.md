@@ -4501,9 +4501,10 @@ fleet pr-lanes sync                   finish interrupted moves; no model calls
   `adopt` and `sync` are for ROUTE or a shell with no role. The setting is `{"state": "on", "author": "shared", "reviewer":
   "dedicated", "rebuildAfter": 5}`; `state` is `on` or `draining` (`off` is removing the block).
 - `pr-loop start` and `sweep` finish an interrupted move too, with the `--cli`, `--dir`, `--no-proof`, `--yes` and `--tools`
-  they were given; what was not given comes from the PR's row (#1157). When the lane starts, the row keeps that CLI. One that
-  failed is not kept, an answer for `--tools` is. When nothing is launched, because the lane runs already, the output names
-  the options that were not used. `sync` has none to give, so it uses the row.
+  they were given; what was not given comes from the PR's row (#1157). The row keeps the CLI its own lane runs on, also when
+  the start that launched it ended before it could write that. One that failed is not kept, an answer for `--tools` is. When
+  nothing is launched, because the lane runs already, the output names the options that the lane does not have. Without
+  `--cli` a new launch takes the row's CLI too, and the box's default only for a PR that has none. `sync` has none to give, so it uses the row.
 - A move is a `handoff` on the registry row: target goal file, launch of the target when it is not in the roster, the flip of
   `lane`, a wake to the new owner, then the handoff is removed. Any step can be rerun. The flip takes the decisions,
   grant-receipt and registry locks; nothing is launched or sent under them.

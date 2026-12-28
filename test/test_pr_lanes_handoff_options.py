@@ -19,6 +19,7 @@ class Options(Box, unittest.TestCase):
         self.other = self.root / "other"
         self.other.mkdir()
         self.broken = self.state / "launch-fail"
+        self.opencode()
 
     def start_with(self, *args, key=ONE, rc=0, verb="start"):
         # a sweep passes over a PR that needs nothing
@@ -36,12 +37,12 @@ class Options(Box, unittest.TestCase):
     def stuck(self):
         """The state of the issue: the PR belongs to a lane of its own that is gone, and starting it failed."""
         self.on(author="dedicated")
-        self.start_with("--cli", "claude", "--dir", self.work)
+        self.start_with("--cli", "opencode", "--dir", self.work)
         lane = self.gone()
         self.broken.write_text("FAIL no such model")
-        self.start_with("--cli", "claude", rc=None)
+        self.start_with("--cli", "opencode", rc=None)
         h = self.row()["handoff"]
-        self.assertEqual((h["step"], h["tries"], self.row()["cli"]), ("moved", 1, "claude"))
+        self.assertEqual((h["step"], h["tries"], self.row()["cli"]), ("moved", 1, "opencode"))
         return lane
 
     def last(self):
@@ -84,9 +85,9 @@ class Options(Box, unittest.TestCase):
         self.stuck()
         self.broken.unlink()
         self.start_with()
-        self.assertEqual(option(self.last(), "--cli"), "claude")
+        self.assertEqual(option(self.last(), "--cli"), "opencode")
         self.assertIsNone(option(self.last(), "--tools"))
-        self.assertEqual(self.row()["cli"], "claude")
+        self.assertEqual(self.row()["cli"], "opencode")
 
     def test_the_default_of_a_sweep_is_no_option(self):
         self.on(author="dedicated")
@@ -104,7 +105,7 @@ class Options(Box, unittest.TestCase):
         self.start_with("--cli", "codex")
         self.gone()
         self.broken.write_text("FAIL again")
-        self.start_with("--cli", "claude", rc=None)
+        self.start_with("--cli", "opencode", rc=None)
         self.assertEqual(self.row()["cli"], "codex", "a CLI that failed isn't kept")
         self.broken.unlink()
         self.lanes("sync", env=self.as_route())
@@ -114,14 +115,14 @@ class Options(Box, unittest.TestCase):
         self.stuck()
         self.start_with("--cli", "codex", "--tools", "base,web", rc=None)
         row = self.row()
-        self.assertEqual((row["cli"], row["tools"], row["handoff"]["tries"]), ("claude", ["base", "web"], 2))
+        self.assertEqual((row["cli"], row["tools"], row["handoff"]["tries"]), ("opencode", ["base", "web"], 2))
         self.broken.unlink()
         self.lanes("sync", env=self.as_route())
-        self.assertEqual((option(self.last(), "--cli"), option(self.last(), "--tools")), ("claude", "base,web"))
+        self.assertEqual((option(self.last(), "--cli"), option(self.last(), "--tools")), ("opencode", "base,web"))
 
     def test_a_handoff_before_its_flip_takes_them_too(self):
         self.on()
-        self.start_with("--cli", "claude", "--dir", self.work)
+        self.start_with("--cli", "opencode", "--dir", self.work)
         self.failing()
         self.broken.write_text("FAIL no such model")
         self.dedicate(rc=75)
@@ -134,6 +135,50 @@ class Options(Box, unittest.TestCase):
         self.assertNotEqual(self.owner(), AUTHORED)
         self.assertEqual((self.row()["cli"], self.row()["tools"]), ("codex", ["base"]))
 
+    def died(self, step, kill):
+        """A start whose lane was launched and that then ended: killed at once, or held before the PR changed hands."""
+        if step == "begun":
+            self.on()
+            self.start_with("--cli", "codex", "--dir", self.work)
+            self.failing()
+            self.broken.write_text("FAIL no such model")
+            self.dedicate(rc=75)
+        else:
+            self.on(author="dedicated")
+            self.start_with("--cli", "codex", "--dir", self.work)
+            self.gone()
+            self.broken.write_text("FAIL no such model")
+            self.start_with(rc=None)
+        self.broken.unlink()
+        self.assertEqual((self.row()["handoff"]["step"], self.row()["cli"]), (step, "codex"))
+        launcher, torn = self.bin / "launcher", self.state / "decisions.jsonl.torn-x"
+        text = launcher.read_text()
+        launcher.write_text(text + ("\nimport signal\nos.kill(os.getppid(), signal.SIGKILL)\n" if kill else
+                                    "\n(s / 'decisions.jsonl').write_text('{')\n(s / 'decisions.jsonl.torn-x').touch()\n"))
+        before = len(self.launches())
+        self.start_with("--cli", "opencode", "--dir", self.other, "--tools", "base,web", rc=None)
+        launcher.write_text(text)
+        if not kill:
+            (self.state / "decisions.jsonl").write_text("")
+            torn.unlink()
+        self.assertEqual((len(self.launches()), self.row()["handoff"]["step"]), (before + 1, step))
+
+    def test_a_start_that_ended_after_its_launch_loses_nothing(self):
+        for step, kill in (("begun", False), ("begun", True), ("moved", True)):
+            with self.subTest(step=step, kill=kill):
+                self.put("roster.json", {"WATCH": self.get("roster.json")["WATCH"]})
+                self.put("pr-loops.json", {"loops": {}})
+                self.died(step, kill)
+                lane = self.row()["handoff"]["to"]
+                roster = self.get("roster.json")  # as the real launcher has it
+                roster[lane]["tools"] = {"answer": ["base", "web"]}
+                self.put("roster.json", roster)
+                before = len(self.launches())
+                p = self.start_with("--cli", "opencode", "--dir", self.other, "--tools", "base,web")
+                self.assertEqual(len(self.launches()), before)
+                self.assertNotIn("not used", p.stdout, "the lane has all of it")
+                self.assertEqual((self.owner(), self.row()["cli"], self.row()["tools"]), (lane, "opencode", ["base", "web"]))
+
     def test_options_that_reach_no_launch_are_said(self):
         self.stuck()
         self.broken.unlink()
@@ -144,7 +189,7 @@ class Options(Box, unittest.TestCase):
                         "goalFile": str(self.state / "pr-loops" / (lane + ".goal.json"))}
         self.put("roster.json", roster)
         before = len(self.launches())
-        p = self.start_with("--cli", "claude", "--dir", self.other, "--tools", "base")
+        p = self.start_with("--cli", "opencode", "--dir", self.other, "--tools", "base")
         self.assertEqual(len(self.launches()), before)
         note = [ln for ln in p.stdout.splitlines() if ln.startswith("note ")]
         self.assertEqual(len(note), 1, p.stdout)
@@ -163,15 +208,15 @@ class Options(Box, unittest.TestCase):
         self.broken.unlink()
         self.lanes("sync", env=self.as_route())
         args = self.last()
-        self.assertEqual(option(args, "--cli"), "claude")
+        self.assertEqual(option(args, "--cli"), "opencode")
         self.assertNotIn("--yes", args)
 
     def test_a_shared_lane_never_gets_the_answer_of_one_pr(self):
         self.on()
-        self.start_with("--cli", "claude", "--dir", self.work)
+        self.start_with("--cli", "opencode", "--dir", self.work)
         self.gone()
         self.broken.write_text("FAIL no such model")
-        self.start_with("--cli", "claude", rc=None)
+        self.start_with("--cli", "opencode", rc=None)
         self.broken.unlink()
         p = self.start_with("--cli", "codex", "--tools", "base")
         self.assertIn("shared lane", p.stdout)

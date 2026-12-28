@@ -523,7 +523,7 @@ fleet launch --tools base,agents fix-login goal /tmp/fix-login.cond.txt
 
 `"tools": ["base", "agents"]` in the goal file (`fleet-goal new --tools base,agents`) is the same answer. A probe takes one too, from a read-only list: `base`, `web`, `advisor`, `mcp:NAME` for a server `mcp.json` lists for probes, or `all` of these. `fleet pr-loop start` and `sweep` take `--tools` for the PR lanes they open.
 
-Nobody asks you: a launch from your own shell works without an answer, and so do the timers, the PR lanes that `fleet pr-lanes` opens and every lane that starts again. `fleet ls` marks such a lane `all(unanswered)`. A lane that turns out to need more asks for it (`fleet tools ask`, a probe with `probe_tool_ask`).
+Nobody asks you: a launch from your own shell works without an answer, and so do the timers, the shared PR lanes, the lanes `fleet pr-lanes` opens and every lane that starts again. `fleet ls` marks such a lane `all(unanswered)`. A lane that turns out to need more asks for it (`fleet tools ask`, a probe with `probe_tool_ask`).
 
 #### Lean probes
 

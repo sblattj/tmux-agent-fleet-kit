@@ -278,13 +278,57 @@ class PrLanes(As, unittest.TestCase):
                     self.assertIn("it has no tool answer (--tools)", out)
                     self.assertEqual(len(self.launches()), n)
 
-    def test_a_sweep_without_a_cli_leaves_the_one_the_pr_has(self):
-        self.on(author="dedicated")
+    def on_codex(self, lanes):
+        self.fresh()
+        if lanes:
+            self.on(author="dedicated")
         self.by(None, "pr-loop", "start", ONE, self.snap(ONE), "--as", "author", "--cli", "codex", "--tools", "base")
+
+    def test_a_sweep_without_a_cli_leaves_the_one_the_pr_has(self):
+        for on in (False, True):
+            for state in ("waiting", "done"):
+                with self.subTest(lanes=on, state=state):
+                    self.on_codex(on)
+                    self.lose()
+                    self.edit_row(state=state)
+                    n = len(self.launches())
+                    self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--tools", "base")
+                    args = self.options()
+                    self.assertEqual(len(self.launches()), n + 1)
+                    self.assertEqual((self.row()["cli"], args[args.index("--cli") + 1]), ("codex", "codex"))
+
+    def test_a_row_without_a_cli_gets_the_one_its_lane_runs_on(self):
+        self.on_codex(True)
         self.lose()
-        self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--tools", "base", rc=None)
-        args = next(x["args"] for x in reversed(self.launches()) if self.owner() in x["args"])
-        self.assertEqual((self.row()["cli"], args[args.index("--cli") + 1]), ("codex", "codex"))
+        doc = self.get("pr-loops.json")
+        del doc["loops"][ONE]["cli"]
+        self.put("pr-loops.json", doc)
+        self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE))
+        self.assertEqual(self.row()["cli"], "codex")  # what the stand-in runs
+
+    def test_names_that_a_kept_lane_cannot_have_do_not_stop_its_wake(self):
+        for on in (False, True):
+            for status in ("live", "parked"):
+                with self.subTest(lanes=on, status=status):
+                    self.on_codex(on)
+                    self.edit_lane(self.owner(), status=status)
+                    self.edit_row(state="idle")
+                    n = len(self.launches())
+                    out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--tools", "base,tool:Workflow", rc=None)
+                    self.assertIn("so --tools is not used", out)
+                    self.assertNotIn("can't give a lane", out)
+                    self.assertEqual((len(self.launches()), self.row()["tools"]), (n, ["base"]))
+        self.lose()
+        self.assertIn("codex can't give a lane tool:Workflow",
+                      self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--tools", "base,tool:Workflow", rc=1))
+
+    def test_a_pr_that_opens_again_with_its_lane_there_keeps_what_the_lane_has(self):
+        self.on_codex(True)
+        self.edit_row(state="done")
+        n = len(self.launches())
+        out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--cli", "claude", "--tools", "base,web")
+        self.assertIn("so --cli, --tools are not used", out)
+        self.assertEqual((len(self.launches()), self.row()["cli"], self.row()["tools"]), (n, "codex", ["base"]))
 
     def test_the_command_after_a_sweep_from_stdin_and_the_one_for_one_pr(self):
         text = self.snap(ONE, TWO).read_text()
@@ -297,6 +341,10 @@ class PrLanes(As, unittest.TestCase):
         self.assertEqual(self.again(out, "sweep"), ["pr-loop", "sweep"] + want + ["base,agents"])
         self.assertIn("pipe the same ones in again", out)
         self.assertIn("fleet pr-loop start KEY %s NAMES" % shlex.join(want), out)
+        out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE), "--ticket-re=-x", rc=1)
+        self.assertIn("--ticket-re=-x", self.again(out, "sweep"))
+        self.by(ROUTE, *self.again(out, "sweep"))
+        self.fresh()
         cfg = self.state / "mine.json"
         cfg.write_text((self.state / "watch.json").read_text())
         out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--config", cfg, rc=1)
@@ -344,6 +392,33 @@ class PrLanes(As, unittest.TestCase):
         out = self.by(ROUTE, "pr-lanes", "adopt", "--apply")
         self.assertIn("--tools-unanswered", self.options())
         self.assertIn("note: %s has no tool answer" % self.owner(), out)
+
+    def test_off_says_it_too_and_nobody_says_it_of_a_lane_that_ran(self):
+        self.on()
+        self.start()
+        self.failing()
+        (self.state / "launch-fail").write_text("FAIL no such model")
+        self.dedicate(rc=75)
+        (self.state / "launch-fail").unlink()
+        self.records()
+        out = self.by(ROUTE, "pr-lanes", "off", rc=None)
+        self.assertIn("note: %s has no tool answer" % self.owner(), out)
+        self.fresh()
+        self.on(author="dedicated")
+        self.start()
+        self.lose()
+        (self.state / "launch-fail").write_text("FAIL no such model")
+        self.pr(None, rc=None)
+        (self.state / "launch-fail").unlink()
+        lane = self.row()["handoff"]["to"]
+        roster = self.get("roster.json")
+        roster[lane] = {"name": lane, "cli": "codex", "role": "worker", "status": "live", "session_id": "s",
+                        "goalFile": self.row()["goal"], "tools": {"answer": "unanswered"}}
+        self.put("roster.json", roster)
+        n = len(self.launches())
+        out = self.by(ROUTE, "pr-lanes", "adopt", "--apply")
+        self.assertEqual((len(self.launches()), self.owner()), (n, lane))
+        self.assertNotIn("has no tool answer", out)
 
     def test_dedicate_goes_on_and_says_the_lane_is_unanswered(self):
         self.on()
