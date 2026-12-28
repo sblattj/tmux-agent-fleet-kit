@@ -540,7 +540,7 @@ class Loops:
         self.command, self.items, self.open_, self.whole = command or "", items, {}, {}
         self.reaches_in = REACHES_IN.search(self.command)
         # a function or an alias can have the name of a program
-        self.programs = SETS_NOTHING - {n for m in re.findall(r"([\w.-]+|\[)\s*\(\s*\)|\bfunction\s+([\w.-]+)", self.command) for n in m}
+        self.programs = SETS_NOTHING - {n for m in re.findall(r"((?<![\w.-])[\w.-]+|\[)\s*\(\s*\)|\bfunction\s+([\w.-]+)", self.command) for n in m}
         if re.search(r"\balias\b", self.command):
             self.programs = frozenset()
         self.heads = {n: ws[1] for n, (seg, _raw, ws) in enumerate(items) if ws and ws[0] == "for" and self.reads(seg)
@@ -567,7 +567,9 @@ class Loops:
         """Trust the variable of a loop that ends at item `end`. Its first items can be the substitutions of the command
         that holds the `do`, which are read before it."""
         scope, shell, var, start = loop
-        if var is None or SHELL_VARS.match(var) or PROMPT_VARS.match(var) or MATCH_VARS.match(var) and MATCHES.search(self.command):
+        if var is None or not re.fullmatch(r"[A-Za-z_]\w*", var):
+            return
+        if SHELL_VARS.match(var) or PROMPT_VARS.match(var) or MATCH_VARS.match(var) and MATCHES.search(self.command):
             return
         if self.reaches_in:
             if (var, shell) not in self.whole:

@@ -131,6 +131,17 @@ class GuardHook(unittest.TestCase):
                     with self.subTest(role=r, want=want, command=c):
                         self.check(r, c, want)
 
+    def test_a_long_word_and_an_odd_loop_name_get_the_same_answer_in_time(self):
+        for r in ("worker", "lane"):
+            for word in ("0a" * 40000, "x-" * 40000):
+                began = time.monotonic()
+                self.check(r, "cat > f <<'EOF'\n%s\nEOF\ntmux kill-server" % word, "deny")
+                self.check(r, "cat > f <<'EOF'\n%s\nEOF\nls" % word, "allow")
+                self.assertLess(time.monotonic() - began, 10)
+            for name in ("i[", "a+", "(", "1"):
+                with self.subTest(role=r, name=name):
+                    self.check(r, "tmux kill-server; for %s in a b; do ls; done" % name, "deny")
+
     def test_lane_verbs_after_a_shell_word(self):
         for c in ("for n in a b; do fleet park $n; done", "if true; then fleet launch y goal c; fi", "! fleet stop x"):
             with self.subTest(command=c):
