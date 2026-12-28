@@ -349,27 +349,53 @@ def _typed(lane, what):
 
 
 def _untype(lane, row):
-    """A command of ours that a failed try left in Codex's box is taken out: it would hold up the next one, and the lane's own messages."""
+    """A command of ours that a failed try left in Codex's box is taken out: it would hold up the next one, and the lane's own messages.
+    Until then the note about the goal stays as well, since a person's Enter can still send it."""
     left = row.get(TYPED)
+    if not left:
+        return
+
+    def edit(roster):
+        now = roster.get(lane, {})
+        halt = dict(now.get(HALTED) or {})
+        now.pop(TYPED, None)
+        if halt.pop("unsent", None):
+            if got == "cleared":  # it never went out
+                halt = None
+            elif got == "moved":  # it has another box by now: what its goal is, is settled
+                halt["stopped"] = True
+            now.update({HALTED: halt} if halt else {})
+            if not halt:
+                now.pop(HALTED)
+        return roster
     try:
-        if left and (left["pane"] != row.get("pane") or codex.take_out(left["pane"], left["text"], lambda: _ours(lane, row))):
-            _typed(lane, None)
+        got = "moved" if left["pane"] != row.get("pane") else codex.take_out(left["pane"], left["text"], lambda: _ours(lane, row))
+        if got:
+            fleet_roster.update(edit, launch.state_dir())
     except Exception as e:  # noqa: BLE001  the note stays, and the next run looks again
         mesh.log("tools-apply %s: its box could not be cleared: %s: %s" % (lane, type(e).__name__, e))
 
 
 def _type(lane, row, word, look, out):
     """/goal WORD into Codex's own input box, also while a turn is open, and only when nobody typed there."""
+    began = []
+
     def typing():
         look()
         _typed(lane, {"pane": row.get("pane"), "text": "/goal " + word})
+        began.append(1)
     for again in (True, False):
         try:
             codex._submit(row.get("pane"), "/goal " + word, 30, lambda: _ours(lane, row), typing, running=True, entering=lambda: out.append(1))
             return _typed(lane, None)
         except (RuntimeError, OSError, Wait) as e:
             if not again or codex.CLEARED_OWN not in str(e):  # as in set_goal: a session that just started can drop an Enter
-                return mesh.log("tools-apply %s: /goal %s: %s" % (lane, word, e))
+                mesh.log("tools-apply %s: /goal %s: %s" % (lane, word, e))
+                cleared = codex.CLEARED_PART in str(e)
+                left = "" if cleared else codex.own_text(row.get("pane"), "/goal " + word) if began else None
+                if left == "" and not cleared:  # it was typed, and somebody else's key took it from there
+                    out.append(1)
+                return None if left is None else _typed(lane, left and {"pane": row.get("pane"), "text": left})
 
 
 def _goal_command(lane, row, word, until, look, out):
@@ -427,9 +453,14 @@ def _halt(lane, m):
     _die("halt")
     done, why = _goal_command(lane, _row(lane), "halt", "stopped", look, out), "its goal could not be stopped"
     if not out:  # nothing was stopped, and the add waits as before. When somebody else was there first that was no try
-        _note(lane)
-        stops = (m.get("stops") or 0) + (not theirs)
-        _set(lane, halted="unsent" if stops >= BACK_TRIES else None, stops=stops)
+        def undo(row, tools, m):
+            m["stops"] = (m.get("stops") or 0) + (not theirs)
+            m["halted"] = "unsent" if m["stops"] >= BACK_TRIES else None
+            if row.get(TYPED) and row.get(HALTED):  # still in the box: a person's Enter would send it
+                row[HALTED] = dict(row[HALTED], unsent=True)
+            else:
+                row.pop(HALTED, None)
+        _edit(lane, undo)
         return closeable(lane, _row(lane), m)[0] or why, None
     if done:
         _note(lane, stopped=True)
@@ -463,7 +494,8 @@ def _note(lane, **patch):
     def edit(roster):
         row = roster.get(lane, {})
         if not patch:
-            row.pop(HALTED, None)
+            for key in (HALTED, TYPED):
+                row.pop(key, None)
         elif row.get(HALTED):
             row[HALTED].update(patch)
         return roster
@@ -473,8 +505,8 @@ def _note(lane, **patch):
 def goal_back(lane, up=False):
     """The goal that an add stopped runs again; one that is met, gone or not that one by now stays so. The note goes when that is
     seen, or when ROUTE has heard that nobody can tell or that it can't be started. A stop that nobody saw land can still come."""
+    _untype(lane, _row(lane))
     row = _row(lane)
-    _untype(lane, row)
     halt = row.get(HALTED)
     try:
         if not halt or not (up or _alive(lane, row)):  # one that is down gets it back with its start
@@ -490,12 +522,12 @@ def goal_back(lane, up=False):
         if _goal(lane, row) != seen:
             raise RuntimeError("its goal isn't the one that was stopped a moment ago")
     other = len({halt.get("goal"), seen[1], None}) > 2  # an id that can't be read says nothing
-    if seen[0] == "unread" or not other and (seen[0] == "active" and not halt.get("stopped") or seen[0] == "stopped" and not (
+    if seen[0] == "unread" or row.get(TYPED) and halt.get("unsent") or not other and (seen[0] == "active" and not halt.get("stopped") or seen[0] == "stopped" and not (
             tries < BACK_TRIES and _goal_command(lane, row, "resume", "active", look, []))):
         _note(lane, tries=tries + 1)
         mesh.log("tools-apply %s: its goal is %s after a stop (%d)" % (lane, seen[0], tries + 1))
-        if tries + 1 < BACK_TRIES or not _deliver("fleet", mesh.orch_name(), "The goal of %s was stopped to bring it a tool, and it could not be "
-                                                  "started again or seen to run. It may be stopped: /goal resume in its pane starts it" % lane,
+        if tries + 1 < BACK_TRIES or not _deliver("fleet", mesh.orch_name(), "The kit set out to stop the goal of %s to bring it a tool, and couldn't "
+                                                  "start it again or see it run. It may be stopped: /goal resume in its pane starts it" % lane,
                                                   "tools-goal-%s" % halt["id"], wake_existing=True)[0]:
             return
     _note(lane)
@@ -1250,14 +1282,14 @@ def tick():
     for lane, row in asks._load().items():
         try:
             m = _mark(row) if isinstance(row, dict) and (asks._is_worker(row) or asks._is_probe(row)) else None
-            back = isinstance(row, dict) and (row.get(HALTED) or row.get(TYPED)) and _alive(lane, row)  # one that is down gets it back with its start
+            back = isinstance(row, dict) and row.get(HALTED) and _alive(lane, row)  # one that is down gets it back with its start
         except Wait:
             continue
         except Exception as e:  # noqa: BLE001  one lane's damaged record is not the others'
             mesh.log("tools-apply %s: tick could not read its add: %s: %s" % (lane, type(e).__name__, e))
             continue
         if back and not fleet_pause._flocked(os.path.join(launch.state_dir(), "move-locks", lane + ".lock")):
-            spawn(lane)  # a run was killed while the lane's goal was stopped, or a command of ours is still in its box
+            spawn(lane)  # a run was killed while the lane's goal was stopped
         elif m:
             todo.append((m.get("last") or 0, m["step"] == "waiting", str(m.get("at")), lane, row, m))
     for _, _, _, lane, row, m in sorted(todo, key=lambda x: x[:4]):

@@ -429,6 +429,7 @@ def _poll(check, seconds):
 
 
 CLEARED_OWN = "cleared the kit's own unsent command"
+CLEARED_PART = "cleared its partial Codex draft"
 
 
 def _note(msg):
@@ -538,25 +539,31 @@ def _submit(pane, command, wait, permitted, before_typing=None, running=False, e
                         if entered:
                             _note("%s: Codex left our %s unsent; cleared it" % (pane, prefix))
                             raise RuntimeError(f"{error}; {CLEARED_OWN}") from error
-                        raise RuntimeError(f"{error}; cleared its partial Codex draft") from error
+                        raise RuntimeError(f"{error}; {CLEARED_PART}") from error
                 elif entered and visible:
                     _note("%s: the input box holds other text after our %s; left as it is" % (pane, prefix))
             raise
 
 
-def take_out(pane, command, permitted):
-    """Clears `command` that an earlier _submit typed and could not take back, whole or only its first word. -> True when nothing of
-    ours is in the box. Text that isn't exactly ours is a person's and stays; so does everything while somebody types there."""
+def own_text(pane, command):
+    """What an unsent `command` of ours has left in the box: all of it, only its first word, "" for nothing of ours, None when the screen doesn't say."""
+    visible, clipped = _draft(pane)
+    if not visible:
+        return "" if _box_empty(pane, True) else None
+    return "" if clipped else {mesh._squash(command): command, command.split(" ", 1)[0]: command.split(" ", 1)[0]}.get(visible, "")
+
+
+def take_out(pane, text, permitted):
+    """Clears `text` that an earlier _submit left in the box. -> cleared; gone when the box doesn't hold exactly that, so that what is
+    there is a person's and stays; None when nobody can tell now, or somebody types there."""
     with mesh._PaneLock(pane) as locked:
         if not locked or not permitted() or mesh.human_active(pane):
-            return False
-        visible, clipped = _draft(pane)
-        if not visible:
-            return _box_empty(pane, True)
-        if clipped or visible not in (mesh._squash(command), command.split(" ", 1)[0]):
-            return True
+            return None
+        got = own_text(pane, text)
+        if got != text:
+            return None if got is None else "gone"
         ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "C-u"))
-        return bool(ok and _poll(lambda: _box_empty(pane, True), 1))
+        return "cleared" if ok and _poll(lambda: _box_empty(pane, True), 1) else None
 
 
 REPLACE = ("Replace current goal", "Keep the current goal")

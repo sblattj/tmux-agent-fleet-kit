@@ -6144,8 +6144,9 @@ Parts 4 to 6 below are how a launch uses the first two.
   that the goal may be stopped and what starts it, and the note goes. ROUTE also hears once for each add when the halt didn't get the lane closed.
   A halt counts as sent from Codex's Enter, or from OpenCode's connection on; any doubt counts as sent. One that failed before that uses nothing up: the
   note goes and the next run tries again. The mark's `stops` counts those tries, and after five ROUTE hears once that the goal couldn't be stopped and the tool
-  comes at the next start. The row's `toolsTyped` `{pane, text}` is written before the first key goes into Codex's box and goes when none of it is left there. A
-  command that a failed try left is taken out by the next run, only when the box holds exactly that and nobody types; anything else is a person's and stays.
+  comes at the next start. The row's `toolsTyped` `{pane, text}` is written before the first key goes into Codex's box; after a failed try it
+  says what is left there. The next run takes that out, only when the box holds exactly that and nobody types; anything else is a person's and stays. Until the
+  box is settled `toolsHalt` stays too, with `unsent`: a person's Enter could still send our command, and then the goal is started again.
   Known limits: a goal that a human pauses while the note is there looks the same as one the kit stopped, and is started again. Between that last look and
   the key press there are a few moments (typing the command, on Codex up to some seconds when the screen is slow) in which a human's own new goal could still be hit.
 - A parked lane is opened for it when it waits for this ask, or asked and has no goal file; any other gets it at its next start.

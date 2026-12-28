@@ -1839,7 +1839,7 @@ class GoalLoop(Served):
                 if self.spawned:
                     ap.run("A")
         self.assertEqual((self.goal(), self.sent.count("resume"), self.spawned), ("stopped", ap.BACK_TRIES, []))
-        self.assertEqual(len([x for x in self.to("ROUTE") if "could not be started again" in x]), 1)
+        self.assertEqual(len([x for x in self.to("ROUTE") if "couldn't start it again" in x]), 1)
         self.assertNotIn("toolsHalt", self.get())
 
     def test_another_goal_that_somebody_set_and_paused_stays_paused(self):
@@ -2216,17 +2216,21 @@ class CodexBox(Case):
             with self.subTest(left):
                 self.box, self.human, self.keys[:] = "", False, []
                 self.leave(at)
-                self.assertEqual((self.box, self.get()["toolsTyped"]), (left, {"pane": "%4", "text": "/goal pause"}))
+                self.assertEqual((self.box, self.get()["toolsTyped"]), (left, {"pane": "%4", "text": left.strip()}))
                 ap._untype("A", self.get())
                 self.assertEqual((self.box, self.keys), (left, []), "somebody still types there")
                 self.human = False
+                r = self.get()
+                r["toolsHalt"] = {"id": "x", "at": time.time(), "goal": "g1", "unsent": True}
+                self.put(A=r)
                 ap.goal_back("A")
                 self.assertEqual((self.box, self.keys), ("", ["C-u"]))
+                self.assertNotIn("toolsHalt", self.get(), "it never went out")
                 self.assertNotIn("toolsTyped", self.get())
                 self.assertEqual((self.type(), self.keys), ([1], ["C-u", "Enter"]), "and then it is typed once")
 
     def test_a_persons_text_is_neither_erased_nor_sent(self):
-        for text in ("do this fi", "/goal pause it later", "/goal pau", "/go"):
+        for text in ("do this fi", "/goal pause it later", "/goal pau", "/go", "/goal"):
             with self.subTest(text):
                 self.box, self.human, self.keys[:] = "", False, []
                 self.leave("pause")
@@ -2246,11 +2250,75 @@ class CodexBox(Case):
         self.assertEqual((self.box, self.keys), ("/goal pause", []))
         self.assertNotIn("toolsTyped", self.get())
 
-    def test_the_tick_comes_back_for_it(self):
-        r = dict(self.get(), toolsPending=None, toolsTyped={"pane": "%4", "text": "/goal pause"})
-        self.put(A=r)
+    def left_with_a_note(self, **halt):
+        self.goal, self.words = ["active", "g1"], []
+
+        def command(lane, row, word, until, look, out):
+            self.words.append(word)
+            self.goal[0] = until
+            return True
+        for p in (mock.patch.object(ap, "_goal", lambda lane, row: tuple(self.goal)), mock.patch.object(ap, "_goal_command", command)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.box = "/goal pause"
+        self.put(A=dict(self.get(), toolsPending=None, toolsTyped={"pane": "%4", "text": "/goal pause"},
+                        toolsHalt=dict({"id": "x", "at": time.time(), "goal": "g1", "unsent": True}, **halt)))
+
+    def test_a_goal_that_a_person_stops_with_our_text_runs_again(self):
+        self.left_with_a_note()
+        self.human = True
+        ap.goal_back("A")
+        self.assertEqual((self.box, self.words), ("/goal pause", []))
+        self.assertIn("toolsHalt", self.get(), "it can still be sent")
+        self.box, self.human, self.goal[0] = "", False, "stopped"  # their Enter
         ap.tick()
         self.assertEqual(self.spawned, ["A"])
+        ap.goal_back("A")
+        self.assertEqual((self.words, self.goal[0]), (["resume"], "active"))
+        self.assertFalse({"toolsHalt", "toolsTyped"} & set(self.get()))
+
+    def test_a_stop_that_is_left_in_the_box_keeps_the_note(self):
+        self.goal = ["active", "g1"]
+        for p in (mock.patch.object(ap, "_goal", lambda lane, row: tuple(self.goal)), mock.patch.object(ap, "agreed", lambda *a: None),
+                  mock.patch.object(ap, "_facts", lambda lane: {}), mock.patch.object(ap, "closeable", lambda *a: ("its turn is open", None))):
+            p.start()
+            self.addCleanup(p.stop)
+
+        def shows(text):
+            self.human = "pause" in text
+            return text
+        self.shows = shows
+        ap._halt("A", ap._mark(self.get()))
+        r = self.get()
+        self.assertEqual((self.box, r["toolsPending"]["halted"], r["toolsPending"]["stops"]), ("/goal pause", None, 1))
+        self.assertEqual((r["toolsTyped"]["text"], (r.get("toolsHalt") or {}).get("goal")), ("/goal pause", "g1"))
+
+    def test_a_box_that_nobody_can_read_ends_after_five_looks(self):
+        self.left_with_a_note()
+        with mock.patch.object(ap.codex, "_draft", lambda pane: ("", False)):
+            for n in range(5):
+                self.assertIn("toolsHalt", self.get(), n)
+                ap.goal_back("A")
+        self.assertFalse({"toolsHalt", "toolsTyped"} & set(self.get()))
+        self.assertEqual(len([x for x in self.to("ROUTE") if "may be stopped" in x]), 1)
+
+    def test_our_text_that_a_persons_key_took_from_the_box_is_a_doubt(self):
+        def shows(text):
+            self.human = "pause" in text
+            return text
+        self.shows = shows
+        real = ap.codex.own_text
+
+        def late(pane, command):  # their Enter comes right after the try gave up
+            self.box = ""
+            return real(pane, command)
+        with mock.patch.object(ap.codex, "own_text", late):
+            self.assertEqual(self.type(), [1])
+
+    def test_a_draft_that_was_cleared_again_is_no_doubt(self):
+        self.shows = lambda text: text[:-1] if "pause" in text else text  # it never shows whole, and nobody is there
+        self.assertEqual((self.type(), self.box, self.keys), ([], "", ["C-u"]))
+        self.assertNotIn("toolsTyped", self.get())
 
 
 class CodexGoalLoop(GoalLoop):
