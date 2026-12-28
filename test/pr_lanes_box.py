@@ -203,6 +203,8 @@ class Box:
 
     def opencode(self):
         """A server that takes the wakes of OpenCode lanes, so that a lane started with that CLI is on record with it."""
+        from loopback_httpd import ThreadingServer
+
         class Taken(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -212,7 +214,7 @@ class Box:
 
             def log_message(self, *_args):
                 pass
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Taken)
+        server = ThreadingServer(("127.0.0.1", 0), Taken)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
