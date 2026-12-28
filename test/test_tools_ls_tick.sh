@@ -319,6 +319,15 @@ addlane m2 codex worker "$(uid 6)" "$(mkwin m2)" "$(tools '["base"]' '["agents"]
 hooks; eq "Codex: a command's output is no missing tool" 0 "$(msgs ROUTE 'TOOL-MISSING m2')"
 { cxr '{"type":"function_call","call_id":"2","name":"spawn_agent","arguments":"{}"}'; cxr '{"type":"function_call_output","call_id":"2","output":"unsupported call: spawn_agent"}'; } >> "$cx"
 hooks; eq "Codex: its own answer to the call is" 1 "$(msgs ROUTE 'TOOL-MISSING m2 agents: it called spawn_agent')"
+# the newer models call their tools from a script, and a missing one is an error of that script (#1174)
+edit '.m2.tools.out += ["mcp:docs","mcp:notes"]'
+cxs() { cxr "$(jq -cn --arg c "$1" --arg i "$2" '{type:"custom_tool_call",call_id:$c,name:"exec",input:$i}')"
+  cxr "$(jq -cn --arg c "$1" --arg o "$3" '{type:"custom_tool_call_output",call_id:$c,output:[{type:"input_text",text:"Script completed\nOutput:\n"},{type:"input_text",text:$o}]}')"; }
+cxs 3 'const r = await tools.exec_command({cmd:"cat notes.txt"}); text(r.output)' 'TypeError: tools.mcp__docs__find is not a function' >> "$cx"
+hooks; eq "Codex: a file that holds the words is no missing tool" 0 "$(msgs ROUTE 'TOOL-MISSING m2 mcp:docs')"
+cxs 4 'try { text(await tools.mcp__docs__find({q:"x"})) } catch (e) { text("ERROR " + e) }' 'ERROR TypeError: tools.mcp__docs__find is not a function' >> "$cx"
+hooks; eq "Codex: a script's call to a tool that isn't there is" 1 "$(msgs ROUTE 'TOOL-MISSING m2 mcp:docs: it called mcp__docs__find')"
+hooks; eq "and is told once" 1 "$(msgs ROUTE 'TOOL-MISSING m2 mcp:docs')"
 
 cat > "$T/oc.py" <<'PY'
 import http.server, json, os, sys, time

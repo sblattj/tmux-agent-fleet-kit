@@ -496,7 +496,9 @@ def roles_broken(state, seen, keep, now):
 CLAUDE_SAYS = re.compile(r"<tool_use_error>Error: No such tool available: ([A-Za-z0-9_-]+)(?=[.\s<]|\Z)(?!\. \1 is not available inside subagents)")
 OPENCODE_SAYS = re.compile(r"The arguments provided to the tool are invalid: Model tried to call unavailable tool '([^']+)'\. Available tools: ")
 CODEX_SAYS = re.compile(r"unsupported call: (\S+)\Z")
-NEEDLE = {"claude": b"No such tool available", "codex": b"unsupported call: "}
+CODEX_SCRIPT_CALLS = re.compile(r"\btools\.(\w+)\s*\(")  # the newer models call their tools from a script in the tool `exec`
+CODEX_SCRIPT_SAYS = re.compile(r"\bTypeError: tools\.(\w+) is not a function")
+NEEDLE = {"claude": (b"No such tool available",), "codex": (b"unsupported call: ", b" is not a function")}
 FIRST = 8 << 20  # read of a file at the first look; and again before new rows with the needle, for the call they belong to
 CODEX_TOOLS = {"agents": ("spawn_agent",)}
 
@@ -521,7 +523,7 @@ def group(cli, raw, out):
 
 
 def _new_rows(path, at, needle):
-    """(where the next look starts, the rows to look at): none unless what is new holds the needle."""
+    """(where the next look starts, the rows to look at): none unless what is new holds one of the needles."""
     size = os.path.getsize(path)
     at = max(0, size - FIRST) if at is None else at if at <= size else 0
     if at == size:
@@ -530,7 +532,7 @@ def _new_rows(path, at, needle):
         f.seek(at)
         new = f.read()
         end = at + new.rfind(b"\n") + 1
-        if needle not in new[:end - at]:
+        if not any(n in new[:end - at] for n in needle):
             return end, []
         f.seek(max(0, at - FIRST))
         text = f.read(end - f.tell())
@@ -574,6 +576,13 @@ def codex_missing(rows, since):
             said = CODEX_SAYS.match(_text(p.get("output")))
             if said and said[1] == calls.get(p.get("call_id")):
                 yield said[1]
+        elif p.get("type") == "custom_tool_call" and p.get("name") == "exec":
+            calls[p.get("call_id")] = CODEX_SCRIPT_CALLS.findall(str(p.get("input")))
+        elif p.get("type") == "custom_tool_call_output" and _when(r) >= since:
+            out = p.get("output")
+            said = [_text([x]) for x in out] if isinstance(out, list) else [_text(out)]
+            # a script can print a file with these words, so the same script must have made the call too
+            yield from dict.fromkeys(n for t in said for n in CODEX_SCRIPT_SAYS.findall(t) if n in (calls.get(p.get("call_id")) or ()))
 
 
 def opencode_missing(messages, since):

@@ -6198,7 +6198,8 @@ Parts 4 to 6 below are how a launch uses the first two.
   without and has no ask for it, in any state, and that isn't on its way to it. It goes by the CLI's own answer to that very call: on Claude an error result
   whose call has the name of the missing tool (also in the subagents' files), on Codex the same in the main session, on
   OpenCode 1 a call to its tool `invalid` (also in the child sessions). The same words in a page, a file or a command's output are none of these.
-  What Claude keeps from every subagent (`... is not available inside subagents`) isn't one either. Codex's row has not been seen in a real session. It runs in the compaction-loop step, for the lanes that step
+  What Claude keeps from every subagent (`... is not available inside subagents`) isn't one either. The newer Codex models call their tools
+  from a script in the tool `exec`; there it is the script's `TypeError: tools.NAME is not a function`, and only when that script makes the call itself (#1174). It runs in the compaction-loop step, for the lanes that step
   looks at, also with `[compact_loop]` switched off, and reads only what is new.
   An OpenCode session that can't be read hides none of the others, and one that hangs is read after them from then on.
 - **Never parked** while an ask is open or an add on its way: `keep-tool-ask`, `keep-tool-add` (`fleet tick`).

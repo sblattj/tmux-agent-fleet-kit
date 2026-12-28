@@ -15,7 +15,7 @@
 - You can see which tools each lane has, and a lane that waits for one is no longer forgotten (refs #1163).
   - `fleet ls` shows `tools=base,agents`, `ask=T7:browser 12m` for an ask nobody has answered and `tools-pending=browser` for a tool that is on its way.
   - ROUTE is reminded of an unanswered ask every 10 minutes, and DECIDE hears of it once after the third time. An approved tool that isn't there after 30 minutes is said again every 30, with what holds it up, and so is a roles.toml that keeps lanes from starting.
-  - ROUTE hears once when a lane, or a subagent of it, calls a tool it was started without and has not asked for.
+  - ROUTE hears once when a lane, or a subagent of it, calls a tool it was started without and has not asked for. That holds for the newer Codex models too, which call their tools from a script (fixes #1174).
   - `fleet tick`, `fleet cleanup` and `fleet night` never park a lane that waits for a tool.
   - An approved tool isn't lost any more when its record in the roster is damaged or gone. The kit reads a damaged part from the rest of the row, and `fleet tools add LANE NAME --now` brings back an ask whose record is gone, says that the tool is there already, or opens the ask again.
   - `fleet move` refuses to take a lane that was given the browser to a CLI that can't give it, before anything is closed.
