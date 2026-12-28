@@ -915,7 +915,8 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
 proof_claude_acp() { proof_acp "$1"; }  # issue #296's claude entry point; the check itself is #299's (lib/fleet_acp_check.py)
 
 kiro_tmux_home() { # issue #571, cmd_launch locals: a tmux kiro lane's overlay KIRO_HOME, so its compaction percent
-  # never touches the human's ~/.kiro. The overlay is the source home with its own copy of settings/: agents,
+  # never touches the human's ~/.kiro. The overlay is the source home with its own copy of settings/ and hooks/ (the
+  # role guard is a hook there, issue #436): agents,
   # steering, sessions and the rest are symlinks (sessions are home-scoped), so the lane runs as it did in ~/.kiro
   # and a reopen, a move or a desk that ran there keeps its session. A reopen keeps the home the roster recorded.
   # Sets KIRO_HOME (local to cmd_launch) for the rest of it.
@@ -924,9 +925,10 @@ kiro_tmux_home() { # issue #571, cmd_launch locals: a tmux kiro lane's overlay K
   lh=${lh:-$STATE/kiro-home/$name}
   if [ "$dry" = 1 ]; then printf '## kiro lane home (dry run: not built; agents and settings checked in the source) %s over %s\n' "$lh" "$khome" >&2
   else
-    out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" overlay --lane-home "$lh" --source "$khome" 2>&1) ||
+    out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" overlay --lane-home "$lh" --source "$khome" --role "$role" 2>&1) ||
       die "kiro lane home for $name: ${out#FAIL }"
     lh=${out##*$'\n'}
+    [ "$out" = "$lh" ] || printf '%s\n' "${out%$'\n'*}" >&2  # its warnings come before the home
     kiro_compact_apply "$lh"
   fi
   KIRO_HOME=$lh
@@ -2270,14 +2272,13 @@ cmd_launch() {
         [[ "$khome" = /* ]] || khome=$dir/$khome
       fi
       khome=$(python3 "$ROOT/lib/fleet_kiro_compact.py" source "$khome")  # issue #571: a launch from a kiro lane's pane sees its overlay
+      if [ "$dry" = 0 ] && [ -f "$rdir/$role.guard.json" ]; then  # issue #436: say it when this Kiro can't run the whole role guard
+        local kweak; kweak=$(python3 "$ROOT/lib/fleet_role_guard.py" kiro-version "$bin") || printf 'warn: %s: %s\n' "$name" "${kweak:-the role guard check did not run}" >&2
+      fi
       if [ "$transport" = tmux ]; then local -x KIRO_HOME; kiro_tmux_home; [ "$dry" = 1 ] || khome=$KIRO_HOME; fi  # issue #571: the lane's own settings
       if [ "$transport" = acp ]; then # issue #294: the lane's own KIRO_HOME gets every role agent from roles/ (acp_kiro_config)
         local krole=${FLEET_ROLES_DIR:-$rdir}/$role.kiro.json  # the file install/kiro-lane-home.sh builds the agent from
         [ -f "$krole" ] || die "role file missing: $krole"
-        # hooks do not fire under kiro ACP (probe r28/r30): a role that needs them stays on tmux
-        if jq -e '(.hooks // {}) | length > 0' "$krole" >/dev/null 2>&1; then
-          die "--transport acp: kiro role $role sets hooks, and kiro hooks do not fire over ACP; use --transport tmux"
-        fi
         selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       elif [ -f "$khome/agents/fleet-$role.json" ]; then selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       elif [ "$role" = probe ]; then die "kiro agent fleet-probe not installed (run install/kiro.sh); a probe lane never launches without its allowlist"

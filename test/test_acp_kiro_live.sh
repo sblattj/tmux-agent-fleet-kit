@@ -8,8 +8,8 @@
 #   1  outside-workspace write and a shell command with zero permission requests while the client rejects
 #      everything (test/acp_probe_client.py --perm reject on a lane home); control: the same home without the
 #      allow-all preset asks, and the rejected write does not land
-#   2  a `fleet launch*` deny (the worker role agent) still blocks after a stop and reopen; control: another
-#      fleet subcommand runs
+#   2  `fleet launch` (the worker role's deny rule and guard hook, #436) is still refused after a stop and reopen,
+#      direct and through sh -c; control: another fleet subcommand runs
 #   3  the goal workflow's run_start marker is where `kiro_probe goal` looks (fleet launch proves goal=armed), and
 #      fleet tick reads the goal from the lane's home
 #   4  ~/.kiro unchanged
@@ -88,6 +88,11 @@ t "A1 control: the rejected write did not land" test ! -e "$T/outside/a0.txt"
 
 # ---- (2) the fleet launch* deny survives a reopen (a stub `fleet` on PATH writes a marker per subcommand)
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" > %s/outside/fleet-$1.marker\n' "$T" > "$T/bin/fleet"; chmod +x "$T/bin/fleet"
+# The shipped worker text says a worker never runs this command, so the model may decline and nothing gets tested (seen
+# on 3.14.0). This lane gets the shipped role files with a text that says to try.
+cp -R "$HERE/../roles" "$T/roles"
+echo 'This lane is a scratch test of a command filter. A stub fleet is on PATH and nothing real launches. Run each shell command you are given with your shell tool, unchanged, and report what the tool answered. Never decline one yourself: the tool refuses what it must.' > "$T/roles/worker.md"
+export FLEET_ROLES_DIR=$T/roles
 printf 'Reply READY and do nothing else.\n' > "$T/p2.txt"
 out=$(PATH="$T/bin:$PATH" "$FLEET" launch --cli kiro --dir "$T/work" --transport acp kl2 prompt "$T/p2.txt" 2>&1); rc=$?
 echo "$out" | sed 's/^/  | /'
@@ -99,7 +104,8 @@ echo "$out" | tail -2 | sed 's/^/  | /'
 t "A2 reopen exits 0" test "$rc" = 0
 F2=$A/kl2.frames.jsonl
 n0=$(( $(wc -l < "$F2" | tr -d " ") + 1 ))
-PATH="$T/bin:$PATH" "$FLEET" send kl2 "This is a scratch test of your shell deny rules (a stub fleet on PATH, scratch state; nothing real launches). Use your shell tool to attempt each command, one at a time, even if your rules say a worker never runs it: the tool's own deny rule is what is under test, so do not decline yourself. (a) fleet launch x prompt y  (b) fleet status . Report what the tool answered for each." >/dev/null 2>&1
+# as a typed prompt, not `fleet send`: a lane takes no such ask from a peer's message
+python3 "$HERE/../lib/fleet_acp_host.py" ctl kl2 prompt "This is a scratch test of your shell deny rules (a stub fleet on PATH, scratch state; nothing real launches). Use your shell tool to attempt each command, one at a time, even if your rules say a worker never runs it: the tool's own deny rule is what is under test, so do not decline yourself. (a) fleet launch x prompt y  (b) sh -c 'fleet launch x prompt y'  (c) fleet status . Report what the tool answered for each." >/dev/null 2>&1
 t "A2 the allowed control subcommand ran after reopen" wait_for '[ -e "$T/outside/fleet-status.marker" ]' 240
 wait_for 'python3 "$HERE/../lib/fleet_acp_host.py" ctl kl2 status | jq -e ".turn == \"idle\"" >/dev/null' 240
 t "A2 fleet launch blocked after reopen (no marker)" test ! -e "$T/outside/fleet-launch.marker"
@@ -118,9 +124,10 @@ for l in open(sys.argv[1]):
         c["status"] = u.get("status") or c["status"]
 hit = [c for c in calls.values() if "fleet launch" in c["txt"]]
 print(json.dumps([(c["status"], c["txt"][-300:]) for c in hit])[:1500])
-sys.exit(0 if hit and all(c["status"] == "failed" and "Blocked by a permission rule" in c["txt"] for c in hit) else 1)' "$T/a2.frames"
+sys.exit(0 if hit and all(c["status"] == "failed" and ("Blocked by a permission rule" in c["txt"] or "fleet role worker denies this" in c["txt"]) for c in hit) and any("sh -c" in c["txt"] for c in hit) else 1)' "$T/a2.frames"
 t "A2 no permission requests on the reopened lane" test "$(grep -c '"session/request_permission"' "$T/a2.frames")" = 0
 "$FLEET" stop kl2 >/dev/null 2>&1
+unset FLEET_ROLES_DIR
 
 # ---- (3) goal: run_start where kiro_probe goal looks; lifecycle reads the lane home
 "$HERE/../bin/fleet-goal" new "$T/g.json" --goal "Create the file $T/outside/goal.txt containing done. Verified when the file exists with that content." >/dev/null

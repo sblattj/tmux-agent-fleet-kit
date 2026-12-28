@@ -940,9 +940,11 @@ class Host:
         return True
 
     def start_session(self):
+        caps = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
+        if self.cfg.get("cli") == "kiro":  # issue #436: kiro runs no hooks over ACP, the role guard included, unless asked
+            caps["_meta"] = {"kiro": {"hooks": {"enabled": True, "v2": True}}}
         r = self.call("initialize", {"protocolVersion": PROTOCOL_VERSION,
-                                     "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False},
-                                                            "terminal": False},
+                                     "clientCapabilities": caps,
                                      "clientInfo": {"name": "fleet-acp-host", "version": "1"}}, 120)
         if "error" in r:
             raise RuntimeError("initialize failed: %s" % json.dumps(r["error"]))

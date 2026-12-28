@@ -23,6 +23,9 @@ if argv[:1] == ["chat"] and "--list-models" in argv:
     print(json.dumps({"default_model": "auto", "models": [
         {"model_id": m, "model_name": m, "context_window_tokens": w} for m in ("auto", "claude-opus-5.5", "some-model")]}))
     sys.exit(0)
+if argv == ["--version"]:  # issue #436: launch asks it; STUB_KIRO_VERSION plays an older one
+    print("kiro-cli " + os.environ.get("STUB_KIRO_VERSION", "3.14.0"))
+    sys.exit(0)
 state = os.environ.get("FLEET_STATE")
 if not state:
     sys.exit("stub kiro: FLEET_STATE unset")

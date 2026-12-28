@@ -10,6 +10,18 @@ enforces the rest. It only ever answers "deny" or stays silent: a hook "ask" tur
 
   fleet_role_guard.py hook <role>           PreToolUse hook: reads the tool call on stdin, prints a deny decision
                                             when roles/<role>.guard.json denies it, else prints nothing. Exit 0.
+  fleet_role_guard.py kiro-hook <role>      the same decision as a Kiro PreToolUse hook on its shell tools (#436). Exit 2,
+                                            which Kiro reads as a refusal, when it can't decide
+  fleet_role_guard.py kiro-entry <role> <kit>
+                                            the hook entry install/kiro.sh puts in fleet-<role>.json; prints null for
+                                            a role with no guard file
+  fleet_role_guard.py kiro-home <role> <home>
+                                            write that hook into a lane's own KIRO_HOME (hooks/fleet-role-guard.json),
+                                            where Kiro runs it for every session of the lane: its goal and workflow
+                                            steps and its helper agents too. A role with no guard file gets none
+  fleet_role_guard.py kiro-version <kiro-cli>
+                                            exit 1 and say why when that Kiro is too old to read hooks from a lane's
+                                            home, so its lanes have the weaker guard
   fleet_role_guard.py match <role> <tool> [<command>]
                                             the same decision for one call, printed as "deny <rule>" or "allow"
   fleet_role_guard.py check <settings.json>...
@@ -33,6 +45,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
 sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
 import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
@@ -417,6 +430,16 @@ def decide(role, tool, command=None, tool_input=None):
     return None
 
 
+def answer(role, rule):
+    """Print the deny decision for a rule that hit; nothing when none did."""
+    if rule:
+        where = "lib/fleet_role_guard.py" if rule.startswith("built-in:") else "roles/%s.guard.json" % role
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": "fleet role %s denies this (%s in %s)" % (role, rule, where)}}))
+    return 0
+
+
 def hook(role):
     try:
         call = json.load(sys.stdin)
@@ -425,13 +448,135 @@ def hook(role):
     tool = call.get("tool_name") or ""
     tool_input = call.get("tool_input") if isinstance(call.get("tool_input"), dict) else {}
     command = tool_input.get("command") if tool == "Bash" else None
-    rule = decide(role, tool, command, tool_input)
-    if rule:
-        where = "lib/fleet_role_guard.py" if rule.startswith("built-in:") else "roles/%s.guard.json" % role
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": "fleet role %s denies this (%s in %s)" % (role, rule, where)}}))
-    return 0
+    return answer(role, decide(role, tool, command, tool_input))
+
+
+# Issue #436. Kiro (3.14.0) stops a tool on a deny decision or on exit 2. It lets the tool run on any other exit code
+# and when the hook runs past its own timeout (60 s here), so this entry turns everything it can't decide into exit 2,
+# and gives up by itself after 40 s, well before Kiro would.
+KIRO_TIMEOUT = 60
+KIRO_GIVE_UP = 40
+KIRO_HOME_FILE = "fleet-role-guard.json"
+KIRO_HOME_HOOKS = "2.13.0"  # the first Kiro that reads <home>/hooks
+KIRO_NO_COMMAND = ("list_processes", "get_process_output")  # shell-tagged tools that only read
+
+
+def kiro_command(call):
+    """The shell command in a Kiro tool call, None for a call that runs none. ValueError when it can't tell."""
+    given = call.get("tool_input") if isinstance(call, dict) else None
+    if not isinstance(given, dict):
+        raise ValueError("no tool input")
+    if isinstance(given.get("command"), str):
+        return given["command"]
+    if given.get("command") is None and (call.get("tool_name") in KIRO_NO_COMMAND or given.get("action") == "stop"):
+        return None
+    raise ValueError("no command in a %s call" % call.get("tool_name"))
+
+
+def kiro_hook(role):
+    def give_up(*_):
+        raise TimeoutError("no answer after %d seconds" % KIRO_GIVE_UP)
+    try:
+        signal.signal(signal.SIGALRM, give_up)
+        signal.alarm(KIRO_GIVE_UP)
+        with open(guard_file(role)) as f:  # load_rules reads a missing file as "no rules"
+            json.load(f)
+        command = kiro_command(json.load(sys.stdin))
+        from fleet_guard_control import readings
+        texts = readings(command) if command is not None else []
+        return answer(role, next((r for r in (decide(role, "Bash", t) for t in texts) if r), None))
+    except Exception as e:
+        sys.stderr.write("fleet role %s: the role guard could not check this command, so it is refused (%s)\n"
+                         % (role, e))
+        return 2
+
+
+def kiro_entry(role, kit):
+    """The PreToolUse hook of an installed Kiro role file. Matcher "shell" is Kiro's tag for every shell tool."""
+    script = os.path.join(kit, "lib", "fleet_role_guard.py")
+    return {"name": "fleet role guard", "trigger": "PreToolUse", "matcher": "shell", "timeout": KIRO_TIMEOUT,
+            "action": {"type": "command", "command":
+                       "python3 %s kiro-hook %s || { echo 'fleet role guard did not run, so this command is refused; "
+                       "check python3 and rerun install/kiro.sh' >&2; exit 2; }" % (shlex.quote(script), role)}}
+
+
+def kiro_home(role, home, kit=ROOT):
+    """Put the guard in a lane's KIRO_HOME, as a hook of the home. Kiro loads those for every session it opens there; the
+    hooks of an agent file run only in a session of that agent, and a goal's steps are sessions of another one."""
+    folder = os.path.join(home, "hooks")
+    path = os.path.join(folder, KIRO_HOME_FILE)
+    if not os.path.isfile(guard_file(role)):
+        if os.path.lexists(path) and not os.path.islink(folder):
+            os.unlink(path)
+        return
+    if os.path.islink(folder):  # a lane home from before the guard: the link leads into the human's own hooks
+        os.unlink(folder)
+    os.makedirs(folder, exist_ok=True)
+    part = "%s.%d.part" % (path, os.getpid())
+    with open(part, "w") as f:
+        json.dump({"version": "v1", "hooks": [kiro_entry(role, kit)]}, f, indent=2)
+    os.replace(part, path)
+
+
+def kiro_weaker(kiro):
+    """Why a lane on this Kiro has only part of the guard, or None. Kiro reads the hooks of its home since 2.13.0 (its
+    changelog); before that only the role file's own hook runs."""
+    import subprocess  # here only: the hook runs before every shell command and must start fast
+    part = "its fleet lanes have the weaker role guard: a goal's steps and helper agents may not be covered"
+    try:
+        r = subprocess.run([kiro, "--version"], capture_output=True, text=True, errors="replace", timeout=20,
+                           stdin=subprocess.DEVNULL)
+        found = re.search(r"(\d+)\.(\d+)\.(\d+)", r.stdout)
+    except (OSError, subprocess.SubprocessError):
+        found = None
+    if not found:
+        return "can't read the version of %s; if it is older than %s, %s" % (kiro, KIRO_HOME_HOOKS, part)
+    if tuple(map(int, found.groups())) < tuple(map(int, KIRO_HOME_HOOKS.split("."))):
+        return "Kiro %s is older than %s, so %s" % (found.group(0), KIRO_HOME_HOOKS, part)
+    return None
+
+
+def kiro_home_problem(role, home):
+    """Why a lane's KIRO_HOME does not carry this kit's guard, or None. A role with no guard file needs none."""
+    if not os.path.isfile(guard_file(role)):
+        return None
+    path = os.path.join(home, "hooks", KIRO_HOME_FILE)
+    try:
+        with open(path) as f:
+            hooks = json.load(f)["hooks"]
+        script = shlex.split(hooks[0]["action"]["command"])[1]
+    except FileNotFoundError:
+        return "started without the role guard in its own home"
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return "the role guard in its own home is broken"
+    if hooks != [kiro_entry(role, os.path.dirname(os.path.dirname(script)))] or not os.path.isfile(script):
+        return "the role guard in its own home is not the one this kit writes"
+    return None
+
+
+def kiro_problem(path):
+    """Why an installed fleet-<role>.json does not run this guard, or None. A role with no guard file needs none."""
+    role = re.sub(r"^fleet-|\.json$", "", os.path.basename(path))
+    if not os.path.isfile(guard_file(role)):
+        return None
+    try:
+        with open(path) as f:
+            hooks = json.load(f).get("hooks")
+    except (OSError, ValueError, AttributeError) as e:
+        return "can't read it (%s)" % e
+    ours = [h for h in hooks if isinstance(h, dict) and h.get("name") == "fleet role guard"] \
+        if isinstance(hooks, list) else []
+    if not ours:
+        return "no role block of its own: a session opened with it outside a lane runs a denied command inside sh -c"
+    try:
+        script = shlex.split(ours[0]["action"]["command"])[1]
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        script = ""
+    if ours != [kiro_entry(role, os.path.dirname(os.path.dirname(script)))]:
+        return "its role block is not the one this kit installs"
+    if not os.path.isfile(script):
+        return "its role block runs %s, which is gone, so every shell command is refused" % script
+    return None
 
 
 def waiver_breakers(path):
@@ -506,6 +651,19 @@ def main(argv):
     a = argv[1:]
     if len(a) == 2 and a[0] == "hook":
         return hook(a[1])
+    if len(a) == 2 and a[0] == "kiro-hook":
+        return kiro_hook(a[1])
+    if len(a) == 3 and a[0] == "kiro-entry":
+        print(json.dumps(kiro_entry(a[1], a[2]) if os.path.isfile(guard_file(a[1])) else None))
+        return 0
+    if len(a) == 3 and a[0] == "kiro-home":
+        kiro_home(a[1], a[2])
+        return 0
+    if len(a) == 2 and a[0] == "kiro-version":
+        why = kiro_weaker(a[1])
+        if why:
+            print(why)
+        return 1 if why else 0
     if len(a) in (3, 4) and a[0] == "match":
         rule = decide(a[1], a[2], a[3] if len(a) == 4 else None)
         print("deny %s" % rule if rule else "allow")

@@ -49,6 +49,12 @@
   - `fleet login-start on` in the second fleet replaced the first one's entry, and `off` removed it. Now each fleet has its own entry. If you move a fleet's state folder and keep the old one, turn the entry off once with the old `FLEET_STATE`; `status` names it.
   - Lanes of the same name, such as both DECIDEs, got the same private tmux folder under `/tmp`. A fleet whose tmux socket isn't called `fleet` now has its own.
   - After an update, `fleet tick` in one fleet could list the other's message servers as running old code. It lists only its own now.
+- On Kiro, a command a role may not run is now also refused inside `sh -c` (refs #436). The check is the one Claude lanes use, it works in tmux lanes and over ACP, and it also covers helpers and goal steps.
+  - Lanes that already run get it at their next start. `fleet doctor` names the ones without it, and each installed Kiro role file without it (`fleet install kiro --no-desks` updates those).
+  - It needs Kiro 2.13.0 or newer. On an older one the guard is weaker, and the launch and `fleet doctor` say so.
+  - When the check itself fails or takes too long, the command is refused.
+  - It normalizes control characters before matching.
+  - A Kiro role with hooks of its own can now run over ACP, and a project's own `.kiro/hooks` now run in ACP lanes too.
 
 ## v1.0.49 (2026-12-26)
 
