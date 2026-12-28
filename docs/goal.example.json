@@ -1,0 +1,17 @@
+{
+  "goal": "The nightly backup script has a --dry-run flag that lists what it would copy and copies nothing.",
+  "phases": [
+    {"id": "P1", "title": "Write a test that runs --dry-run and fails if any file is written"},
+    {"id": "P2", "title": "Add the flag and document it"}
+  ],
+  "gates": {
+    "G1-test": "the dry-run test passes",
+    "G2-docs": "the script's help text names --dry-run"
+  },
+  "mustNot": ["Never run the script against the real backup folder"],
+  "nextAction": "Start P1: read the script and write the failing test.",
+  "done": [],
+  "openCalls": [],
+  "decisions": [],
+  "lastReconciled": "2030-01-02T03:04:05Z"
+}

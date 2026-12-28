@@ -1401,6 +1401,42 @@ Owed re-arms (issue #902; Claude, Codex and Kiro tmux lanes): the detached re-ar
 
 Kiro tmux lanes (#785, #788): `_goal_rearm_kiro` waits for an idle empty prompt (closing the paused goal menu with one Esc), types `/goal <condition> <actor text> --max N`, and polls `FLEET_GOAL_REARM_CONFIRM` s (30) for a new goal `run_start` row in the main session (or the paused run resuming). A run that starts and at once ends `failed` on the lane's own GOAL WAIT counts. Kiro's dim `Kiro is working · Ns · Type to steer · Ctrl+S to queue` prompt row reads as an empty prompt, so a `/goal` can be typed while a turn runs; Kiro queues it (footer `◇ N message(s) queued · ctrl+x expand`, with or without a `goal paused` part). While `kiro_turn_running(screen, cy)` sees that turn (the working row at the cursor, or `◇ N message(s) queued` with `ctrl+x expand` in a footer row above a rule, up to 14 rows above the cursor, never transcript text) the re-arm logs the `/goal` as queued and waits up to `FLEET_GOAL_REARM_QUEUED` s (600), with a fresh confirm window once the turn ends. Results: `re-armed: ...`; `failed: no Kiro goal run` (the alert names the turn it waited behind, when it did); `failed: the /goal stayed queued` at the bound; by hand (`queued_wait` 0) `skipped: the /goal is queued behind a running Kiro turn; it runs when that turn ends` at the confirm deadline; `skipped: <lane> is being parked while its /goal waited queued; marker kept` when a park starts meanwhile.
 `check` accepts `goal` as a string or an object with `title`/`objective`, phases with only an `id`, and the open-calls list as `openCalls` or the legacy `openForHuman` (one per file).
+
+A goal file from another tool works as it is when it holds these fields: nothing is converted. This is every field `fleet-goal check` can refuse a file over; other fields are left alone. `[]` marks each entry of a list, and a dotted field is needed only when the object holding it is there. A small example with made-up work: [docs/goal.example.json](docs/goal.example.json).
+
+<!-- goal-fields:start -->
+| Field | Needed | Type | Rules |
+|---|---|---|---|
+| `goal` | yes | string or object | what the lane is for; not empty |
+| `goal.title` | one of `goal.title`, `goal.objective` | string | when `goal` is an object, this or `goal.objective` must be non-empty text |
+| `goal.objective` | one of `goal.title`, `goal.objective` | string | the other name for the same |
+| `phases` | yes | list | not empty; each entry an object |
+| `phases[].id` | yes | any | not empty, `0` or `false` |
+| `nextAction` | yes | string | not empty |
+| `done` | yes | list | evidence so far; `[]` at the start (entries are not checked, apart from time stamps) |
+| `openCalls` | one of `openCalls`, `openForHuman` | list | questions waiting on an answer, each an object; `[]` when none |
+| `openForHuman` | one of `openCalls`, `openForHuman` | list | the legacy name of `openCalls`; never both |
+| `openCalls[].id` | yes | any | `Q<n>` for a DECIDE call, `A<n>` for an AUTH ask; not empty, `0` or `false` |
+| `openCalls[].question` | yes | any | not empty, `0` or `false` |
+| `openCalls[].status` | yes | any | not empty, `0` or `false`; `open` while it waits |
+| `openCalls[].blocks` | no | list | text ids of the phases and gates the call holds up; an unknown id is refused |
+| `decisions` | yes | list | answers so far, each an object; `[]` at the start |
+| `decisions[].id` | yes | any | not empty, `0` or `false` |
+| `decisions[].decision` | yes | any | not empty, `0` or `false` |
+| `gates` | no | object or list | an object keyed by gate id, or a list of `{id}` (an entry without an `id` is skipped; once a call has `blocks`, an `id` that is a non-empty list or object is refused) |
+| `keepTools` | no | list | only `Workflow`, `ScheduleWakeup`, `ReportFindings`, `Artifact`, `all` |
+| `costTag` | no | string | not empty; no spaces, commas or `=` |
+| `complexity` | no | number | a whole number from 1 to 10 |
+| `parent` | no | string | not empty |
+| `bundleReason` | no | string | not empty |
+| `authorizedBy` | no | list | not empty; call ids like `Q123` |
+| `desktop` | no | object | `apps` and `trust` only |
+| `desktop.apps` | yes | list | needed inside `desktop`; app names, not empty |
+| `desktop.trust` | no | number | a whole number from 0 to 3 |
+| `at` | no | string | `YYYY-MM-DDThh:mm`, seconds optional, then `Z`, `+hh:mm` or `-hh:mm` (fractions of a second and `+hhmm` pass too); at any depth; the shape is checked, not the date |
+| `answeredAt` | no | string | the same |
+| `lastReconciled` | no | string | the same |
+<!-- goal-fields:end -->
 Desk helper `skills/running-the-decisions-desk/desk.sh`, run as `fleet decisions desk <verb> [args]` (issue #83: the same file `lib/fleet_decisions.py` runs as `DESK_SH`, with `FLEET_DESK_GOAL` set from the page's `goal_path()`; `fleet decisions desk-path` prints it; never run a copy under a skills dir), uses `fleet-goal check` and field `openCalls`; on a file that already has `openForHuman` it reads and writes that key instead (never migrated in place, so readers that know only the legacy name keep working). `lib/fleet_decisions.py` reads the same way.
 
 ## lib/fleet_doctor.py (`fleet doctor install`, issue #83)
