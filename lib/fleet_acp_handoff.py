@@ -276,6 +276,8 @@ def handoff(argv):
     if e.get("transport") != "acp":
         die("%s is not an ACP lane (transport %s): its pane already runs the native TUI" % (name, e.get("transport") or "tmux"))
     cli = e.get("cli") or "claude"
+    if cli == "agy":  # its settings and its guard hook are files of a real start, which the printed script doesn't write (#436)
+        die("%s is an agy lane, and agy has no handoff to its own TUI; nothing changed" % name)
     sid = session_of(name, e)
     if not sid:
         die("%s has no session id yet" % name)

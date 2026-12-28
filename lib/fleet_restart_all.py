@@ -46,6 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import fleet_agy_guard  # noqa: E402
 import fleet_move as mv  # noqa: E402
 import fleet_pause as fp  # noqa: E402
 import fleet_restart as fr  # noqa: E402
@@ -131,6 +132,10 @@ def cant(mesh, n, e, f):
             fleet_roles.mcp_deny_strict(e.get("role") or "worker")
         except fleet_roles.McpDenyError as x:
             return "roles.toml may hide an [mcp_deny] entry, so it would not start again: %s" % " ".join(str(x).split())[:300]
+    if e.get("cli") == "agy" and e.get("transport") != "acp" and e.get("role") != "probe":
+        # its start is refused without a working role guard; a probe has none (#436)
+        why = fleet_agy_guard.check(e.get("role") or "worker")
+        return "its role guard can't answer, so it would not start again: %s" % " ".join(why.split())[:300] if why else None
     return kiro_signed_out(e) if e.get("cli") == "kiro" else None
 
 

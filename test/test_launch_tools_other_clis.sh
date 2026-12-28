@@ -435,5 +435,11 @@ jq -n --arg n "$L" --arg d "$W" --arg s "$S" '{($n):{cli:"opencode",transport:"a
 FLEET_STATE=$T/ho FLEET_BIN=$FLEET python3 -c 'import sys; sys.path.insert(0, sys.argv[1] + "/lib"); import fleet_acp_handoff as h; h.take_over(sys.argv[2], sys.argv[3], "opencode", False, True)' "$KIT" "$L" "$S" > "$T/err" 2>&1
 t "an ACP lane handed to its own TUI has the file its script names" bash -c 'grep -q "$2" "$1/acp/$3.handoff.sh" && grep -q "Left out here" "$1/launch/$3.tools.md"' _ "$T/ho" "launch/$L.tools.md" "$L" || head -3 "$T/err"
 
+# agy: a dry run writes neither its settings nor its guard hook, so the handoff is refused before anything is written
+jq '.[] |= (.cli = "agy" | .sessionId = "0e0c1c5e-7f0b-4c55-9a52-3f1f2d6a9b10" | .session_id = .sessionId)' "$T/ho/roster.json" > "$T/ho/r" && mv "$T/ho/r" "$T/ho/roster.json"; rm -f "$T/ho/acp/$L.handoff.sh" "$T/ho/acp/$L.handoff.json"
+OUT=$(FLEET_ROLE= FLEET_STATE=$T/ho FLEET_BIN=$FLEET python3 "$KIT/lib/fleet_acp_handoff.py" handoff "$L" --stop --wait 1 2>&1); RC=$?
+t "agy: an ACP lane isn't handed to its own TUI" bash -c '[ "$1" = 1 ] && case $2 in *"agy lane"*) ;; *) exit 1 ;; esac' _ "$RC" "$OUT" || printf '    %s\n' "$OUT"
+t "agy: and nothing was written" bash -c '! ls "$1/acp/$2".handoff.* >/dev/null 2>&1' _ "$T/ho" "$L"
+
 [ "$FAILS" = 0 ] || { echo "FAILS=$FAILS"; exit 1; }
 echo "ALL PASS"

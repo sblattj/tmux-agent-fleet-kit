@@ -1027,6 +1027,16 @@ class Run(unittest.TestCase):
         self.assertIn("can't be told", ra.cant(mesh, "K", {"cli": "kiro"}, f))
         self.assertIsNone(ra.cant(mesh, "C", {"cli": "claude"}, f))
 
+    def test_an_agy_lane_is_left_running_while_its_role_guard_is_broken(self):
+        """Its start would be refused. The guard is really asked; over ACP the lane starts without it."""
+        mesh, f = mock.Mock(), {"pane": "%1", "session_id": "s1"}
+        mesh.swapped_session.return_value = False
+        self.on(mock.patch.object(ra.fr, "_talked", return_value=True))
+        self.assertIsNone(ra.cant(mesh, "A", {"cli": "agy", "role": "worker"}, f))
+        self.assertIn("can't be used", ra.cant(mesh, "A", {"cli": "agy", "role": "no-such-role"}, f))
+        self.assertIsNone(ra.cant(mesh, "A", {"cli": "agy", "role": "no-such-role", "transport": "acp"}, f))
+        self.assertIsNone(ra.cant(mesh, "A", {"cli": "agy", "role": "probe"}, f))
+
     def test_a_kiro_goal_in_its_child_session_is_work(self):
         mesh = self.fake({"K": {"cli": "kiro"}, "C": {}})
         mesh.restart_idle = lambda *a, **k: (True, "")
