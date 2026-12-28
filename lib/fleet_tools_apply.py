@@ -675,20 +675,56 @@ def _over(row):
     return row.get("status") in ("done", "archived")  # not by retiredAt, which stays in the row of a lane that was opened again
 
 
+def _same(now, m):
+    return (now.get("id"), now.get("laneId")) == (m.get("id"), m.get("laneId"))  # or a new one came since the look
+
+
 def _drop(lane, m, why):
-    """The add ends and nobody is told. What was approved stays so, and a next start here brings it. In a lane that was opened
-    again it had its start: an ask whose tool that one left out stays on its way, so ROUTE is reminded of it."""
+    """The add ends and nobody is told. What was approved stays so, and a next start here brings it."""
     def edit(row, tools, now):
-        if (now.get("id"), now.get("laneId")) != (m.get("id"), m.get("laneId")):
-            return  # a new one since the look
-        lost = asks._lost(tools, tools["asks"]) if _earlier(row, now) else {}
+        if not _same(now, m):
+            return
         for a in tools["asks"]:
-            if a["id"] in now["ids"] + (now.get("moreIds") or []) and a["state"] == asks.COMING and a["id"] not in lost:
+            if a["id"] in now["ids"] + (now.get("moreIds") or []) and a["state"] == asks.COMING:
                 a["state"] = asks.APPROVED
         now["step"] = None
         return True
     if _edit(lane, edit):
         asks._log("add-dropped", lane, ids=m["ids"], names=m["names"], why=why)
+
+
+def _earlier(row, m):
+    """Is it the add of an earlier lane of this name?"""
+    return bool(m.get("laneId") and row.get("laneId") and m["laneId"] != row["laneId"])
+
+
+def _take_over(lane, m):
+    """A lane that was retired and opened again keeps its row, so what was added to it still counts: the add goes on as this
+    lane's own, from the start and without the --now. The row of a new lane with that name has no such names, and the add ends.
+    No ask stays on its way without an add that carries it."""
+    def edit(row, tools, now):
+        if not _same(now, m):
+            return
+        carried = now["ids"] + (now.get("moreIds") or [])
+        names = [n for n in dict.fromkeys(now["names"] + (now.get("more") or [])) if n in tools["adds"]]
+        coming = [a for a in tools["asks"] if a["state"] == asks.COMING]
+        ids = [a["id"] for a in coming if asks._needs(tools, a, names)]
+        rest = [a for a in coming if a["id"] in carried and a["id"] not in ids]
+        _open_again(tools, asks._lost(tools, rest))  # its yes is gone from the row
+        for a in rest:
+            if a["state"] == asks.COMING:
+                a["state"] = asks.APPROVED
+        if names:
+            new = new_mark(names, ids, now.get("why") or now.get("moreWhy") or "", now.get("by"), [], row["laneId"], now.get("yes"))
+            new["at"] = now.get("at") or new["at"]
+            now.clear()
+            now.update(new)
+        else:
+            now["step"] = None
+        return ("add-taken-over", names, ids) if names else ("add-dropped", m["names"], m["ids"])
+    did = _edit(lane, edit)
+    if did:
+        asks._log(did[0], lane, ids=did[2], names=did[1], why="opened again" if did[0] == "add-taken-over" else "a new lane has this name")
 
 
 def _run(lane, fd, no_proof):
@@ -701,11 +737,11 @@ def _run(lane, fd, no_proof):
             if down:
                 return "DOWN %s: it doesn't start; ROUTE knows" % lane, 3
             return "OK %s: %s" % (lane, "its tools are done" if told else "no add is waiting"), 0
-        if _earlier(row, m):
-            _drop(lane, m, "a new lane has this name")
-            continue
         if _over(row):
             _drop(lane, m, "the lane is retired")
+            continue
+        if _earlier(row, m):
+            _take_over(lane, m)
             continue
         if row.get("nightParked"):
             raise Wait("it is parked for the night")
@@ -883,11 +919,6 @@ def spawn(lane):
                          stdout=f, stderr=f, start_new_session=True, close_fds=True, env=dict(env, FLEET_STATE=launch.state_dir()))
 
 
-def _earlier(row, m):
-    """Is it the add of an earlier lane of this name? The run ends it and touches nothing in the lane."""
-    return bool(m.get("laneId") and row.get("laneId") and m["laneId"] != row["laneId"])
-
-
 def _ready(lane, row, m):
     tools = asks._tools(lane, row)  # a damaged record is refused, so nothing is started for it
     if row.get("nightParked") and not _over(row):
@@ -931,7 +962,7 @@ def tick():
             continue
         if ready:
             spawn(lane)
-            print("TOOLS %s: %s" % (lane, "an earlier lane's add ends" if _earlier(row, m) else "its add ends, the lane is retired" if _over(row) else "going on with its add" if m["step"] != "waiting" else "bringing it %s" % asks._s(m["names"])))
+            print("TOOLS %s: %s" % (lane, "its add ends, the lane is retired" if _over(row) else "looking at the add from before it was opened again" if _earlier(row, m) else "going on with its add" if m["step"] != "waiting" else "bringing it %s" % asks._s(m["names"])))
             return
 
 

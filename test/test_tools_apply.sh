@@ -316,13 +316,37 @@ again "$A"; ask_ "$A" web; add_ "$A" web; "$FLEET" park "$A" --no-compact --forc
 OUT=$("$FLEET" retire "$A" --why "not needed" --force 2>&1); eq "a lane is retired with an add on its way" 0 "$?" || printf '%s\n' "$OUT"
 job; eq "the 2-minute job ends that add: its ask is over, nothing is opened" "none approved 0 0" "$(step "$A") $(state_ "$A" "$ID") $(windows) $(said ROUTE "Not added")"
 "$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; eq "the lane is back for the rest" "live $S" "$(row "$A" .status | tr -d '"') $(sid "$A")"
-again "$A"; ask_ "$A" mcp:usersrv; add_ "$A" mcp:usersrv; "$FLEET" park "$A" --no-compact --force >/dev/null 2>&1
-"$FLEET" retire "$A" --why "not needed" --force >/dev/null 2>&1
-cp "$FLEET_CLAUDE_JSON" "$T/claude.json.was"; jq 'del(.mcpServers.usersrv)' "$T/claude.json.was" > "$FLEET_CLAUDE_JSON"
-"$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; cp "$T/claude.json.was" "$FLEET_CLAUDE_JSON"; rm -f "${T:?}/windows"; job
-eq "opened again before that job, and without the tool: the add ends, its ask does not" "live none coming 0" "$(row "$A" .status | tr -d '"') $(step "$A") $(state_ "$A" "$ID") $(windows)"
+# retired and opened again before that job, by a start that could not bring the tool: the add goes on as the lane's own
+CJ=$FLEET_CLAUDE_JSON
+nosrv() { cp "$CJ" "$T/claude.json.was"; jq 'del(.mcpServers.usersrv)' "$T/claude.json.was" > "$CJ"; }
+srv() { cp "$T/claude.json.was" "$CJ"; }
+hooks_() { FLEET_TOOLS_APPLY_SPAWN=1 "$FLEET" tick --hooks-only > "$T/tick.out" 2>&1; }
+own() { row "$A" '| .toolsPending.laneId == .laneId'; }
+late() { # how it stands after the tick that takes the add over
+  again "$A"; ask_ "$A" mcp:usersrv; add_ "$A" mcp:usersrv; "$FLEET" park "$A" --no-compact --force >/dev/null 2>&1
+  "$FLEET" retire "$A" --why "not needed" --force >/dev/null 2>&1
+  nosrv; "$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; rm -f "${T:?}/windows"; ready "$A"; prompt_ "$A"
+  eq "$1: control, the add is still the earlier lane's" "live false" "$(row "$A" .status | tr -d '"') $(own)"
+  turn_ "$A" "go on"; status_ "$A" busy; }
+late "opened again"; srv; hooks_; waitfor sh -c '[ "$(jq -r --arg n "$1" ".[\$n] | .toolsPending.laneId == .laneId" "$0")" = true ]' "$R" "$A"
+eq "opened again without its tool, and in a turn: the add is its own now, and nothing is closed" "true waiting coming 0" "$(own) $(step "$A") $(state_ "$A" "$ID") $(windows)" || cat "$T/tick.out"
 FLEET_NOW=$(( $(date +%s) + 7200 )) python3 "$KIT/lib/fleet_tools_watch.py" remind >/dev/null 2>&1
-eq "and ROUTE is reminded, with the command" 1 "$(said ROUTE "fleet tools add $A mcp:usersrv --now")"
+eq "ROUTE is reminded, with the command" 1 "$(said ROUTE "fleet tools add $A mcp:usersrv --now")"
+wait_on "$A" "tools reopen"; status_ "$A" idle; "$FLEET" park "$A" --no-compact --force >/dev/null 2>&1; r0=$(rearms "$A")
+"$FLEET" reopen "$A" --no-proof >/dev/null 2>&1; ready "$A"; prompt_ "$A"; job
+eq "a later start brings it: the lane is told, and nobody is reminded any more" "none approved 1" "$(step "$A") $(state_ "$A" "$ID") $(said "$A" "Added: mcp:usersrv")" || cat "$T/tick.out"
+t "and its goal is armed again" test "$(rearms "$A")" -gt "$r0"
+late "waits for it"; srv; wait_on "$A" "tools $ID"; status_ "$A" idle; job
+eq "opened again without its tool, and waiting for it: the job brings it" "none approved 1 1" "$(step "$A") $(state_ "$A" "$ID") $(windows) $(said "$A" "Added: mcp:usersrv")" || cat "$T/tick.out"
+late "its server is gone"; job
+eq "opened again, and its server is gone: ROUTE hears it, and the ask is open again" "none open 0 1" "$(step "$A") $(state_ "$A" "$ID") $(windows) $(said ROUTE "Not added: mcp:usersrv for $A ($ID)")" || cat "$T/tick.out"
+srv; status_ "$A" idle
+N=TPN$$; start --cli claude --tools base "$N" prompt "$T/p.txt"; ready "$N"; prompt_ "$N"; turn_ "$N" "go on"; status_ "$N" busy; add_ "$N" web
+"$FLEET" park "$N" --no-compact --force >/dev/null 2>&1; "$FLEET" retire "$N" --why "not needed" --force >/dev/null 2>&1; start --cli claude --tools base "$N" prompt "$T/p.txt"
+eq "a new lane with a retired one's name: control, that add is still in the row" "0 live waiting" "$RC $(row "$N" .status | tr -d '"') $(step "$N")" || printf '%s\n' "$OUT"
+rm -f "${FLEET_STATE:?}/inbox/${N:?}.jsonl" "${FLEET_STATE:?}/inbox/ROUTE.jsonl" "${T:?}/windows"; ready "$N"; prompt_ "$N"; A0=$A; A=$N; job; A=$A0
+eq "it gets nothing that was approved for the other, and nobody is told" "none [] 0 0 0" "$(step "$N") $(row "$N" .tools.adds) $(windows) $(count "$N") $(count ROUTE)" || cat "$T/tick.out"
+"$FLEET" park "$N" --no-compact --force >/dev/null 2>&1
 
 # a tool that is added while the lane goes back to the set it had is not in that start, which it could break as well: it comes with the next
 back_() { # LANE NAME: as a run leaves the row that was killed after another tool's start failed, NAME added since

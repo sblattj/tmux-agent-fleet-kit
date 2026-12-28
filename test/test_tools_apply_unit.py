@@ -1313,7 +1313,7 @@ class Lanes(Case):
         busy = mock.Mock(side_effect=ap.Wait("it is in a turn"))
         with mock.patch.object(ap, "closeable", busy), contextlib.redirect_stdout(io.StringIO()) as said:
             ap.tick()  # also in a turn, since it touches nothing in the lane
-            self.assertEqual((self.spawned, said.getvalue()), (["A"], "TOOLS A: an earlier lane's add ends\n"))
+            self.assertEqual((self.spawned, said.getvalue()), (["A"], "TOOLS A: looking at the add from before it was opened again\n"))
             ap.run("A")
         self.assertEqual((self.get()["toolsPending"] or None, self.states(), self.opened), (None, {"T7": "approved"}, []))
         old["tools"]["asks"] = []
@@ -1321,20 +1321,55 @@ class Lanes(Case):
         self.assertIn("TOOL-ADD A: browser is approved", self.remind({"A": old}))
         self.assertEqual((watch.waits(old)[1], watch.wants_browser(old)), (["browser"], True))
 
-    def test_a_lane_opened_again_without_its_tool_is_reminded_of(self):
-        """Its start left the tool out, so the end of the earlier lane's record is not the end of its ask."""
+    def test_a_lane_opened_again_without_its_tool_goes_on_with_its_add(self):
+        """Its start left the tool out: the add goes on as its own, in a turn too, and ROUTE is reminded of it."""
         self.up["A"] = True
-        for ids in (("T7",), ("T9",)):  # an ask of that record, and one it doesn't carry
-            with self.subTest(ids=ids):
-                r = self.row()
-                r["laneId"], r["toolsPending"]["ids"] = "L2", list(ids)
-                self.assertIn("TOOL-ADD A: web", self.remind({"A": r}))
-                ap.run("A")
-                now = self.get()
-                self.assertEqual((now["toolsPending"], self.states()), (None, {"T7": "coming"}))
-                self.assertIn("fleet tools add A web --now", self.remind({"A": now}))
-                asks.add("A", "web", "", True)  # what the reminder says, and it carries the ask
-                self.assertEqual((self.get()["toolsPending"]["names"], self.get()["toolsPending"]["ids"]), (["web"], ["T7"]))
+        busy = mock.Mock(side_effect=ap.Wait("it is in a turn"))
+        for step in ("waiting", "closing", "opening", "live", "telling", "back"):
+            for ids in (("T7",), ("T9",)):  # an ask of that record, and one it doesn't carry
+                with self.subTest(step=step, ids=ids), mock.patch.object(ap, "closeable", busy):
+                    r = self.row(step, now=True, nowFor=["web"], yes={"web": ["web"]})
+                    r["laneId"], r["toolsPending"]["ids"] = "L2", list(ids)
+                    if step in ("telling", "back"):  # it waits there for the next reopen
+                        r["toolsPending"].update(names=[], ids=[], more=["web"], moreIds=list(ids))
+                    self.assertEqual(self.remind({"A": r}), "")  # the next tick sees to it
+                    ap.run("A")
+                    m = self.get()["toolsPending"]
+                    self.assertEqual((m["laneId"], m["step"], m["names"], m["ids"], m["now"], m["at"]),
+                                     ("L2", "waiting", ["web"], ["T7"], False, r["toolsPending"]["at"]))
+                    self.assertEqual((self.states(), self.opened), ({"T7": "coming"}, []))
+                    m["at"] = "2026-01-01T00:00:00Z"
+                    now = dict(self.get(), toolsPending=m)
+                    self.assertIn("fleet tools add A web --now", self.remind({"A": now}))
+
+    def test_a_lane_opened_again_with_its_tool_is_told(self):
+        self.up["A"] = True
+        r = self.row()
+        r["laneId"], r["tools"]["out"] = "L2", ["agents"]
+        self.put(A=r)
+        with mock.patch.object(ap, "_held", lambda *a: None), mock.patch.object(ap, "_tell", side_effect=ap.Wait("here")) as tell:
+            ap.run("A")
+        m = self.get()["toolsPending"]
+        self.assertEqual((tell.call_count, m["step"], m["names"], m["ids"], self.states()), (1, "telling", ["web"], ["T7"], {"T7": "approved"}))
+
+    def test_no_ask_stays_on_its_way_without_an_add_that_carries_it(self):
+        for adds in ([], ["web"], ["agents"], ["web", "agents"]):
+            for out in ([], ["web"], ["agents"], ["web", "agents"]):
+                for names, more in ((["web"], []), ([], ["web"]), (["web"], ["agents"]), (["web", "agents"], [])):
+                    with self.subTest(adds=adds, out=out, names=names, more=more):
+                        r = self.row()
+                        r["laneId"] = "L2"
+                        r["toolsPending"].update(names=list(names), ids=["T7", "T8"], more=list(more), moreIds=[])
+                        r["tools"].update(adds=list(adds), out=list(out))
+                        r["tools"]["asks"].append(dict(r["tools"]["asks"][0], id="T8", name="agents"))
+                        self.put(A=r)
+                        ap._take_over("A", ap._mark(r))
+                        now, kept = self.get(), [n for n in names + more if n in adds]
+                        m = now["toolsPending"] or {"names": [], "ids": []}
+                        self.assertEqual(m["names"], kept)
+                        for i, name in (("T7", "web"), ("T8", "agents")):
+                            self.assertEqual((self.states()[i], i in m["ids"]), ("coming", True) if name in kept else
+                                             ("open" if name in out else "approved", False))
 
     def test_an_earlier_record_that_nothing_ends_hides_no_lane(self):
         def row(out=("web", "agents"), tools=None, **mark):
@@ -1355,7 +1390,7 @@ class Lanes(Case):
         for i, r in enumerate(cases):
             with self.subTest(i=i):
                 self.assertIn("TOOL-ADD A: web", self.remind({"A": r}))
-        self.assertEqual(self.remind({"A": row(out=["agents"])}), "")  # the control: it is there, and the tick ends the record
+        self.assertEqual(self.remind({"A": row()}), "")  # the control: the tick sees to it
 
     def test_an_add_that_came_since_the_look_is_not_dropped(self):
         r = self.row()
@@ -1365,7 +1400,7 @@ class Lanes(Case):
         asks.add("A", "web", "")
         new = self.get()["toolsPending"]
         self.assertEqual(new["laneId"], "L2")
-        ap._drop("A", seen, "a new lane has this name")
+        ap._take_over("A", seen)
         self.assertEqual((self.get()["toolsPending"], self.states()), (new, {"T7": "coming"}))
 
     def test_the_tick_says_what_becomes_of_a_retired_lanes_add(self):

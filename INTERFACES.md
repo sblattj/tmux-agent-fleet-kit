@@ -6088,7 +6088,7 @@ Parts 4 to 6 below are how a launch uses the first two.
   answers and that any other ROUTE hold still stands; the lane closes its own hold. OpenCode and ACP lanes, whose
   goal nothing arms again, are told to go on with the goal file. If the message can't be delivered, the record stays, the
   command exits 1 and prints the text to send.
-- `tools-log.jsonl` gets `{at, event: "ask"|"add"|"deny"|"added"|"add-failed"|"add-dropped"|"add-settled"|"add-reopened", lane, ...}` for each. Exit codes: 0 done or nothing to do, 1
+- `tools-log.jsonl` gets `{at, event: "ask"|"add"|"deny"|"added"|"add-failed"|"add-dropped"|"add-taken-over"|"add-settled"|"add-reopened", lane, ...}` for each. Exit codes: 0 done or nothing to do, 1
   refused or not told, 2 usage.
 - Kiro, agy and OpenCode 2 lanes start with everything, so there is nothing to add.
 
@@ -6155,9 +6155,11 @@ Parts 4 to 6 below are how a launch uses the first two.
   again when its yes is gone from the row too (`add-reopened`).
   Finding out what holds the adds up takes 12 s each and 30 s in all at most; an add past that is said without it. One whose
   record is gone or damaged, so that nothing brings the tool, is said as that.
-  A record from an earlier lane of the same name counts for nothing here, and the next tick drops it, also while the lane is in a
-  turn. An ask whose tool this lane's own start left out stays on its way, and ROUTE is reminded of it. An add that is there, but that the lane
-  could not be told of yet, is said as that. An ask that is on its way counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
+  A record from an earlier lane of the same name counts for nothing here. The next tick ends it, also while the lane is in a turn. When
+  the row still has that add (a lane that was retired and opened again), it goes on as this lane's own, without the `--now`: the lane
+  is told when its start brought the tool, and ROUTE when nothing can bring it (`add-taken-over`). A new lane with a retired one's name
+  gets nothing of that. An add that is there, but that the lane could not be told of yet, is said as that. An ask that is on its way
+  counts as an add only. All asks that are due go into one message, and all adds into another. A paused fleet and
   `FLEET_TICK_READONLY=1` send none.
 - `$FLEET_STATE/tools-remind.json` (`{KEY: {last, n, decide}}`) says what was sent. It is written before the message, under
   `tools-remind.lock`, so two ticks at once send one. A time in the future or one that can't be read starts the wait anew,

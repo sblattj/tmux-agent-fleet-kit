@@ -62,12 +62,12 @@ def waits(row):
 
 
 def _ends(row):
-    """Does its row hold an earlier lane's add that the next tick ends, and is each tool on its way there by now?"""
+    """Does its row hold an earlier lane's add? The next tick ends it or makes it this lane's own, so nothing is said until then."""
     import fleet_tools_apply as apply
     try:
         m = apply._mark(row) if _worker(row) else None
-        return bool(m) and apply._earlier(row, m) and not apply.asks._lost(
-            apply.asks._tools("", row), [a for a in _asks(row) if a.get("state") == COMING])
+        apply.asks._tools("", row)
+        return bool(m) and apply._earlier(row, m) and not row.get("nightParked")
     except Exception:  # noqa: BLE001  the tick can't read it either, so nothing ends it
         return False
 
