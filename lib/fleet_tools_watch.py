@@ -1,7 +1,7 @@
 """Who waits for a tool, shown and said (issue #1163). INTERFACES.md, "Lean tools", 9.
 
   fleet_tools_watch.py ls       NAME<TAB>tools=... [ask=T7:browser 12m] [tools-pending=browser], for each worker and probe
-  fleet_tools_watch.py holds LANE   "ask" or "add" while that lane waits for a tool, read now
+  fleet_tools_watch.py holds LANE   "ask" or "add" while that probe waits for a tool, "answered" just after; read now
   fleet_tools_watch.py remind   an ask nobody answered, an add that can't go on, a roles.toml no lane can start with
 
 `fleet ls` runs the first, `fleet tick` and its 2-minute job the second. waits() is also what keeps tick from saying park,
@@ -107,9 +107,14 @@ def answered(row, now):
 
 
 def probe_holds(lane, now):
-    """holds() of a probe lane, read now."""
+    """holds() of a probe lane, read now, for the last look before it is stopped: what its idle time was taken from is older
+    than this moment. "answered": an answer has come so lately that its idle time starts anew."""
+    import fleet_probe_contract
     row = _roster().get(lane)
-    return holds(row, now, lane) if isinstance(row, dict) and _probe(row) else ""
+    if not isinstance(row, dict) or not _probe(row):
+        return ""
+    at = answered(row, now)
+    return holds(row, now, lane) or ("answered" if at and now - at <= fleet_probe_contract.STALL_SEC and not over(lane) else "")
 
 
 def to_say(row):
@@ -289,6 +294,15 @@ def remind():
             _remind(state, _now())
 
 
+def asks_over(lane):
+    import fleet_mesh as mesh
+    import fleet_tools_ask as asks
+    try:
+        asks.tell_late(lane, over=True)
+    except Exception as e:  # noqa: BLE001  as below: the others' reminders go on
+        mesh.log("tool asks of %s not looked at: %s: %s" % (lane, type(e).__name__, e))
+
+
 def _probe_asks(lane, row, now):
     """Close what nobody answered in time, and say what a probe or ROUTE hasn't heard yet. -> its row after that"""
     import fleet_tools_ask as asks
@@ -311,7 +325,9 @@ def _remind(state, now):
             continue
         who = "%s:%s" % (lane, row.get("laneId") or "")
         if _probe(row) and to_say(row):
-            if over(lane):  # it has reported: no answer helps it now
+            if over(lane):  # it has reported: no answer helps it now, but ROUTE may not have heard of a close yet
+                if any(a.get("tell") for a in _asks(row)):
+                    asks_over(lane)
                 continue
             try:
                 row = _probe_asks(lane, row, now)
@@ -671,8 +687,7 @@ if __name__ == "__main__":
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     if sys.argv[1:2] == ["holds"] and len(sys.argv) == 3:
-        r = _roster().get(sys.argv[2])
-        print(holds(r, _now(), sys.argv[2]) if isinstance(r, dict) else "")
+        print(probe_holds(sys.argv[2], _now()))
         sys.exit(0)
     verb = {"ls": ls, "remind": remind}.get(" ".join(sys.argv[1:]))
     if not verb:

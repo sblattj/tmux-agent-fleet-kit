@@ -6206,6 +6206,7 @@ Parts 4 to 6 below are how a launch uses the first two.
 - **`probe_tool_ask` `{name, why}`** (MCP server `fleet-probe`): a probe asks for itself, and only while its question is
   open. The ask has the shape of a lane's (7) and ROUTE answers it with the same `fleet tools add` and `deny`. A name that was denied
   can't be asked for again. `all` and a name it covers are one ask: while the one is open or on its way the other waits for it.
+  A yes to some names of an open `all` is the answer to it.
 - **While it waits it is not stopped:** `keep-tool-ask` and `keep-tool-add` in place of `park-stalled`, and `fleet cleanup`,
   `fleet-probe stalled` and the call probes' own rule leave it alone. An answer ends the wait and starts the probe's idle
   time anew (`answeredAt`), so one that is idle for any other reason is stopped as before. An open ask holds a probe for

@@ -689,8 +689,9 @@ def _answer_key(lane, ask, to):
     return "tool-ask-%s-%s-%s-%s" % ("late" if ask.get("answeredBy") == LATE_BY else "no", lane, ask["id"], to)
 
 
-def tell_late(lane):
-    """Say a no or a close to a probe, and the close to ROUTE, each once: what could not be written then is written now."""
+def tell_late(lane, over=False):
+    """Say a no or a close to a probe, and the close to ROUTE, each once: what could not be written then is written now.
+    over: the probe has reported, so only ROUTE still has something to hear."""
     try:
         row = _lane(_load(), lane)
         waiting = [a for a in _tools(lane, row)["asks"] if isinstance(a.get("tell"), list) and a["state"] == DENIED]
@@ -703,7 +704,7 @@ def tell_late(lane):
                      a["id"], lane, name, LATE // 60))}
         left = []
         for to in a["tell"]:
-            if to in texts:
+            if to in texts and not (over and to == "lane"):
                 try:
                     # wake_existing: a run that was killed after it wrote the message may not have woken anybody yet
                     said = fleet_mesh.deliver("fleet", *texts[to], reopen=False, wake_existing=True, message_key=_answer_key(lane, a, to))
@@ -785,6 +786,9 @@ def add(lane, given, why, now=False):
         there, on = _find_lost(seen[0], row, tools, mark)
         try:
             got = change(row, tools, seen, mark, on)
+            for a in tools["asks"] if _is_probe(row) else ():
+                if a["state"] == OPEN and a["name"] == "all":  # ROUTE gave what it wants of it, so it isn't unanswered any more
+                    a.update(state=APPROVED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
         except Nothing:
             for a in on:
                 a["state"] = COMING

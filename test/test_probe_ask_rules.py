@@ -181,8 +181,22 @@ class OneAnswer(Rules):
             self.assertEqual(len(self.row()["tools"]["asks"]), 1)
 
     def test_no_advice_to_use_a_tool_it_does_not_have(self):
-        self.put(P1=lane(out=[]))
-        self.assertNotIn("peer_send", str(self.run_(asks.ask, "web", "x", lane="P1")[0]))
+        self.put(P1=lane(answer=("base", "web"), out=[]))
+        got = str(self.run_(asks.ask, "web", "x", lane="P1")[0])
+        self.assertIn("didn't leave it out", got)
+        self.assertNotIn("peer_send", got)
+
+    def test_a_yes_to_a_part_of_all_is_the_answer_to_it(self):
+        for given in ("web", "web,advisor,mcp:docs"):
+            with self.subTest(given):
+                self.sent.clear()
+                self.put(P1=lane(asked=[an_ask("all", mins=29)]))
+                self.assertEqual(self.run_(asks.add, "P1", given, "")[0], 0)
+                self.remind(2)
+                self.assertNotEqual(self.ask_row().get("answeredBy"), "fleet:late")
+                self.assertEqual((self.heard("P1", "is closed"), self.heard("ROUTE", "T1 closed")), (0, 0))
+                self.assertEqual(sorted(self.row()["tools"]["adds"]), sorted(given.split(",")))
+                self.assertEqual(self.holds(2), "add")
 
 
 class Killed(Rules):
@@ -199,6 +213,18 @@ class Killed(Rules):
         self.woken.clear()
         self.remind()
         self.assertEqual(self.woken, [])
+
+    def test_route_hears_of_a_close_though_the_probe_reported_first(self):
+        self.put(P1=lane(asked=[an_ask(mins=31)]))
+        self.broken = True
+        self.remind()
+        self.assertEqual(self.ask_row()["tell"], ["lane", "route"])
+        self.broken = False
+        self.question("done")
+        self.remind()
+        self.remind()
+        self.assertEqual((self.heard("P1", "T1"), self.heard("ROUTE", "T1 closed")), (0, 1))
+        self.assertNotIn("tell", self.ask_row())
 
     def test_a_no_reaches_the_probe_though_the_run_that_said_it_was_cut_off(self):
         for how in ("kill", "broken"):
@@ -251,6 +277,26 @@ class Reported(Rules):
             self.run_(apply._run, "P1", None, True)
         self.assertIsNone(self.row().get("toolsPending"))
 
+    def test_one_that_was_closed_for_it_and_whose_question_ended_since_is_not_opened(self):
+        for step in ("closing", "opening", "back", "telling"):
+            for status, opened in (("running", True), ("stalled", False)):
+                with self.subTest(step=step, status=status):
+                    self.question(status)
+                    m = dict(apply.new_mark(["web"], ["T1"], "", "route:ROUTE", [], "L1", {"web": ["web"]}), step=step, snap=["web"], closed=True, start="s")
+                    self.put(P1=lane(asked=[an_ask(state="coming", answeredAt=iso(NOW), answeredBy="route:ROUTE", answer="")],
+                                     adds=["web"], toolsPending=m, status="parked"))
+                    tried = []
+
+                    def start(*a, **k):
+                        tried.append(1)
+                        raise apply.Wait("enough")
+                    with mock.patch.object(apply, "_open", start), mock.patch.object(apply, "_start_it", start), \
+                            mock.patch.object(apply, "_alive", lambda *a: False), mock.patch.object(apply, "_gates", lambda *a: None), \
+                            contextlib.suppress(apply.Wait):
+                        self.run_(apply._run, "P1", None, True)
+                    self.assertEqual(bool(tried), opened)
+                    self.assertEqual(self.row().get("toolsPending") is None, not opened)
+
     def test_one_that_no_probe_row_knows_is_taken_as_open(self):
         self.question("done", "P9")
         self.put(P1=lane(asked=[an_ask(mins=15)]))
@@ -261,6 +307,18 @@ class Times(Rules):
     def test_a_look_that_is_a_little_older_than_the_ask_holds_too(self):
         self.put(P1=lane(asked=[an_ask()]))
         self.assertEqual(self.holds(-1), "ask")
+
+    def test_the_last_look_before_a_stop_sees_an_answer_that_has_just_come(self):
+        r = {"lane": "P1"}
+        no = dict(state="denied", answeredBy="route:ROUTE", answer="no")
+        for mins, kept in ((0, True), (9, True), (12, False)):
+            self.put(P1=lane(asked=[an_ask(mins=20, answeredAt=iso(NOW - mins * 60), **no)]))
+            self.assertEqual(bool(probe.tool_wait(r, NOW)), kept, mins)
+        self.put(P1=lane())
+        self.assertFalse(probe.tool_wait(r, NOW))  # control: no ask at all
+        self.put(P1=lane(asked=[an_ask(answeredAt=iso(NOW), **no)]))
+        self.question("done")
+        self.assertFalse(probe.tool_wait(r, NOW))
 
     def test_a_time_far_ahead_holds_nobody(self):
         far = "2099-01-01T00:00:00Z"

@@ -788,7 +788,7 @@ def _run(lane, fd, no_proof):
         if row.get("nightParked"):
             raise Wait("it is parked for the night")
         step = m["step"]
-        if step == "waiting" and asks._is_probe(row) and _probe_over(lane):
+        if asks._is_probe(row) and (step == "waiting" or not _alive(lane, row)) and _probe_over(lane):  # it isn't opened for it either
             _drop(lane, m, "its question is over")
             continue
         box = _gates(lane, row, m)

@@ -1728,7 +1728,7 @@ def idle_for(r, act, t):
 
 
 def tool_wait(r, t):
-    """Does it wait for a tool it has asked for? Then it isn't stuck, for as long as that ask may stay open (#1166)."""
+    """Does it wait for a tool it has asked for, or was it answered just now? Then it isn't stuck (#1166)."""
     import fleet_tools_watch
     return fleet_tools_watch.probe_holds(r.get("lane"), t)
 

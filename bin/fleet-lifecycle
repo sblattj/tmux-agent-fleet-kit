@@ -3907,8 +3907,8 @@ cmd_cleanup() {
     ( cmd_park "$n" ) || echo "WARN could not park $n" >&2
   done
   for n in $(printf '%s' "$scan" | jq -r '.stalledProbes[].name'); do
-    # the scan is older than this moment, and a probe that has asked for a tool since isn't stalled (#1166)
-    if [ -n "$(python3 "$HERE/../lib/fleet_tools_watch.py" holds "$n" 2>/dev/null)" ]; then echo "$n has asked for a tool: left alone"; continue; fi
+    # the scan is older than this moment, and a probe that has asked for a tool since, or got its answer, isn't stalled (#1166)
+    if [ -n "$(python3 "$HERE/../lib/fleet_tools_watch.py" holds "$n" 2>/dev/null)" ]; then echo "$n waits for a tool or has its answer now: left alone"; continue; fi
     ( cmd_park "$n" --no-compact ) || echo "WARN could not park stalled probe $n" >&2
   done
   for n in $(printf '%s' "$scan" | jq -r '.idleDesks[].name'); do
