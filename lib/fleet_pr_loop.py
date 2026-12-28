@@ -1445,6 +1445,16 @@ def tool_notes(r):
     return [ln for ln in (r.stderr or "").splitlines() if ln.startswith(("note: tools: dropped: ", "note: tools: can't read "))]
 
 
+def asked_cli(cli):
+    """The CLI somebody asked for, None for the box's default: that one never replaces the CLI a PR's row keeps."""
+    return None if isinstance(cli, DefaultCli) else cli
+
+
+def check_tools(cli, tools, dir_):
+    import fleet_launch_tools
+    return fleet_launch_tools.check_kept(cli, tools, dir_)
+
+
 NOT_USED = "note %s: %s has its tools already, so --tools is not used"
 
 
@@ -1456,26 +1466,29 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     allow_gate(key, cfg)
     if role not in ROLES:
         raise ValueError("--as must be reviewer or author")
-    cli = cli or default_cli()
+    given, cli = asked_cli(cli), cli or default_cli()
     if cli not in CLIS:
         raise ValueError("--cli must be claude, codex or opencode")
-    if tools is not None:
-        import fleet_launch_tools
-        tools = fleet_launch_tools.check_kept(cli, tools, dir_)
     lanes = _lanes() if _lanes().checks_on() else None  # issue #496
     reg = _read(strict=bool(lanes))
-    cur = reg["loops"].get(key)
+    cur = lanes.find(reg["loops"], key)[1] if lanes else reg["loops"].get(key)
+    # issue #1157: an unfinished handoff is finished first, with what was given here, and the rest from its row
+    finishes = bool(lanes and cur and cur.get("handoff") and cur.get("state") != "done")
+    if tools is not None:
+        tools = check_tools(given or (cur.get("cli") if finishes else None) or cli, tools, dir_)
     if lanes:
         if not dry_run:
             _guard("start")
         key, cur = lanes.find(reg["loops"], key)[0] or key, lanes.find(reg["loops"], key)[1]
-        verb, lane = lanes.place(key, role, cur, reg["loops"], dry_run)
+        verb, lane = lanes.place(key, role, cur, reg["loops"], dry_run, start_dir=dir_, cli=given, no_proof=no_proof,
+                                 yes=yes, tools=tools, say=out)
         shared = lanes.shared_role(lane)
         if tools and shared:
             out("note %s: %s is a shared lane, so --tools is only kept for a lane of this PR's own" % (key, lane))
         if verb in ("LIVE", "PARKED"):
             if tools and not shared:
-                out(NOT_USED % (key, lane))
+                if not finishes:  # the handoff's own launch had it, or finish() said that there was none
+                    out(NOT_USED % (key, lane))
             elif tools and not dry_run:
                 edit_registry(lambda d: d["loops"][key].update(tools=tools))
             return verb, lane
@@ -2193,7 +2206,9 @@ def cmd_sweep(a):
                 continue
             owner = owner_lane(ev)
             if owner and _lanes().checks_on():  # issue #817: a row the shared lane holds moves to it, or its gh is refused
-                owner = _lanes().adopt_for_goal(key, owner) or owner
+                tools = a.tools and check_tools(asked_cli(a.cli) or (cur or {}).get("cli") or a.cli, a.tools, a.dir)
+                owner = _lanes().adopt_for_goal(key, owner, start_dir=a.dir, cli=asked_cli(a.cli), no_proof=a.no_proof,
+                                                yes=a.yes, tools=tools, say=print) or owner
             if owner:  # issue #277: the lane that opened it lands it; a loop lane would race it on the same branch
                 print("OWNED %s lane=%s as=%s state=%s next=%s" % (key, owner, ev["as"], ev["state"],
                                                                    json.dumps(ev["next"])))

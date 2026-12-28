@@ -40,6 +40,7 @@
 
 ### Fixed
 
+- `fleet pr-loop start` and `sweep` use the options you give them for a PR whose move to its lane was interrupted (fixes #1157). A lane that couldn't start with one CLI was tried again with that same CLI, whatever `--cli`, `--dir`, `--no-proof`, `--yes` or `--tools` said. The CLI that works is now the one a later start uses, and an option that no launch could use is named in the output.
 - A probe's search no longer says `(no matches)` when its path matched no file, such as `test/*.ts` (paths are taken word for word) or a typo (fixes #1131). It says that nothing was searched, and why. The probe's log, diff, show, blame and read tools no longer give an empty answer either. A path a probe may not read is refused as before.
 
 ## v1.0.49 (2026-12-26)

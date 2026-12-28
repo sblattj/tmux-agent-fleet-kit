@@ -1050,8 +1050,8 @@ def receipts_quiet(key):
         raise Held(str(e)) from e
 
 
-def flip(key, hid, launched):
-    """Write 4. Returns False when the PR closed first, which cancels the handoff."""
+def flip(key, hid, launched, cli=None):
+    """Write 4. Returns False when the PR closed first, which cancels the handoff. cli: what the launch used."""
     L = loops()
 
     def move(calls):
@@ -1091,6 +1091,7 @@ def flip(key, hid, launched):
             h["step"] = "moved"
             h.pop("hold", None)
             mark_session(doc, to, launched)
+            keep_cli(row, launched, cli)
             return True
         return f
     with receipts_after_decisions(key) as (calls, appeared):
@@ -1125,6 +1126,12 @@ def mark_session(doc, lane, launched):
             s[lane] = now_iso()
 
 
+def keep_cli(row, launched, cli):
+    """The CLI that worked is the one a later start uses, not the one that failed (issue #1157)."""
+    if launched and cli:
+        row["cli"] = str(cli)
+
+
 def wake_owner(key, row, h):
     """Write 5. The inbox id is the handoff's, so a repeat adds no second line."""
     L = loops()
@@ -1148,14 +1155,15 @@ def reason(e):
     return (str(e) or type(e).__name__).encode("utf-8", "replace").decode("utf-8")
 
 
-def finish(key, start_dir=None, cli=None, no_proof=False, yes=False):
-    """Take KEY's handoff from wherever it is to its end. Returns the owner."""
+def finish(key, start_dir=None, cli=None, no_proof=False, yes=False, tools=None, say=None):
+    """Take KEY's handoff from wherever it is to its end. Returns the owner. The options are for its launch; what is not
+    given comes from the row. say: hears which of them reached no launch (issue #1157)."""
     with working("PR " + key):
         k, row = sound(registry(), key)
         h = row.get("handoff")
         if not h:
             return row["lane"]
-        launched = False
+        launched, use = False, cli or row.get("cli")
         if h.get("live"):
             why = live_lane_refusal(h["to"]) if h["step"] == "begun" else None
             if why:  # it stopped meanwhile: the PR stays where it was, and nothing is launched for it
@@ -1164,23 +1172,40 @@ def finish(key, start_dir=None, cli=None, no_proof=False, yes=False):
         elif h["to"] != loops().DESK:
             try:
                 place = start_dir or lane_dir(row, lane_entry(h.get("from")))
-                launched = open_lane(k, row, h["to"], place, cli or row.get("cli"), no_proof, yes)
+                if tools and not shared_role(h["to"]) and h["to"] not in roster():
+                    # the lane is started from the row, now or at a later try
+                    k, row = edit(lambda doc: keep_tools(doc, k, tools))
+                launched = open_lane(k, row, h["to"], place, use, no_proof, yes)
             except Held as e:
                 edit_handoff(k, h["id"], lambda r, why=reason(e): r["handoff"].update(hold=why))
                 raise
             except Exception as e:  # whatever went wrong, it is a failed try of this PR
                 failed_launch(k, h, reason(e))
         if h["step"] == "begun":
-            if not flip(k, h["id"], launched):
+            if not flip(k, h["id"], launched, use):
                 raise Refused("%s was merged or closed first; the handoff is cancelled" % k)
             k, row = sound(registry(), k)
             h = row["handoff"]
         elif launched:
-            edit(lambda doc: mark_session(doc, h["to"], True))
+            def started(doc):
+                mark_session(doc, h["to"], True)
+                keep_cli(sound(doc, k)[1], True, use)
+            edit(started)
+        given = [o for o, v in (("--cli", cli), ("--dir", start_dir), ("--no-proof", no_proof), ("--yes", yes),
+                                ("--tools", tools and not shared_role(h["to"]))) if v]
+        if say and given and not launched:
+            say("note %s: this start launched nothing, %s has the PR already, so %s %s not used" % (
+                k, h["to"], ", ".join(given), "is" if len(given) == 1 else "are"))
         wake_owner(k, row, h)
         drop_handoff(k, h["id"])
         log("%s is with %s (was %s)" % (k, h["to"], h.get("from") or "new"))
         return h["to"]
+
+
+def keep_tools(doc, key, tools):
+    k, row = sound(doc, key)
+    row["tools"] = tools
+    return k, row
 
 
 def failed_launch(key, h, why):
@@ -1208,7 +1233,7 @@ def move(key, to, why, expect, code=None, check=None, live=False, back=False, **
     return finish(begin(key, to, why, expect, code, check, live, back), **launch)
 
 
-def adopt_for_goal(key, lane):
+def adopt_for_goal(key, lane, **launch):
     """The sweep's half of issue #817: LANE, a live worker lane whose goal names KEY, owns it. A row that the shared lane,
     WATCH, a lane that is gone or a goal lane that stopped holds moves to LANE the way `dedicate --lane` moves it. A row
     another loop lane holds stays. Returns the owner after it, or None when there is no row or nothing to do."""
@@ -1218,7 +1243,7 @@ def adopt_for_goal(key, lane):
     if k is None or row.get("state") == "done" or row["lane"] == lane:
         return None
     if row.get("handoff"):
-        return finish(k)
+        return finish(k, **launch)
     if returned(row):  # handed back since the caller decided on LANE
         return None
     holder, entry = row["lane"], lane_entry(row["lane"])
@@ -1232,15 +1257,16 @@ def adopt_for_goal(key, lane):
 
 # ---------------------------------------------------------------- new PRs (fleet pr-loop start and sweep, while on)
 
-def place(key, role, cur, rows, dry_run=False):
-    """Where `pr-loop start` puts KEY while on: (verb, lane). verb None: a new row goes to lane."""
+def place(key, role, cur, rows, dry_run=False, **launch):
+    """Where `pr-loop start` puts KEY while on: (verb, lane). verb None: a new row goes to lane. launch: the options for
+    an unfinished handoff, which is finished here."""
     s = need("on", "draining")
     if cur is None or cur.get("state") == "done":
         return None, target_for(s, role, key, rows) if s.state == "on" else dedicated_name(key, rows)
     entry = roster().get(cur["lane"])
     status = (entry.get("status") or "live") if isinstance(entry, dict) else None
     if cur.get("handoff"):
-        return "LIVE", cur["lane"] if dry_run else finish(key)
+        return "LIVE", cur["lane"] if dry_run else finish(key, **launch)
     if cur.get("goalLane") and status != "live":  # issue #817: its goal lane stopped; the normal rule takes it back
         return "MOVE", target_for(s, cur["as"], key, rows) if s.state == "on" else dedicated_name(key, rows)
     if cur["lane"] != loops().DESK and status:
