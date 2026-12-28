@@ -491,7 +491,7 @@ def proven(api, authorization, mail, subject, message_id, gid):
                 found = got.get("messages") or []
                 if status == 200 and len(found) == 1 and gmail_id(found[0]["id"]):
                     gid = found[0]["id"]
-            if gid is not None:
+            if gid is not None and time.monotonic() < end:  # a late search leaves no time for this read
                 status, got = get(api, "messages/%s?%s" % (gid, urllib.parse.urlencode([("format", "metadata")] + [
                     ("metadataHeaders", x) for x in ("From", "To", "Cc", "Bcc", "Subject")])), authorization)
                 if status in (400, 401, 403):

@@ -914,7 +914,9 @@ def save_draft(a):
         d = load_ledger()
         living.refuse_damaged(d, a.id)
         cur = d.get(a.id)
-        why = living.gmail.add_problem(cur, metadata, a, hand.local_text(cur) if mail and cur and text is None else text, d.get(a.join))
+        words = hand.local_text(cur) if mail and cur and text is None else text
+        why = living.gmail.add_problem(cur, metadata, a, words, d.get(a.join)) or (
+            "an email needs its text with --text-file: the kit has none it can check" if mail and words is None else None)
         if why:
             raise Fail("%s; nothing was written" % why)
         if not cur and a.id in whosaid_ids:

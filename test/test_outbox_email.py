@@ -370,6 +370,20 @@ class Email(LivingBase):
                     srv.shutdown()
                     srv.server_close()
 
+    def test_the_look_in_sent_ends_on_time(self):
+        """A search that comes back after the time is up isn't followed by another slow read."""
+        clock, asked = [0.0], []
+
+        def get(api, path, authorization):
+            asked.append(path.split("?")[0])
+            clock[0] += 20
+            return 200, {"messages": [{"id": "18aa000000000001"}] if clock[0] >= 40 else []}
+        with unittest.mock.patch.object(fleet_gmail_send, "get", get), \
+                unittest.mock.patch.object(fleet_gmail_send, "time", unittest.mock.Mock(
+                    monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))):
+            self.assertIsNone(fleet_gmail_send.proven("", "", {}, "", "<1@example.com>", None))
+        self.assertEqual(asked, ["messages", "messages"])
+
     def test_sent_that_shows_it_late_or_never(self):
         self.gmail.hidden = 2
         self.email()
@@ -761,6 +775,9 @@ class Email(LivingBase):
         self.assertEqual((row["email"]["cc"], row["topic"]), ([LEE], SUBJECT))
         self.add("m2", "old words \u202e turned", "--separate", app="email", thread=None, chat=PAT)  # its text was never checked for an email
         self.assertIn("reading order", self.email("m2", text=None, rc=1))
+        self.fleet("add", "m2", "--chat", PAT, "--separate", "--sha", "a" * 64)  # a hash of another text doesn't get around it
+        self.assertIn("needs its text", self.email("m2", text=None, rc=1))
+        self.assertIn("needs its text", self.email("m3", text=None, extra=("--separate",), rc=1))
         self.assertIsNone(self.row("m2").get("email"))
         self.assertEqual(json.loads(row["threadId"][len("email:"):]), [ME, [PAT], [LEE], None, None])  # its place has it all
         self.fleet("add", "m1", "--chat", "Pat", "--text-file", "-", text="New words", rc=1)
