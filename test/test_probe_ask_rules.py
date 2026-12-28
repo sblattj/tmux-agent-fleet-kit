@@ -66,7 +66,8 @@ class Rules(unittest.TestCase):
         open(BASE + "/config/roles.toml", "w").close()
         with open(BASE + "/config/mcp.json", "w") as f:
             json.dump({"servers": {"docs": {"command": "/bin/echo", "tools": ["docs_search"]}}, "roles": {"probe": ["docs"]}}, f)
-        self.sent, keys, self.broken, self.kill = [], set(), False, False
+        self.sent, self.broken, self.kill = [], False, False
+        self.keys = keys = set()
 
         def deliver(frm, to, text, *a, **k):
             if self.broken:
@@ -185,6 +186,47 @@ class OneAnswer(Rules):
         got = str(self.run_(asks.ask, "web", "x", lane="P1")[0])
         self.assertIn("didn't leave it out", got)
         self.assertNotIn("peer_send", got)
+
+    def test_after_a_yes_to_a_part_of_all_everything_goes_as_after_a_plain_ask(self):
+        seen = {}
+        for name in ("all", "web"):
+            self.sent.clear()
+            self.keys.clear()
+            got = seen[name] = {}
+            start = lambda: (self.put(P1=lane(asked=[an_ask(name, mins=5)])), self.run_(asks.add, "P1", "web", "so"))
+            start()
+            row = self.row()
+            m = row["toolsPending"]
+            got["ask"] = (self.ask_row()["name"], self.ask_row()["state"], m["ids"], m["names"])
+            got["wait"] = apply.agreed("P1", row, m, {})
+            with mock.patch.object(apply, "_alive", lambda *a: False):
+                got["opened"] = bool(apply._wanted("P1", row, m))
+            row["tools"]["adds"] = []
+            self.assertEqual(self.ask_row()["state"], "coming")
+            apply._open_again(row, row["tools"], m["ids"])  # the yes failed
+            self.assertEqual(row["tools"]["asks"][0]["state"], "open")
+            row["toolsPending"] = None
+            self.put(P1=row)
+            self.remind(31)
+            got["failed"] = (self.ask_row()["answeredBy"], self.heard("P1", "is closed"), self.heard("ROUTE", "T1 closed"))
+            start()
+            got["denied"] = self.run_(asks.deny, "T1", "no")[0], self.ask_row()["state"], self.row()["tools"]["adds"]
+            start()
+            row = self.row()
+            row["toolsPending"] = None
+            self.put(P1=row)
+            got["lost"] = self.holds(0)
+            self.run_(asks.add, "P1", "web", "again")
+            got["said again"] = self.ask_row()["state"], self.row()["tools"]["adds"], bool(self.row().get("toolsPending"))
+        self.assertEqual(seen["all"], seen["web"])
+        self.assertEqual(seen["web"]["denied"][:2], (0, "denied"))
+        self.assertEqual((seen["web"]["wait"], seen["web"]["opened"], seen["web"]["lost"]), (None, True, "add"))
+        self.assertEqual(seen["web"]["failed"], ("fleet:late", 1, 1))
+
+    def test_a_yes_that_changes_nothing_leaves_all_open(self):
+        self.put(P1=lane(answer=("base", "web"), out=["advisor"], asked=[an_ask("all")]))
+        self.run_(asks.add, "P1", "web", "")
+        self.assertEqual((self.ask_row()["name"], self.ask_row()["state"]), ("all", "open"))
 
     def test_a_yes_to_a_part_of_all_is_the_answer_to_it(self):
         for given in ("web", "web,advisor,mcp:docs"):
@@ -381,7 +423,8 @@ class List(Rules):
 
     def test_a_reopen_without_an_answer_keeps_what_was_left_out(self):
         """The roster write of a start, as bin/fleet does it."""
-        src = open(os.path.join(KIT, "bin", "fleet")).read()
+        with open(os.path.join(KIT, "bin", "fleet"), encoding="utf-8") as f:
+            src = f.read()
         code = src.split('roster_update --arg n "$lane" --argjson p "$payload" \'', 1)[1].split("' ||", 1)[0].split("'\n", 1)[0]
         for cli, role, want in (("opencode", "probe", ["web"]), ("claude", "probe", ["advisor", "web"]), ("opencode", "worker", [])):
             with self.subTest(cli=cli, role=role):

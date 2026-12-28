@@ -764,6 +764,16 @@ def _find_lost(box, row, tools, mark):
     return there, on
 
 
+def _part_of_all(box, row, tools, good):
+    """A probe asked for `all` and gets some names of it: that is the answer to its ask, which from here on is one for the
+    first of them, so a close, a no, a failure and a lost record go the way of any ask."""
+    first = [n for n in good if n in _still_out(box, row, tools, good) or _coming(row, n)][:1]
+    part = [a for a in tools["asks"] if a["state"] == OPEN and a["name"] == "all"] if _is_probe(row) and first and "all" not in good else []
+    for a in part:
+        a["name"] = first[0]
+    return part
+
+
 def add(lane, given, why, now=False):
     import fleet_tools_apply as apply
     kind, name = _answerer()
@@ -784,12 +794,12 @@ def add(lane, given, why, now=False):
         if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
             mark = None  # an earlier lane's of this name
         there, on = _find_lost(seen[0], row, tools, mark)
+        part = _part_of_all(seen[0], row, tools, seen[1])
         try:
             got = change(row, tools, seen, mark, on)
-            for a in tools["asks"] if _is_probe(row) else ():
-                if a["state"] == OPEN and a["name"] == "all":  # ROUTE gave what it wants of it, so it isn't unanswered any more
-                    a.update(state=APPROVED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
         except Nothing:
+            for a in part:
+                a["name"] = "all"
             for a in on:
                 a["state"] = COMING
             if not there and all(a["state"] == COMING for a in coming):

@@ -243,7 +243,8 @@ ask_ $L web; eq "and it can't ask any more" 1 "$RC"
 
 # ---- (10) an ask between the scan of fleet cleanup and its park
 holds_() { python3 "$KIT/lib/fleet_tools_watch.py" holds "$1" 2>&1; }  # what cleanup reads once more before each park
-eq "control: nothing holds $N" "" "$(holds_ $N)"
+eq "an answer that has just come holds $N" answered "$(holds_ $N)"
+eq "control: 11 minutes after it nothing does" "" "$(FLEET_NOW=$(($(date +%s) + 660)) holds_ $N)"
 ask_ $N web; eq "it asks" 0 "$RC" || echo "$OUT"
 eq "cleanup sees it though its scan is older" ask "$(holds_ $N)"
 
