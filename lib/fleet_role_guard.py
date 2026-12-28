@@ -54,6 +54,7 @@ import sys
 sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
 import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
+from fleet_guard_control import readings
 from fleet_guard_heredoc import literal_commands
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -788,9 +789,15 @@ def decide(role, tool, command=None, tool_input=None, cwd=None, notes=None):
     return None
 
 
+def call_rule(role, tool, command, tool_input=None, cwd=None, notes=None):
+    """decide() for one tool call, control characters in its shell command normalized before matching."""
+    texts = readings(command) if isinstance(command, str) else [command]
+    return next(filter(None, (decide(role, tool, t, tool_input, cwd, notes) for t in texts)), None)
+
+
 def lane_refusal(command):
     """The text a lane's session without a role gets for a command lane_hit refuses, or None."""
-    rule = lane_hit(command)
+    rule = next(filter(None, map(lane_hit, readings(command))), None)
     return rule and "every fleet lane denies this (%s in lib/fleet_role_guard.py)" % rule
 
 
@@ -820,9 +827,9 @@ def hook(role):
         off = os.environ.get("FLEET_RM_DIALOG_GATE", "").lower() == "off"  # the switch a Claude session's check has
         return deny(lane_refusal(command) if isinstance(command, str) and not off else None)
     notes = []
-    rule = decide(role, tool, command, tool_input, call.get("cwd") if isinstance(call.get("cwd"), str) else None, notes)
+    rule = call_rule(role, tool, command, tool_input, call.get("cwd") if isinstance(call.get("cwd"), str) else None, notes)
     if notes and not rule:
-        print(json.dumps({"systemMessage": "fleet: " + "; ".join(notes)}))
+        print(json.dumps({"systemMessage": "fleet: " + "; ".join(dict.fromkeys(notes))}))
     return answer(role, rule)
 
 
@@ -857,9 +864,7 @@ def kiro_hook(role):
         with open(guard_file(role)) as f:  # load_rules reads a missing file as "no rules"
             json.load(f)
         command = kiro_command(json.load(sys.stdin))
-        from fleet_guard_control import readings
-        texts = readings(command) if command is not None else []
-        return answer(role, next((r for r in (decide(role, "Bash", t) for t in texts) if r), None))
+        return answer(role, call_rule(role, "Bash", command) if command is not None else None)
     except Exception as e:
         sys.stderr.write("fleet role %s: the role guard could not check this command, so it is refused (%s)\n"
                          % (role, e))
@@ -1040,7 +1045,7 @@ def main(argv):
             print(why)
         return 1 if why else 0
     if len(a) in (3, 4) and a[0] == "match":
-        rule = decide(a[1], a[2], a[3] if len(a) == 4 else None, notes=[])
+        rule = call_rule(a[1], a[2], a[3] if len(a) == 4 else None, notes=[])
         print("deny %s" % rule if rule else "allow")
         return 0
     if len(a) >= 2 and a[0] == "check":

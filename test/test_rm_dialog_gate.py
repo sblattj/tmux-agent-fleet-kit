@@ -178,6 +178,12 @@ class InALane(unittest.TestCase):
                 out = json.loads(run_hook(bash(cmd), self.LANE).stdout)["hookSpecificOutput"]
                 self.assertIn(want, out["permissionDecisionReason"])
 
+    def test_normalizes_control_characters_before_matching(self):
+        for c in ("\x03", "\r", "\x1b", "\x85", "\x1b[200~", "\x1b]0;title\x07"):
+            with self.subTest(control=ascii(c)):
+                self.assertTrue(self.denied(c + "tmux kill-server", self.LANE))
+                self.assertFalse(self.denied(c + "tmux -L own kill-server", self.LANE))
+
     def test_safe_path_keeps_the_checks(self):
         self.assertTrue(self.denied("tmux kill-server", dict(self.LANE, PYTHONSAFEPATH="1")))
 

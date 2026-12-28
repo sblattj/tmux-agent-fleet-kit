@@ -137,6 +137,19 @@ class GuardHook(unittest.TestCase):
                 self.check("worker", c, "deny")
         self.check("worker", "for n in a b; do fleet send $n hi; done", "allow")
 
+    def test_normalizes_control_characters_before_matching(self):
+        for c in ("\x03", "\x15", "\r", "\x1b", "\x7f", "\x85", "\x1b[200~", "\x1b[1;31m", "\x1bOA", "\x9b2K", "\x1b]0;title\x07"):
+            for command in (c + "fleet park x", "cd /tmp && " + c + "fleet park x", "sh -c '" + c + "fleet park x'"):
+                with self.subTest(command=ascii(command)):
+                    self.check("worker", command, "deny")
+            for r in ("worker", "route", "lane"):
+                with self.subTest(role=r, control=ascii(c)):
+                    self.check(r, c + "tmux kill-server", "deny")
+                    self.check(r, c + "tmux -L own kill-server", "allow")
+        for command in ("printf '\x1b[1mok\x1b[0m'", "ls\t-l\r\nfleet ls\r\n"):
+            for r in ("worker", "lane"):
+                self.check(r, command, "allow")
+
     def test_sign_ins_outside_auth(self):
         for c in ("gh auth login --web", "gh auth refresh -s repo", "az login", "aws sso login --profile p",
                   "gcloud auth login", "codex login --device-auth", "bash -lc 'gh auth login'"):
@@ -151,6 +164,9 @@ class GuardHook(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertTrue(r.stdout.startswith("deny built-in: a bare tmux"), r.stdout)
         self.assertIsNone(guard.decide("worker", "Bash", "tmux -L own kill-server"))
+        r = subprocess.run([sys.executable, str(GUARD), "match", "worker", "Bash", "\x03fleet park x"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertTrue(r.stdout.startswith("deny Bash(fleet park"), r.stdout)
 
 
 class Install(unittest.TestCase):
