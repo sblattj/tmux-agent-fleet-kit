@@ -546,16 +546,19 @@ def _submit(pane, command, wait, permitted, before_typing=None, running=False, e
 
 
 def own_text(pane, command):
-    """What an unsent `command` of ours has left in the box: all of it, only its first word, "" for nothing of ours, None when the screen doesn't say."""
+    """What an unsent `command` of ours has left in the box: all of it, only its first word, "" for nothing of ours. None when nobody can
+    say yet: the screen doesn't show it, or somebody typed on around it, and could take that away again and press Enter."""
     visible, clipped = _draft(pane)
     if not visible:
         return "" if _box_empty(pane, True) else None
-    return "" if clipped else {mesh._squash(command): command, command.split(" ", 1)[0]: command.split(" ", 1)[0]}.get(visible, "")
+    if clipped or " " in command and mesh._squash(command) in visible and visible != mesh._squash(command):
+        return None
+    return {mesh._squash(command): command, command.split(" ", 1)[0]: command.split(" ", 1)[0]}.get(visible, "")
 
 
 def take_out(pane, text, permitted):
-    """Clears `text` that an earlier _submit left in the box. -> cleared; gone when the box doesn't hold exactly that, so that what is
-    there is a person's and stays; None when nobody can tell now, or somebody types there."""
+    """Clears `text` that an earlier _submit left in the box. -> cleared; gone when it isn't there any more, so that what is there
+    is a person's and stays; None when nobody can tell yet (own_text), or somebody types there."""
     with mesh._PaneLock(pane) as locked:
         if not locked or not permitted() or mesh.human_active(pane):
             return None
