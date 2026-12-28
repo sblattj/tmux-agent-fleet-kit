@@ -53,6 +53,14 @@ cases = [
     ("narrow typed exact placeholder", "› Ask Codex to do anything" + narrow_footer, 2, 0, "other", "busy"),
 ]
 failed = False
+for label, screen, x, y, want_screen, _ in cases:  # issue #1175: with `running` an open turn is no obstacle, typed text is
+    with patch.object(goal.mesh, "_read_screen", return_value=(screen, x, y, False)):
+        got = goal._box_empty("%test"), goal._box_empty("%test", True)
+        if got != (want_screen == "empty", want_screen == "empty" or label == "narrow running"):
+            print(label, "box empty:", got)
+            failed = True
+with patch.object(goal.mesh, "_read_screen", return_value=("  Working (esc to interrupt)\n\n› Ask Codex to do anything\n\n  Pursuing goal", 2, 2, False)):
+    failed = failed or bool(goal._box_empty("%test", True))  # typed by hand, not the dim hint
 for label, screen, x, y, want_screen, want_report in cases:
     with patch.object(goal.mesh, "_read_screen", return_value=(screen, x, y, False)):
         result = goal._screen("%test")[0]

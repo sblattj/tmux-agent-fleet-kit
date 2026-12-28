@@ -47,7 +47,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         s = self.server.case
-        self.answer({"/config": s.config, "/mcp": s.mcp, "/session/ses_1": s.session}.get(self.path.split("?")[0], []))
+        self.answer({"/config": s.config, "/mcp": s.mcp, "/session/ses_1": s.session, "/session/ses_1/message": getattr(s, "messages", [])}.get(self.path.split("?")[0], []))
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.case.command(self.path, body)
+        self.answer({})
 
     def do_PATCH(self):
         s = self.server.case
@@ -234,7 +239,7 @@ class CodexTurns(Case):
         self.assertEqual([], looks)
 
 
-class OpenCode(Case):
+class Served(Case):
     def setUp(self):
         super().setUp()
         self.config = {"permission": {p: "deny" for p in WEB + ["task", "docs_*"]}}
@@ -248,6 +253,8 @@ class OpenCode(Case):
         self.up["A"] = True
         self.oc = {"cli": "opencode", "port": self.port}
 
+
+class OpenCode(Served):
     def can(self, *names):
         row = self.row(more=self.oc)
         return ap.live_can(row, list(names), asks.Box("A", row, list(names)))
@@ -1605,6 +1612,335 @@ class Lanes(Case):
             self.assertIn("--now", why)
             self.assertIsNone(force)
 
+
+class GoalLoop(Served):
+    """Issue #1171: OpenCode's goal plugin begins the next turn by itself, also for a lane that waits for its tool. The stub
+    server plays the plugin: its state file, its marks on a message, and a halt that the open turn outlives for a while."""
+    LATE = ("do this first", None), ("<goal_command_result>\nGoal paused: x\n", "command")
+
+    def setUp(self):
+        super().setUp()
+        self.sent, self.messages, self.turn, self.ends, self.deaf, self.shut = [], [], "open", 2, (), True
+        self.goal_is({"goalId": "g"})
+        self.goal_file = os.path.join(self.dir, "goal.json")
+        with open(self.goal_file, "w", encoding="utf-8") as f:
+            json.dump({"openCalls": [{"id": "R1", "status": "open", "question": "tools T7"}]}, f)
+        self.waits = {"goal": self.goal_file, "holds": {"R1": "ROUTE"}, "at": "2026-01-01T00:00:00Z"}
+        self.said("before", at=-60)
+        self.said("goes on", "continuation")
+        for p in (mock.patch.object(ap, "live_can", lambda *a: False), mock.patch.object(ap, "_facts", self.facts),
+                  mock.patch.object(ap.mesh, "read_goal_wait", lambda lane: self.waits),
+                  mock.patch.object(ap.mesh, "restart_idle", lambda *a, **k: (True, "")),
+                  mock.patch.object(ap, "_call", self.park), mock.patch.object(ap, "_held", lambda *a: None),
+                  mock.patch.dict(os.environ, {"FLEET_TOOLS_HALT_WAIT": "5"})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.put(A=self.row(more=dict(self.oc, mode="goal")))
+
+    def said(self, text, kind=None, at=None):
+        t = ap.mesh._iso_epoch("2026-01-01T00:00:00Z") + at if at is not None else time.time()
+        part = {"type": "text", "text": text}
+        if kind:
+            part.update(synthetic=True, metadata={"opencode-goal-plugin": {"kind": kind, "id": "x"}})
+        self.messages.append({"info": {"role": "user", "time": {"created": t * 1000}}, "parts": [part]})
+
+    def goal_is(self, entry):
+        f = ap.goal_state.state_file(self.dir, "ses_1")
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + ".new", "w", encoding="utf-8") as fh:
+            json.dump({"goals": [dict(entry, sessionID="ses_1")] if entry else []}, fh)
+        os.replace(f + ".new", f)
+
+    def goal(self):
+        return ap.goal_state.file_state(self.dir, "ses_1")
+
+    def command(self, path, body):
+        self.assertEqual((path, body["command"]), ("/session/ses_1/command", "goal"))
+        word = body["arguments"]
+        self.sent.append(word)
+        if word in self.deaf:
+            return
+        if word == "halt":
+            self.said("<goal_command_result>\nGoal paused: x\n", "command")
+            self.goal_is({"goalId": "g", "stopped": True})
+        else:
+            self.said("Goal resumed with fresh limits: x", "command")
+            self.goal_is({"goalId": "g"})
+            self.turn = "open"
+
+    def facts(self, lane):
+        if self.goal() == "stopped" and self.ends is not None:
+            self.ends -= 1
+            if self.ends <= 0:
+                self.turn = "idle"
+        return {"turn": self.turn, "goalWait": True}
+
+    def park(self, lane, fd, argv, **env):
+        self.assertIn("park", argv)
+        if not self.shut:
+            return 1, "die it could not be closed"
+        r = self.get()
+        r["status"], self.up["A"] = "parked", False
+        self.put(A=r)
+        return 0, ""
+
+    def reopen(self, lane, fd, no_proof):
+        got = super().reopen(lane, fd, no_proof)
+        r = self.get()
+        if self.up.get("A"):
+            r.update(status="live", resumedAt="2026-02-0%dT00:00:00Z" % len(self.opened))
+            r["tools"]["out"] = [n for n in r["tools"]["out"] if n not in r["tools"]["adds"]]
+            self.put(A=r)
+        return got
+
+    def runs(self, back=True):
+        """The goal is on, no note is left, and nobody halted it twice."""
+        self.assertEqual(self.goal(), "active")
+        self.assertNotIn("toolsHalt", self.get())
+        self.assertEqual(self.sent, ["halt", "resume"] if back else [])
+
+    def test_the_tool_comes_and_the_goal_goes_on(self):
+        self.assertEqual(ap.run("A"), 0)
+        self.assertEqual((self.states(), self.opened), ({"T7": "approved"}, ["A"]))
+        self.assertIn("Added: web.", self.to("A")[0])
+        self.runs()
+
+    def others(self):
+        def human():
+            self.said("do this first")
+
+        def commanded():
+            self.said("<goal_command_result>\nGoal paused: x\n", "command")
+
+        def changed():
+            self.said("goes on", "continuation")
+            self.messages[-1]["parts"].append({"type": "text", "text": "and this"})
+
+        def unmarked():
+            self.said("goes on")
+            self.messages[-1]["parts"][0]["synthetic"] = True
+        return human, commanded, changed, unmarked
+
+    def test_a_message_in_between_keeps_it_as_it_was(self):
+        for one in self.others():
+            with self.subTest(one.__name__):
+                n = len(self.messages)
+                one()
+                self.assertEqual(ap.run("A"), 1)
+                self.assertEqual((self.states(), self.opened, self.get()["toolsPending"]["waits"]), ({"T7": "coming"}, [], "it is in a turn"))
+                self.runs(back=False)
+                del self.messages[n:]
+        self.assertEqual(ap.run("A"), 0, "control: without them it comes")
+
+    def test_no_halt_without_the_lanes_own_wait(self):
+        for waits in (None, dict(self.waits, holds={})):
+            self.waits = waits
+            self.assertEqual(ap.run("A"), 1)
+            self.runs(back=False)
+
+    def test_a_message_after_the_halt_stops_the_close(self):
+        self.ends = None
+        for text, kind in self.LATE:
+            with self.subTest(text):
+                self.sent.clear()
+                self.put(A=self.row(more=dict(self.oc, mode="goal")))
+                self.goal_is({"goalId": "g"})
+                n = len(self.messages)
+
+                def die(at):
+                    if at == "halted":
+                        self.said(text, kind)
+                with mock.patch.object(ap, "_die", die):
+                    self.assertEqual(ap.run("A"), 1)
+                self.assertEqual((self.states(), self.opened, len(self.to("ROUTE"))), ({"T7": "coming"}, [], 1))
+                self.told.clear()
+                self.runs()
+                del self.messages[n:]
+
+    def test_a_close_that_is_refused(self):
+        self.shut = False
+        for _ in range(4):
+            ap.run("A")
+        self.assertEqual((self.opened, self.states(), len(self.to("ROUTE"))), ([], {"T7": "coming"}, 1))
+        self.assertIn("A waits for web.", self.to("ROUTE")[0])
+        self.runs()
+
+    def test_an_open_that_fails(self):
+        self.starts = False
+        ap.run("A")
+        self.assertEqual((self.goal(), self.sent), ("stopped", ["halt"]))
+        self.assertTrue(self.get()["toolsHalt"], "it is down: the note waits for its next start")
+        r = self.get()
+        r["status"], self.up["A"] = "live", True  # somebody opens it
+        self.put(A=r)
+        ap.tick()
+        self.assertEqual(self.spawned, ["A"])
+        ap.run("A")
+        self.runs()
+
+    def test_killed_at_each_step(self):
+        for point in ("halt", "halted", "closing", "parked", "opening", "reopened", "looked", "told"):
+            with self.subTest(point):
+                self.up["A"], self.turn, self.ends = True, "open", 2
+                for x in (self.sent, self.opened, self.told, self.spawned):
+                    x.clear()
+                del self.messages[2:]
+                self.goal_is({"goalId": "g"})
+                self.put(A=self.row(more=dict(self.oc, mode="goal")))
+                real, dead = ap.goal_back, []
+
+                def die(at, point=point):
+                    if at == point:
+                        dead.append(at)
+                        raise Killed()
+                with mock.patch.object(ap, "_die", die), mock.patch.object(ap, "goal_back", lambda lane, **k: dead or real(lane, **k)), \
+                        self.assertRaises(Killed):
+                    ap.run("A")
+                if self.get().get("toolsHalt") or self.get().get("toolsPending"):
+                    ap.tick()
+                    self.assertEqual(self.spawned, ["A"], "the next tick goes on with it")
+                self.turn, self.ends = "open", 0
+                ap.run("A")
+                self.assertEqual(self.goal(), "active")  # whatever has become of the add by now
+                if self.states() != {"T7": "approved"}:  # the goal's new turn ended the lane's wait: it waits again
+                    self.assertIn(point, ("halt", "halted", "closing"))
+                    self.turn, self.waits = "idle", dict(self.waits, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2)))
+                    ap.run("A")
+                self.assertNotIn("toolsHalt", self.get())
+                self.assertLessEqual(self.sent.count("halt"), 1)
+                self.assertEqual(self.states(), {"T7": "approved"})
+
+    def test_a_second_add_at_the_same_time(self):
+        def die(at):
+            if at == "halted":
+                asks.add("A", "agents", "")
+        with mock.patch.object(ap, "_die", die):
+            ap.run("A")
+        self.assertEqual((self.states(), self.opened, self.get()["tools"]["out"]), ({"T7": "approved"}, ["A"], []))
+        self.runs()
+
+    def test_a_deny_while_the_goal_is_stopped(self):
+        with mock.patch.object(ap, "_die", lambda at: at == "halted" and asks.deny("T7", "no")):
+            ap.run("A")
+        self.assertEqual((self.states(), self.opened), ({"T7": "denied"}, []))
+        self.runs()
+
+    def test_a_turn_that_does_not_end(self):
+        self.ends = None
+        with mock.patch.dict(os.environ, {"FLEET_TOOLS_HALT_WAIT": "0.2"}):
+            for _ in range(3):
+                self.assertEqual(ap.run("A"), 1)
+        self.assertEqual((self.states(), self.opened, len(self.to("ROUTE"))), ({"T7": "coming"}, [], 1))
+        self.assertIn("it is in a turn", self.to("ROUTE")[0])
+        self.runs()
+
+    def test_a_goal_that_was_over_before_is_not_started(self):
+        for entry, was in (({"goalId": "g", "stopped": True}, "stopped"), ({"goalId": "g", "terminalState": "completed"}, "achieved"), (None, None)):
+            with self.subTest(was):
+                self.sent.clear()
+                self.up["A"], self.turn, self.ends = True, "idle", None
+                self.goal_is(entry)
+                self.put(A=self.row(more=dict(self.oc, mode="goal")))
+                self.assertEqual(ap.run("A"), 0)
+                self.assertEqual((self.goal(), self.sent, self.states()), (was, [], {"T7": "approved"}))
+
+    def test_a_goal_that_does_not_stop_or_start(self):
+        self.deaf = ("halt",)
+        real = time.monotonic
+        with mock.patch.object(ap.time, "monotonic", lambda: real() * 20):
+            self.assertEqual(ap.run("A"), 1)
+            self.assertIn("could not be stopped", self.to("ROUTE")[0])
+            self.assertEqual((self.goal(), self.opened), ("active", []))
+            self.assertNotIn("toolsHalt", self.get())
+            self.sent.clear()
+            self.put(A=self.row(more=dict(self.oc, mode="goal")))
+            self.deaf = ("resume",)
+            ap.run("A")
+            self.assertTrue(self.get()["toolsHalt"], "the note stays until the goal runs")
+        self.deaf = ()
+        ap.tick()
+        self.assertEqual(self.spawned, ["A"])
+        ap.run("A")
+        self.assertEqual(self.goal(), "active")
+        self.assertNotIn("toolsHalt", self.get())
+
+
+class CodexGoalLoop(GoalLoop):
+    """Issue #1175: the same rules for Codex, whose goal is stopped by /goal pause, typed while its turn is open."""
+    LATE = (("do this first", None),)
+
+    def setUp(self):
+        self.words = {"pause": ("halt", "paused"), "resume": ("resume", "active")}
+        super().setUp()
+        self.oc = {"cli": "codex"}
+        home = os.path.join(self.dir, "codex")
+        os.makedirs(os.path.join(home, "sessions"))
+        open(os.path.join(home, "sessions", "rollout-ses_1.jsonl"), "w").close()
+        for p in (mock.patch.dict(os.environ, {"CODEX_HOME": home}), mock.patch.object(ap, "_rows", lambda f: iter([r for m in self.messages for r in m])),
+                  mock.patch.object(ap, "_codex_left", lambda *a: None), mock.patch.object(ap.codex, "_submit", self.typed),
+                  mock.patch.object(ap.codex, "goal_row", lambda lane, sid: self.status and (self.status, "x", "g"))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.put(A=self.row(more=dict(self.oc, mode="goal")))
+
+    def said(self, text, kind=None, at=None):
+        t = ap.mesh._iso_epoch("2026-01-01T00:00:00Z") + at if at is not None else time.time()
+        r = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)), "metadata": {"client_authored": False}}
+        turn = dict(r, payload={"type": "task_started", "turn_attribution": {"turn_trigger": "goal" if kind else "user"}})
+        self.messages.append(([] if kind == "command" else [turn]) + [dict(r, payload={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+            "internal_chat_message_metadata_passthrough": {"content_item_metadata": [{"provenance": {"type": "harness" if kind else "user"}}]}})])
+
+    def goal_is(self, entry):
+        self.status = entry and ("paused" if entry.get("stopped") else "active")
+
+    def goal(self):
+        return {"paused": "stopped"}.get(self.status, self.status)
+
+    def typed(self, pane, command, wait, permitted, running=False):
+        self.assertTrue(permitted() and running)
+        word, status = self.words[command.split()[1]]
+        self.sent.append(word)
+        if word not in self.deaf:
+            self.said("User set goal status", "command")
+            self.status = status
+            if word == "resume":
+                self.turn = "open"
+
+    def others(self):
+        def human():
+            self.said("do this first")
+
+        def into_its_turn():
+            self.said("do this first")
+            del self.messages[-1][0]
+
+        def broken_off():
+            self.messages.append([dict(self.messages[-1][0], payload={"type": "turn_aborted"})])
+        return human, into_its_turn, broken_off
+
+    def test_a_goal_that_was_over_before_is_not_started(self):
+        for status in ("paused", "blocked", "complete", None):
+            with self.subTest(status):
+                self.sent.clear()
+                self.opened.clear()
+                self.turn, self.status = "idle", status
+                self.put(A=self.row(more=dict(self.oc, mode="goal")))
+                self.assertEqual(ap.run("A"), 0)
+                self.assertEqual((self.status, self.sent, self.opened), (status, [], ["A"]))
+
+    def test_an_enter_that_a_new_session_drops_is_typed_again(self):
+        real, lost = self.typed, []
+
+        def drops(pane, command, *a, **k):
+            if command == "/goal resume" and not lost:
+                lost.append(1)
+                raise RuntimeError("left unsent; " + ap.codex.CLEARED_OWN)
+            return real(pane, command, *a, **k)
+        with mock.patch.object(ap.codex, "_submit", drops):
+            self.assertEqual(ap.run("A"), 0)
+        self.assertEqual(lost, [1])
+        self.runs()
 
 if __name__ == "__main__":
     unittest.main()

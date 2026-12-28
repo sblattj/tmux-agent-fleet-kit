@@ -3807,6 +3807,8 @@ proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms] [pane] [m
     # over the server's command route. The proof reads the plugin's per-session state file too (1.19 can drop both the
     # play-icon title and metadata.goal).
     local arm_after more
+    # issue #1171: an add stopped this lane's goal to close it; it runs again before the proof looks for it
+    [ -z "$want" ] || [ -z "$(roster_get "$name" toolsHalt)" ] || python3 "$ROOT/lib/fleet_tools_apply.py" goal-back "$name" || true
     arm_after=$(min "${FLEET_OC_ARM_AFTER:-15}" "$PROOF_T")
     if ! poll 'opencode_goal_on "$port" "$sid" "$dir"' "$arm_after"; then
       more=$((PROOF_T - arm_after))   # no arm (a resume): the proof keeps its old total

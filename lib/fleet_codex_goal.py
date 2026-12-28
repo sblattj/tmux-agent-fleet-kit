@@ -390,6 +390,16 @@ def turn_running(pane):
     return state == "other" and _running_rows(lines, y)
 
 
+def _box_empty(pane, running=False):
+    """Nothing is typed in the composer; with `running` also while a turn is open (issue #1175: a pause has to go then)."""
+    got = mesh._read_screen(pane) if running else None
+    if not got or not got[0] or got[3]:
+        return not running and _screen(pane)[0] == "empty"
+    state, lines, x, y = classify(*got[:3])
+    return state == "empty" or (state == "other" and x == 2 and lines[y] == PLACEHOLDER and _running_rows(lines, y)
+                                and not mesh._solid(mesh.screen_cells(got[0].split("\n")[y])[2:]))
+
+
 def _draft(pane):
     """Visible composer text and whether its first rows are clipped."""
     state, lines, x, y = _screen(pane)
@@ -429,7 +439,7 @@ def _note(msg):
         pass
 
 
-def _wait_taken(pane, command, permitted, wait):
+def _wait_taken(pane, command, permitted, wait, running=False):
     """Issue #567: after Enter, wait until the box no longer holds exactly `command`. Codex 0.174 draws a working
     composer before a new or resumed session is ready (codex-rs/tui/src/startup_draft.rs) and can drop an Enter there:
     one that comes right after a burst of keys is held as a pasted newline and dropped when nothing follows
@@ -448,7 +458,7 @@ def _wait_taken(pane, command, permitted, wait):
             return "human"  # their keys now: the box is theirs, never cleared here
         state, lines, _, _ = _screen(pane)
         holding[0] = any("Waiting for startup" in line for line in lines)
-        if state == "empty":
+        if state == "empty" or running and _box_empty(pane, True):
             return "empty"
         visible, clipped = _draft(pane)
         if not visible:
@@ -472,7 +482,7 @@ def _wait_taken(pane, command, permitted, wait):
         time.sleep(0.15)
 
 
-def _submit(pane, command, wait, permitted, before_typing=None):
+def _submit(pane, command, wait, permitted, before_typing=None, running=False):
     if any(ord(c) < 32 or ord(c) == 127 for c in command):
         raise RuntimeError("Codex slash commands require a single line without control characters")
 
@@ -480,7 +490,7 @@ def _submit(pane, command, wait, permitted, before_typing=None):
         if not permitted():
             raise RuntimeError("the pane no longer belongs to this lane or the lane is parking")
         state = _check_blocked(pane, _screen(pane)[0], permitted, skip)
-        return state == "empty" and not mesh.human_active(pane)
+        return (state == "empty" or running and _box_empty(pane, True)) and not mesh.human_active(pane)
 
     def landed(text):
         if not permitted() or mesh.human_active(pane):
@@ -512,7 +522,7 @@ def _submit(pane, command, wait, permitted, before_typing=None):
             if not ok:
                 raise RuntimeError("could not submit the Codex slash command")
             entered = True
-            _wait_taken(pane, command, permitted, draw_wait)
+            _wait_taken(pane, command, permitted, draw_wait, running)
         except RuntimeError as error:
             # The composer was empty under our lock. Clear only a visible, unclipped prefix of our typing.
             if permitted() and not mesh.human_active(pane):
@@ -522,7 +532,7 @@ def _submit(pane, command, wait, permitted, before_typing=None):
                     visible.startswith(prefix) and mesh._squash(attempted).startswith(visible))
                 if not clipped and mine:
                     ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "C-u"))
-                    if ok and _poll(lambda: _screen(pane)[0] == "empty", 1):
+                    if ok and _poll(lambda: _box_empty(pane, running), 1):
                         if entered:
                             _note("%s: Codex left our %s unsent; cleared it" % (pane, prefix))
                             raise RuntimeError(f"{error}; {CLEARED_OWN}") from error
