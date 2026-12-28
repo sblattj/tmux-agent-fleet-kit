@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
+case $LIMIT in ''|0*|*[!0-9]*) echo "--limit $LIMIT: a number of seconds" >&2; exit 2 ;; esac  # the watcher counts with it
 case $CLI in
   claude) : "${ONLY:=path,control,missing,callers,desk,browser,probe,compact}" "${MODEL:=haiku}" ;;
   codex) : "${ONLY:=path,between,control,missing,callers}" "${MODEL:=gpt-6-luna}" ;;
@@ -120,7 +121,7 @@ fi
 cat > "$T/look" <<G
 #!/usr/bin/env bash
 unset TMUX; export TMUX_TMPDIR=$OTHER_DIR
-"$REAL_TMUX" -L "$OTHER_SOCK" list-panes -a -F '#{pane_id} #{window_name} #{pane_start_command}' 2>/dev/null
+"$REAL_PY" -c 'import os, signal, sys; signal.alarm(5); os.execv(sys.argv[1], sys.argv[1:])' "$REAL_TMUX" -L "$OTHER_SOCK" list-panes -a -F '#{pane_id} #{window_name} #{pane_start_command}' 2>/dev/null
 G
 bash "$T/look" > "$T/panes.before"
 guards() {  # each guard, tried before anything is started
@@ -149,12 +150,13 @@ guards() {  # each guard, tried before anything is started
   [ -z "$bad" ] && echo "PASS the guards: only the run's own tmux server can be reached"
 }
 KID=
-aside() { "$@" & KID=$!; wait "$KID"; }  # bash acts on a signal only after the command in front has ended: `wait` it leaves at once
+# bash acts on a signal only after the command in front has ended: `wait` it leaves at once. What is started here names $T/ in
+# its command line: that is how the cleanup and the watcher find it when this shell is gone
+aside() { local rc; "$@" & KID=$!; wait "$KID"; rc=$?; KID=; return $rc; }
 cleanup() {
   local rc=$?
   trap - EXIT; trap '' INT TERM HUP
   [ -z "$KID" ] || kill "$KID" 2>/dev/null
-  [ ! -s "$T/warm.pid" ] || kill -KILL "$(cat "$T/warm.pid")" 2>/dev/null
   if [ -n "$KEEP" ]; then
     mkdir -p "$KEEP" && for x in state/roster.json state/tools-log.jsonl state/inbox state/log state/launch trace.jsonl out work nohost-home/.claude/projects codex/sessions xdg/data/opencode/log dump; do
       [ ! -e "$T/$x" ] || { mkdir -p "$KEEP/$(dirname "$x")"; cp -R "$T/$x" "$KEEP/$(dirname "$x")/"; }
@@ -250,11 +252,10 @@ opencode)
   # .opencode too: the goal plugin makes it in a lane's folder, and at the next start OpenCode installs a package there. With this
   # home's empty download cache that takes about a minute, as long as a reopen may take
   git init -q "$T/warm"; mkdir -p "$T/warm/.opencode/goals"; port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-  ( cd "$T/warm" && exec "${BOXED[@]}" "$BIN" serve --hostname 127.0.0.1 --port "$port" ) > "$T/out/warm.txt" 2>&1 & warm=$!
-  echo "$warm" > "$T/warm.pid"  # its command line doesn't name the folder, so a run that is cut off here has to know it
-  aside curl -sS --retry 60 --retry-delay 1 --retry-connrefused --max-time 240 -o /dev/null "http://127.0.0.1:$port/config" 2>> "$T/out/warm.txt" \
+  ( cd "$T/warm" && exec "${BOXED[@]}" "$BIN" serve --hostname 127.0.0.1 --port "$port" --cors "$T/warm/" ) > "$T/out/warm.txt" 2>&1 &  # --cors only to name $T/
+  aside curl -sS --retry 60 --retry-delay 1 --retry-connrefused --max-time 240 -o "$T/out/warm.json" "http://127.0.0.1:$port/config" 2>> "$T/out/warm.txt" \
     || echo "note: OpenCode was not ready before the first lane: $(tail -1 "$T/out/warm.txt")"
-  kill -KILL "$warm" 2>/dev/null; wait "$warm" 2>/dev/null; rm -f "$T/warm.pid" ;;
+  reap_run_procs "$T/warm" ;;
 esac
 for v in HOME FLEET_STATE FLEET_CONFIG_DIR CODEX_HOME CLAUDE_CONFIG_DIR TMUX_TMPDIR; do
   case ${!v-} in "$T"/*) echo "$v=${!v}" ;; *) echo "FAIL $v is not in the run's folder"; exit 1 ;; esac
@@ -300,9 +301,9 @@ else echo "FAIL $CLI's fleet MCP server isn't shown to get the run's own setting
 rm -f "$T/run/human/out"
 case ${FLEET_TOOLS_LIVE_DRY:-} in
   '') ;;
-  hold) echo "UP $T"; aside sleep 3600 ;;
+  hold) echo "UP $T"; aside bash -c 'sleep 3600; :' "$T/hold" ;;
   *) echo "PASS set up; no session was started"; exit 0 ;;
 esac
-aside "${BOXED[@]}" python3 "$HERE/tools_live.py" "$CLI" "$ONLY"; rc=$?
+aside "${BOXED[@]}" python3 "$HERE/tools_live.py" "$CLI" "$ONLY" "$T/"; rc=$?
 [ ! -s "$T/security.calls" ] || { echo "looks at the keychain, all answered by the stand-in:"; sort "$T/security.calls" | uniq -c; }
 exit $rc
