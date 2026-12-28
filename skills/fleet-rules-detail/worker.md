@@ -7,7 +7,7 @@ A worker's role text (`roles/worker.md`) and the fleet rules hold the rules. Thi
 
 ## A tool you were started without
 - `fleet tools` prints what you have, lack and asked for. One name per ask; ROUTE answers it, and a no comes with its reason.
-- The reopen keeps your session and goal, and ends background commands and monitors. Without your wait on `tools T7` it comes only once none runs.
+- The reopen keeps your session and goal, and ends background commands and monitors. Without your wait on `tools T7` it comes only once none runs, and on Codex or OpenCode only when ROUTE says `--now`.
 - `Added:` counts over the `Left out here` line you read first. Still not there after a try: tell ROUTE.
 - A skill listed without a description is there: load it by name. One a rule names that isn't listed: read its SKILL.md.
 

@@ -1739,11 +1739,11 @@ def cmd_adopt(a):
         doc = registry()
         row = sound(doc, k)[1]
         if row.get("handoff"):
-            return finish(k)
+            return noted(finish(k))
         to = target_for(s, row["as"], k, doc["loops"])
         if to == row["lane"]:
-            return revive(k)
-        return move(k, to, "adopt", row["lane"], code_facts(k, row, [lane_entry(row["lane"]).get("dir")]))
+            return noted(revive(k))
+        return noted(move(k, to, "adopt", row["lane"], code_facts(k, row, [lane_entry(row["lane"]).get("dir")])))
     return each(plan, go)
 
 
@@ -1806,7 +1806,7 @@ def cmd_off(_a):
             return row["lane"]
         to = L.DESK if babysits else dedicated_name(k, doc["loops"])
         code = code_facts(k, row, [lane_entry(row["lane"]).get("dir")])
-        return move(k, to, "pr-lanes off", row["lane"], code)
+        return noted(move(k, to, "pr-lanes off", row["lane"], code))
     code = each([k for k, r in sorted(rows.items()) if waits(r)], go)
 
     def close(doc):  # in one step under the lock, so that no PR gets in between the last look and the end
@@ -1895,6 +1895,13 @@ def places(a, old):
     return [a.worktree, os.getcwd() if caller()[0] == old else None, lane_entry(old).get("dir")]
 
 
+def noted(owner):
+    """Say it when a PR's own lane was started without a tool answer (issue #1168): these verbs don't ask for one."""
+    if owner not in SHARED.values() and (lane_entry(owner).get("tools") or {}).get("answer") == "unanswered":
+        print("note: %s has no tool answer, so it starts as before; fleet ls shows tools=all(unanswered)" % owner)
+    return owner
+
+
 def cmd_dedicate(a):
     if a.lane is not None:
         return dedicate_live(a)
@@ -1908,8 +1915,7 @@ def cmd_dedicate(a):
             raise Refused("%s has no failing check or needs-work review on record; ask ROUTE for anything else" % k)
     owner = move(k, to, why, old, code_facts(k, row, places(a, old)), check)
     print("OK %s is with %s" % (k, owner))
-    if (lane_entry(owner).get("tools") or {}).get("answer") == "unanswered":
-        print("note: %s has no tool answer, so it starts as before; fleet ls shows tools=all(unanswered)" % owner)
+    noted(owner)
 
 
 def dedicate_live(a):

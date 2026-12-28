@@ -314,7 +314,8 @@ class ProblemInjectionTest(Base):
         self.assertEqual(pid, "probe-1")
         for m in self.route_msgs():
             lines = m["text"].split("\n")
-            self.assertEqual(len(lines), 2, lines)
+            self.assertEqual(len(lines), 3, lines)
+            self.assertTrue(lines[2].startswith("LAUNCH: fleet launch "))
             self.assertTrue(lines[0].startswith("PROBE-REQUEST "))
             self.assertTrue(lines[1].startswith("PROBLEM "))
             self.assertFalse([ln for ln in lines if ln.startswith("TASK")])
@@ -391,7 +392,8 @@ class ProblemHearTest(Base):
         self.assertEqual(len(msgs), 1, msgs)
         m = msgs[0]
         self.assertEqual(m["from"], "LISTEN")
-        first, second = m["text"].split("\n")
+        first, second, launch = m["text"].split("\n")
+        self.assertRegex(launch, r"^LAUNCH: fleet launch .* --tools NAMES probe-1 prompt \S+probe-1\.md \(you say NAMES: ")
         self.assertRegex(first, r"^PROBE-REQUEST probe-1 acme/platform \S+probe-1\.md cli=claude dir=\S+$")
         self.assertEqual(second, 'PROBLEM "the nightly build has timed out twice this week" (Bob_Example, 10:00:20) '
                                  'candidates=acme/platform')

@@ -99,7 +99,7 @@ class WorkCallTest(unittest.TestCase):
         msgs = self.route()
         self.assertEqual(len(msgs), 1, msgs)
         self.assertTrue(msgs[0].startswith("PROBE-REQUEST probe-1 %s/platform " % WORK), msgs[0])
-        self.assertTrue(msgs[0].endswith("candidates=%s/platform" % WORK), msgs[0])
+        self.assertTrue(msgs[0].split("\n")[1].endswith("candidates=%s/platform" % WORK), msgs[0])
         self.assertNotIn(HOME_ACCT, msgs[0])
 
     def test_prsweep_entry_marked_work_adds_its_owners(self):
@@ -109,7 +109,7 @@ class WorkCallTest(unittest.TestCase):
         self.hear({"minGapSec": 0}, call(LINE))
         msgs = self.route()
         self.assertEqual(len(msgs), 1, msgs)
-        self.assertTrue(msgs[0].endswith("candidates=%s/platform" % WORK), msgs[0])
+        self.assertTrue(msgs[0].split("\n")[1].endswith("candidates=%s/platform" % WORK), msgs[0])
 
     def test_problem_repos_cannot_add_a_personal_repo_to_a_work_call(self):
         self.accept({HOME_ACCT: [HOME_ACCT + "/notes"], WORK: [WORK + "/platform"]})
@@ -122,7 +122,7 @@ class WorkCallTest(unittest.TestCase):
         self.hear({"minGapSec": 0, "callScope": "personal"}, call(LINE))
         msgs = self.route()
         self.assertEqual(len(msgs), 1, msgs)
-        self.assertTrue(msgs[0].endswith("candidates=%s/notes" % HOME_ACCT), msgs[0])
+        self.assertTrue(msgs[0].split("\n")[1].endswith("candidates=%s/notes" % HOME_ACCT), msgs[0])
 
     # --- the PROBE-ASK path ---------------------------------------------------------------------------------------
     def test_work_call_default_alias_at_a_personal_repo_sends_no_ask(self):

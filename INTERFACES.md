@@ -4347,8 +4347,8 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
   an owner, an account or echo a token) never reaches this output. A raised sweep prints
   `fleet watch: pr-sweep <UTC> failed: <ExceptionType>`. Not due: no line.
 - DECIDE: `fleet decisions intake` forwards a PR-SWEEP line to ROUTE at once, once per file, with no call (`PR-SWEEP
-  ... -> run \`fleet pr-loop sweep <file>\` decidedBy: decide:probe`, log row action `pr-sweep-forward`). ROUTE runs
-  `fleet pr-loop sweep <file>`; each loop lane asks the human before any post.
+  ... -> run \`fleet pr-loop sweep <file> --tools NAMES\` (you say NAMES: ...) decidedBy: decide:probe`, log row action
+  `pr-sweep-forward`). ROUTE runs `fleet pr-loop sweep <file> --tools <its answer>`; each loop lane asks the human before any post.
 - Draft PRs (#786), `prSweep.reviewDrafts` (bool, default true; `fleet watch check` rejects any other type). False:
   for a reviewer loop whose tracked snapshot has `pr.draft` true and is not merged or closed, the poller drops the
   head-keyed `review` fact from its wake facts, so a new head is saved in `checkpoints.json` with no event, and marks
@@ -5991,7 +5991,8 @@ Parts 4 to 6 below are how a launch uses the first two.
   ROUTE's `fleet pr-loop start` or `sweep` for a PR that would get a lane of its own; `sweep` says `FAIL` for those PRs
   only, keeps nothing of the try, and prints the whole command to run again once.
 - **Everyone else starts one without an answer**: the human's own shell, the timers, a shared PR lane, and any lane that
-  starts again (reopen, resume, move, restore, restart), whose row counts. **That is not `all`: the lane starts with the
+  starts again (reopen, resume, move, restore, restart), whose row counts. So does a PR's own lane that `fleet pr-lanes
+  dedicate`, `adopt`, `off` or `sync` opens, and the first three say so. **That is not `all`: the lane starts with the
   worker block (`Workflow`, `ScheduleWakeup`, `ReportFindings`) out, and its row says `unanswered`; `--tools all` lifts
   that block too.** Not sure means `all`.
 - A Claude lane gets exactly the set: `--disallowed-tools` (the two human tools first), `deniedMcpServers` and `env` in

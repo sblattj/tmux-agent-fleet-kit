@@ -262,6 +262,47 @@ class PrLanes(As, unittest.TestCase):
                 self.assertEqual((self.owner(), self.row()["tools"]), (first["lane"], ["base"]))
                 self.assertEqual(self.row(TWO)["tools"], ["base", "agents"])
 
+    def test_a_lane_of_an_earlier_round_is_no_answer(self):
+        for pr, lane in (("waiting", "done"), ("done", "parked"), ("done", "done")):
+            for verb in ("start", "sweep"):
+                with self.subTest(pr=pr, lane=lane, verb=verb):
+                    self.fresh()
+                    self.pr(None)
+                    self.edit_lane(self.owner(), status=lane)
+                    self.edit_row(state=pr)
+                    n = len(self.launches())
+                    if verb == "start":
+                        out = self.pr(ROUTE, rc=1)
+                    else:
+                        out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--cli", "claude", rc=1)
+                    self.assertIn("it has no tool answer (--tools)", out)
+                    self.assertEqual(len(self.launches()), n)
+
+    def test_a_sweep_without_a_cli_leaves_the_one_the_pr_has(self):
+        self.on(author="dedicated")
+        self.by(None, "pr-loop", "start", ONE, self.snap(ONE), "--as", "author", "--cli", "codex", "--tools", "base")
+        self.lose()
+        self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--tools", "base", rc=None)
+        args = next(x["args"] for x in reversed(self.launches()) if self.owner() in x["args"])
+        self.assertEqual((self.row()["cli"], args[args.index("--cli") + 1]), ("codex", "codex"))
+
+    def test_the_command_after_a_sweep_from_stdin_and_the_one_for_one_pr(self):
+        text = self.snap(ONE, TWO).read_text()
+        argv = [sys.executable, str(HERE / "fleet_as.py"), ROUTE, "--", "/bin/sh", "-c",
+                shlex.join([str(FLEET), "pr-loop", "sweep", "--cli", "codex", "--dir", str(self.work), "--no-proof"])
+                + " < " + shlex.quote(str(self.state / "snap.json"))]
+        self.assertTrue(text)
+        out = subprocess.run(argv, env=self.env, cwd=str(self.work), text=True, capture_output=True, timeout=120).stdout
+        want = ["-", "--cli", "codex", "--dir", str(self.work), "--no-proof", "--tools"]
+        self.assertEqual(self.again(out, "sweep"), ["pr-loop", "sweep"] + want + ["base,agents"])
+        self.assertIn("pipe the same ones in again", out)
+        self.assertIn("fleet pr-loop start KEY %s NAMES" % shlex.join(want), out)
+        cfg = self.state / "mine.json"
+        cfg.write_text((self.state / "watch.json").read_text())
+        out = self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--config", cfg, rc=1)
+        self.assertIn(str(cfg), self.again(out, "sweep"))
+        self.assertNotIn("pr-loop start KEY", out)  # start takes no --config
+
     def test_a_shared_lane_starts_unanswered(self):
         self.on()
         self.by(ROUTE, "pr-loop", "sweep", self.snap(ONE, TWO), "--cli", "claude")
@@ -289,14 +330,26 @@ class PrLanes(As, unittest.TestCase):
                 self.assertIn("--tools-unanswered", self.options())
                 self.assertNotIn("handoff", self.row())
 
+    def records(self):
+        """The stand-in launcher writes no tools record, the real one does."""
+        launcher = self.bin / "launcher"
+        launcher.write_text(launcher.read_text().replace(
+            'if "--dir" in args:', 'row["tools"] = {"answer": "unanswered"}\n    if "--dir" in args:', 1))
+
+    def test_adopt_says_the_lane_is_unanswered(self):
+        self.pr(None)
+        self.lose()
+        self.on(author="dedicated")
+        self.records()
+        out = self.by(ROUTE, "pr-lanes", "adopt", "--apply")
+        self.assertIn("--tools-unanswered", self.options())
+        self.assertIn("note: %s has no tool answer" % self.owner(), out)
+
     def test_dedicate_goes_on_and_says_the_lane_is_unanswered(self):
         self.on()
         self.start()
         self.failing()
-        # the stand-in writes no tools record, the real launcher does
-        launcher = self.bin / "launcher"
-        launcher.write_text(launcher.read_text().replace(
-            'if "--dir" in args:', 'row["tools"] = {"answer": "unanswered"}\n    if "--dir" in args:', 1))
+        self.records()
         out = self.by(ROUTE, "pr-lanes", "dedicate", ONE, "--why", "the build needs a code fix")
         self.assertIn("--tools-unanswered", self.options())
         self.assertIn("note: %s has no tool answer" % self.owner(), out)

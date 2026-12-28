@@ -1474,7 +1474,8 @@ def how_to_answer(argv):
     import fleet_launch_tools as T
     return "\n".join(["say what the lane may need:"] + T.answer_table("worker") + [
         "then run this, with your names for base,agents:",
-        "  " + shlex.join(["fleet", "pr-loop"] + argv + ["--tools", "base,agents"]), "not sure? --tools all"])
+        "  " + shlex.join(["fleet", "pr-loop"] + argv + ["--tools", "base,agents"]), "not sure? --tools all"] + (
+            ["The snapshots came on stdin: pipe the same ones in again."] if "-" in argv else []))
 
 
 def options(*names):
@@ -1505,7 +1506,8 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     # issue #1157: an unfinished handoff is finished first, with what was given here, and the rest from its row
     finishes = bool(lanes and cur and cur.get("handoff") and cur.get("state") != "done")
     if tools is not None:
-        tools = check_tools(given or (cur.get("cli") if finishes else None) or cli, tools, dir_)
+        kept_cli = cur.get("cli") if lanes and cur and cur.get("state") != "done" else None
+        tools = check_tools(given or kept_cli or cli, tools, dir_)
     if lanes:
         if not dry_run:
             _guard("start")
@@ -1534,7 +1536,7 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
                 edit_registry(lambda d: _apply_eval(d["loops"][key], ev))
             if tools:  # its lane is started from the row, now or at a later try
                 edit_registry(lambda d: d["loops"][key].update(tools=tools))
-            return "START", lanes.take(key, verb, lane, start_dir=dir_, cli=cli, no_proof=no_proof, yes=yes)
+            return "START", lanes.take(key, verb, lane, start_dir=dir_, cli=given, no_proof=no_proof, yes=yes)
     else:
         taken = {e.get("lane"): k for k, e in reg["loops"].items() if isinstance(e, dict)}
         lane = (cur or {}).get("lane")
@@ -1548,7 +1550,7 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         if tools:
             out(NOT_USED % (key, lane))
         return ("LIVE" if status == "live" else "PARKED"), lane
-    if tools is None and not lanes and not status:
+    if tools is None and not lanes:  # a lane of an earlier round that is over is no answer: what starts here is new
         need_answer(key, cur, lane)
     url = (ev or {}).get("url") or (cur or {}).get("url") or ""
     host = (ev or {}).get("host") or (cur or {}).get("host") or "github"
@@ -2280,12 +2282,11 @@ def cmd_sweep(a):
             fails += 1
             print("FAIL %s %s" % (key, e))
     if unanswered:
-        file = "FILE" if a.file == "-" else a.file
-        print(how_to_answer(["sweep", file] + options(
-            ("--as", a.as_), ("--ticket-re", a.ticket_re), ("--config", a.config), ("--cli", asked_cli(a.cli)),
-            ("--dir", a.dir), ("--no-proof", a.no_proof), ("--yes", a.yes))))
-        print("It starts only the PRs that have no lane yet, all with these names, and changes no shared lane. For one PR alone: "
-              "fleet pr-loop start KEY %s --tools NAMES" % shlex.quote(file))
+        both = options(("--as", a.as_), ("--ticket-re", a.ticket_re), ("--cli", asked_cli(a.cli)), ("--dir", a.dir),
+                       ("--no-proof", a.no_proof), ("--yes", a.yes))
+        print(how_to_answer(["sweep", a.file or "-"] + both + options(("--config", a.config))))
+        print("It starts only the PRs that have no lane yet, all with these names, and changes no shared lane." + (
+            "" if a.config else " For one PR alone: fleet pr-loop start KEY %s --tools NAMES" % shlex.join([a.file or "-"] + both)))
     sys.exit(1 if fails else 0)
 
 
