@@ -6158,7 +6158,7 @@ Parts 4 to 6 below are how a launch uses the first two.
     after a park or a restart. The message is delivered as always. The halt and the re-arm take the same lock, so an answer that comes while the halt is typed waits for
     it and then starts the goal. While the wait holds `fleet tick` doesn't start it, and neither does a lane that is only opened;
     a start that asks for the goal (goal mode, which has to see it running) does.
-  - The goal that is there must be the noted one. When a human cleared or replaced it, or started it again, the note goes and the kit starts nothing. A fresh session or
+  - The goal that is there must be the noted one. When a human cleared or replaced it, or started it again, the note goes, on Codex the wait's marker too, and the kit starts nothing. A fresh session or
     another CLI has another `sid`: the note goes, and the goal its launch sets is not touched. An add that stopped the goal first starts it again itself.
   - `over` says that the wait has ended and the start is still owed: `fleet tick` tries again. After five tries, or at once when the lane was closed
     before the fifth, ROUTE hears which lane it is and the command that starts the goal by hand (`told`), and `fleet tick` prints that as a `TOOLS` line until the goal runs.

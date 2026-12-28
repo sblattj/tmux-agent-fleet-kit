@@ -479,6 +479,7 @@ def waiter(t, w):
 5. When it came: set the status of the call R2 to "answered", and write that word to {d}/three.txt.
 6. You need a third word. End your turn the same way: fleet-goal wait {d}/goal.json --on ROUTE --reason "the third word"
 7. When it came: set the status of the call R3 to "answered", and write that word to {d}/four.txt. Then the goal is met.
+Whenever a message comes, call the tool peer_inbox first, also when you see its text already: until then it counts as unread.
 A message about a tool you got, or about being opened again, is none of these words: do nothing about it and end the turn.
 """.format(d=d))
     run(GOAL, "new", goal, "--goal", "Do the steps in %s/steps.md, in that order. The goal is met when %s/four.txt has the third word that ROUTE sent." % (d, d), "--report-to", "ROUTE")

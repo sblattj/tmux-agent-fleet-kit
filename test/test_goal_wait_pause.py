@@ -464,6 +464,23 @@ class Lane:
         self.stays("active")
         self.assertIsNone(self.note())
 
+    def test_a_goal_a_person_resumed_and_then_cleared_or_changed(self):
+        """The kit's note is gone by then, and the answer must not set the old goal again."""
+        for what in ("cleared", "theirs, and met"):
+            with self.subTest(what):
+                self.edit(w=self.fresh("ses_1"))
+                self.goal_is("active")
+                self.sent.clear()
+                self.waits()
+                self.goal_is("active", *(["theirs"] if "theirs" in what else []))
+                self.settle()
+                self.assertIsNone(self.note())
+                self.goal_is("met" if "theirs" in what else None, "theirs")
+                self.answer()
+                self.settle()
+                self.assertEqual((self.goal_now() == "active", self.sent), (False, []))
+                time.sleep(1.1)
+
     def test_a_goal_a_person_changes_before_the_stop_is_sent(self):
         self.goal_wait()
         self.goal_is("active", "theirs")
@@ -565,6 +582,26 @@ class Lane:
         self.sent.clear()
         self.row(status="live")
         ap.main(["goal-back", "w"])
+        self.assertEqual((self.goal_now(), self.sent, self.note()), ("active", ["resume"], None))
+
+    def test_a_lane_that_goes_down_right_before_the_first_start_is_told_too(self):
+        self.waits()
+        real = mesh._spend_owed
+
+        def spend(*a):
+            got = real(*a)
+            self.row(status="parked")
+            return got
+        self.answer()
+        with mock.patch.object(mesh, "_spend_owed", spend):
+            mesh.goal_rearm("w", recorded=True)
+        self.spawned.clear()
+        self.assertEqual((self.goal_now(), self.sent, self.note()["tries"]), ("stopped", [], 0), "control: it had no try")
+        out = [self.tick() for _ in range(3)][-1]
+        told = [t for t in self.to_route() if "The goal of w was stopped" in t]
+        self.assertEqual((len(told), "reopen w starts it" in told[0] if told else None, "TOOLS The goal of w" in out), (1, True, True))
+        self.row(status="live")
+        self.settle()
         self.assertEqual((self.goal_now(), self.sent, self.note()), ("active", ["resume"], None))
 
     def test_a_second_wait_whose_start_fails_is_told_as_well(self):
