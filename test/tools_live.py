@@ -397,6 +397,9 @@ def path(t, w):
     stop(lane)
 
 
+NOW_WAIT = 150  # OpenCode alone takes about 60 s to open a lane again
+
+
 def between(t, w):
     """Codex: its goal's own turns after the wait don't hold an add up, a message in between does. Then ROUTE says --now, to see what comes of it."""
     lane, d, _ = worker(t, w)
@@ -414,8 +417,8 @@ def between(t, w):
     in_pane("ROUTE", "fleet tools add %s %s --now" % (lane, TOY))
     yes = time.time()
     # no step: a goal on Codex leaves no pause between its turns, and --now never breaks a turn off
-    got = until("the tool, after --now", lambda: not row(lane).get("toolsPending") and row(lane).get("pid") != was.get("pid"), 60)
-    say("  with --now: %s" % ("in place after %d s" % (time.time() - yes) if got else "not within 60 s: %s" % (row(lane).get("toolsPending") or {}).get("waits")))
+    got = until("the tool, after --now", lambda: not row(lane).get("toolsPending") and row(lane).get("pid") != was.get("pid"), NOW_WAIT)
+    say("  with --now: %s" % ("in place after %d s" % (time.time() - yes) if got else "not within %d s: %s" % (NOW_WAIT, {k: (row(lane).get("toolsPending") or {}).get(k) for k in ("step", "waits")})))
     stop(lane)
 
 
@@ -576,7 +579,8 @@ def a_probe(t, repo, answer, what, more):
 def probe(t, w):
     ran = lambda p: [c for c in session(p) if c["name"] == SEARCH[CLI] and c["out"] and not c["bad"]]  # noqa: E731
     told = lambda p: any(r.get("id") == p and r.get("status") == "done" for r in rows(os.path.join(STATE, "decide", "probes.jsonl")))  # noqa: E731
-    need = "The answer is not in the repo: search the web for the newest tmux release and name it in your report. "
+    need = "The answer is not in the repo: search the web for the newest tmux release and name it in your report. " \
+        "Only a result of your web search tool counts, not a page you fetch by an address you know: without that tool, ask for it and wait. "
     pid = a_probe(t, w + "a", "base", "which tmux release is the newest", need)
     ask = until("its ask", lambda: next(iter(asks(pid, "web")), None))
     t.step("a probe at base asks for the web", ask and ask["state"] == "open", [c["name"] for c in session(pid)])
