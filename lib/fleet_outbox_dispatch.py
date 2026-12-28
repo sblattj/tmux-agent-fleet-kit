@@ -30,6 +30,9 @@ import json
 import re
 import sys
 import uuid
+import os
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 ob = None
 SENDER = "OUTBOX"

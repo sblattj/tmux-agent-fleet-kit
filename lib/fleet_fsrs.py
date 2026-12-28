@@ -17,6 +17,9 @@ import json
 import math
 import os
 from datetime import datetime, timedelta, timezone
+import sys
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 # py-fsrs DEFAULT_PARAMETERS (FSRS-6), e40a5a7 fsrs/scheduler.py. w[20] is the forgetting-curve decay.
 DEFAULT_WEIGHTS = (

@@ -66,6 +66,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
+
 DEFAULT_TTL = 7200
 MAX_JOBS = 16
 STALL_SECS = 60  # a waiter polls every 0.5 s; one silent this long is passed over, and keeps its place

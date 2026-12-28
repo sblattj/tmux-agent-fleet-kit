@@ -176,6 +176,7 @@
 #   fleet outbox add|verify|stage|drop|ll|show|sync|status|preview|approve|send|mark-sent|log|config ...
 #                merge|recheck|copy|answer|switches|snooze|unsnooze|tick  one draft per thread, reminders, unclear sends, app switches (#492)
 #                hand-begin|hand-sent|hand-cancel       OUTBOX records a press by hand: before it, after it, or not made
+#                backups|restore COPY [--apply]         copies of the outbox lists; join one back in, never sendable as is
 #                                                       OUTBOX desk: one list of every outbound message to people, one
 #                                                       state each; sending is off by default and needs the human's
 #                                                       "send NUMBER" in DECIDE (lib/fleet_outbox.py, #151, #503)
@@ -413,6 +414,23 @@ while [ -L "$SELF" ]; do
 done
 BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
+. "$ROOT/lib/fleet_state_guard.sh"  # only the installed kit uses the real records
+STATE_OK=1
+# These say themselves what is wrong with a missing, broken, too old or hung python3, before any write. The checks here
+# need one too, so with a bad one they are left out and nothing starts it first.
+case ${1:-} in
+  update|bootstrap|doctor|uninstall|rules)
+    if [ -f "$ROOT/bootstrap.sh" ]; then
+      _rc=0; (. "$ROOT/bootstrap.sh"; fleet_python_check) >/dev/null 2>&1 || _rc=$?
+      case $_rc in 0) ;; 1) STATE_OK=0 ;; *) exit "$_rc" ;; esac
+    fi ;;
+esac
+case $STATE_OK:${1:-} in
+  0:*) ;;
+  1:install|1:version|1:--version|1:help|1:-h|1:--help)  # these work from any copy; one that may not use the records leaves them alone
+    fleet_state_may "$ROOT" "$STATE" || STATE_OK=0 ;;
+  *) fleet_state_guard "$ROOT" "$STATE" ;;
+esac
 . "$ROOT/lib/fleet_tmux_socket.sh"  # issue #680: fleet_tmux_socket_resolve; #673: the lane TMUX_TMPDIR put back
 . "$ROOT/lib/fleet_cli_bin.sh"  # fleet_cli_bin: FLEET_<CLI>_BIN, PATH, then the standard install dirs (issue #125)
 . "$ROOT/lib/fleet_node_candidates.sh"  # fleet_node_find: the login shell's node, else fnm, nvm, Homebrew (#473)
@@ -4186,13 +4204,19 @@ case $sub:${1:-} in
 esac
 # issue #680: which tmux server is the fleet's (its own -L socket, or an old fleet's default one). Refused when both hold
 # the fleet session, except for the commands that diagnose it.
-case $sub in
-  doctor|tmux-socket|pause|resume|sleep|wake|login-start|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
+[ "$STATE_OK" = 1 ] || SOCKET=
+case $STATE_OK:$sub in
+  0:*) ;;  # install, version or help from a copy that may not read the roster
+  # These only hand over to a helper without naming a server, and the helper asks before its own first tmux call. A copy
+  # that may not use the live server can still run them on a test folder. A new command is not here until that is checked.
+  1:skills|1:release-gate|1:test-slot|1:watch|1:learn|1:probe|1:auth|1:outbox|1:inbox|1:decisions|1:mcp|1:roles|1:export|1:reground|1:listen|1:cost-mode|1:artifact-tool|1:cost|1:burn|1:overnight|1:side|1:browse|1:calendar|1:lane-decisions|1:who-opened|1:pr-grant|1:saved-work|1:pr-ledger|1:pr-policy|1:feed|1:relay|1:start-cost|1:rules|1:uninstall)
+    socket_later=1; fleet_tmux_socket_resolve || [ $? = 3 ] || exit 1 ;;
+  1:doctor|1:tmux-socket|1:pause|1:resume|1:sleep|1:wake|1:login-start|1:help|1:-h|1:--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
   *) fleet_tmux_socket_resolve || exit 1 ;;
 esac
 # issue #790: while fleet tmux-socket restart holds lane starts, only its own restore starts lanes or desks; a dry run
 # changes nothing and a reopen for a message is held (the message waits in the inbox, the restart's follower wakes it)
-if [ -d "$STATE/locks/tmux-restart" ]; then
+if [ "$STATE_OK" = 1 ] && [ -d "$STATE/locks/tmux-restart" ]; then
   case "$sub:${1:-}" in
     launch:*|reopen:*|restore:*|restart:*|desks:up|desks:on|desks:restart)
       case "$sub $* " in

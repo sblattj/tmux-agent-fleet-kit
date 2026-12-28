@@ -242,6 +242,7 @@ class Contract(unittest.TestCase):
         probe = "    operate = lambda roots, args: preflight_all(planned_units(Ctx(roots, args.install_root, 'preview')))\n"
         source = source.replace('if __name__ == "__main__":\n', 'if __name__ == "__main__":\n' + probe)
         (lib / "fleet_update_migration.py").write_text(source)
+        (lib / "fleet_state_guard.py").write_text((ROOT / "lib/fleet_state_guard.py").read_text())
         if unit_source:
             (lib / "fleet_migration_fixture.py").write_text(unit_source)
         (self.tmp / "tree/VERSION").write_text("1.0.0\n")

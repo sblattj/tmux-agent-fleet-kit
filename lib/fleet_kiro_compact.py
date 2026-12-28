@@ -30,6 +30,8 @@ import os
 import shutil
 import subprocess
 import sys
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_THRESHOLD = 175000  # lib/fleet_roles.py KIT_COMPACT_THRESHOLD

@@ -149,7 +149,9 @@ printf 'fleet tmux guard: refused `tmux %s`: %s (%s). Name your own server: tmux
   "$*" "$reason" "$target" "$kill" "$kill" >&2
 
 js() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}; s=${s//$'\r'/\\r}; printf '"%s"' "$s"; }
-if [ -n "${FLEET_STATE:-}" ] && [ -d "$FLEET_STATE" ]; then
+guard=$(cd "${BASH_SOURCE[0]%/*}/.." 2>/dev/null && pwd -P)/fleet_state_guard.sh
+if [ -n "${FLEET_STATE:-}" ] && [ -d "$FLEET_STATE" ] \
+  && { [ ! -f "$guard" ] || { . "$guard"; fleet_state_may "${guard%/lib/*}" "$FLEET_STATE"; }; }; then
   parent=$(ps -o command= -p "$PPID" 2>/dev/null | head -c 300)
   {
     printf '{"at":%s,"lane":%s,"cmd":%s,"argv":%s,"target":%s,"reason":%s,"tmux_tmpdir":%s,"cwd":%s,"parent":%s}\n' \

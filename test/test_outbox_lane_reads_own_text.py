@@ -232,6 +232,8 @@ class EveryVerb(World):
             "read-check": [("read-check", "--thread", "thread-d1")], "tell": [("tell", "d1")], "copy": [("copy", "d1")],
             "recheck": [("recheck", "d1")], "repair-approvals": [("repair-approvals",)],
             "snooze": [("snooze", "d1", "2d"), ("snooze", "m1", "--json")], "unsnooze": [("unsnooze", "d1")],  # issue #1054
+            "backups": [("backups",), ("backups", "--json")],
+            "restore": [("restore", "ledger-20260101T000000.000000Z-5-%s.copy" % ("0" * 16), *x) for x in ((), ("--apply",))],
             "sync": [("sync",), ("sync", "--json")], "tick": [("tick",)], "refresh-dispatch": [("refresh-dispatch",)],
             "refresh": [("refresh", "claims", "d1", "--show"), ("refresh", "plan"), ("refresh", "check"),
                         ("refresh", "event", "pr-push", "1"), ("refresh", "override", "d1", "--ttl", "60")],

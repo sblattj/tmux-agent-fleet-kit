@@ -25,6 +25,7 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 MAX_TEXT = 4000
 # Pane text the kit (or a peer) types, never the human: mesh pointers, decision relays and refreshes, DECIDE answer

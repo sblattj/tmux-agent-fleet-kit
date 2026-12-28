@@ -52,6 +52,8 @@ import os
 import re
 import sys
 import time
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 PR_LINK = b'"type":"pr-link"'
 # github style owner/repo/pull/N, gitlab group/sub/repo/-/merge_requests/N, bitbucket owner/repo/pull-requests/N

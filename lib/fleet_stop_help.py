@@ -9,6 +9,8 @@ Keep a cell true to the code, not to older docs. Read-only: this file opens noth
 import os
 import sys
 import textwrap
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -219,7 +221,8 @@ NOT_LISTED_VERBS = {pair: why for why, pairs in (
      [("bin/fleet", "move"), ("bin/fleet", "move-stop"), ("bin/fleet-desks", "move"),
       ("bin/fleet-lifecycle", "move-goal-state")]),
     ("detaches other terminals from the screen; every session keeps running", [("bin/fleet", "detach-others")]),
-    ("takes the kit's rules text out of your agent files; no session is touched", [("bin/fleet", "uninstall")]),
+    ("takes the kit's rules text out of your agent files; no session is touched",
+     [("bin/fleet", "uninstall"), ("lib/fleet_state_guard.py", "uninstall")]),
     ("part of `restore`: clears its own marker for a lane that is up again",
      [("bin/fleet-lifecycle:cmd_restore", "clear")]),
     ("closes one side run, probe target, sign-in step or ACP client, not a lane or the fleet",

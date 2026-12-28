@@ -63,6 +63,8 @@ class TestSlot(unittest.TestCase):
         tests.mkdir()
         (root / "bin").mkdir()
         shutil.copy(SLOT, root / "bin")
+        (root / "lib").mkdir()
+        shutil.copy(Path(HERE).parent / "lib" / "fleet_state_guard.py", root / "lib")
         runner = tests / "run_all.py"
         shutil.copy(Path(HERE) / runner.name, runner)
         (tests / "test_probe.sh").write_text("""

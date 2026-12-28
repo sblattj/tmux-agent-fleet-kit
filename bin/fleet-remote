@@ -36,7 +36,9 @@ OS=${FLEET_REMOTE_OS:-$(uname -s)}
 STATE=${FLEET_STATE:-$HOME/.local/state/fleet}
 SESSION=${FLEET_TMUX_SESSION:-fleet}
 SOCKET=${FLEET_TMUX_SOCKET:-}
-. "$(cd "$(dirname "$0")" && pwd -P)/../lib/fleet_tmux_socket.sh"  # issue #680
+KIT=$(cd "$(dirname "$0")/.." && pwd -P)
+. "$KIT/lib/fleet_state_guard.sh"; fleet_state_guard "$KIT" "$STATE"  # only the installed kit uses the real records
+. "$KIT/lib/fleet_tmux_socket.sh"  # issue #680
 
 if [ -n "$SB" ]; then
   [ -d "$SB/bin" ] || die "FLEET_REMOTE_SANDBOX=$SB has no bin/"

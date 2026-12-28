@@ -6,6 +6,8 @@
 # bash 3.2 safe: no associative arrays.
 set -eu
 dir="${1:-${FLEET_HANDOFF_DIR:-$HOME/.local/state/fleet/handoff}/peers}"; [ $# -gt 0 ] && shift
+kit=$(cd "$(cd "$(dirname "$0")" && pwd -P)/../.." && pwd -P)  # the kit, or no kit when an installer copied this skill
+if [ -f "$kit/lib/fleet_state_guard.sh" ]; then . "$kit/lib/fleet_state_guard.sh"; fleet_state_guard "$kit" "$dir"; fi
 [ -d "$dir" ] || { echo "no handoff dir: $dir"; exit 1; }
 seen=$(mktemp)
 trap 'rm -f "$seen"' EXIT

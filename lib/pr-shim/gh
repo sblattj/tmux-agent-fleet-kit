@@ -52,6 +52,7 @@ if [ "$name" = gh ] && [ -n "${FLEET_NAME:-}" ] && [ -n "${FLEET_STATE:-}" ] && 
   case "${1:-} ${2:-}" in
     "pr view"|"pr list"|"pr checks"|"pr diff"|"pr status"|"issue view"|"issue list") ;;  # reads need no check
     *)
+      [ ! -f "$here/../fleet_state_guard.sh" ] || { . "$here/../fleet_state_guard.sh"; fleet_state_guard "$(cd "$here/../.." && pwd -P)" "$FLEET_STATE"; }
       if grep -qs '"lanes"' "$FLEET_STATE/watch.json" || grep -qs '"lanesUsed"' "$FLEET_STATE/pr-loops.json"; then
         python3 "$here/../fleet_pr_lanes.py" gate-gh "$@" </dev/null
         rc=$?

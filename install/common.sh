@@ -5,6 +5,7 @@
 FC_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 FC_DRY=0
 FC_PREFIX=${FLEET_PREFIX:-$HOME/.local}
+FC_PREFIX_ARG=""  # --prefix, which the check for the installed copy has to know too
 FC_TRUST=""
 FC_DESKS=1  # --no-desks (or FLEET_NO_DESKS=1) skips the closing `fleet desks up` step
 [ "${FLEET_NO_DESKS:-0}" != 1 ] || FC_DESKS=0
@@ -466,6 +467,17 @@ fc_guard_skills() {
   rm -f "$lines"
 }
 
+# This copy of the kit becomes the installed one: it may use the fleet's real records (lib/fleet_state_guard.py). A git
+# worktree next to another install is refused. A dry run asks the same and writes nothing.
+fc_adopt_state() { . "$FC_REPO/lib/fleet_state_guard.sh"; FLEET_PREFIX=${FC_PREFIX_ARG:-${FLEET_PREFIX:-}} fleet_state_adopt "$FC_REPO" "$(fc_state_dir)" "$FC_DRY"; }
+
+# fleet update refreshed this copy: it stays installed, and so does any other install on the same records.
+fc_updated_state() { . "$FC_REPO/lib/fleet_state_guard.sh"; FLEET_PREFIX=${FC_PREFIX_ARG:-${FLEET_PREFIX:-}} fleet_state_updated "$FC_REPO" "$(fc_state_dir)"; }
+
+# The home these installers change is not this copy's to change while another kit is installed there: `home` stops a git
+# worktree, `uninstall` every work copy. A test folder for the records does not change that; a test HOME does.
+fc_own_home() { . "$FC_REPO/lib/fleet_state_guard.sh"; FLEET_PREFIX=${FC_PREFIX_ARG:-${FLEET_PREFIX:-}} fleet_state_home "$FC_REPO" "$HOME" "$1"; }
+
 fc_state_dir() { printf '%s' "${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}"; }
 
 # fc_link_skill <kit skill dir> <dest>: issue #81 (--link). A link into this kit stays; a copied dir moves to a
@@ -553,7 +565,7 @@ FC_SHIFT=0
 fc_common_flag() {
   case $1 in
     --dry-run) FC_DRY=1; FC_SHIFT=1 ;;
-    --prefix) [ $# -ge 2 ] || fc_die "--prefix needs a directory"; FC_PREFIX=$2; FC_SHIFT=2 ;;
+    --prefix) [ $# -ge 2 ] || fc_die "--prefix needs a directory"; FC_PREFIX=$2; FC_PREFIX_ARG=$2; FC_SHIFT=2 ;;
     --trust) [ $# -ge 2 ] || fc_die "--trust needs a directory"; FC_TRUST=$2; FC_SHIFT=2 ;;
     --no-desks) FC_DESKS=0; FC_SHIFT=1 ;;
     --link) FC_LINK=1; FC_SHIFT=1 ;;

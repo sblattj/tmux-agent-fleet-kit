@@ -1182,13 +1182,14 @@ def finish_not_sent(d, rows):
     must come to the same row, so nothing in here is random or the current time.
 
     The same for a crash after a proven non-delivery wrote its journal and its successor approval (not_sent's keep):
-    the ledger still says unclear on that very attempt, and the adapter's own row is the proof, so nobody is asked."""
+    the ledger still says unclear on that very attempt, and the adapter's own row is the proof, so nobody is asked.
+    Not for a row that came back from a copy: it may have been sent, or dropped, after that."""
     handed = successors(rows)
     for row in rows:
         m = d.get(row.get("id"))
         kept = handed.get(row["approval"])
         proven = (kept and row.get("outcomeBy") == "adapter" and m and m["state"] == ob.UNCLEAR
-                  and m.get("approval") == row["approval"] and not m.get("merge"))
+                  and m.get("approval") == row["approval"] and not m.get("merge") and m.get("restoredTry") != row["approval"])
         if (row.get("outcome") == NOT_SENT and m and (m["state"] in ob.OPEN or proven)
                 and row["approval"] not in [x.get("attempt") for x in m.get("notSent", [])]):
             at = row["outcomeAt"] if isinstance(row.get("outcomeAt"), str) else m.get("updatedAt")

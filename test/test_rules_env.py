@@ -49,7 +49,7 @@ class Case(unittest.TestCase):
         return [os.fsdecode(v) for v in out.split(b"\0")[:4]]
 
     def run_kit(self, *cmd, **env):
-        e = {"HOME": self.home, "PATH": os.environ["PATH"], "TMPDIR": self.home, "LANG": "en_US.UTF-8",
+        e = {"HOME": self.home, "PATH": os.environ["PATH"], "TMPDIR": self.home, "TMUX_TMPDIR": self.home, "LANG": "en_US.UTF-8",
              "FLEET_NO_DESKS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
         e.update(env)
         p = subprocess.run(cmd, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

@@ -2014,6 +2014,7 @@ snooze draft 3 [WHEN]          # in DECIDE: the draft whose card shows number 3 
 unsnooze draft 3               # back now
 fleet outbox snooze ID [WHEN]  # the same from your shell
 fleet outbox unsnooze ID
+fleet outbox backups           # copies of the outbox lists; fleet outbox restore COPY shows what one brings back
 ```
 
 - `snooze 3` always means call 3, also when a draft has the number 3.
@@ -2545,6 +2546,25 @@ A test that starts its own tmux server guards it (#913). tmux servers leave the 
 - **More than one machine.** `fleet release-gate` runs this leg under `fleet test-slot run --lock-any orbstack:<m1>,orbstack:<m2>` (#675): it takes whichever gate machine is free and hands its name to the leg in `FLEET_TEST_LOCK_ANY`, so two gate runs at once (two release candidates, two lanes) run side by side on two machines instead of the second one FAILing on the first one's run lock. The pool is `TAFK_GATE_MACHINES` machines (default 2): `tafk-gate-ubuntu2604`, then `tafk-gate-ubuntu2604-2`, `-3` and so on (with `-amd64` after the base name under `TAFK_GATE_ARCH=amd64`). A machine that does not exist yet is made the first time it is picked, the same way as the first one. When every machine is busy the next gate waits for one and says who holds them, up to its `--timeout`. `TAFK_GATE_MACHINE` pins one machine and turns the pool off.
 
 `test/test_release_gate_linux_leg.sh` checks the arguments, exit codes and last line against a fake `orb` (`test/stubs/orb-gate-fake.py`), so it runs without OrbStack: the machine's isolation check, the run lock, the stop on a TERM mid-suite and the leftover cleanup included. `TAFK_GATE_REAL=1` adds one real run of two small files in the machine and one real run stopped by a TERM; `TAFK_GATE_REAL_MACHINE` names another machine for them.
+
+### A work copy never uses the real fleet (#1140)
+
+Kit code that isn't the installed copy (a git worktree, a second checkout) stops before its first read or write of the real records and before its first call to the live fleet's tmux server. It exits 3 and says how to set a test folder:
+
+```sh
+export FLEET_STATE=$(mktemp -d) FLEET_TMUX_SOCKET=fleet-test-$$
+```
+
+- The installed copy is the one `fleet` in your login home's `~/.local/bin` links to, one an installer marked in the records folder (`.fleet-install.json`), or a plugin copy a CLI runs. An update, its preview and its rollback count as installed.
+- The real records are the default state folder of your login home, whatever `HOME` says, and any folder an installed kit marked. Links and relative paths are resolved first.
+- `FLEET_REAL_RECORDS=read` lets a work copy read the real records, never write them. Each command says so. The live tmux server stays off limits.
+- `test-slots/` in the records folder is open to every copy, so test runs still take turns.
+- A command that uses no tmux runs on a test folder without a test server.
+- When the kit can't tell which copy is installed, it goes on and says so once. A linked git worktree is refused then too.
+- To run a work copy as your fleet's kit, install from it first. A git worktree's installers are refused in your login home while another copy is installed there, also with a test folder set: give them a test `HOME`, and unset `FLEET_PREFIX`. `claude.sh --trust DIR --trust-only`, which only marks a folder as trusted, still runs. `fleet uninstall` is refused from every work copy.
+- An install with its own `FLEET_PREFIX`, next to an old `~/.local/bin/fleet` link to another copy, counts as installed once its installer has run on this version, or a `fleet update` with `FLEET_PREFIX` set. Until then its commands are refused and say so. A git worktree you installed from under its own `FLEET_PREFIX` needs its installer run once too, even when it is the only install; its refusal does not say so. Two such installs can share the records. If the other copy's installer runs again, run this one's again too; a `fleet update` of either leaves both installed.
+
+This stops accidents; it is no sandbox. It checks the kit's own commands, not every program a lane runs, and it knows the live tmux server only when the fleet runs on the kit's standard socket. A work copy older than this change has no check in it.
 
 ### Running suites side by side: test slots (#675)
 

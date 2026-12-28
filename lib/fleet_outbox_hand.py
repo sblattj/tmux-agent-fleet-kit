@@ -23,6 +23,9 @@ import os
 import re
 import time
 import uuid
+import sys
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 ob = None
 HELD, WATCH, ENDED, INACTIVE = "held", "watch", "ended", "inactive"
@@ -229,7 +232,9 @@ def save(rows, d, journal, keep=None):
                                  or m.get("state") == "sent" and (age < KEEP or m.get("sentBy") in ob.BY_WORD)):
             continue
         kept.append({k: v for k, v in r.items() if k != "derived"})
-    ob.living.write_private(path(), json.dumps(kept, indent=1, sort_keys=True).encode("utf-8"))
+    data = json.dumps(kept, indent=1, sort_keys=True).encode("utf-8")
+    ob.backup.before(path(), data)
+    ob.living.write_private(path(), data)
 
 
 def journal_rows():

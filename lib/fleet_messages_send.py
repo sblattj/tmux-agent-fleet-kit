@@ -22,6 +22,8 @@ import sys
 import time
 import unicodedata
 import urllib.parse
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 BUILTIN = "builtin:messages"  # stands for this file in the settings an approval is bound to, so a moved kit changes nothing
 OSASCRIPT = "/usr/bin/osascript"  # never from PATH; the tests run a copy of the kit with another path here

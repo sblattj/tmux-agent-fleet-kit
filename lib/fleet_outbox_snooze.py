@@ -145,6 +145,7 @@ def void_unused(mid, rows):
             except (ValueError, KeyError, TypeError, RecursionError):
                 pass
             out.append(raw)
+    ob.backup.before(ob.APPROVALS, b"".join(out))
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".approval-snooze-", delete=False) as tmp:
         try:
             tmp.writelines(out)

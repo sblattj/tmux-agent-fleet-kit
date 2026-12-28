@@ -2,10 +2,13 @@
 # test_installs.sh: run each installer against a throwaway HOME with stubbed claude/codex/git on PATH.
 # One PASS/FAIL line per assertion; exits 1 on any FAIL. Never touches the real HOME.
 set -u
+for v in ${!FLEET_@}; do unset "$v"; done  # run from a lane, its folders are the live fleet's
+. "$(dirname "$0")/no_host_roles.sh"; export FLEET_SCHEDULE_SPAWN=0   # what run_all.py sets and the loop above dropped
 . "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-inst.XXXXXX" | sed 's#//#/#g')
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+export TMUX_TMPDIR=$tmp/tmux; mkdir -p "$TMUX_TMPDIR"; unset TMUX  # run on its own too, no lookup in the caller's socket folder
 # #305: kill_own_tmux fails the run if its (never started) insttest server were alive after the kill
 trap 'rc=$?; kill_own_tmux insttest-$$ || rc=1; reap_run_procs "$tmp"; rm -rf "$tmp"; exit "$rc"' EXIT
 fails=0
@@ -274,7 +277,7 @@ check "#175 codex: rules/fleet-outbox.rules written" test -f "$xr"
 check "#175 codex: the rules name the kit's bin/fleet and the prefix link as host executables" grep -qF "host_executable(name = \"fleet\", paths = [\"$ROOT/bin/fleet\", \"$h/.local/bin/fleet\"])" "$xr"
 check "#175 codex: the rules name bin/tafk too" grep -qF "host_executable(name = \"tafk\", paths = [\"$ROOT/bin/tafk\", \"$h/.local/bin/tafk\"])" "$xr"
 if [ -n "$REAL_CODEX" ]; then # the real codex parses the file and gives the decision a lane's tool call would get
-  xdec() { "$REAL_CODEX" execpolicy check --resolve-host-executables -r "$xr" -- "$@" 2>/dev/null | jq -r '.decision // "none"'; }
+  xdec() { CODEX_HOME=$h/.codex "$REAL_CODEX" execpolicy check --resolve-host-executables -r "$xr" -- "$@" 2>/dev/null | jq -r '.decision // "none"'; }
   for v in send; do
     eq "#175 codex execpolicy: fleet outbox $v is forbidden" "$(xdec fleet outbox "$v" m1)" forbidden
     eq "#175 codex execpolicy: tafk outbox $v is forbidden" "$(xdec tafk outbox "$v" m1)" forbidden

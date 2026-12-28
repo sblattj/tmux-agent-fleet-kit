@@ -16,6 +16,8 @@ positive count (a roles.toml the check rejects is ignored kit-wide) the default 
 import os
 import subprocess
 import sys
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 DEFAULT = 175000  # lib/fleet_roles.py KIT_COMPACT_THRESHOLD (#700)
 HERE = os.path.dirname(os.path.abspath(__file__))

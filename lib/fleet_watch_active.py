@@ -49,6 +49,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 API = "https://api.github.com"
 WINDOW_DAYS = 30

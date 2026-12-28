@@ -669,6 +669,9 @@ all drafts. The error names the file and line. Run `fleet outbox repair-approval
 void affected pending approvals. It keeps complete spend records and marks affected open drafts for delivery
 reconciliation.
 
+Before each change of `ledger.json`, `approvals.jsonl` or `holds.json` the old file is copied to `backups/`. `fleet outbox
+backups` lists the copies; `fleet outbox restore COPY [--apply]` joins one back in. The reasons are in lib/fleet_outbox_backup.py.
+
 ### Did it land? (`adapter.delivered`, issue #778)
 
 whosaid's send exits 0 once Teams took the press, which isn't proof the message is in the chat. So after a confirmed

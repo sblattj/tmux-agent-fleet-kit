@@ -19,6 +19,7 @@ LH=$1 ROLE=$2 SRC=${3:-${KIRO_HOME:-$HOME/.kiro}}
 fc_require_python
 fc_need jq
 case $LH in /*) ;; *) fc_die "lane home must be an absolute path: $LH" ;; esac
+. "$FC_REPO/lib/fleet_state_guard.sh"; fleet_state_guard "$FC_REPO" "$LH"  # a work copy builds none in the real records
 [ "$(cd "$SRC" 2>/dev/null && pwd -P || printf '%s' "$SRC")" != "$(mkdir -p "$LH" && cd "$LH" && pwd -P)" ] \
   || fc_die "lane home $LH is the source home $SRC: allow-all would leak into every kiro session"
 FC_NO_BAK=1  # a generated home: no .fleet-bak copies piling up on every reopen

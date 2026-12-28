@@ -54,6 +54,8 @@ FLEET=${FLEET_TMUX_SOCKET_MOVE_FLEET:-$ROOT/bin/fleet}
 OWN=${FLEET_TMUX_SOCKET_NAME:-fleet}
 SESS=${FLEET_TMUX_SESSION:-fleet}
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
+. "$ROOT/lib/fleet_state_guard.sh"; fleet_state_guard "$ROOT" "$STATE"  # only the installed kit uses the real records
+[ "$MODE" = restart ] || fleet_state_server "$ROOT" default || exit 3  # a move stops the server an older fleet runs on
 ROSTER=$STATE/roster.json
 WAIT=${FLEET_TMUX_SOCKET_MOVE_WAIT:-60}
 case $WAIT in ''|*[!0-9]*) WAIT=60 ;; esac
@@ -126,6 +128,7 @@ if [ "$MODE" = restart ]; then
   fi
   unset FLEET_TMUX_SOCKET_LEGACY FLEET_TMUX_SOCKET_SPLIT
   export FLEET_TMUX_SOCKET=$SOCK
+  fleet_state_server "$ROOT" "$SOCK" || exit 3  # a work copy never reaches the live server, also when started directly
   T() { env -u TMUX tmux -L "$SOCK" "$@"; }  # the fleet's own server, always named by -L
   spid() { T display-message -p -t "=$SESS" '#{pid}' 2>/dev/null; }
   check_gateway() { # issue #790: the model gateway from a pane of the new server; SKIP is no FAIL

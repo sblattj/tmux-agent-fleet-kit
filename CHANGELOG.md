@@ -7,6 +7,16 @@
 - A kit release can be tagged on GitHub's Linux result for exactly the same commit, so the tag no longer waits for the Linux VM on the Mac (refs #611). `fleet release-gate run --legs mac,github` runs the Mac tests here and reads GitHub's run, which must be the whole suite: all 26 Linux parts and `suite complete` green. The Mac tests stay required.
   - Right after the tag, `fleet release-gate after-tag TAG` runs the VM tests for the tagged commit. `fleet release-gate status TAG --install` says whether they passed; the release isn't installed on the fleet's own machines before that. A failure there shows loudly in `status`, and no tag or release is moved.
   - When GitHub can't be used, the VM tests before the tag still allow it, as before. The gate's record says which Linux result it holds.
+- Only the installed kit uses the fleet's real records and its live tmux server (refs #1140).
+  - Kit code from a git worktree or a second checkout stops before its first read or write there, exits 3, and says how to set a test folder and server.
+  - `FLEET_REAL_RECORDS=read` lets such code read the real records, never write them.
+  - A git worktree's installers leave your login home alone while another copy is installed there (`claude.sh --trust-only` still marks a folder as trusted), and `fleet uninstall` works only from the installed copy.
+  - Installs, updates, their preview and their rollback work as before. An install with its own `FLEET_PREFIX`, next to an old `~/.local/bin/fleet` link to another copy, needs its installer run once on this version. When the kit can't tell which copy is installed, it goes on and says so once.
+  - It stops accidents; it is no sandbox. README, "A work copy never uses the real fleet", says what it doesn't see.
+- The kit keeps copies of the outbox lists: drafts, approvals and held texts (refs #1140).
+  - One copy is made before each change. A burst of quick writes never pushes out what stood before it.
+  - `fleet outbox backups` lists them. `fleet outbox restore COPY` shows what one would bring back; `--apply` does it.
+  - A restore joins a copy into the live list, and the live row wins. Nothing it brings back can be sent without a new card and a new typed send.
 
 ### Changed
 

@@ -41,6 +41,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 OPENCODE_OUTPUT_MAX = 32000   # OpenCode's own cap on the output it reserves
 OPENCODE_RESERVED = 20000     # what it keeps free under a model's input limit

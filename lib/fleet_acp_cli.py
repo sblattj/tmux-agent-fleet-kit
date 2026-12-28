@@ -11,6 +11,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 VERBS = {"attach": "fleet_acp_attach", "handoff": "fleet_acp_handoff"}
 
 

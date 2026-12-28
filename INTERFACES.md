@@ -14,6 +14,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | Var | Default | Meaning |
 |---|---|---|
 | FLEET_TMUX_SESSION | `fleet` | tmux session every window is created in (created detached if missing) |
+| FLEET_REAL_RECORDS | empty | `read`: kit code from a work copy may read the real records, never write them, and each command says so (#1140). The live tmux server stays off limits. Any other value is no permission |
 | FLEET_TMUX_SOCKET | resolved | every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server). Unset: `lib/fleet_tmux_socket.sh` (and `.py`) picks a live `-L fleet` server holding the session, else a live default-socket one (empty: an older fleet), else `fleet`; both live: refused (#680). When the server picked this way runs none of the roster's lanes in their recorded panes and one other does (those two, or a socket a live lane's `launch/<NAME>.sh` names), that one is used; two others that do: refused (#1060). `default` names the default socket |
 | FLEET_TMUX_SCOPE | auto | `off`: a kit command that starts the fleet's tmux server inside a systemd `.service` unit starts it in place, not in its own transient scope (issue #725; use it when the unit outlives the fleet, such as one run with `-p KillMode=process`). `FLEET_TMUX_SOCKET_MOVE_SCOPE=off` does the same |
 | FLEET_TMUX_SOCKET_NAME | fleet | the socket name the resolver tries and a new fleet starts on (#680) |
@@ -1994,6 +1995,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   running delivery, for `answer --attempt`.
 - `repair-approvals`: removes damaged lines from `approvals.jsonl`, voids the unused approvals of the drafts they touch and
   moves those open drafts to `delivery-unclear`.
+- `backups [--json]` (lib/fleet_outbox_backup.py): `{backups: [{copy, list, at, bytes, rows}]}`, rows null for a damaged copy.
+- `restore COPY [--apply]` (DECIDE or the human): a dry run without `--apply`. Joins the copy into its live list; the live row wins.
 - `log [--json]`, `config`. Env: FLEET_OUTBOX_TIMEOUT (adapter, 120 s), FLEET_OUTBOX_RELOOK (`sent N`'s pauses in seconds before each further look at the chat while nothing is found, comma-separated, default `2,3,5`, at most 5, each at most 30, empty for one look; every further look ends within 20 s of the start, #753).
 
 ## fleet inbox (lib/fleet_inbox.py, issue #346; the INBOX desk's sources, umbrella #345)
