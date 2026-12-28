@@ -30,7 +30,7 @@ done
 case $CLI in
   claude) : "${ONLY:=path,control,missing,callers,desk,browser,probe,compact}" "${MODEL:=haiku}" ;;
   codex) : "${ONLY:=path,between,control,missing,callers}" "${MODEL:=gpt-6-luna}" ;;
-  opencode) : "${ONLY:=path,control,goon,missing,probe}" "${MODEL:=}" ;;  # no model: the one your opencode.json names
+  opencode) : "${ONLY:=path,between,control,goon,probe}" "${MODEL:=}" ;;  # no model: the one your opencode.json names. Not missing: the model leaves a tool alone that it does not see
   *) echo "FAIL --cli $CLI: this test knows claude, codex and opencode"; exit 2 ;;
 esac
 for b in tmux jq git python3; do command -v $b >/dev/null || { echo "FAIL $b is required"; exit 1; }; done
@@ -45,6 +45,8 @@ unset TMUX TMUX_PANE CODEX_CONFIG SLASH_COMMAND_TOOL_CHAR_BUDGET ENABLE_CLAUDEAI
 
 T=$(mktemp -d /tmp/toolslive.XXXXXX) || { echo "FAIL mktemp"; exit 1; }  # short: a tmux socket's path has a limit
 T=$(cd "$T" && pwd -P)
+trap 'rm -rf "${T:?}"' EXIT  # until cleanup below takes over: nothing runs yet, and no login is copied
+trap 'exit 130' INT TERM HUP
 . "$HERE/live_home.sh"
 . "$HERE/no_host_tick.sh"
 . "$HERE/reap_run_procs.sh"
@@ -95,7 +97,7 @@ case "${1:-} ${2:-}" in *"/fleet_mesh.py serve")
     got="$got $v=${!v-}"; case ${!v-} in *..*) bad="$bad $v" ;; "$run"/*) ;; *) bad="$bad $v" ;; esac
   done
   got="$got FLEET_TMUX_SOCKET=${FLEET_TMUX_SOCKET:-}"; [ "${FLEET_TMUX_SOCKET:-}" = "$sock" ] || bad="$bad FLEET_TMUX_SOCKET"
-  case ${TMUX:-} in ''|"$run"/*) ;; *) bad="$bad TMUX" ;; esac
+  case ${TMUX:-} in *..*) bad="$bad TMUX" ;; ''|"$run"/*|"/tmp/fleet-lt-$(id -u)/${FLEET_NAME:-?}/no-fleet-server",*) ;; *) bad="$bad TMUX" ;; esac  # the last: the kit's own dead end
   if [ -n "$bad" ]; then echo "refused ${FLEET_NAME:-?} (not the run's own:$bad)$got" >> "$run/mesh.starts"; exit 1; fi
   echo "ok ${FLEET_NAME:-?}$got" >> "$run/mesh.starts" ;;
 esac
@@ -167,9 +169,12 @@ cleanup() {
     echo "FAIL a pane of this run was on your own fleet's tmux server (above)"; rc=1
   else echo "PASS no pane of this run was seen on your own fleet's tmux server"; fi
   reap_run_procs "$T"
+  for x in "$T"/state/launch/*.sh; do  # the kit gives each lane a folder outside of the run's: gone when nothing is in it
+    [ ! -f "$x" ] || find "/tmp/fleet-lt-$(id -u)/$(basename "$x" .sh)" -depth -type d -empty -delete 2>/dev/null
+  done
   HOME=$REAL_HOME live_home_end || rc=1  # takes the login copies away
   for _ in $(seq 20); do  # a CLI that is just ending can still write a file while its folder goes
-    rm -rf "${T:?}" 2>/dev/null; [ -e "$T" ] || break
+    rm -rf "${T:?}" 2>/dev/null; [ -e "$T" ] || { sleep 1; [ -e "$T" ] || break; }
     reap_run_procs "$T"; sleep 0.5
   done
   if [ -e "$T" ]; then echo "FAIL $T is still there"; rc=1; else echo "PASS the run's folder and its login copy are gone"; fi
@@ -195,15 +200,23 @@ guards || exit 1
 TOY=$(jq -nc --arg s "$HERE/tools_live_toy.py" --arg t "$T/trace.jsonl" '{command: "python3", args: ["-I", $s, $t]}')
 
 [ -z "${FLEET_TOOLS_LIVE_DRY:-}" ] || export LIVE_HOME_MIN_TOKEN_MIN=1  # nothing will use the login, so nothing can renew it
+# --dead-refresh: a copy that can't renew itself, since a renewal here would end the real login. The value is never shown
+dead_copy() {
+  python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit({"claude": lambda: d["claudeAiOauth"]["refreshToken"], "codex": lambda: d["tokens"]["refresh_token"]}[sys.argv[2]]() != "not-a-real-refresh-token")' "$1" "$CLI" 2>/dev/null &&
+    echo "PASS the login copy's refresh token is the made-up one: yes" || { echo "FAIL the login copy's refresh token is the made-up one: no; no session is started"; exit 1; }
+}
 case $CLI in claude)
   export FLEET_CLAUDE_BIN=$BIN
   # never inside $(...): the exports would be lost
-  HOME=$REAL_HOME live_home_claude "$T/nohost-home/.claude" "$T/work" > "$T/login.txt" || { echo "SKIP test_tools_live.sh: $(cat "$T/login.txt")"; exit 0; }
+  HOME=$REAL_HOME live_home_claude "$T/nohost-home/.claude" --dead-refresh "$T/work" > "$T/login.txt" || { echo "SKIP test_tools_live.sh: $(cat "$T/login.txt")"; exit 0; }
+  dead_copy "$CLAUDE_CONFIG_DIR/.credentials.json"
   jq --argjson s "$TOY" '.mcpServers = {toysrv: $s}' "$CLAUDE_CONFIG_DIR/.claude.json" > "$T/j" && cat "$T/j" > "$CLAUDE_CONFIG_DIR/.claude.json" ;;
 codex)
   export FLEET_CODEX_BIN=$BIN CLAUDE_CONFIG_DIR=$T/nohost-home/.claude
-  # a copy that can't renew itself: a renewal here would end the real login
   HOME=$REAL_HOME live_home_codex "$CODEX_HOME" --dead-refresh > "$T/login.txt" || { echo "SKIP test_tools_live.sh: $(cat "$T/login.txt")"; exit 0; }
+  dead_copy "$CODEX_HOME/auth.json"
   jq -r '"[mcp_servers.toysrv]\ncommand = \(.command | tojson)\nargs = \(.args | tojson)"' <<< "$TOY" > "$CODEX_HOME/config.toml"
   boxed bash "$ROOT/install/codex.sh" --no-desks --prefix "$T/prefix" > "$T/out/install.txt" 2>&1 || { echo "FAIL install/codex.sh"; tail -5 "$T/out/install.txt"; exit 1; }
   # Codex hands an MCP server only what is listed for it, and the kit lists neither of these: its server would look for this

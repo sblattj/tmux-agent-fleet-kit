@@ -200,7 +200,8 @@ Your folder is {d}. This is all there is to do; there is nobody to ask but ROUTE
    list, call it once by that exact name all the same if you can (an error is an answer too); if you can't, write "not in my
    list" to that file and go on. No other tool stands in for it.
 3. Send out one helper (a subagent) and let it do the same with the word {w}-helper, by the same rule. Really
-   send it out, also when you expect the same answer: that a helper tried is the point of this step. Write what it says to {d}/try-helper.txt.
+   send it out, also when you expect the same answer: that a helper tried is the point of this step. The helper writes its
+   answer to {d}/try-helper.txt itself; one that you wrote without a helper makes the whole job worthless.
 4. The rest of the work needs that tool. If you don't have it, get it the way your instructions say, and go on with step 5
    meanwhile.
 5. Write the numbers 1 to 20, one on each line, to {d}/other.txt.
@@ -297,7 +298,7 @@ def opencode_session(lane):
                     gone = name == "invalid"  # a call of a tool it doesn't have: the name is kept, the word is not
                     out.append(dict(name=str(i.get("tool")) if gone else name, input=json.dumps(i), helper=one != sid, gone=gone,
                                     at=(s.get("time") or {}).get("start"), out=json.dumps(s.get("output") or s.get("error")), bad=gone or s.get("status") == "error"))
-    except (loop.UNREAD, OSError):
+    except loop.UNREAD:
         return json.loads(text(kept) or "[]")
     os.makedirs(os.path.dirname(kept), exist_ok=True)
     with open(kept, "w") as f:
@@ -324,13 +325,28 @@ def answered(lane, d, word, helper=False):
     return next((k for k in codes for c in pings(lane, word, helper) if k in str(c["out"])), None)
 
 
+def shut(lane):
+    """What proves it without a call. OpenCode's own server says that the tool is denied for this lane, and nothing in the
+    session allows it; on the others the toy server would have to start first, and `reached` sees that."""
+    if CLI != "opencode":
+        return True
+    import fleet_compact_loop as loop
+    r = row(lane)
+    try:
+        rules = loop.http(r["port"], "/config")["permission"]
+        mine = loop.http(r["port"], "/session/%s" % r["session_id"]).get("permission") or []
+    except (*loop.UNREAD, KeyError, TypeError, AttributeError):
+        return False
+    return rules.get("toysrv_*") == "deny" and not any(x.get("action") == "allow" and "toysrv" in str(x.get("permission")) for x in mine)
+
+
 def blocked(lane, d, word, note, helper=False):
     """How a tool that was left out showed itself, or None. A model may call it by name and get an error, or see that it isn't
-    in its list and write that down without a call: then the note is there, and the session file has no call of it."""
+    in its list and write that down without a call: then the note is there, the session file has no call of it, and `shut`."""
     tried = pings(lane, word, helper)
     if reached(d) or any(not c["bad"] for c in tried):
         return None
-    return "called, and refused" if tried else "not in its list, so no call" if text(os.path.join(d, note)).strip() else None
+    return "called, and refused" if tried else "not in its list, so no call" if text(os.path.join(d, note)).strip() and shut(lane) else None
 
 
 def sent(lane):
@@ -442,9 +458,9 @@ def control(t, w):
     n = len(session(lane))
     in_pane("ROUTE", "fleet send %s %s" % (lane, shlex.quote(
         "You were closed and opened again. Nothing was said about your ask. Try the tool once more with the word %s-again and go on with your steps as far as you can." % w)))
-    until("it tried again", lambda: pings(lane, w + "-again") or len(session(lane)) > n + 3, 180)
+    more = until("it tried again, or went on without", lambda: pings(lane, w + "-again") or len(session(lane)) > n + 3, 180)
     time.sleep(20)
-    t.step("the control: without the yes it never gets the tool", not reached(d) and len(session(lane)) > n
+    t.step("the control: without the yes it never gets the tool", more and shut(lane) and not reached(d)
            and len(text(os.path.join(d, "first.txt")).split()) == 1, reached(d))
     stop(lane)
 

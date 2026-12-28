@@ -2,7 +2,7 @@
 # ~/.config) are only read: live_home_begin fingerprints them, live_home_end fails the test when they changed, and
 # live_home_claude / live_home_codex give the real CLIs a scratch home with a read-only copy of the login.
 #   live_home_begin T             call right after T (the test's scratch dir) exists
-#   live_home_claude DIR TRUST..  scratch CLAUDE_CONFIG_DIR (and FLEET_CLAUDE_HOME) at DIR, TRUST dirs pre-trusted;
+#   live_home_claude DIR [--dead-refresh] TRUST..  scratch CLAUDE_CONFIG_DIR (and FLEET_CLAUDE_HOME) at DIR, TRUST dirs pre-trusted;
 #                                 the login comes from ~/.claude/.credentials.json, or the macOS keychain when that
 #                                 file is stale or missing (#311); returns 2 and prints the reason when claude cannot be
 #                                 isolated (the caller skips)

@@ -147,6 +147,18 @@ t "claude-home: LIVE_HOME_KEYCHAIN=off never reads the keychain (rc 2)" test "$r
 fresh; stale; live_home_begin "$S"
 out=$(env -u LIVE_HOME_SECURITY python3 "$HERE/live_home.py" claude-home "$S/cfg" "$S/work"); rc=$?
 t "claude-home: a fake LIVE_HOME_REAL without a stand-in never reads the real keychain (rc 2)" test "$rc" = 2
+# --dead-refresh (#1170): from the file and from the keychain, and there is no way back to a full copy
+fresh; printf '{"claudeAiOauth":{"accessToken":"fake-a","refreshToken":"fake-r","expiresAt":%s}}' "$(exp_in 90)" > "$T/home/.claude/.credentials.json"; live_home_begin "$S"
+out=$( live_home_claude "$S/cfg" --dead-refresh "$S/work" ); rc=$?
+t "claude-home --dead-refresh: makes the copy, says nothing" bash -c '[ "$1" = 0 ] && [ -z "$2" ]' _ "$rc" "$out"
+t "  only the refresh token differs from the real login" python3 -c 'import json, sys
+a, b = (json.load(open(p))["claudeAiOauth"] for p in sys.argv[1:])
+assert a.pop("refreshToken") == "fake-r" and b.pop("refreshToken") == "not-a-real-refresh-token" and a == b' "$T/home/.claude/.credentials.json" "$S/cfg/.credentials.json"
+t "  the work dir is trusted, and the flag is no dir" jq -e --arg w "$S/work" '.projects | keys == [$w]' "$S/cfg/.claude.json"
+t "  the check passes and takes the copy away" bash -c '. "$1"; live_home_end && [ ! -e "$2" ]' _ "$HERE/live_home.sh" "$S/cfg/.credentials.json"
+fresh; printf '{"claudeAiOauth":{"accessToken":"fake-a","expiresAt":%s}}' "$(exp_in 90)" > "$T/home/.claude/.credentials.json"; live_home_begin "$S"
+out=$( live_home_claude "$S/cfg" --dead-refresh "$S/work" ); rc=$?
+t "claude-home --dead-refresh: a login it can't change is not copied (rc 2)" bash -c '[ "$1" = 2 ] && [ ! -e "$2" ] && printf "%s" "$3" | grep -q "no refresh token to take out"' _ "$rc" "$S/cfg/.credentials.json" "$out"
 
 # ---- the scratch codex home
 fresh; ( live_home_codex "$S/cx" >/dev/null; echo "$CODEX_HOME" > "$S/env" )
