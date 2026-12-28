@@ -69,6 +69,7 @@
   - After `fleet uninstall`, an update names the CLIs whose role files stay behind on the old version, unless that CLI was removed too.
   - `fleet doctor install` says when a CLI's files were last written by an older kit.
 - A standing desk can no longer be given a goal (#1125). `fleet launch` in goal mode or with a `/goal` prompt, and `fleet reopen --fresh --with-goal`, refuse a desk (by its name or role) before anything starts or is written, with one line saying to run `fleet desks up` or to give the goal to a worker. A desk whose roster row still names an old goal file comes back without it on restart, reopen and restore, and says so in one line. Claude Code keeps an active `/goal` in the conversation, so resuming a Claude desk that holds one sends `/goal clear` as its first prompt, and a resume prompt then goes to its inbox; a resumed Codex desk whose session holds a goal gets it cleared after the start. Workers and probes start as before.
+- The README gives one answer about Windows (refs #917). Its Limits list and the site page said there is no Windows support, while its starter step pointed to the Windows starter. All three now say the same: WSL 2 is the way in, it is not yet proven on a real Windows 11 PC, and there is no native Windows path. A test keeps them in agreement.
 
 ## v1.0.49 (2026-12-26)
 
