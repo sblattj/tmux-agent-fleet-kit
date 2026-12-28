@@ -39,6 +39,7 @@ SAMPLE = {
     "done": [],
     "openCalls": [{"id": "Q1", "question": "q", "status": "open", "blocks": ["P1"]}],
     "decisions": [{"id": "Q2", "decision": "d"}],
+    "tools": ["base", "mcp:x"],
     "keepTools": ["Workflow"],
     "costTag": "tag",
     "complexity": 3,
@@ -67,6 +68,7 @@ def load_checker():
         src = fh.read()
     body = src.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     body = body.replace("\nmain(sys.argv[1:])", "")
+    os.environ["FLEET_GOAL_LIB"] = os.path.join(os.path.dirname(FLEET_GOAL), "..", "lib")  # as its shell part sets it
     mod = types.ModuleType("fleet_goal_under_test")
     exec(compile(body, FLEET_GOAL, "exec"), mod.__dict__)
     return mod

@@ -1427,6 +1427,7 @@ A goal file from another tool works as it is when it holds these fields: nothing
 | `decisions[].decision` | yes | any | not empty, `0` or `false` |
 | `gates` | no | object or list | an object keyed by gate id, or a list of `{id}` (an entry without an `id` is skipped; once a call has `blocks`, an `id` that is a non-empty list or object is refused) |
 | `keepTools` | no | list | only `Workflow`, `ScheduleWakeup`, `ReportFindings`, `Artifact`, `all` |
+| `tools` | no | list | not empty; the names `fleet launch --tools` takes: `all`, a tool name or `mcp:NAME` |
 | `costTag` | no | string | not empty; no spaces, commas or `=` |
 | `complexity` | no | number | a whole number from 1 to 10 |
 | `parent` | no | string | not empty |
