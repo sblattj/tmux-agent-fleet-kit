@@ -217,7 +217,7 @@ def _opencode_input(got, row):
         yield t, own
 
 
-def newer_turn(row, at):
+def newer_turn(row, at, over=True):
     """Why the lane's wait no longer speaks for it, or None: something began a turn since. What can't be read is a reason."""
     since, cli, sid = mesh._iso_epoch(at), row.get("cli") or "claude", row.get("session_id")
     if since is None or not sid:
@@ -243,7 +243,8 @@ def newer_turn(row, at):
         if any(t is None or (t >= since and not own) for t, own in came):
             return "it has had a new turn since its wait began"
         # what is left is its own goal's: nobody wrote to it, but such a turn can have begun something after its word that it waits
-        return _codex_left(row, home, since) if cli == "codex" and any(t >= since for t, _ in came) else None
+        # (in one that isn't over, a command says nothing)
+        return _codex_left(row, home, since) if cli == "codex" and over and any(t >= since for t, _ in came) else None
     except (OSError, oc.ServerError, KeyError, TypeError, AttributeError, ValueError, subprocess.TimeoutExpired) as e:
         return "its transcript can't be read (%s)" % type(e).__name__
 
@@ -266,7 +267,7 @@ def agreed(lane, row, m, facts, up=True):
     words = re.findall(r"[A-Za-z0-9]+", said)
     if not (set(words) & set(m["ids"]) or re.search(r"\btools reopen\b", said)):
         return "it waits for something else"
-    return newer_turn(row, w.get("at")) if up else None
+    return newer_turn(row, w.get("at"), facts.get("turn") != "open") if up else None
 
 
 def closeable(lane, row, m):

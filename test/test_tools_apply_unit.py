@@ -1942,5 +1942,18 @@ class CodexGoalLoop(GoalLoop):
         self.assertEqual(lost, [1])
         self.runs()
 
+    def test_a_command_of_the_open_turn_is_not_something_in_between(self):
+        with mock.patch.object(ap, "_codex_left", lambda *a: "a command runs" if self.turn == "open" else None):
+            self.assertEqual(ap.run("A"), 0)
+        self.assertEqual((self.sent[0], self.opened), ("halt", ["A"]))
+        self.runs()
+
+    def test_a_command_that_outlives_the_turn_holds_the_close_up(self):
+        with mock.patch.object(ap, "_codex_left", lambda *a: "a command runs"):
+            ap.run("A")
+        self.assertEqual((self.sent[0], self.opened), ("halt", []))
+        self.runs()
+
+
 if __name__ == "__main__":
     unittest.main()
