@@ -67,7 +67,7 @@ def _tools(name, row):
     """The row's `tools`, whole, or Refused: a record that can't be read is a human's to mend, never overwritten."""
     rec = row.get("tools")
     if rec is None:  # a lane from before the answers: only the kit's own block and the Artifact tool can be out
-        out = launch.probe_out(row.get("cli") or "claude") if _is_probe(row) else _blocked(row) + _artifact_out(name, row)
+        out = launch.probe_out(row.get("cli") or "claude", gen=row.get("opencodeApi")) if _is_probe(row) else _blocked(row) + _artifact_out(name, row)
         return {"answer": launch.UNANSWERED, "out": out, "by": None, "at": None, "adds": [], "asks": []}
     asks, out = (rec.get("asks"), rec.get("out")) if isinstance(rec, dict) else (None, None)
     if launch.damaged(rec) or not (asks is None or isinstance(asks, list) and all(map(_good_ask, asks))) \
@@ -84,6 +84,21 @@ def _tools(name, row):
 def _unstarted(row):
     """An imported lane that has not started here yet: its record has no `out`, and only a start writes one."""
     return isinstance(row.get("tools"), dict) and row["tools"].get("out") is None
+
+
+def _again(row, ask):
+    """This ask is open again, as if it had not been answered. A probe's waits its full time once more (`againAt`)."""
+    ask["state"] = OPEN
+    for k in ("answer", "answeredAt", "answeredBy"):
+        ask.pop(k, None)
+    if _is_probe(row):
+        ask["againAt"] = launch._now()
+
+
+def _late(tools, names):
+    """An ask nobody answered in time that these names would answer after all. Its probe was told to finish without."""
+    return next((a for a in tools["asks"] if a["state"] == DENIED and a.get("answeredBy") == LATE_BY
+                 and (a["name"] in names or "all" in names or a["name"] == "all")), None)
 
 
 def _csv(value):
@@ -438,10 +453,10 @@ def _s(names):
     return ", ".join(launch._shown(n) for n in names)
 
 
-def _deliver(sender, to, text):
+def _deliver(sender, to, text, key=None):
     """(did it arrive, what the mailbox says)"""
     try:
-        said = fleet_mesh.deliver(sender, to, text)
+        said = fleet_mesh.deliver(sender, to, text, **({"message_key": key} if key else {}))
     except Exception as e:  # noqa: BLE001  the record stands, and the caller hears that nobody was told
         return False, "%s: %s" % (type(e).__name__, e)
     return re.match(r"(reopened \S+; )?(delivered|queued)", said) is not None and "reopen FAILED" not in said, said
@@ -534,6 +549,14 @@ def ask(name, why, lane=None):
     def edit(roster, row, tools, seen):
         box, one = seen
         same = [a for a in tools["asks"] if a["name"] == one]
+        if _is_probe(row):
+            late = _late(tools, [one])
+            if late:
+                raise Refused("%s was closed: %s. Go on without it. %s" % (late["id"], late.get("answer") or "", WITHOUT))
+            wide = [a for a in tools["asks"] if a["state"] in (OPEN, COMING) and a["name"] != one and "all" in (a["name"], one)]
+            if wide:  # two asks for one tool could get two answers
+                raise Nothing("%s, for %s, covers this and %s. Wait for that one" % (wide[0]["id"], launch._shown(wide[0]["name"]),
+                              "ROUTE has not answered yet" if wide[0]["state"] == OPEN else "is " + ON_ITS_WAY))
         for a in same:
             if a["state"] == OPEN:
                 raise Nothing("asked already, %s: ROUTE has not answered yet" % a["id"])
@@ -546,8 +569,8 @@ def ask(name, why, lane=None):
             if _waits(box, row, tools, one):
                 raise Nothing("%s is approved already. It comes when this session is closed and opened again: when nothing "
                               "else is left, %s" % (launch._shown(one), wait_line(row, "reopen")))
-            raise Nothing("%s: your last start didn't leave it out. If it doesn't work, tell ROUTE what you see (peer_send)"
-                          % launch._shown(one))
+            raise Nothing("%s: your last start didn't leave it out. If it doesn't work, %s" % (
+                launch._shown(one), "say so in your report" if _is_probe(row) else "tell ROUTE what you see (peer_send)"))
         new = {"id": _next_id(roster), "name": one, "why": why, "state": OPEN, "at": launch._now(), "by": lane}
         tools["asks"].append(new)
         return new, ([a for a in same if a["state"] == DENIED] or [None])[-1], row
@@ -649,46 +672,67 @@ def close_late(lane, which, now):
     return True
 
 
-def tell_late(lane, row):
-    """Say it to the probe and to ROUTE, each once: what could not be written now is written at the next tick."""
-    for a in row["tools"]["asks"]:
-        if a.get("answeredBy") != LATE_BY or not a.get("tell"):
-            continue
-        name = launch._shown(a["name"])
-        texts = {"lane": (lane, late_text(a)), "route": (fleet_mesh.orch_name(), "%s closed: nobody answered %s's ask for %s in %d "
+def _told(lane, which, left):
+    """Keep in the row who hasn't heard of this answer yet."""
+    def edit(roster, row, tools, seen):
+        for x in tools["asks"]:
+            if x["id"] == which:
+                x.pop("tell", None)
+                x.update({"tell": left} if left else {})
+    try:
+        _change(lane, lambda row: None, edit)
+    except Refused:  # said by its key only once, so another try does no harm
+        pass
+
+
+def _answer_key(lane, ask, to):
+    return "tool-ask-%s-%s-%s-%s" % ("late" if ask.get("answeredBy") == LATE_BY else "no", lane, ask["id"], to)
+
+
+def tell_late(lane):
+    """Say a no or a close to a probe, and the close to ROUTE, each once: what could not be written then is written now."""
+    try:
+        row = _lane(_load(), lane)
+        waiting = [a for a in _tools(lane, row)["asks"] if isinstance(a.get("tell"), list) and a["state"] == DENIED]
+    except Refused:  # nothing could be saved there either, and it would be said at every tick
+        return
+    for a in waiting:
+        name, late = launch._shown(a["name"]), a.get("answeredBy") == LATE_BY
+        texts = {"lane": (lane, late_text(a) if late else denied_text(a, row, str(a.get("answeredBy") or "route").split(":", 1)[0])), "route": (fleet_mesh.orch_name(), "%s closed: nobody answered %s's ask for %s in %d "
                  "minutes. The probe finishes without it and says in its report what it could not check. Nothing to do." % (
                      a["id"], lane, name, LATE // 60))}
         left = []
         for to in a["tell"]:
             if to in texts:
                 try:
-                    said = fleet_mesh.deliver("fleet", *texts[to], reopen=False, message_key="tool-ask-late-%s-%s-%s" % (lane, a["id"], to))
+                    # wake_existing: a run that was killed after it wrote the message may not have woken anybody yet
+                    said = fleet_mesh.deliver("fleet", *texts[to], reopen=False, wake_existing=True, message_key=_answer_key(lane, a, to))
                     ok = re.match(r"delivered|queued", said) is not None
                 except Exception:  # noqa: BLE001  tried again
                     ok = False
                 left += [] if ok else [to]
+        _told(lane, a["id"], left)
 
-        def edit(roster, now, tools, seen, which=a["id"], left=left):
-            for x in tools["asks"]:
-                if x["id"] == which:
-                    x.pop("tell", None)
-                    x.update({"tell": left} if left else {})
-        try:
-            _change(lane, lambda row: None, edit)
-        except Refused:
-            pass
+
+def _still_asks(lane, row):
+    import fleet_tools_watch as watch
+    if _is_probe(row) and watch.over(lane):
+        raise Refused("%s is a probe and its question is over, so no tool helps it now. Nothing was changed or sent" % lane)
 
 
 def _coming(row, name):
     return name in _on_its_way(row)
 
 
-def _tell_lane(lane, text, done):
-    ok, said = _deliver(fleet_mesh.orch_name(), lane, text)  # in ROUTE's name, whoever answers: a wait on ROUTE goes by it
+def _tell_lane(lane, text, done, key=None):
+    ok, said = _deliver(fleet_mesh.orch_name(), lane, text, *[key] * bool(key))  # in ROUTE's name, whoever answers: a wait on ROUTE goes by it
     print(done)
     if ok:
         print("Told %s: %s" % (lane, said))
         return 0
+    if key:
+        print("It is saved, but %s was not told (%s). The next fleet tick tells it." % (lane, said), file=sys.stderr)
+        return 1
     print("It is saved, but %s was not told (%s). Send it with peer_send:\n%s" % (lane, said, text), file=sys.stderr)
     return 1
 
@@ -715,9 +759,7 @@ def _find_lost(box, row, tools, mark):
             a["state"] = APPROVED
             (on if out else there).append(a)
         else:
-            a["state"] = OPEN
-            for k in ("answer", "answeredAt", "answeredBy"):
-                a.pop(k, None)
+            _again(row, a)
     return there, on
 
 
@@ -732,10 +774,11 @@ def add(lane, given, why, now=False):
 
     def edit(roster, row, tools, seen):
         coming = [a for a in tools["asks"] if a["state"] == COMING]
-        late = [a for a in tools["asks"] if a.get("answeredBy") == LATE_BY and a["state"] == DENIED and a["name"] in seen[1]]
+        _still_asks(lane, row)
+        late = _late(tools, seen[1])
         if late:
             raise Refused("%s was closed unanswered after %d minutes, and %s was told to finish without %s. Nothing was changed or sent" % (
-                late[0]["id"], LATE // 60, lane, launch._shown(late[0]["name"])))
+                late["id"], LATE // 60, lane, launch._shown(late["name"])))
         row[MARK] = mark = _record(row)  # None too for a damaged one, which nothing would ever bring: this yes writes it anew
         if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
             mark = None  # an earlier lane's of this name
@@ -868,6 +911,7 @@ def deny(which, why):
     lane = _find(which)
 
     def edit(roster, row, tools, seen):
+        _still_asks(lane, row)
         row[MARK] = _record(row)
         for a in tools["asks"]:
             if a["id"] == which:
@@ -876,14 +920,20 @@ def deny(which, why):
                         which, launch._shown(a["name"]), a["state"], " (%s)" % a["answer"] if a.get("answer") else ""))
                 again = _cancel(lane, row, tools, a) if a["state"] == COMING or _brings(row, tools, a) else []
                 a.update(state=DENIED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
+                if _is_probe(row):  # until it has heard it: a tick says it when this run can't
+                    a["tell"] = ["lane"]
                 return a, row, again
         raise Refused("%s has no ask %s any more" % (lane, which))
 
     found, row, again = _change(lane, lambda row: None, edit)
     _log("deny", lane, id=which, name=found["name"], why=why, by="%s:%s" % (kind, name))
-    return _tell_lane(lane, denied_text(found, row, kind), "Denied, %s: %s for %s.%s" % (
+    rc = _tell_lane(lane, denied_text(found, row, kind), "Denied, %s: %s for %s.%s" % (
         which, launch._shown(found["name"]), lane, " Open again, since it asked for that too: %s." % ", ".join(
-            "%s (%s)" % (a["id"], launch._shown(a["name"])) for a in again) if again else ""))
+            "%s (%s)" % (a["id"], launch._shown(a["name"])) for a in again) if again else ""),
+        _answer_key(lane, found, "lane") if _is_probe(row) else None)
+    if rc == 0 and _is_probe(row):
+        _told(lane, which, [])
+    return rc
 
 
 def _settle(mark):
@@ -944,9 +994,7 @@ def _cancel(lane, row, tools, ask):
                       a["name"] not in tools["adds"] + _answered(tools))]
         mark[ids] = [i for i in mark[ids] if i not in [a["id"] for a in again]]
         for a in again:
-            a["state"] = OPEN
-            for k in ("answer", "answeredAt", "answeredBy"):
-                a.pop(k, None)
+            _again(row, a)
         row[MARK] = mark if mark["names"] or later else None
         return again
     return []

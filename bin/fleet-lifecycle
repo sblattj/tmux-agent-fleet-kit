@@ -1289,7 +1289,7 @@ def before_idle_compact(name, e, last):
     return last
 
 
-def tools_wait(e):
+def tools_wait(name, e):
     """"ask" while nobody has answered a tool the lane asked for, "add" while one is on its way, else "" (issue #1163)."""
     lib = os.environ.get("FLEET_KIT_LIB")
     if not lib or not (e.get("toolsPending") or e.get("tools")):
@@ -1297,7 +1297,7 @@ def tools_wait(e):
     if lib not in sys.path:
         sys.path.insert(0, lib)
     import fleet_tools_watch
-    return fleet_tools_watch.holds(e, NOW)
+    return fleet_tools_watch.holds(e, NOW, name)
 
 
 def tools_answered(e):
@@ -1305,7 +1305,7 @@ def tools_answered(e):
     if e.get("role") != "probe" or not tools_to_say(e, True):
         return 0
     import fleet_tools_watch
-    return fleet_tools_watch.answered(e)
+    return fleet_tools_watch.answered(e, NOW)
 
 
 def tools_to_say(e, any_ask=False):
@@ -1344,7 +1344,7 @@ def facts(name, e, act):
     shell = bool(alive and role == "worker" and e.get("cli") == "claude" and lane_bg_shell(e))
     if alive and desk_idle_park_secs(role):
         shell = desk_command_runs(e, launched)
-    action, tools = "-", tools_wait(e)
+    action, tools = "-", tools_wait(name, e)
     if status == "live" and role == "worker":
         if gs == "none":
             action = "orchestrator-decides"
@@ -3907,6 +3907,8 @@ cmd_cleanup() {
     ( cmd_park "$n" ) || echo "WARN could not park $n" >&2
   done
   for n in $(printf '%s' "$scan" | jq -r '.stalledProbes[].name'); do
+    # the scan is older than this moment, and a probe that has asked for a tool since isn't stalled (#1166)
+    if [ -n "$(python3 "$HERE/../lib/fleet_tools_watch.py" holds "$n" 2>/dev/null)" ]; then echo "$n has asked for a tool: left alone"; continue; fi
     ( cmd_park "$n" --no-compact ) || echo "WARN could not park stalled probe $n" >&2
   done
   for n in $(printf '%s' "$scan" | jq -r '.idleDesks[].name'); do

@@ -43,7 +43,7 @@ def probe_tools_ok(tools):
     """Issue #318: a claude probe's built-ins over ACP are all on the read-only list (lib/fleet_tools.py), its base is there."""
     import fleet_tools
     base = fleet_tools.PROBE_BASE["claude"]
-    known = base + tuple(t for x in fleet_tools.PROBE_EXTRAS.values() for t in x.get("claude", ()))
+    known = base + tuple(t for x in fleet_tools.PROBE_EXTRAS.values() for t in x.get("claude", ()) if t in fleet_tools.PROBE_READS["claude"])
     return isinstance(tools, list) and set(base) <= set(tools) <= set(known)
 
 

@@ -236,6 +236,15 @@ run_ $Q; has "and comes" "$(cat "$FLEET_STATE/launch/$Q.sh")" "mcp"; eq "it is n
 
 # ---- (9) a finished probe
 edit --arg n $L '.[$n].status = "parked" | .[$n].tools.asks = []'
-add_ $L web; run_ $L; has "one that has reported is not opened again" "$OUT" "WAIT"; eq "it stays parked" '"parked"' "$(row $L .status)"
+n=$(grep -c . "$T/run/$L/starts")
+add_ $L web; eq "a tool for one that has reported is refused" 1 "$RC"; has "with the reason" "$OUT" "its question is over"
+run_ $L; eq "it is not opened again" "$n" "$(grep -c . "$T/run/$L/starts")"; eq "it stays parked" '"parked"' "$(row $L .status)"
+ask_ $L web; eq "and it can't ask any more" 1 "$RC"
+
+# ---- (10) an ask between the scan of fleet cleanup and its park
+holds_() { python3 "$KIT/lib/fleet_tools_watch.py" holds "$1" 2>&1; }  # what cleanup reads once more before each park
+eq "control: nothing holds $N" "" "$(holds_ $N)"
+ask_ $N web; eq "it asks" 0 "$RC" || echo "$OUT"
+eq "cleanup sees it though its scan is older" ask "$(holds_ $N)"
 
 echo "FAILS=$FAILS"; [ "$FAILS" = 0 ]

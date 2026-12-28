@@ -577,9 +577,9 @@ def make(o):
         return _probe(o, a, out, dict(out["record"]))
     if not a["given"]:
         if a["source"] == "none":
-            out["record"] = dict(fresh, by=_caller(), at=_now(), out=probe_out(o.cli, _csv(o.mcp_attached)) if o.role == "probe" else [])
+            out["record"] = dict(fresh, by=_caller(), at=_now(), out=probe_out(o.cli, _csv(o.mcp_attached), o.gen) if o.role == "probe" else [])
         elif o.role == "probe" and out["record"]:
-            out["record"] = dict(out["record"], out=probe_out(o.cli, _csv(o.mcp_attached)))
+            out["record"] = dict(out["record"], out=probe_out(o.cli, _csv(o.mcp_attached), o.gen))
         elif out["record"] and o.cli == "claude":  # an add a role file blocks since; bin/fleet puts the launcher's block to it
             known = fleet_tools._Names(o.role, o.cli, [], [], {})
             out["record"] = dict(out["record"], out=[n for n in out["record"].get("adds") or [] if known.why_not(n, True)])
@@ -667,10 +667,10 @@ def make(o):
     return out
 
 
-def probe_out(cli, attached=None):
+def probe_out(cli, attached=None, gen=None):
     """What a probe without an answer was started without: the extras its CLI can give, and the listed servers that
     --mcp-only left out (attached; None: not known, so none)."""
-    left = [n for n, by in fleet_tools.PROBE_EXTRAS.items() if cli in by]
+    left = [n for n, by in fleet_tools.PROBE_EXTRAS.items() if cli in by and not (cli == "opencode" and gen == "v2")]
     if cli == "claude" and attached is not None:
         left += ["mcp:" + n for n in sorted(fleet_tools.probe_servers(fleet_mcp_direct.load())) if n not in attached]
     return left

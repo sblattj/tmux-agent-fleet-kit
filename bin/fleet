@@ -1330,10 +1330,10 @@ publish_lane_launch() {
       | ($p.keepTools | if type == "string" then split(",") | map(select(. != "")) else [] end) as $kept
       | if ($old.tools | type) != "object" then .
         elif ($p.tools // $old.tools).answer == "unanswered" then
-          (if $p.cli == "claude" then $can - ($can - ($old.tools.adds | names | map(ltrimstr("tool:")))) - $kept
+          (if $p.cli == "claude" and .[$n].role != "probe" then $can - ($can - ($old.tools.adds | names | map(ltrimstr("tool:")))) - $kept
            else [] end) as $new
           | if $p.tools then .[$n].tools += {adds: ($old.tools.adds // []), asks: ($old.tools.asks // []),
-                out: (if $p.cli == "claude" then (.[$n].tools.out | names) else [] end)} else . end
+                out: (if $p.cli == "claude" or .[$n].role == "probe" then (.[$n].tools.out | names) else [] end)} else . end
           | if $new != [] and (.[$n].tools | (.out | whole) and (.adds | whole)) and
                ($p.tools or (($old.tools.adds | map(ltrimstr("tool:"))) - $can == [] and ($old.tools.asks | type) == "array"))
             then .[$n].tools.out |= . + (($new | map("tool:" + .)) - .) | .[$n].keepTools = ($kept + $new | join(","))

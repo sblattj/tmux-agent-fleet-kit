@@ -399,6 +399,7 @@ test_pr_sweep_repos.py	0.3
 test_privacy.sh	0.9
 test_probe.py	5.7
 test_probe_ach.sh	0.0
+test_probe_ask_rules.py	5.0
 test_probe_empty_answers.py	4.5
 test_probe_hear.py	18.0
 test_probe_hear_work.py	6.5

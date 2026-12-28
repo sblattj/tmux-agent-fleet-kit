@@ -6199,19 +6199,21 @@ Parts 4 to 6 below are how a launch uses the first two.
   OpenCode 1) and `advisor` (Claude; it needs the person's `advisorModel`), and `mcp:NAME` for a server `mcp.json` lists
   under `roles.probe` with its `tools`. `all` is that whole list for the probe's CLI, never a worker's `all`. Any other name
   is refused at the launch, at `fleet tools add`, in an ask and through `--mcp` and `--mcp-only`, and the shell, edit, write,
-  subagent, sending and decision tools stay denied whatever the list says. A saved name that has left the list is
+  subagent, sending and decision tools stay denied whatever the list says: a tool an extra brings must be in `PROBE_READS`
+  too, the names of those that can do nothing but read. A saved name that has left the list is
   dropped with a note at the next start.
 - A launch without an answer starts the probe as before; its row says `unanswered`, and `fleet ls` shows `tools=unanswered`.
 - **`probe_tool_ask` `{name, why}`** (MCP server `fleet-probe`): a probe asks for itself, and only while its question is
   open. The ask has the shape of a lane's (7) and ROUTE answers it with the same `fleet tools add` and `deny`. A name that was denied
-  can't be asked for again.
+  can't be asked for again. `all` and a name it covers are one ask: while the one is open or on its way the other waits for it.
 - **While it waits it is not stopped:** `keep-tool-ask` and `keep-tool-add` in place of `park-stalled`, and `fleet cleanup`,
   `fleet-probe stalled` and the call probes' own rule leave it alone. An answer ends the wait and starts the probe's idle
   time anew (`answeredAt`), so one that is idle for any other reason is stopped as before. An open ask holds a probe for
-  40 minutes at most, a yes for 30, also when no tick runs.
+  40 minutes at most, a yes for 30, also when no tick runs. A yes that failed opens the ask again for its full time
+  (`againAt`). A probe that has reported is held for nothing, and an add or a no for it is refused.
 - After a yes the tool is brought as in 8, on the same session and with the question open, and the probe hears `Added` once
-  the check saw it. Only a probe whose question is open is opened for it.
+  the check saw it. Only a probe whose question is open is closed or opened for it. A no stays in `tell` until it was heard.
 - **30 minutes:** ROUTE is reminded at 10 and 20. At 30 the tick closes the ask: `state` `denied`, `answeredBy` `fleet:late`,
   and `tell` (`lane`, `route`) until each has heard it once. The probe is told to finish without the tool and to say in its report
   what it could not check. DECIDE gets no line about a probe's ask. The close and a yes take the same roster lock: the
-  one that comes second is refused with the reason.
+  one that comes second is refused with the reason, also when it says `all` or a name that `all` covers.

@@ -527,12 +527,10 @@ def _undo(row, tools, names):
         row["keepTools"] = ",".join(n for n in asks._csv(row.get("keepTools")) if n not in gone)
 
 
-def _open_again(tools, ids):
+def _open_again(row, tools, ids):
     for a in tools["asks"]:
         if a["id"] in ids and a["state"] == asks.COMING:
-            a["state"] = asks.OPEN
-            for k in ("answer", "answeredAt", "answeredBy"):
-                a.pop(k, None)
+            asks._again(row, a)
 
 
 def _give_back(lane, box, why, step, names, final=False):
@@ -544,7 +542,7 @@ def _give_back(lane, box, why, step, names, final=False):
         more_ids = [a["id"] for a in tools["asks"] if a["id"] in m["ids"] and more and not asks._needs(tools, a, gone)
                     and asks._waits(box, row, tools, a["name"])]
         gone_ids = [i for i in m["ids"] if i not in more_ids]
-        _open_again(tools, gone_ids)
+        _open_again(row, tools, gone_ids)
         m.update(step=step, missing=gone, missingIds=gone_ids, names=[], ids=[], failed=why, final=final, tries=0, more=more,
                  moreIds=more_ids, moreWhy=m.get("why") if more else "")
         asks._settle(m)
@@ -581,7 +579,7 @@ def _look(lane, box):
             ids[kind].append(a["id"])
             if kind == "seen":
                 a["state"] = asks.APPROVED
-        _open_again(tools, ids["gone"])
+        _open_again(row, tools, ids["gone"])
         gone = list(dict.fromkeys(gone + sum(lost.values(), [])))
         m.update(step="telling", names=seen, ids=ids["seen"], missing=gone, missingIds=ids["gone"], more=more, moreIds=ids["more"], tries=0,
                  moreWhy=m.get("why") if more else "", failed="; ".join(dict.fromkeys(bad.get(n) or LEFT_OUT for n in gone)), seen=began)
@@ -620,7 +618,7 @@ def _look_again(lane, box, up=True):
         for a in tools["asks"]:
             if a["id"] in ids:
                 a["state"] = asks.COMING
-        _open_again(tools, ids)
+        _open_again(row, tools, ids)
         m.update(ids=[i for i in m["ids"] if i not in ids], missing=(m.get("missing") or []) + gone, missingIds=(m.get("missingIds") or []) + ids,
                  failed="; ".join(dict.fromkeys([x for x in [m.get("failed")] if x] + [bad.get(n) or LEFT_OUT for n in gone])), seen=began, live=False,
                  looks=(m.get("looks") or 0) + bool(gone))  # said once more, though the first text was sent already
@@ -710,6 +708,11 @@ def _probe_open(lane):
     return any(r.get("lane") == lane and r.get("status") in ("queued", "running") for r in fleet_probe.rows())
 
 
+def _probe_over(lane):
+    import fleet_tools_watch as watch
+    return watch.over(lane)
+
+
 def _over(row):
     return row.get("status") in ("done", "archived")  # not by retiredAt, which stays in the row of a lane that was opened again
 
@@ -749,7 +752,7 @@ def _take_over(lane, m):
         coming = [a for a in tools["asks"] if a["state"] == asks.COMING]
         ids = [a["id"] for a in coming if asks._needs(tools, a, names)]
         rest = [a for a in coming if a["id"] in carried and a["id"] not in ids]
-        _open_again(tools, asks._lost(tools, rest))  # its yes is gone from the row
+        _open_again(row, tools, asks._lost(tools, rest))  # its yes is gone from the row
         for a in rest:
             if a["state"] == asks.COMING:
                 a["state"] = asks.APPROVED
@@ -785,6 +788,9 @@ def _run(lane, fd, no_proof):
         if row.get("nightParked"):
             raise Wait("it is parked for the night")
         step = m["step"]
+        if step == "waiting" and asks._is_probe(row) and _probe_over(lane):
+            _drop(lane, m, "its question is over")
+            continue
         box = _gates(lane, row, m)
         up = _alive(lane, row)
         if step == "telling":

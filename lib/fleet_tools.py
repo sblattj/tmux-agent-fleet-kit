@@ -47,6 +47,9 @@ CLAUDE_ONLY = ("tool:Workflow", "tool:ScheduleWakeup", "tool:ReportFindings", "t
 PROBE_BASE = {"claude": ("Read", "Grep", "Glob", "WebFetch")}
 # The advisor is no tool of the allow list: Claude's API adds it by itself, unless this switch is on.
 PROBE_EXTRAS = {"advisor": {"claude": ()}, "web": {"claude": ("WebSearch",), "opencode": ("websearch",)}}
+# The second key, for what an extra brings: a name that isn't here too gets no probe a tool, whatever PROBE_EXTRAS says.
+# Only a tool that reads and can do nothing else belongs here: no shell, no edit, no subagent, no sending, no decision.
+PROBE_READS = {"claude": PROBE_BASE["claude"] + ("WebSearch",), "opencode": ("websearch",)}
 NO_ADVISOR = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
 
 _norm = fleet_roles.norm_server
@@ -199,6 +202,8 @@ def _put_blocks_last(result, role, cli, servers, denied):
         if got["tools"] is not None:
             low = {b.lower() for b in blocks}
             got["tools"] = [t for t in got["tools"] if t.lower() not in low]
+        if role == "probe":
+            got["tools"] = [t for t in got["tools"] or [] if t in PROBE_READS[cli]]
     elif cli == "codex":
         # only a server Codex has: for any other it would find one with no command, and refuse its whole config
         # (lib/fleet_tools_other_clis.py gives each a dummy one, and knows which ones Codex really has)
@@ -219,7 +224,9 @@ def _put_blocks_last(result, role, cli, servers, denied):
         if got["tools"].get("skill") is False or "deny" in (rule, rule.get("*") if isinstance(rule, dict) else None):
             _drop_skills_note(r)
         if role == "probe":
-            got["tools"] = dict({"*": False}, **{k: v for k, v in got["tools"].items() if k != "*"})
+            own = _role_part(name, "tools")
+            got["tools"] = dict({"*": False}, **{k: v is True and (own.get(k) is True or k in PROBE_READS[cli])
+                                                 for k, v in got["tools"].items() if k != "*"})
     elif cli == "kiro":
         rules = _role_part(name, "permissions", "rules")
         got["rules"] = [x for x in rules if x.get("effect") == "deny"]
