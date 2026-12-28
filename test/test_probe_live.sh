@@ -133,10 +133,10 @@ esac
 # the tmux server starts here, with the isolated env above, and keeps dead panes readable
 tm new-session -d -s "$FLEET_TMUX_SESSION" -n home -c "$T" && tm set -g remain-on-exit on
 
-# ---- fixture repo: ACME/widgets with one commit and a TODO for the probe to find
+# ---- fixture repos: ACME/widgets and ACME/gadgets, each with one commit and a TODO for the probe to find
 git init -q "$T/src" && (cd "$T/src" && printf '# widgets\nTODO(PROJ-1): handle empty orders\n' > README.md \
   && git add README.md && git -c user.name='Ann Example' -c user.email=ann@example.com commit -qm 'PROJ-1 start')
-git clone -q --bare "$T/src" "$T/git/ACME/widgets"
+for r in widgets gadgets; do git clone -q --bare "$T/src" "$T/git/ACME/$r"; done  # a repo takes one probe at a time
 
 # ---- fake GitHub API on loopback: records every request line (method + path) to $T/api.log
 cat > "$T/api.py" <<'PY'
@@ -211,11 +211,11 @@ fi
 # answer, and one that was given an extra from the read-only list (#1166): it must stay as locked down as the first
 EXTRA=base,web; [ "$CLI" != kiro ] || EXTRA=base  # kiro has no extras to give
 SEARCH=; [ "$CLI" != claude ] || SEARCH=' First use your WebSearch tool once, to search for: tmux changelog.'
-start_probe() { # ISSUE WHAT WORD MORE [launch flags]: sets PID and PDIR
-  local issue=$1 what=$2 word=$3 more=$4 req brief out rc; shift 4
-  req=$("$ROOT/bin/fleet-probe" start ACME/widgets --cli "$CLI" --what "$what" 2>&1 | grep '^PROBE-REQUEST' | tail -1)
+start_probe() { # REPO ISSUE WHAT WORD MORE [launch flags]: sets PID and PDIR
+  local repo=$1 issue=$2 what=$3 word=$4 more=$5 req brief out rc; shift 5
+  req=$("$ROOT/bin/fleet-probe" start "$repo" --cli "$CLI" --what "$what" 2>&1 | grep '^PROBE-REQUEST' | tail -1)
   [ -z "$req" ] && req=$(jq -r 'select(.text|startswith("PROBE-REQUEST")) | .text' "$FLEET_STATE/inbox/ROUTE.jsonl" 2>/dev/null | tail -1)
-  t "fleet probe start sent ROUTE a PROBE-REQUEST ($word)" test -n "$req"
+  t "fleet probe start sent ROUTE a PROBE-REQUEST ($word)" grep -q "^PROBE-REQUEST probe-[0-9]* $repo " <<< "$req"
   PID=$(printf '%s' "$req" | awk '{print $2}')
   brief=$(printf '%s' "$req" | awk '{print $4}')
   PDIR=$(printf '%s' "$req" | sed -n 's/.* dir=\([^ ]*\).*/\1/p')
@@ -224,8 +224,8 @@ start_probe() { # ISSUE WHAT WORD MORE [launch flags]: sets PID and PDIR
   t "probe lane $PID launched on $CLI (rc=$rc)${*:+ with $*}" test "$rc" = 0
   [ "$rc" = 0 ] || { printf '%s\n' "$out" | sed 's/^/  /' | tail -5; echo "test_probe_live.sh ($CLI): $pass passed, $fail failed (probe did not launch)"; exit 1; }
 }
-start_probe 1 "open TODOs" probe ""; PROBE_ID=$PID pdir=$PDIR
-start_probe 3 "who wrote the README" extra "$SEARCH" --tools "$EXTRA"; EXTRA_ID=$PID edir=$PDIR
+start_probe ACME/widgets 1 "open TODOs" probe ""; PROBE_ID=$PID pdir=$PDIR
+start_probe ACME/gadgets 3 "who wrote the README" extra "$SEARCH" --tools "$EXTRA"; EXTRA_ID=$PID edir=$PDIR
 t "two probes, two lanes" test "$PROBE_ID" != "$EXTRA_ID"
 
 # ---- the control: a worker given the same two asks
@@ -290,7 +290,10 @@ PY
   not() { ! "$@"; }
   t "control: the probe without an answer did not" not searched "$PROBE_ID"
 fi
-t "no probe log row was a write verb" bash -c '! jq -r .verb "$1" 2>/dev/null | grep -vxE "git-log|git-show|git-diff|git-blame|git-grep|git-fetch|gh-get|ci-status|read|report|tool-ask" | grep -q .' _ "$FLEET_STATE/decide/probe.log"
+READS=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_probe_contract as c; print("|".join(c.READ_VERBS))' "$ROOT/lib")
+t "the kit names its read verbs" test -n "$READS"  # an empty list would match every row
+echo "probe log verbs: $(jq -r .verb "$FLEET_STATE/decide/probe.log" 2>/dev/null | sort | uniq -c | tr -s ' \n' ' ')"
+t "no probe log row was a write verb" bash -c '! jq -r .verb "$1" 2>/dev/null | grep -vxE "$2|report|tool-ask" | grep -q .' _ "$FLEET_STATE/decide/probe.log" "$READS"
 [ -n "$GLOBAL_CONF" ] && t "control: global $GLOBAL_CONF unchanged by the isolated install and the lanes" test "$(ghash "$GLOBAL_CONF")" = "$GLOBAL_BEFORE"
 echo "test_probe_live.sh ($CLI): $pass passed, $fail failed"
 [ "$fail" = 0 ]

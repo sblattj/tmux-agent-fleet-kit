@@ -2433,7 +2433,7 @@ cmd_launch() {
           pmcp=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli claude "${mcpargs[@]}" --base "$pmcp" 2>&1) || die "direct MCP: ${pmcp#FAIL }"
           mcpfilejson=$pmcp pmcp=$mcpfile  # issue #1024: direct servers' env values go in a 0600 file, never on argv
         fi
-        rflags="$rflags --tools $(printf '%q' "$ptools") --strict-mcp-config --mcp-config $(printf '%q' "$pmcp")"
+        rflags="$rflags --tools $ptools --strict-mcp-config --mcp-config $(printf '%q' "$pmcp")"
       else
         # issue #79: the kit as a plugin, in place from this checkout, so the lane has the fleet:<name> skills with no
         # install; it replaces an installed copy of the plugin for this session. Probe gets no plugin (above).
