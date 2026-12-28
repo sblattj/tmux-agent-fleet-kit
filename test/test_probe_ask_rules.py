@@ -37,6 +37,7 @@ import fleet_tools_ask as asks  # noqa: E402
 import fleet_tools_watch as watch  # noqa: E402
 
 NOW = time.time()
+UNANSWERED = asks.launch.UNANSWERED
 
 
 def tearDownModule():
@@ -222,6 +223,23 @@ class OneAnswer(Rules):
         self.assertEqual(seen["web"]["denied"][:2], (0, "denied"))
         self.assertEqual((seen["web"]["wait"], seen["web"]["opened"], seen["web"]["lost"]), (None, True, "add"))
         self.assertEqual(seen["web"]["failed"], ("fleet:late", 1, 1))
+
+    def test_a_yes_to_a_name_whose_record_was_lost_is_the_answer_to_all_too(self):
+        for answer in (("base",), UNANSWERED):
+            with self.subTest(answer):
+                self.put(P1=lane(answer=answer, adds=["web"], asked=[an_ask("all", mins=20)]))
+                self.assertEqual(self.run_(asks.add, "P1", "web", "")[0], 0)
+                self.assertEqual((self.ask_row()["name"], self.ask_row()["state"]), ("web", "coming"))
+                self.assertEqual(self.row()["toolsPending"]["ids"], ["T1"])
+
+    def test_a_worker_whose_yes_was_lost_still_hears_when_the_tool_is_there(self):
+        for cli in ("claude", "codex", "kiro"):
+            with self.subTest(cli):
+                self.sent.clear()
+                self.put(P1=lane(role="worker", cli=cli, answer=UNANSWERED, out=[],
+                                 asked=[an_ask(state="coming", answeredAt=iso(NOW), answeredBy="route:ROUTE", answer="")]))
+                self.assertEqual(self.run_(asks.add, "P1", "web", "")[0], 0)
+                self.assertEqual((self.ask_row()["state"], self.heard("P1", "T1 approved")), ("approved", 1))
 
     def test_a_yes_that_changes_nothing_leaves_all_open(self):
         self.put(P1=lane(answer=("base", "web"), out=["advisor"], asked=[an_ask("all")]))

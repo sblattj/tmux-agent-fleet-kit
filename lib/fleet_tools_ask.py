@@ -766,9 +766,11 @@ def _find_lost(box, row, tools, mark):
 
 def _part_of_all(box, row, tools, good):
     """A probe asked for `all` and gets some names of it: that is the answer to its ask, which from here on is one for the
-    first of them, so a close, a no, a failure and a lost record go the way of any ask."""
-    first = [n for n in good if n in _still_out(box, row, tools, good) or _coming(row, n)][:1]
-    part = [a for a in tools["asks"] if a["state"] == OPEN and a["name"] == "all"] if _is_probe(row) and first and "all" not in good else []
+    first of them it hasn't got yet, so a close, a no, a failure and a lost record go the way of any ask."""
+    part = [a for a in tools["asks"] if a["state"] == OPEN and a["name"] == "all"] if _is_probe(row) and "all" not in good else []
+    first = part and [n for n in good if _coming(row, n) or _waits(box, row, tools, n) or n in _still_out(box, row, tools, good)][:1]
+    if not first:
+        return []
     for a in part:
         a["name"] = first[0]
     return part
@@ -794,8 +796,9 @@ def add(lane, given, why, now=False):
         if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
             mark = None  # an earlier lane's of this name
         there, on = _find_lost(seen[0], row, tools, mark)
-        part = _part_of_all(seen[0], row, tools, seen[1])
+        part = []
         try:
+            part = _part_of_all(seen[0], row, tools, seen[1])
             got = change(row, tools, seen, mark, on)
         except Nothing:
             for a in part:
