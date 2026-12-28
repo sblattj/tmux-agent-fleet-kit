@@ -10,6 +10,7 @@ not_owner(name, goal, roster, state) -> why `name` may not wait on or be re-arme
 The goal file's own `owner` field is not used: it records who created the file (often ROUTE)."""
 import json
 import os
+import sys
 
 from fleet_roles import DESKS, ROLES
 
@@ -34,6 +35,18 @@ def _read(path):
 def is_desk(name, entry=None):
     names = DESKS + RETIRED + (os.environ.get("FLEET_ROUTE"), os.environ.get("FLEET_DECIDE"))
     return name in names or (entry or {}).get("role") in DESK_ROLES
+
+
+def holds_no_goal(name, entry=None):
+    """The start rule (issue #1125): a current desk name or a desk role. A retired desk name alone is not one, since a
+    worker so named started with its goal up to v1.0.48."""
+    return is_desk(name, entry) and (name not in RETIRED or (entry or {}).get("role") in DESK_ROLES)
+
+
+def desk_refusal(name, role):
+    """The one line a launch or reopen dies with when it would give a standing desk a goal (issue #1125)."""
+    return ("%s is a standing desk (role %s), and a desk never holds a goal (no goal mode, no /goal text): start desks with 'fleet desks up'; "
+            "give a goal to a worker lane (--role worker) under another name" % (name, role or "worker"))
 
 
 def loop_lane(goal, state):
@@ -62,3 +75,16 @@ def not_owner(name, goal, roster, state):
 
 def read_roster(state):
     return _read(os.path.join(state, "roster.json"))
+
+
+def main(argv):
+    """is-desk NAME ROLE, for the shell scripts: prints "no", or the refusal line when NAME is a standing desk."""
+    if len(argv) != 3 or argv[0] != "is-desk":
+        sys.stderr.write("usage: fleet_goal_owner.py is-desk NAME ROLE\n")
+        return 2
+    print(desk_refusal(argv[1], argv[2]) if holds_no_goal(argv[1], {"role": argv[2]}) else "no")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

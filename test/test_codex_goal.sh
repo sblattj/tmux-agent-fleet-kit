@@ -179,6 +179,19 @@ verdict 'busy startup skips the cosmetic rename' test ! -e "$FLEET_STATE/CX424BU
 out=$("$FLEET" launch --cli codex --dir "$T/work" CX424READER goal "$T/condition.txt" 2>&1) || true
 verdict 'descendant reading another rollout does not obscure the Codex writer' check_active CX424READER "$T/condition.txt"
 
+# issue #1125: a desk resumed on a session that holds a goal gets it cleared
+"$FLEET" launch --cli codex --dir "$T/work" CX424DESK goal "$T/condition.txt" >/dev/null 2>&1 || true
+dsid=$(cat "$FLEET_STATE/CX424DESK.sid")
+tmux -L "$FLEET_TMUX_SOCKET" kill-pane -t "$(jq -r .CX424DESK.pane "$FLEET_STATE/roster.json")"
+out=$("$FLEET" launch --cli codex --role route --dir "$T/work" CX424DESK resume "$dsid" 2>&1) || true
+verdict 'the clear was typed while the resumed turn ran' grep -qx '/goal clear' "$FLEET_STATE/CX424DESK.submitted"
+verdict 'a resumed desk says its codex goal was cleared' grep -q 'cleared the goal its codex session held' <<< "$out"
+verdict 'and its codex session holds no goal' python3 - "$dsid" <<'PY_DB'
+import os, pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(os.environ["CODEX_HOME"]) / "goals_1.sqlite") as db:
+    assert db.execute("select 1 from thread_goals where thread_id=?", (sys.argv[1],)).fetchone() is None
+PY_DB
+
 if [ -s "$FLEET_STATE/CX424.sid" ] && ! no_live_pane CX424; then
   original=$(cat "$FLEET_STATE/CX424.sid")
   pane=$(jq -r .CX424.pane "$FLEET_STATE/roster.json")

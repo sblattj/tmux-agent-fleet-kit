@@ -3235,6 +3235,7 @@ starts_from_goal() { # name -> 0 for a worker with a goal file and no session: i
   # here from another computer), or it never ran here
   jq -e --arg n "$1" '.[$n] | (.session_id // "") == "" and (.role // "worker") == "worker" and (.goalFile // "") != ""' \
     "$ROSTER" >/dev/null 2>&1 || return 1
+  [ "$(python3 "$HERE/../lib/fleet_goal_owner.py" is-desk "$1" worker)" = no ] || return 1  # issue #1125
   [ "$(roster_get "$1" startFromGoal)" = true ] || never_ran_here "$1"
 }
 
@@ -3301,6 +3302,12 @@ cmd_reopen() {
   fi
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
+  if [ "$withgoal" = 1 ]; then  # issue #1125: refused before the lane lock, the handoff and anything else
+    local deskno
+    deskno=$(python3 "$HERE/../lib/fleet_goal_owner.py" is-desk "$name" "$(roster_get "$name" role)") \
+      || die "could not tell whether $name is a desk"
+    [ "$deskno" = no ] || die "$deskno"
+  fi
   # issue #764: a message never reopens a desk that fleet desks restart has stopped, not even through this command
   # (fleet_mesh.py checks first); refused before the lane lock, which the restart's own desks up needs
   if [ "$formsg" = 1 ] && [ "$natv" = 0 ] && rp=$(FLEET_STATE="$STATE" python3 "$HERE/../lib/fleet_mesh.py" restart-pending "$name" 2>/dev/null) \
@@ -3475,6 +3482,12 @@ cmd_reopen() {
     roster_merge "$name" "$live"
     flog "$name reopened fresh=$fresh (fleet desks up, its desk window)"
     return 0
+  fi
+  if [ -z "$sid" ] && [ "$fresh" = 0 ] && [ -n "$(roster_get "$name" goalFile)" ] \
+    && [ "$(python3 "$HERE/../lib/fleet_goal_owner.py" is-desk "$name" "$role")" != no ]; then
+    fresh=1  # issue #1125: a desk that never ran has no session to resume and no goal to start on
+    mkdir -p "$STATE/handoff" && { [ -s "$STATE/handoff/$name.md" ] \
+      || printf '# %s\nA standing desk that has not run here yet. It holds no goal.\n' "$name" > "$STATE/handoff/$name.md"; }
   fi
   if [ "$rebuild" = 0 ] && starts_from_goal "$name"; then  # issue #1011
     prepare_goal_start "$name" "$dir"

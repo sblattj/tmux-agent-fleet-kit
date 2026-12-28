@@ -142,7 +142,12 @@ def draw():
             visible = ["› " + clipped[0] + "↑", *["  " + line for line in clipped[1:]]]
         else:
             first = lines[0] if draft else "\x1b[2m" + lines[0] + "\x1b[0m"
-            visible = ["  >_ OpenAI Codex", "› " + first, *["  " + line for line in lines[1:]]]
+            head = "  >_ OpenAI Codex"
+            if name.endswith("DESK") and argv[-2:-1] == ["resume"]:  # issue #1125: an active goal runs on resume
+                with sqlite3.connect(home / "goals_1.sqlite") as db:
+                    if db.execute("select 1 from thread_goals where thread_id=? and status='active'", (sid,)).fetchone():
+                        head = "  Working (esc to interrupt)"
+            visible = [head, "› " + first, *["  " + line for line in lines[1:]]]
         cursor = f"\x1b[{len(visible)};{last + 3 if draft else 3}H"
         # the startup-draft mode (a restart test) draws Codex's blank row above the footer, so the restart's own
         # box check (lib/fleet_mesh.py restart_reason) reads the footer as a footer, not a second input line

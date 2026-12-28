@@ -66,6 +66,7 @@
   - A CLI you removed since keeps its files, and a note says where they are. Nothing is downloaded for it.
   - After `fleet uninstall`, an update names the CLIs whose role files stay behind on the old version, unless that CLI was removed too.
   - `fleet doctor install` says when a CLI's files were last written by an older kit.
+- A standing desk can no longer be given a goal (#1125). `fleet launch` in goal mode or with a `/goal` prompt, and `fleet reopen --fresh --with-goal`, refuse a desk (by its name or role) before anything starts or is written, with one line saying to run `fleet desks up` or to give the goal to a worker. A desk whose roster row still names an old goal file comes back without it on restart, reopen and restore, and says so in one line. Claude Code keeps an active `/goal` in the conversation, so resuming a Claude desk that holds one sends `/goal clear` as its first prompt, and a resume prompt then goes to its inbox; a resumed Codex desk whose session holds a goal gets it cleared after the start. Workers and probes start as before.
 
 ## v1.0.49 (2026-12-26)
 

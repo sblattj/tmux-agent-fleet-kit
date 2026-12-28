@@ -735,3 +735,4 @@ test_agy_role_guard_live.sh	0.0
 test_kiro_role_guard.py	15.0
 test_update_every_cli.sh	470.0
 test_pr_merge_check.py	90.0
+test_desk_no_goal.sh	23.0
