@@ -1310,7 +1310,7 @@ A lane that never had a turn has no conversation to bring back, so it starts on 
 
 ### Start the fleet when you sign in (`fleet login-start`)
 
-Off by default. On macOS `fleet login-start on` writes a LaunchAgent that runs `fleet start --at-sign-in --once` at each sign-in; `off` removes it, `status` says which. After `fleet prepare-restart` it runs `fleet restore` for you. A paused fleet stays paused and gets nothing started. Otherwise the desks that ran come back, then the schedule and the relay agent; workers stay down until you run `fleet restore`. Its log is `$FLEET_STATE/log/start-at-sign-in.log`. On Windows the setup does this already (#1028). On Linux let your init system run `fleet start --at-sign-in`.
+Off by default. On macOS `fleet login-start on` writes a LaunchAgent that runs `fleet start --at-sign-in --once` at each sign-in; `off` removes it, `status` says which. With two fleets on one machine each has an entry of its own (#1137). After `fleet prepare-restart` it runs `fleet restore` for you. A paused fleet stays paused and gets nothing started. Otherwise the desks that ran come back, then the schedule and the relay agent; workers stay down until you run `fleet restore`. Its log is `$FLEET_STATE/log/start-at-sign-in.log`. On Windows the setup does this already (#1028). On Linux let your init system run `fleet start --at-sign-in`.
 
 ## Desks off and night mode (`fleet desks off`, `fleet night`)
 
@@ -1477,7 +1477,8 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   gives each test file a private `TMUX_TMPDIR` the same way. `fleet doctor install` checks that a lane's `zsh -lc`
   and `bash -lc` find the guard with your own profile (`tmux-guard` items).
 - Its own socket (issue #680). A fleet the kit starts runs on its own tmux socket, `tmux -L fleet`, not your default
-  one, and each of its lanes gets a decoy `$TMUX` (`/tmp/fleet-lt-<uid>/<lane>/no-fleet-server,<pid>,<idx>`). So a
+  one, and each of its lanes gets a decoy `$TMUX` (`/tmp/fleet-lt-<uid>/<lane>/no-fleet-server,<pid>,<idx>`; on a
+  socket with another name than `fleet`, `/tmp/fleet-lt-<uid>/@<socket>/<lane>/...`). So a
   tmux that gets past the guard reaches nothing: one called by its full path talks to the decoy, and an `env -i`,
   `env -u TMUX_TMPDIR` or `/bin/sh -l` tmux reaches the default socket, where the fleet is not. The kit's own calls
   name the server (`-L $FLEET_TMUX_SOCKET`), and the real socket path stays in `$FLEET_TMUX_SOCKET_PATH`. Attach with
@@ -1751,6 +1752,42 @@ The decision desk pane never gets typed keys at all, empty input or not (`FLEET_
 A running fleet-mesh server picks up a kit upgrade by itself. Before its next request, it re-execs in place on the new code, keeping the same MCP session. If it can't, it stops typing wakes and leaves tmux notices instead. `fleet tick` lists any server still on old code, with its lane (INTERFACES.md, lib/fleet_mesh.py).
 
 fleet-mesh types one line into the Claude (or Kiro, or agy) pane: `[fleet] message from X: run peer_inbox to read it (sent <UTC>)`, the send time of the newest unread line from X (#776; `peer_inbox` then prints each message as `[sent <UTC>, <age> ago] from X: ...`). Claude panes get it as one bracketed paste (`tmux set-buffer` + `paste-buffer -p`), because in Claude Code's vim NORMAL mode typed keys run as vim commands and ate the start of the line (#38); Kiro and agy get `tmux send-keys -l`. If the box then holds only a piece of the line, the kit clears that piece and retries (up to 3 tries), so no fragment is left behind. A lane `fleet ls` shows as `mesh=no` (not started by `fleet launch`, so no fleet MCP and no `peer_inbox`) gets ` (no peer_inbox tool? read $FLEET_STATE/inbox-poll/<name>.jsonl)` appended. It arrives as typed input, so it carries a pointer only, never the message body, and the rules tell lanes to treat it as a pointer. This is the chosen default; a development channel (blocked on managed org plans per the docs) and "no wake, check `peer_inbox` at phase ends" are the alternatives. PROVEN on a live idle Claude 2.1.330 bypass lane: `fleet_mesh.py send` typed the pointer, the lane ran `peer_inbox` (fleet MCP from `--mcp-config`) and repeated the body. Claude's own messaging socket is not used for this: it holds a non-Claude sender's message on a bypass lane (see INTERFACES.md). PROVEN for Kiro: the same typed pointer line plus Enter woke an idle Kiro lane, which ran `peer_inbox` and answered through `peer_send`. agy gets the same line as literal keys (`send-keys -l`) plus a separate Enter; PROVEN by the kit's live proof run (agy 1.5.13): the woken lane ran `peer_inbox` and replied through `peer_send`.
+
+## Two fleets on one machine
+
+Two fleets under one user stay apart when the second one has its own value for each of these four settings:
+
+| Setting | What it keeps apart |
+|---|---|
+| `FLEET_STATE` | desks and lanes, messages, calls, drafts, timer jobs, logs, the relay link |
+| `FLEET_CONFIG_DIR` | roles.toml and the other settings files |
+| `FLEET_TMUX_SOCKET` | the tmux server, with every window in it |
+| `ports.ui` in `$FLEET_STATE/app.json` | the port of the fleet UI (7343 when unset) |
+
+In a terminal outside the first fleet:
+
+```bash
+export FLEET_STATE="$HOME/.local/state/fleet-two"
+export FLEET_CONFIG_DIR="$HOME/.config/fleet-two"
+export FLEET_TMUX_SOCKET=fleet-two
+mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR"
+[ -e "$FLEET_STATE/app.json" ] || echo '{"ports": {"ui": 7443}}' > "$FLEET_STATE/app.json"
+fleet tmux-socket   # must say: tmux -L fleet-two
+fleet desks up
+```
+
+Set the three variables in every terminal, script and timer you use for that fleet; a command without them works on the first fleet. The fleet's own lanes and its start at sign-in (`fleet login-start on`, one entry per fleet) carry them.
+
+- Use `FLEET_TMUX_SOCKET`, not `FLEET_TMUX_SOCKET_NAME`. The second is only the name to try first: while no server runs under it, a server on tmux's default socket with a session of the same name (`fleet`) is taken, and that can be another fleet.
+- When two fleets have the same port, the second fleet UI doesn't start and says the port is taken. The old single pages and the webhook receiver also start on one fixed port each; if you run one in both fleets, pass the second its own `--port`.
+
+Shared on purpose, since both belong to one user:
+
+- What the install writes in each CLI's own home (plugin, MCP entry, hooks, role profiles), and the `fleet` command itself: one kit version. An install or update changes both fleets. A session belongs to the fleet its environment names.
+- The fleet rules, in part. The rendered file and its scope are in `FLEET_CONFIG_DIR`, but what a CLI loads from its own home comes from the fleet that ran the last install or rules refresh. In `lanes` scope, run `fleet rules refresh --rules-scope lanes` with each fleet's settings, and again after each update; otherwise the Claude lanes of the fleet you left out start without the rules or with old ones.
+- Your sign-ins, and the browser with its tabs. Tab leases go by lane name, so give lanes that use the browser different names. `fleet browse reap` knows only its own fleet's lanes. A browser per fleet keeps both apart: set `CDP_BASE` and `CDP_ARTIFACT_DIR` before that fleet's tmux server starts. A running fleet doesn't pick them up, and the start at sign-in doesn't carry them.
+- The Fleet UI app: there is one per user. Open the second fleet with `fleet ui --browser`.
+- Notices on your screen, and the desktop itself: let one fleet at a time run lanes that use the mouse and keyboard.
 
 ## Environment
 
@@ -2637,6 +2674,7 @@ One file at a time:
 ```bash
 python3 -m unittest test/test_listen.py # LISTEN UI: parsing, routing, secrets, classifier contract, sources, page
 python3 -m unittest test/test_feed.py   # fleet feed: whosaid and ?from=N servers, resume, filler, batching, status notes, token never leaks
+python3 test/test_two_fleets_apart.py  # two fleets under one user (#1137): nothing crosses, one stopped, one's tmux server down; controls that share a setting; run outside a lane it starts both hubs too
 python3 -m unittest test/test_two_relays.py  # one fleet on two real relays (#888): nothing crosses, the same peer name on both, one relay down, stop, restart, tick; one relay as before
 python3 -m unittest test/test_relay_door.py  # default door ROUTE for a bare peer, NAME@FLEET to a roster lane, live default allowlist, explicit allow narrows
 python3 -m unittest test/test_relay.py  # NAME@FLEET over an in-process fake relay: delivery, reopen, exactly once, order, refusals, no secret leaks, no socket

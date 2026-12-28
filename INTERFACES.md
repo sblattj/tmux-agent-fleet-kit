@@ -19,7 +19,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_TMUX_SCOPE | auto | `off`: a kit command that starts the fleet's tmux server inside a systemd `.service` unit starts it in place, not in its own transient scope (issue #725; use it when the unit outlives the fleet, such as one run with `-p KillMode=process`). `FLEET_TMUX_SOCKET_MOVE_SCOPE=off` does the same |
 | FLEET_TMUX_SOCKET_NAME | fleet | the socket name the resolver tries and a new fleet starts on (#680) |
 | FLEET_TMUX_SOCKET_LEGACY | empty | `1`: the fleet is on the default socket, skip the lookup. Set by the resolver and in each lane of such a fleet (#680) |
-| FLEET_LANE_TMUX_DIR | set per lane | a lane of a fleet with its own socket: `/tmp/fleet-lt-<uid>/<lane>`, the dir its decoy `TMUX` (`<dir>/no-fleet-server,<pid>,<idx>`) names; nothing listens there (#680) |
+| FLEET_LANE_TMUX_DIR | set per lane | a lane of a fleet with its own socket: `/tmp/fleet-lt-<uid>/<lane>` on the socket `fleet`, else `/tmp/fleet-lt-<uid>/@<socket>/<lane>` (#1137), the dir its decoy `TMUX` (`<dir>/no-fleet-server,<pid>,<idx>`) names; nothing listens there (#680) |
 | FLEET_STATE | `${XDG_STATE_HOME:-$HOME/.local/state}/fleet` | roster, inboxes, launch scripts |
 | FLEET_ROSTER_LOCK_TIMEOUT | `30` | seconds a roster writer waits for the lock, then FAILs `could not lock ...` and writes nothing |
 | FLEET_GH | `gh` | the gh binary `fleet watch active` asks for identities and tokens (issue #149) |
@@ -986,7 +986,7 @@ python3 lib/fleet_mesh.py wake-later <name>     deferred waker (started detached
 python3 lib/fleet_mesh.py pane-state <pane>     "empty <why>" exit 0, or "busy <why>" exit 1: may a wake be typed now
 python3 lib/fleet_mesh.py agy-ready <pane>      "ready <why>" exit 0, or "wait <why>" exit 1: cursor in agy's empty input box,
                                                including with a custom statusLine
-python3 lib/fleet_mesh.py stale                 "STALE mesh <lane> pid N: <why>" per serve process of this kit on older code (exit 0)
+python3 lib/fleet_mesh.py stale                 "STALE mesh <lane> pid N: <why>" per serve process of this kit and this FLEET_STATE on older code (exit 0)
 python3 lib/fleet_mesh.py version               the content hash (sha256, 12 hex) of lib/fleet_mesh.py
 python3 lib/fleet_mesh.py type <pane> <text>    guarded type + Enter (the same checks, lock and Enter rule as a typed
                                                 wake): "sent" exit 0, "failed" exit 1, "busy <why>" exit 3 (fleet park)
@@ -3607,7 +3607,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     `lib/pr-shim/zdotdir/after.zsh` keeps the dir first unless both switches are 0.
   - The decoy `TMUX` (issue #680): on a fleet with its own socket (`FLEET_TMUX_SOCKET` resolved non-empty) and
     `FLEET_TMUX_GUARD` not 0, the lane script, after the `FLEET_TMUX_SOCKET_PATH` line, sets
-    `FLEET_LANE_TMUX_DIR=/tmp/fleet-lt-<uid>/<lane>` (mode 700) and `TMUX=$FLEET_LANE_TMUX_DIR/no-fleet-server,<pid>,<idx>`
+    `FLEET_LANE_TMUX_DIR=/tmp/fleet-lt-<uid>/<lane>` (`.../@<socket>/<lane>` when the socket isn't `fleet`; mode 700) and `TMUX=$FLEET_LANE_TMUX_DIR/no-fleet-server,<pid>,<idx>`
     (the pid and index kept from the real value). Nothing listens there, so a tmux that skips the guard reaches no
     server. The lane script also carries `FLEET_TMUX_SOCKET=<name>`, or `FLEET_TMUX_SOCKET_LEGACY=1` on an older
     default-socket fleet (no decoy; the private `TMUX_TMPDIR` above instead).

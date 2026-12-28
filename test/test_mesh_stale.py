@@ -301,6 +301,17 @@ class TestList(StaleBase):
         out = self.stale_out()
         self.assertIn("STALE mesh alpha pid %d: started before the kit changed" % s.p.pid, out)
 
+    def test_another_fleets_server_is_not_listed(self):  # issue #1137: tick told this fleet to restart that one's lane
+        ours = self.start(FLEET_MESH_REEXEC="0")
+        os.unlink(os.path.join(self.state, "mesh", "%d.json" % ours.p.pid))
+        other = os.path.join(self.tmp, "other state")
+        os.makedirs(other)
+        theirs = self.start(FLEET_MESH_REEXEC="0", FLEET_STATE=other)
+        self.edit_kit()
+        out = self.stale_out()
+        self.assertIn("pid %d:" % ours.p.pid, out)
+        self.assertNotIn("pid %d:" % theirs.p.pid, out)
+
     def test_fleet_tick_lists_stale_servers(self):
         s = self.start(FLEET_MESH_REEXEC="0")
         self.edit_kit()

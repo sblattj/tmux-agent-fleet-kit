@@ -11,12 +11,18 @@ Otherwise the desks that ran come back, then the schedule and the relay agent. L
 directory. Only macOS has it: on Windows the kit's setup registers its own start at sign-in, and on Linux your init system
 can run the same command.
 
+Two fleets of one user (#1137): the first entry keeps the plain name; another fleet's, told apart by FLEET_STATE, gets a
+name of its own, so on and off never touch each other's.
+
 FLEET_LAUNCH_AGENTS_DIR (another folder for the entry) and FLEET_LOGIN_START_SYSTEM are for tests. Python 3.8+ stdlib only.
 """
 import argparse
+import glob
+import hashlib
 import os
 import platform
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -27,6 +33,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_overnight_agents as agents  # noqa: E402
+import fleet_tmux_restart_hold as rh  # noqa: E402
 
 LABEL = "com.tmux-agent-fleet-kit.login-start"
 # where this fleet lives; a sign-in starts with none of them. Never the lane's own name or role
@@ -39,9 +46,57 @@ def system():
     return os.environ.get("FLEET_LOGIN_START_SYSTEM") or platform.system()
 
 
-def plist_path():
-    d = os.environ.get("FLEET_LAUNCH_AGENTS_DIR") or os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
-    return os.path.join(d, LABEL + ".plist")
+def plist_path(replace_gone=False):
+    """This fleet's entry: the one that names its FLEET_STATE. Without one: the plain name, or a name of its own when the
+    plain one is another fleet's. replace_gone (on, off): a plain entry whose state folder is gone is taken over."""
+    d, mine = agents_dir(), os.path.realpath(rh.state_dir())
+    plain = os.path.join(d, LABEL + ".plist")
+    own = os.path.join(d, "%s.%s.plist" % (LABEL, hashlib.sha256(mine.encode()).hexdigest()[:8]))
+    if os.path.lexists(own):
+        return own
+    for path, state in entries():
+        if same_dir(state, mine):
+            return path
+    state = state_of(plain)
+    return plain if state is None or (replace_gone and not os.path.isdir(state)) else own
+
+
+def agents_dir():
+    return os.environ.get("FLEET_LAUNCH_AGENTS_DIR") or os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
+
+
+def entries():
+    """[(path, FLEET_STATE)] of every fleet's entry."""
+    found = [(p, state_of(p)) for p in sorted(glob.glob(os.path.join(glob.escape(agents_dir()), LABEL + ".*")))
+             if p.endswith(".plist")]
+    return [(p, state) for p, state in found if state is not None]
+
+
+def state_of(path):
+    """The FLEET_STATE an entry starts, or None."""
+    env = (agents._read_plist(path) or {}).get("EnvironmentVariables")
+    state = env.get("FLEET_STATE") if isinstance(env, dict) else None
+    return state if isinstance(state, str) else None
+
+
+def same_dir(a, b):
+    try:
+        return os.path.samefile(a, b)  # also when a Mac spells it in another case
+    except OSError:
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def say_others():
+    """Name the entries that are not this fleet's: another fleet's, or this one's from before its folder moved."""
+    for path, state in entries():
+        if not same_dir(state, rh.state_dir()):
+            print("  another entry starts the fleet in %s (%s)" % (state, path))
+            print("    only if that was this fleet's folder before a move: FLEET_STATE=%s fleet login-start off"
+                  % shlex.quote(state))
+
+
+def label(path):
+    return os.path.basename(path)[:-len(".plist")]
 
 
 def is_on():
@@ -63,10 +118,10 @@ def stable_path(text):
     return os.pathsep.join(out + [d for d in ("/usr/bin", "/bin", "/usr/sbin", "/sbin") if d not in out])
 
 
-def entry():
+def entry(name=LABEL):
     env = {k: os.environ[k] for k in KEEP if os.environ.get(k)}
     env["PATH"] = stable_path(os.environ.get("PATH"))
-    return {"Label": LABEL, "ProgramArguments": ["/bin/bash", fleet_bin(), "start", "--at-sign-in", "--once"], "RunAtLoad": True,
+    return {"Label": name, "ProgramArguments": ["/bin/bash", fleet_bin(), "start", "--at-sign-in", "--once"], "RunAtLoad": True,
             "LimitLoadToSessionType": "Aqua", "ProcessType": "Interactive",
             "AbandonProcessGroup": True,  # else launchd ends the tmux server with the job that started it
             "EnvironmentVariables": env}
@@ -91,16 +146,17 @@ def switched_off():
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return False
-    return agents.parse_launchctl_disabled(p.stdout).get(LABEL) is True
+    return agents.parse_launchctl_disabled(p.stdout).get(label(plist_path())) is True
 
 
 def cmd_on():
-    p = plist_path()
+    p = plist_path(replace_gone=True)
+    was = state_of(p)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + LABEL, dir=os.path.dirname(p))
     try:
         with os.fdopen(fd, "wb") as f:
-            plistlib.dump(entry(), f)
+            plistlib.dump(entry(label(p)), f)
         os.chmod(tmp, 0o644)
         os.replace(tmp, p)
     except BaseException:
@@ -108,23 +164,33 @@ def cmd_on():
         raise
     print("OK login-start is on: the fleet starts at your next sign-in. Nothing was started now.")
     print("  entry: %s" % p)
+    if was is not None and not same_dir(was, rh.state_dir()):
+        print("  it replaces the entry of a fleet whose folder is not there: %s" % was)
+    say_others()
     if switched_off():
         print("WARN macOS has it switched off: System Settings, General, Login Items and Extensions, allow it there")
     return 0
 
 
 def cmd_off():
-    try:
-        os.unlink(plist_path())
-        print("OK login-start is off: nothing starts at sign-in. A fleet that runs goes on.")
-    except FileNotFoundError:
-        print("OK login-start was off already")
+    ours = {plist_path(replace_gone=True)} | {p for p, state in entries() if same_dir(state, rh.state_dir())}
+    removed = 0
+    for p in ours:
+        try:
+            os.unlink(p)
+            removed += 1
+        except FileNotFoundError:  # never there, or another `off` was first
+            pass
+    print("OK login-start is off: nothing starts at sign-in. A fleet that runs goes on." if removed else
+          "OK login-start was off already")
+    say_others()
     return 0
 
 
 def cmd_status():
     if not os.path.lexists(plist_path()):
         print("login-start: off (the default). fleet login-start on turns it on.")
+        say_others()
         return 0
     bad = problems()
     if bad:
@@ -133,6 +199,7 @@ def cmd_status():
         print("login-start: on, but macOS has it switched off (System Settings, General, Login Items and Extensions)")
     else:
         print("login-start: on (%s)" % plist_path())
+    say_others()
     return 0
 
 

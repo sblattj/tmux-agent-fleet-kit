@@ -728,3 +728,4 @@ test_outbox_restore.py	136.8
 test_state_guard.py	60.0
 test_state_guard_update.sh	30.0
 test_roster_one_lock.py	45.0
+test_two_fleets_apart.py	120.0

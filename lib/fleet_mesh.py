@@ -10498,6 +10498,19 @@ def _env_lane(pid):
     return m.group(1) if m else ""
 
 
+def _of_other_fleet(pid):
+    """True when the process names another FLEET_STATE (issue #1137). One that names none counts as this fleet's."""
+    import fleet_name_holder
+    env = (fleet_name_holder.procargs(pid) or ((), ()))[1]
+    theirs = next((kv[12:] for kv in env if kv.startswith("FLEET_STATE=")), "")
+    if not theirs:
+        return False
+    try:
+        return not os.path.samefile(theirs, state_dir())
+    except OSError:
+        return os.path.realpath(theirs) != os.path.realpath(state_dir())
+
+
 def _lane_of(pid, ppid_of):
     """The lane a server belongs to: its FLEET_NAME, else the roster lane whose pane process is an ancestor, else ''."""
     env = _env_lane(pid)
@@ -10540,6 +10553,8 @@ def stale_servers():
                 continue
             why = "loaded %s, disk %s" % (rec["hash"], disk)
         elif started < mtime:
+            if _of_other_fleet(pid):
+                continue  # its own fleet lists it
             why = "started before the kit changed (no version record)"
         else:
             continue

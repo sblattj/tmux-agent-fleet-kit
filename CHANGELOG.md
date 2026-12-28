@@ -17,6 +17,7 @@
   - One copy is made before each change. A burst of quick writes never pushes out what stood before it.
   - `fleet outbox backups` lists them. `fleet outbox restore COPY` shows what one would bring back; `--apply` does it.
   - A restore joins a copy into the live list, and the live row wins. Nothing it brings back can be sent without a new card and a new typed send.
+- README, "Two fleets on one machine": the four settings that keep a second fleet of the same user apart, with an example to copy, and what both share (fixes #1137).
 
 ### Changed
 
@@ -38,6 +39,10 @@
 - The release gate no longer fails when another `git worktree add` in the same repo is halfway (refs #611). It tries again for about 5 seconds. A stop signal during its cleanup no longer leaves its temporary worktree behind.
 - The test that 120 PRs are read in one run no longer depends on how fast the machine is (refs #611).
 - Two faults in the wake pointer test: one case failed when the input box was slow to draw, another passed although the code it calls had died (refs #611).
+- Two fleets of one user no longer share three things (fixes #1137). A single fleet on the tmux socket `fleet` keeps its file names and its folder.
+  - `fleet login-start on` in the second fleet replaced the first one's entry, and `off` removed it. Now each fleet has its own entry. If you move a fleet's state folder and keep the old one, turn the entry off once with the old `FLEET_STATE`; `status` names it.
+  - Lanes of the same name, such as both DECIDEs, got the same private tmux folder under `/tmp`. A fleet whose tmux socket isn't called `fleet` now has its own.
+  - After an update, `fleet tick` in one fleet could list the other's message servers as running old code. It lists only its own now.
 
 ## v1.0.49 (2026-12-26)
 
