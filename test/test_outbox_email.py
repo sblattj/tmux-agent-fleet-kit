@@ -16,11 +16,15 @@ import json
 import os
 import re
 import signal
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.parse
 from pathlib import Path
 
@@ -90,6 +94,12 @@ class Gmail:
                                                           if k in q.get("metadataHeaders", [])]}})
 
             def do_POST(self):
+                if gmail.how == "cut-request":  # the line breaks while the request is still on its way
+                    with gmail.lock:
+                        gmail.posts.append(self.path)
+                    self.close_connection = True
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    return self.connection.close()
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 with gmail.lock:
                     gmail.posts.append(self.path)
@@ -303,6 +313,59 @@ class Email(LivingBase):
                 self.send("m-" + how)
                 self.assertEqual(len(self.gmail.posts), 1)
                 self.is_unclear("m-" + how)
+
+    def test_a_line_that_breaks_while_the_request_goes_out_is_unclear(self):
+        """Some bytes left, so nobody can say what Gmail has: never `not sent`, never sent again."""
+        self.gmail.how = "cut-request"
+        self.email(text="A long line of words. " * 40000)  # more than the socket takes at once
+        self.approved()
+        self.send("m1")
+        self.assertEqual((len(self.gmail.posts), self.gmail.box), (1, []))
+        self.is_unclear()
+
+    def test_a_certificate_that_is_not_right_gets_no_byte(self):
+        """The host is fixed to Gmail's own, so this calls the sender's one POST itself. A good certificate is the control."""
+        got = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                got.append(self.headers.get("Authorization"))
+                self.rfile.read(int(self.headers["Content-Length"]))
+                raw = b'{"id": "18aa000000000001"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+        for name, trusted, goes in (("localhost", True, True), ("localhost", False, False), ("mail.example.com", True, False)):
+            with self.subTest(name=name, trusted=trusted):
+                got.clear()
+                cert, key = str(self.root / "cert.pem"), str(self.root / "key.pem")
+                subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=" + name,
+                                "-addext", "subjectAltName=DNS:" + name, "-keyout", key, "-out", cert], check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                (self.root / "none.pem").write_text("")
+                srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), H)
+                srv.handle_error = lambda *a: None  # the client hangs up in the handshake: that is the point
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.load_cert_chain(cert, key)
+                srv.socket = tls.wrap_socket(srv.socket, server_side=True)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    trust = {"SSL_CERT_FILE": cert if trusted else str(self.root / "none.pem"), "SSL_CERT_DIR": str(self.root)}
+                    with unittest.mock.patch.dict(os.environ, trust):
+                        args = ("https://localhost:%d" % srv.server_address[1], "Bearer " + TOKEN, b"{}")
+                        if goes:
+                            self.assertEqual(fleet_gmail_send.post(*args), "18aa000000000001")
+                        else:
+                            with self.assertRaises(fleet_gmail_send.NotSent):
+                                fleet_gmail_send.post(*args)
+                    self.assertEqual(len(got), 1 if goes else 0)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
     def test_sent_that_shows_it_late_or_never(self):
         self.gmail.hidden = 2
