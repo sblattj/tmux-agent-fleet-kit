@@ -60,8 +60,9 @@ says which lane is watching which apps.
 3. A secure text field: refuse and say "sign-ins go to AUTH".
 4. Name the target through Accessibility: app, window, role, title. No name: the window says so and shows a crop of the
    screen around the point.
-5. `click`, `type`, `key`: show the ask window with the target, the action and the whole text to be typed. It floats and
-   does not take the keyboard. One Allow is one action; unanswered for 60 s is a no. `screenshot` does not ask.
+5. `click`, `type`, `key`: show the ask window, next to the target, with the target, the action and the whole text to be
+   typed. It floats and does not take the keyboard. One Allow is one action; unanswered for 60 s is a no. `screenshot`
+   does not ask.
 6. After Allow: wait for 1 s with no human input, bring the target window forward, check that the same element is still
    there, act. Element changed, or no quiet second within 20 s: refuse, and the lane asks again.
 
@@ -111,7 +112,8 @@ What stays open, plainly:
 
 - **Any program that itself holds Accessibility can skip our app or click for the human.** On the target Mac the fleet's
   usual terminal was found holding both permissions, so every lane started from it already has that reach. Until those
-  are off, this app protects careful lanes from mistakes; it does not contain a bad one. This is choice 2 below.
+  are off, this app protects careful lanes from mistakes; it does not contain a bad one. They go off before the
+  first real desktop run (choice 2 below).
 - **The signing key.** If `codesign` was given "Always Allow" on the key, any program of the same user can sign a
   changed app that macOS takes for ours. Choose "Allow" each time instead.
 - **The lane name is a claim.** A program that connects just when the human expects a lane could get the Start click. It
@@ -161,17 +163,17 @@ project, skhd.zig, says so; two Apple forum threads, 857997 and 721745, could no
 is needed for `codesign` to accept it. On macOS 27.3 the Accessibility switch becomes "System & App Protection
 Override" [S3]; nothing found says how it treats an app that is not notarized, so repeat W1 after that update.
 
-## Two choices for the human
+## Two choices the human made
 
-1. **Where the yes happens.** The goal says a DECIDE call. This spec proposes the app's own window for the first
-   version: the human is sitting there watching, it is less code, and no file can forge it. A DECIDE answer reaches the
-   app through files that any program of the same user can write. The DECIDE route comes later, for runs nobody watches
-   (A6).
-2. **The usual terminal's two permissions.** Off, or every lane in it can still see the screen and click without our
-   app. Known cost: recording a window with `screencapture` from a lane stops working. The calls that put the front app
-   back after browser work (`raise_app`, `lib/fleet_cdp_wake.py`, through System Events) may be affected; not tested.
-   If the answer is "off", a desktop launch refuses while the launching terminal still holds either one. If it is "leave
-   them on", the launch only warns, and "What stays open" holds in full.
+1. **Where the yes happens. Answered 2026-12-28 (decisions desk, Q1624 a)**: "In the app's own small window on screen
+   (Allow / Not now / Stop), next to what it is about to click. DECIDE approvals come later, for runs you don't watch".
+   Why: the human is sitting there watching, it is less code, and no file can forge it. A DECIDE answer reaches the app
+   through files that any program of the same user can write. The DECIDE route is A6.
+2. **The usual terminal's two permissions. Answered 2026-12-28 (decisions desk, Q1625 a)**: "Yes, off before the first
+   real desktop run. A desktop lane then refuses to start while they are on". The human turns them off; the kit only
+   looks. Why: with them on, every lane in that terminal can see the screen and click without our app. Known cost:
+   recording a window with `screencapture` from a lane stops working. The calls that put the front app back after
+   browser work (`raise_app`, `lib/fleet_cdp_wake.py`, through System Events) may be affected; not tested.
 
 ## Trust levels
 
@@ -195,8 +197,8 @@ from level 1 some actions come with no ask, so the app waits longer before it ta
 DECIDE approvals and trust levels 1 to 3; word lists; `scroll` (it can move sliders, so it would have to ask; Page Down
 does for now) and a separate "what is frontmost" tool (`screenshot` says it); drag, zoom, batches and app launching;
 clicking in the background while the human works in another app; more than one session; notarization, an installer and
-auto-update; a settings window; a hands-only tool list for the lane (its shell has no permission to borrow, once choice
-2 is "off").
+auto-update; a settings window; a hands-only tool list for the lane (its shell has no permission to
+borrow, once choice 2 is done).
 
 Browsers: the old "view only" limit belonged to Claude's built-in computer use and is gone. The app could click in a
 signed-in browser if `desktop.apps` names it. First runs stay out of the browser; most web work stays with the browser
@@ -230,7 +232,7 @@ Each part is 5 or less, has its own tests and refs #935. The order is a line: ea
 | A3 | `click`, with the gate, ask window and log | `hands/`, `lib/fleet_hands_mcp.py` | 5 | 5 |
 | A4 | `type`, `key` and the yield | `hands/`, `lib/fleet_hands_mcp.py` | 6 | 4 |
 | **W2** | **Watched run in TextEdit** (below) | results into this doc | | 2 |
-| A5 | Kit side: the desktop lane's MCP file adds the client with its lane and apps; the launch and `fleet desktop check` look at the launching terminal's two permissions (refuse or warn, by choice 2); refuse trust above 0; drop the B1 leftovers; short guide | `bin/fleet`, `bin/fleet-goal`, `bin/fleet-lifecycle`, `test/test_needs_desktop.sh`, new `docs/desktop-lane.md`, `README.md`, `INTERFACES.md` | 7, 8 | 4 |
+| A5 | Kit side: the desktop lane's MCP file adds the client with its lane and apps; the launch and `fleet desktop check` look at the launching terminal's two permissions (refuse while either is on, choice 2); refuse trust above 0; drop the B1 leftovers; short guide | `bin/fleet`, `bin/fleet-goal`, `bin/fleet-lifecycle`, `test/test_needs_desktop.sh`, new `docs/desktop-lane.md`, `README.md`, `INTERFACES.md` | 7, 8 | 4 |
 | A6 (later) | DECIDE approvals: the client opens the call from the text the app wrote; the app checks the recorded answer for that exact action, once | `hands/`, `lib/fleet_hands_mcp.py`, `lib/fleet_mesh.py` | own | 5 |
 | A7 (later) | Trust levels 1 to 3 and the consequential list | `hands/`, `bin/fleet` | own | 4 |
 
@@ -275,7 +277,7 @@ test mode.
 6. Typing: input stops it with the right count; a dropped connection does too; a key not on the list is refused; typed
    text is never in the log.
 7. Launch: the client is in the desktop lane's MCP file and in no other lane's; trust 1 is refused; a terminal that holds
-   a permission (faked) refuses or warns; the kept B1 refusals still hold.
+   a permission (faked) refuses; the kept B1 refusals still hold.
 8. `fleet stop` and park end the client process; `test/test_privacy.sh`.
 
 ## Rejected
