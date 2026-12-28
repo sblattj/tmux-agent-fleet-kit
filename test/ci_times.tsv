@@ -706,3 +706,4 @@ test_state_guard.py	90.0
 test_state_guard_update.sh	45.0
 test_roster_one_lock.py	55.0
 test_two_fleets_apart.py	120.0
+test_relay_reach_roles.py	17.0

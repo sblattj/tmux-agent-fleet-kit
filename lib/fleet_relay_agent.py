@@ -912,7 +912,51 @@ def _role_guard(verb):
     role_guard does for lane lifecycle."""
     role = os.environ.get("FLEET_ROLE") or ""
     if role not in ("", "route"):
-        raise AgentError("role %s can't %s (ROUTE or the human only)" % (role, verb))
+        raise AgentError("role %s can't %s; ask ROUTE (ROUTE or the human only)" % (role, verb))
+
+
+MORE_REACH = "give a peer more reach"  # what _role_guard names for every command that widens
+
+
+def _peer_gains(peer, files, kind, forward):
+    """Whether `relay peer` with these values gives this peer (its raw relay.json entry) more than it has now: files
+    turned on, marked personal (that lifts the automatic-forwarding gate), or more automatic forwarding taken."""
+    core = _core()
+    if files == "on" and peer.get("files", True) is not True:
+        return True
+    if kind == "personal" and peer.get("type") != "personal":
+        return True
+    if forward is None:
+        return False
+    on, only, _ = core._auto_forward_setting(peer)
+    rank = ("off", core.CALENDAR_ONLY, "on").index
+    return rank(forward) > rank(core.auto_forward_label({"auto_forward": on, "auto_forward_only": only}))
+
+
+def _calendar_past_list(self_type, peer):
+    """Whether a peer's calendar notice reaches INBOX although its list does not name INBOX: the calendar-only setting
+    lets that one notice past (fleet_relay.calendar_only), so entering it gives the peer something."""
+    core = _core()
+    on, only, _ = core._auto_forward_setting(peer)
+    cfg = {"self": {"type": self_type}, "peers": {"p": dict(peer, auto_forward=on, auto_forward_only=only)}}
+    allow = peer.get("allow")
+    return core.calendar_only(cfg, "p") and isinstance(allow, list) and core.CALENDAR_LANE not in allow
+
+
+def _join_gains(doc, peers):
+    """Whether `relay join --peer` gives any of `peers` more than relay.json `doc` (None: not written yet) gives it now:
+    a new peer, another key, or a lane its list does not have (on the default list: one that list does not have)."""
+    have = doc.get("peers") if isinstance(doc, dict) else None
+    have = have if isinstance(have, dict) else {}
+    for fleet, peer in peers.items():
+        prev = have.get(fleet)
+        if not isinstance(prev, dict) or prev.get("pub") != peer["pub"]:
+            return True
+        if "allow" in peer:
+            now = prev["allow"] if "allow" in prev else _core().default_allow()
+            if isinstance(now, list) and any(lane not in now for lane in peer["allow"]):  # else load_config refuses it
+                return True
+    return False
 
 
 def cmd_restart(argv):
@@ -1329,6 +1373,8 @@ def cmd_join(argv):
     endpoint = check_endpoint(a.endpoint)
     trust = _checked_trust(a.trust_ca_file)
     peers = dict(_parse_peer(p) for p in a.peer)
+    if peers and _join_gains(_read_json(core.config_path()), peers):
+        _role_guard(MORE_REACH)  # before any step writes a file
     results = []
 
     if a.no_tools:
@@ -1373,6 +1419,8 @@ def cmd_join(argv):
                 doc = json.load(f)
             if not isinstance(doc.get("peers"), dict):
                 doc["peers"] = {}  # a list, null or other non-object counts as empty, as load_config reads it (#336)
+            if _join_gains(doc, peers):  # again under the lock: a peer may have gone since the first look
+                _role_guard(MORE_REACH)
             joined, closed = {}, []
             for fleet, peer in peers.items():
                 prev = doc["peers"].get(fleet)
@@ -1502,6 +1550,8 @@ def cmd_peer(argv):
         if a.renamed_to is not None:  # the rename writes relay.json first; a later refusal could not undo it
             raise AgentError("--renamed-to can't be combined with --allow, --disallow or --allow-default; run them "
                              "one after the other")
+    if a.renamed_to is not None:  # settings kept by peer name would then apply to this peer
+        _role_guard(MORE_REACH)
     listed = a.allow if a.allow is not None else a.disallow
     names = _lane_list(listed) if listed is not None else None  # checked before anything is read or written
     cfg = core.load_config()  # refuses a broken relay.json before anything is written
@@ -1535,6 +1585,9 @@ def cmd_peer(argv):
             peer = (doc.get("peers") or {}).get(a.fleet)
             if not isinstance(peer, dict):
                 raise AgentError("peer %s left relay.json while this edit waited; nothing was written" % a.fleet)
+            self_type = (doc.get("self") or {}).get("type")
+            gains = _peer_gains(peer, a.files, a.type, a.auto_forward)
+            past = _calendar_past_list(self_type, peer)
             if a.files is not None:
                 peer["files"] = a.files == "on"
             if a.type is not None:
@@ -1546,6 +1599,8 @@ def cmd_peer(argv):
                     peer["auto_forward_only"] = core.CALENDAR_ONLY
                 else:
                     peer["auto_forward"] = a.auto_forward == "on"
+            if gains or (not past and _calendar_past_list(self_type, peer)):
+                _role_guard(MORE_REACH)
             _replace_config(cfg_path, doc)
         cfg = core.load_config()  # a running agent rereads relay.json on its next pump (#589); no restart
     record_exclusions_for_inspection(cfg)
@@ -1663,6 +1718,12 @@ def cmd_type(argv):
             cfg_path = core.config_path()
             with open(cfg_path) as f:
                 doc = json.load(f)
+            was = doc["self"].get("type")
+            peers = doc.get("peers") if isinstance(doc.get("peers"), dict) else {}
+            if (was == "personal" and a.type != "personal") or any(  # a company fleet gates no peer's auto forwarding
+                    isinstance(p, dict) and not _calendar_past_list(was, p) and _calendar_past_list(a.type, p)
+                    for p in peers.values()):
+                _role_guard(MORE_REACH)
             doc["self"]["type"] = a.type
             _replace_config(cfg_path, doc)
         cfg = core.load_config()  # a running agent takes self.type on its next pump, like a peer setting (#589)
