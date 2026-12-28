@@ -308,7 +308,7 @@ class PrLanes(As, unittest.TestCase):
 
     def test_names_that_a_kept_lane_cannot_have_do_not_stop_its_wake(self):
         for on in (False, True):
-            for status in ("live", "parked"):
+            for status in ("live", "parked", "done")[:2 + on]:  # PR lanes off, a lane that is done is launched again
                 with self.subTest(lanes=on, status=status):
                     self.on_codex(on)
                     self.edit_lane(self.owner(), status=status)

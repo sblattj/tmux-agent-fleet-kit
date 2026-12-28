@@ -1491,12 +1491,14 @@ NOT_USED = "note %s: %s has its tools already, so --tools is not used"
 
 
 def tools_for(key, cli, tools, dir_, lane, say):
-    """The names of --tools, checked for CLI. A PR's own LANE that is live or parked gets none of them, so names that its
-    CLI doesn't have are no reason to refuse: they are dropped here, with a note."""
+    """The names of --tools, checked for CLI. A PR's own LANE that nothing launches again (live or parked, and any
+    that is there while PR lanes are on) gets none of them, so names that its CLI doesn't have are no reason to refuse:
+    they are dropped here, with a note."""
     try:
         return check_tools(cli, tools, dir_)
     except ValueError:
-        if lane_status(lane) not in ("live", "parked") or _lanes().shared_role(lane):
+        status = lane_status(lane)
+        if not (status in ("live", "parked") or status and _lanes().checks_on()) or _lanes().shared_role(lane):
             raise
         say(NOT_USED % (key, lane))
         return None
