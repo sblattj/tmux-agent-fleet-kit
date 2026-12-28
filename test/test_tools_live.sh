@@ -253,8 +253,8 @@ opencode)
   # home's empty download cache that takes about a minute, as long as a reopen may take
   git init -q "$T/warm"; mkdir -p "$T/warm/.opencode/goals"; port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   ( cd "$T/warm" && exec "${BOXED[@]}" "$BIN" serve --hostname 127.0.0.1 --port "$port" --cors "$T/warm/" ) > "$T/out/warm.txt" 2>&1 &  # --cors only to name $T/
-  aside curl -sS --retry 60 --retry-delay 1 --retry-connrefused --max-time 240 -o "$T/out/warm.json" "http://127.0.0.1:$port/config" 2>> "$T/out/warm.txt" \
-    || echo "note: OpenCode was not ready before the first lane: $(tail -1 "$T/out/warm.txt")"
+  aside curl -sS --retry 60 --retry-delay 1 --retry-connrefused --max-time 240 -o /dev/null --stderr "$T/out/warm-curl.txt" "http://127.0.0.1:$port/config" \
+    || echo "note: OpenCode was not ready before the first lane: $(tail -1 "$T/out/warm-curl.txt")"
   reap_run_procs "$T/warm" ;;
 esac
 for v in HOME FLEET_STATE FLEET_CONFIG_DIR CODEX_HOME CLAUDE_CONFIG_DIR TMUX_TMPDIR; do
@@ -301,7 +301,7 @@ else echo "FAIL $CLI's fleet MCP server isn't shown to get the run's own setting
 rm -f "$T/run/human/out"
 case ${FLEET_TOOLS_LIVE_DRY:-} in
   '') ;;
-  hold) echo "UP $T"; aside bash -c 'sleep 3600; :' "$T/hold" ;;
+  hold) echo "UP $T"; aside bash -c 'exec -a "$0" sleep 3600' "$T/hold" ;;
   *) echo "PASS set up; no session was started"; exit 0 ;;
 esac
 aside "${BOXED[@]}" python3 "$HERE/tools_live.py" "$CLI" "$ONLY" "$T/"; rc=$?
