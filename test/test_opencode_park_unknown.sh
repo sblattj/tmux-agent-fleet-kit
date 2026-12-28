@@ -73,7 +73,6 @@ refused "the lane's own prompt is gone" ONE "can't be told apart"
 # ---- (2) the id is found but can't be written: tried again, then refused
 lock() { mkdir "$FLEET_STATE/roster.lock.d"; printf '%s\n' "$$" > "$FLEET_STATE/roster.lock.d/pid"; }
 unlock() { rm -f "$FLEET_STATE/roster.lock.d/pid"; rmdir "$FLEET_STATE/roster.lock.d"; }
-export FLEET_ROSTER_LOCK=mkdir
 lock; FLEET_ROSTER_LOCK_TIMEOUT=1 park ONE; unlock
 refused "a roster that can't be written" ONE "could not lock"
 

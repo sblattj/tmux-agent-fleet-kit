@@ -35,7 +35,7 @@ ctl=$(FAILS=0; t "inner" false; echo "inner_fails=$FAILS")
 t "control: a failing check prints FAIL and counts it" bash -c \
   'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
 
-# ---- shims: mv (the barrier) and, where the host has no flock(1) (macOS), a flock(1) twin on fcntl.flock
+# ---- shim: mv (the barrier)
 SHIM=$T/shim; mkdir -p "$SHIM"
 cat > "$SHIM/mv" <<'EOF'
 #!/bin/sh
@@ -56,32 +56,6 @@ esac
 exec /bin/mv "$@"
 EOF
 chmod +x "$SHIM/mv"
-if ! command -v flock >/dev/null 2>&1; then
-  cat > "$SHIM/flock" <<'EOF'
-#!/usr/bin/env python3
-# test shim for flock(1): `flock -w SECS FD` and `flock -u FD` on an fd inherited from the calling shell. The lock
-# belongs to the shared open file description, so it outlives this process, exactly as with flock(1).
-import fcntl, sys, time
-a = sys.argv[1:]
-if a[0] == "-u":
-    fcntl.flock(int(a[1]), fcntl.LOCK_UN); sys.exit(0)
-w = None
-if a[0] == "-w":
-    w = float(a[1]); a = a[2:]
-fd = int(a[0]); end = None if w is None else time.monotonic() + w
-while True:
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); sys.exit(0)
-    except BlockingIOError:
-        if end is not None and time.monotonic() >= end:
-            sys.exit(1)
-        time.sleep(0.05)
-EOF
-  chmod +x "$SHIM/flock"
-  FLOCK_NOTE="flock(1) shim on fcntl.flock (host has no flock)"
-else
-  FLOCK_NOTE="host flock(1)"
-fi
 export PATH="$SHIM:$PATH"
 
 tmux -L "$FLEET_TMUX_SOCKET" new-session -d -s rlock -n home 'sleep 600'
@@ -104,11 +78,11 @@ row_ok() { # name : the row is whole (name, cli and pane from its launch)
     "$FLEET_STATE/roster.json" >/dev/null 2>&1
 }
 
-race_launch() { # label kind n : n concurrent launches of different lanes; every row and the seed must survive
-  local label=$1 kind=$2 n=$3 i pids= rc=0
+race_launch() { # label n : n concurrent launches of different lanes; every row and the seed must survive
+  local label=$1 n=$2 i pids= rc=0
   seed; barrier "$n"
   for i in $(seq 1 "$n"); do
-    FLEET_ROSTER_LOCK=$kind "$FLEET" launch --no-proof --dir "$T" "R$i" prompt "$T/prompt.txt" > "$T/launch-R$i.out" 2>&1 &
+    "$FLEET" launch --no-proof --dir "$T" "R$i" prompt "$T/prompt.txt" > "$T/launch-R$i.out" 2>&1 &
     pids="$pids $!"
   done
   for i in $pids; do wait "$i" || rc=1; done
@@ -118,17 +92,21 @@ race_launch() { # label kind n : n concurrent launches of different lanes; every
   for i in $(seq 1 "$n"); do t "$label: row R$i survives whole" row_ok "R$i"; done
   t "$label: the untouched SEED row survives" jq -e '.SEED.session_id == "s0"' "$FLEET_STATE/roster.json"
   t "$label: no lock left behind" test ! -e "$FLEET_STATE/roster.lock.d"
-  nobarrier; kill_lanes
+  nobarrier
 }
 
-# ---- 1. the issue's failure case: N concurrent merges of different rows, on both lock mechanisms
-race_launch "3 launches, mkdir lock" mkdir 3
-race_launch "3 launches, flock ($FLOCK_NOTE)" flock 3
+# ---- 1. the issue's failure case: N concurrent merges of different rows
+race_launch "3 launches" 3
+# issue #1114: the tmux server and the lanes that a launch leaves running don't have the lock
+t "3 launches: nothing left running holds the lock" python3 -c 'import fcntl, os, sys
+for p in sys.argv[1:]: fcntl.flock(os.open(p, os.O_RDONLY), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$FLEET_STATE" "$FLEET_STATE/roster.lock"
+
+kill_lanes
 
 # ---- 2. a delete (fleet forget) racing a merge (fleet launch): the forgotten row stays gone, the new row stays
 seed; barrier 2
-FLEET_ROSTER_LOCK=mkdir "$FLEET" forget SEED > "$T/forget.out" 2>&1 & fp=$!
-FLEET_ROSTER_LOCK=mkdir "$FLEET" launch --no-proof --dir "$T" R9 prompt "$T/prompt.txt" > "$T/launch-R9.out" 2>&1 & lp=$!
+"$FLEET" forget SEED > "$T/forget.out" 2>&1 & fp=$!
+"$FLEET" launch --no-proof --dir "$T" R9 prompt "$T/prompt.txt" > "$T/launch-R9.out" 2>&1 & lp=$!
 wait "$fp"; frc=$?; wait "$lp"; lrc=$?
 t "forget vs launch: both exit 0" test "$frc$lrc" = 00
 t "forget vs launch: the barrier held both writes" test "$(wc -l < "$ROSTER_TEST_BARRIER/pauses.log")" -ge 2
@@ -136,53 +114,55 @@ t "forget vs launch: the forgotten SEED row stays gone" jq -e 'has("SEED") | not
 t "forget vs launch: the launched R9 row survives whole" row_ok R9
 nobarrier; kill_lanes
 
-# ---- 3. mkdir lock: a live holder makes a writer fail within its bound and write nothing; a dead one is taken over
+# ---- 3. an older kit's lock, a folder: a live holder makes a writer fail within its bound and write nothing; a dead one is taken over
 seed; mkdir "$FLEET_STATE/roster.lock.d"
 sleep 60 & holder=$!; HOLDERS="$HOLDERS $holder"
 printf '%s\n' "$holder" > "$FLEET_STATE/roster.lock.d/pid"
 before=$(cat "$FLEET_STATE/roster.json")
-out=$(FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=1 "$FLEET" forget SEED 2>&1); rc=$?
-t "live mkdir holder: forget fails" test "$rc" != 0
-t "live mkdir holder: the error names the lock and its holder" bash -c \
+out=$(FLEET_ROSTER_LOCK_TIMEOUT=1 "$FLEET" forget SEED 2>&1); rc=$?
+t "live older holder: forget fails" test "$rc" != 0
+t "live older holder: the error names the lock and its holder" bash -c \
   'printf "%s" "$1" | grep -q "could not lock .*held by pid $2"' _ "$out" "$holder"
-eq "live mkdir holder: roster unchanged" "$(cat "$FLEET_STATE/roster.json")" "$before"
-t "live mkdir holder: its lock is left alone" test "$(cat "$FLEET_STATE/roster.lock.d/pid")" = "$holder"
-out=$(FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=1 python3 "$ROOT/lib/fleet_roster.py" merge PY '{"cli":"codex"}' 2>&1); rc=$?
-t "live mkdir holder: a Python writer waits on the same lock and fails" test "$rc" != 0
-t "live mkdir holder: the Python writer wrote nothing" jq -e 'has("PY") | not' "$FLEET_STATE/roster.json"
+eq "live older holder: roster unchanged" "$(cat "$FLEET_STATE/roster.json")" "$before"
+t "live older holder: its lock is left alone" test "$(cat "$FLEET_STATE/roster.lock.d/pid")" = "$holder"
+out=$(FLEET_ROSTER_LOCK_TIMEOUT=1 python3 "$ROOT/lib/fleet_roster.py" merge PY '{"cli":"codex"}' 2>&1); rc=$?
+t "live older holder: a Python writer waits on the same lock and fails" test "$rc" != 0
+t "live older holder: the Python writer wrote nothing" jq -e 'has("PY") | not' "$FLEET_STATE/roster.json"
 { kill "$holder"; wait "$holder"; } 2>/dev/null
-out=$(FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=5 "$FLEET" forget SEED 2>&1); rc=$?
-t "dead mkdir holder: forget takes the stale lock over and succeeds" test "$rc" = 0
-t "dead mkdir holder: it says it took a stale lock over" bash -c 'printf "%s" "$1" | grep -q "took over a stale roster lock"' _ "$out"
-t "dead mkdir holder: the row is gone" jq -e 'has("SEED") | not' "$FLEET_STATE/roster.json"
-t "dead mkdir holder: no lock left behind" test ! -e "$FLEET_STATE/roster.lock.d"
+out=$(FLEET_ROSTER_LOCK_TIMEOUT=5 "$FLEET" forget SEED 2>&1); rc=$?
+t "dead older holder: forget takes the stale lock over and succeeds" test "$rc" = 0
+t "dead older holder: it says it took a stale lock over" bash -c 'printf "%s" "$1" | grep -q "took over a stale roster lock"' _ "$out"
+t "dead older holder: the row is gone" jq -e 'has("SEED") | not' "$FLEET_STATE/roster.json"
+t "dead older holder: no lock left behind" test ! -e "$FLEET_STATE/roster.lock.d"
 seed; mkdir "$FLEET_STATE/roster.lock.d"  # a holder that died between mkdir and writing its pid
-out=$(FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=10 FLEET_ROSTER_LOCK_NOPID_SECS=1 "$FLEET" forget SEED 2>&1); rc=$?
-t "pid-less mkdir lock: taken over after its grace (1 s here, FLEET_ROSTER_LOCK_NOPID_SECS)" test "$rc" = 0
-t "pid-less mkdir lock: the row is gone" jq -e 'has("SEED") | not' "$FLEET_STATE/roster.json"
+out=$(FLEET_ROSTER_LOCK_TIMEOUT=10 FLEET_ROSTER_LOCK_NOPID_SECS=1 "$FLEET" forget SEED 2>&1); rc=$?
+t "pid-less older lock: taken over after its grace (1 s here, FLEET_ROSTER_LOCK_NOPID_SECS)" test "$rc" = 0
+t "pid-less older lock: the row is gone" jq -e 'has("SEED") | not' "$FLEET_STATE/roster.json"
 
-# ---- 4. flock: a held lock makes bash and Python writers fail within their bound and write nothing
+# ---- 4. a held system lock makes bash and Python writers fail within their bound and write nothing
 seed
-( eval 'exec 7>"$FLEET_STATE/roster.lock"'; flock -w 5 7 && { : > "$T/flock-held"; sleep 60; } ) & holder=$!
+python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1], "w"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(60)' \
+  "$FLEET_STATE/roster.lock" "$T/flock-held" & holder=$!
 HOLDERS="$HOLDERS $holder"
 for i in $(seq 1 50); do [ -e "$T/flock-held" ] && break; sleep 0.1; done
 t "flock holder: control: the holder has the lock" test -e "$T/flock-held"
 before=$(cat "$FLEET_STATE/roster.json")
-out=$(FLEET_ROSTER_LOCK=flock FLEET_ROSTER_LOCK_TIMEOUT=1 "$FLEET" forget SEED 2>&1); rc=$?
+out=$(FLEET_ROSTER_LOCK_TIMEOUT=1 "$FLEET" forget SEED 2>&1); rc=$?
 t "flock holder: forget fails" test "$rc" != 0
 t "flock holder: the error names the lock" bash -c 'printf "%s" "$1" | grep -q "could not lock"' _ "$out"
-out=$(FLEET_ROSTER_LOCK=flock FLEET_ROSTER_LOCK_TIMEOUT=1 python3 "$ROOT/lib/fleet_roster.py" merge PY '{"cli":"codex"}' 2>&1); rc=$?
+out=$(FLEET_ROSTER_LOCK_TIMEOUT=1 python3 "$ROOT/lib/fleet_roster.py" merge PY '{"cli":"codex"}' 2>&1); rc=$?
 t "flock holder: a Python writer waits on the same lock and fails" test "$rc" != 0
 eq "flock holder: roster unchanged" "$(cat "$FLEET_STATE/roster.json")" "$before"
 { pkill -P "$holder"; kill "$holder"; wait "$holder"; } 2>/dev/null
-t "flock released: forget succeeds" env FLEET_ROSTER_LOCK=flock FLEET_ROSTER_LOCK_TIMEOUT=5 "$FLEET" forget SEED
+t "flock released: forget succeeds" env FLEET_ROSTER_LOCK_TIMEOUT=5 "$FLEET" forget SEED
 
 # ---- 5. Python writers: merge keeps the other rows and fields, del drops one row
 seed
-for kind in mkdir flock; do
-  t "python merge ($kind) exits 0" env FLEET_ROSTER_LOCK=$kind python3 "$ROOT/lib/fleet_roster.py" merge SEED "{\"note$kind\":1}"
+for k in A B; do
+  t "python merge $k exits 0" python3 "$ROOT/lib/fleet_roster.py" merge SEED "{\"note$k\":1}"
 done
-t "python merge: both patches landed, other fields kept" jq -e '.SEED.notemkdir == 1 and .SEED.noteflock == 1 and .SEED.session_id == "s0"' "$FLEET_STATE/roster.json"
+t "python merge: both patches landed, other fields kept" jq -e '.SEED.noteA == 1 and .SEED.noteB == 1 and .SEED.session_id == "s0"' "$FLEET_STATE/roster.json"
 t "python del exits 0" python3 "$ROOT/lib/fleet_roster.py" del SEED
 t "python del: the row is gone" jq -e 'has("SEED") | not' "$FLEET_STATE/roster.json"
 t "python: no lock left behind" test ! -e "$FLEET_STATE/roster.lock.d"

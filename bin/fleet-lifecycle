@@ -2682,6 +2682,8 @@ cmd_tick() {
   elif [ "${FLEET_TICK_READONLY:-}" != 1 ] && ls "$STATE"/pause-held/*.json >/dev/null 2>&1; then
     FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_pause.py" tick >&2 || true
   fi
+  # issue #1114: the file a roster writer left when it was killed in the middle of a write; on stderr, so --json stays JSON
+  [ "${FLEET_TICK_READONLY:-}" = 1 ] || python3 -ISB "$HERE/../lib/fleet_roster_lock.py" clear "$STATE" >&2 || true
   if [ -n "$hooks_only" ]; then
     # issue #787: the schedule's tick-hooks job (lib/fleet_schedule.py, every 120 s). Only the clock work: the RECHECK of
     # holds on ROUTE, then the tick hooks, the approval-dialog alert and the relay restart (pyh tick-hooks). No table, no park, no roster pass;

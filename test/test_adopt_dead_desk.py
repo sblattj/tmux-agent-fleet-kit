@@ -367,7 +367,7 @@ class Approvals(Jobs):
         lock = self.state / "roster.lock.d"
         lock.mkdir()
         (lock / "pid").write_text(str(os.getpid()))
-        rc, out = self.adopt("--pid", str(new), FLEET_ROSTER_LOCK="mkdir", FLEET_ROSTER_LOCK_TIMEOUT="1")
+        rc, out = self.adopt("--pid", str(new), FLEET_ROSTER_LOCK_TIMEOUT="1")
         print("verdict adopt with the roster locked: rc=%d %r" % (rc, out))
         (lock / "pid").unlink()
         lock.rmdir()

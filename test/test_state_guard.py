@@ -756,7 +756,9 @@ class Lint(unittest.TestCase):
             if rel.endswith(".py") or re.match(r"#!.*python", body):
                 name = os.path.basename(rel)[:-3] if rel.endswith(".py") else rel
                 text[name] = (rel, body)
-                imports[name] = [m for n in ast.parse(body).body if isinstance(n, (ast.Import, ast.ImportFrom))
+                top = ast.parse(body).body  # fleet_roster_lock.py also runs as text, so its import is under an if
+                top += [x for n in top if isinstance(n, ast.If) and "'__file__'" in ast.unparse(n.test) for x in n.body]
+                imports[name] = [m for n in top if isinstance(n, (ast.Import, ast.ImportFrom))
                                  for m in ([a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""])]
         self.assertGreater(len(text), 200)
 
@@ -797,7 +799,7 @@ class Lint(unittest.TestCase):
     def test_every_guarded_file_loads_on_its_own(self):
         """A file loaded by its path, or run with python -I, has no lib/ on sys.path and still finds the guard."""
         files = [rel for rel in tracked("lib") if rel.endswith(".py")
-                 and re.search(r"^import fleet_state_guard", open(os.path.join(ROOT, rel), encoding="utf-8").read(), re.M)]
+                 and re.search(r"^ *import fleet_state_guard", open(os.path.join(ROOT, rel), encoding="utf-8").read(), re.M)]
         self.assertGreater(len(files), 60)
         code = ("import sys, importlib.util as u\n"
                 "s = u.spec_from_file_location('loaded_alone', sys.argv[1]); m = u.module_from_spec(s)\n"

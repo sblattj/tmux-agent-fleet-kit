@@ -33,7 +33,7 @@ t "control: AGAIN's session is there" made AGAIN
 tick_locked() { # jq-filter: a tick finds the id while the roster is locked, the filter changes the row, the lock goes
   local i asked=1
   mkdir "$FLEET_STATE/roster.lock.d"; printf '%s\n' "$$" > "$FLEET_STATE/roster.lock.d/pid"
-  FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=180 "$FLEET" tick >/dev/null 2>"$T/tick.err" & waiter=$!
+  FLEET_ROSTER_LOCK_TIMEOUT=180 "$FLEET" tick >/dev/null 2>"$T/tick.err" & waiter=$!
   for i in $(seq 1 600); do
     if grep -q "/session/ses_MINE$(row AGAIN port)/message" "$FLEET_STATE/oc-gets" 2>/dev/null; then asked=0; break; fi
     kill -0 "$waiter" 2>/dev/null || break

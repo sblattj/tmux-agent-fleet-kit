@@ -456,9 +456,6 @@ test_roles_parked_desks.sh	72.0
 test_roles_settings.py	5.3
 test_roles_tick_hooks.py	8.7
 test_roster_lock.sh	32.5
-test_roster_lock_frozen_taker.sh	23.6
-test_roster_lock_reused_pid.sh	66.0
-test_roster_lock_takeover.sh	33.6
 test_route_trim_moved.py	0.5
 test_rules_env.py	5.2
 test_rules_live.sh	0.0
@@ -707,3 +704,4 @@ test_outbox_backups.py	23.5
 test_outbox_restore.py	136.8
 test_state_guard.py	90.0
 test_state_guard_update.sh	45.0
+test_roster_one_lock.py	55.0
