@@ -856,7 +856,7 @@ def can_save(host, owner, scopes):
     """Raise, before any sign-in, when the token this run would get could not be saved."""
     active = active_or_none(host)
     if not active:
-        no_old_entries(host)
+        no_old_entries(host, owner)
     why = names.gh_refuses(scopes.split()) if active.lower() in ("", owner.lower()) else ""
     if why:
         raise StepError(why)
@@ -897,10 +897,11 @@ def keychain_has(host):
     return rc == 0
 
 
-def no_old_entries(host):
+def no_old_entries(host, owner):
     """A first save writes the keychain entry gh reads for the active account. One that is there already belongs to
-    another gh config dir or to an old login: never written over."""
-    if keychain_has(host):
+    another gh config dir or to an old login: never written over. A Linux keyring is only reachable through gh, which
+    says whether it has owner's token or an active one, not whether it has another account's."""
+    if keychain_has(host) if has_keychain() else gh_token(host, owner) or gh_token(host, ""):
         raise StepError("gh has no account on %s here, but the keychain has an entry gh:%s from another gh config or an "
                         "old login; nothing was saved" % (host, host))
 
@@ -932,11 +933,11 @@ def undo_hosts(host, path, was):
     are gone or cut short, as after a half write, come back. With neither, it is the bytes from before."""
     data, mode = was
     now = read_hosts(path)[0]
-    if now is None or now == data:
+    if now == data:
         return
     before = host_blocks(data or b"")
     after = dict(before)
-    for k, v in host_blocks(now).items():
+    for k, v in host_blocks(now or b"").items():
         if k != host.lower() and v.strip() and not before.get(k, "").startswith(v):
             after[k] = v
     if after != before:
@@ -993,7 +994,7 @@ def undo_first(host, owner, tok, path, hosts):
 
 def store_first(host, owner, tok):
     """The first account on host: gh saves the token and makes owner active. All of it or nothing."""
-    no_old_entries(host)
+    no_old_entries(host, owner)
     path = os.path.realpath(os.path.join(gh_config_dir(), "hosts.yml"))
     hosts = read_hosts(path)
     try:
@@ -1296,7 +1297,7 @@ def device_flow(tab, host, owner, scopes, sudo=None):
         raise StepError("the new token answers as %s, not %s; discarded" % (login or "nobody", owner))
     if not active and login != owner:  # gh saves it under GitHub's spelling, and finds it only under that one
         tok = None
-        raise StepError("GitHub spells this login %s; run it again with --owner %s" % (login, login))
+        raise StepError("GitHub spells this login %s, not %s; correct the owner (git-hosts.json or --owner)" % (login, owner))
     store_token(host, owner, tok)
     tok = None
     res = {"ok": True, "login": login, "scopes": scopes.replace(" ", ",")}

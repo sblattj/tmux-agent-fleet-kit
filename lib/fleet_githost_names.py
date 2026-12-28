@@ -12,7 +12,7 @@ import subprocess
 # before the short code of the enterprise (mona-cat_octo, octo_admin):
 # https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/iam-configuration-reference/username-considerations-for-external-authentication
 LOGIN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}"
-HOST = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?::[0-9]{1,5})?"
+HOST = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
 
 SCOPE = r"[a-z][a-z0-9_]*(?::[a-z][a-z0-9_]*)?"
 SCOPE_CHARS = 39  # GitHub's longest is under 30; a pasted token is 40 or more

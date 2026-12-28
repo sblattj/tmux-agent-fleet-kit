@@ -648,7 +648,7 @@ def _decide_call(e, mode, why, scopes=()):
         e["host"], e["owner"], e["host"], " with the scopes %s" % " ".join(scopes) if scopes else "",
         "renewed" if mode == "renew" else "restored", why)
     q = A._clean("question", q, 400)
-    head = q.split(" could not ")[0] + " could not "
+    head = "".join(q.partition(" could not ")[:2])  # all of q when a long list of scopes cut it before that
     for d in A.mesh.decisions():
         if d.get("status") == "open" and str(d.get("question") or "").startswith(head):
             return d.get("id"), "already open"

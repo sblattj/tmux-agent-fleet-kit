@@ -14,7 +14,7 @@
 ### Fixed
 
 - The GitHub sign-in accepts every real login (fixes #1179). Names with an underscore, which GitHub gives accounts managed by a company (`mona-cat_octo`), were refused. The PR sweep's `account` setting and the probe's reading of GitHub links had the same fault.
-- The GitHub sign-in can save the first token on a machine where gh has no account yet (fixes #1179). gh saves it its own way and that account becomes the active one. If the save fails half way, it is taken out again, and the message names anything that could not be. It isn't tried when the keychain has an entry for that host already: another gh config, or an old login, owns it. A machine that has an active account keeps it, as before.
+- The GitHub sign-in can save the first token on a machine where gh has no account yet (fixes #1179). gh saves it its own way and that account becomes the active one. If the save fails half way, it is taken out again, and the message names anything that could not be. It isn't tried when the keychain has an entry for that host already: another gh config, or an old login, owns it. In a Linux keyring only that login's entry and the active one can be seen. A machine that has an active account keeps it, as before.
 
 ## v1.0.49 (2026-12-26)
 

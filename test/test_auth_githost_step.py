@@ -735,6 +735,19 @@ class StepCase(unittest.TestCase):
                     self.assertEqual(f.read(), "older")
                 os.remove(p)
 
+    def test_a_linux_keyring_entry_from_another_config_is_never_written_over(self):
+        for name in (HOST + "__alice", HOST + "__"):
+            with self.subTest(entry=name), mock.patch.object(S, "has_keychain", return_value=False):
+                self.no_account("")
+                self.knows("alice")
+                p = self.old_entry(name)
+                with self.assertRaisesRegex(S.StepError, "nothing was saved"):
+                    S.store_token(HOST, "alice", self.srv.token)
+                self.assertNotIn("auth login", self.calls())
+                with open(p) as f:
+                    self.assertEqual(f.read(), "older")
+                os.remove(p)
+
     def test_a_keychain_that_does_not_answer_is_not_an_empty_one(self):
         self.no_account("")
         with mock.patch.dict(os.environ, FAKE_SECURITY_MUTE="36"), \
@@ -763,7 +776,7 @@ class StepCase(unittest.TestCase):
     def test_a_first_save_under_another_spelling_leaves_nothing(self):
         self.no_account("")
         tab = FakeTab(self.srv, login="Alice")
-        with self.assertRaisesRegex(S.StepError, "GitHub spells this login alice; run it again with --owner alice"):
+        with self.assertRaisesRegex(S.StepError, "GitHub spells this login alice, not Alice; correct the owner"):
             S.device_flow(tab, HOST, "Alice", S.DEFAULT_SCOPES)
         self.assertNotIn("auth login", self.calls())
         with self.assertRaisesRegex(S.StepError, "nothing was kept"):
@@ -799,6 +812,10 @@ class StepCase(unittest.TestCase):
         S.undo_hosts(HOST, p, (self.OTHER.encode(), 0o600))
         with open(p) as f:
             self.assertEqual(f.read(), self.OTHER + new)
+        os.remove(p)  # the whole file is gone
+        S.undo_hosts(HOST, p, (self.OTHER.encode(), 0o600))
+        with open(p) as f:
+            self.assertEqual(f.read(), self.OTHER)
 
     def test_a_save_that_hangs_is_a_plain_failure(self):
         self.no_account("")
@@ -852,7 +869,7 @@ class StepCase(unittest.TestCase):
         self.assertFalse(S.ensure_user_in_hosts(HOST, "123"))
 
     def test_an_unsafe_host_is_refused(self):
-        for h in ('github.com" -a "x', "github.com\n", "a/b", "-x", "a b", "github.com;id", "a\"b", "a:b", "a:1:2"):
+        for h in ('github.com" -a "x', "github.com\n", "a/b", "-x", "a b", "github.com;id", "a\"b", "a:b", "ghe.example.com:8443"):
             r = self.main_result("confirm", "--owner=alice", "--host=" + h)
             self.assertFalse(r["ok"], h)
             self.assertIn("--host", r["reason"], h)
@@ -1583,7 +1600,7 @@ class RealGhFirstAccountCase(unittest.TestCase):
         for text in ("github.localhost:\n  - [\n", "github.localhost:\n    git_protocol: ssh\n"):
             with self.subTest(hosts=text):
                 self.write_hosts(text)
-                with self.assertRaisesRegex(S.StepError, "gh could not say which accounts it has"):
+                with self.assertRaisesRegex(S.StepError, "could not say which accounts|has accounts on .* but no active"):
                     S.store_token(REAL_HOST, "mona_octo", self.TOK)
                 with open(self.hosts) as f:
                     self.assertEqual(f.read(), text)

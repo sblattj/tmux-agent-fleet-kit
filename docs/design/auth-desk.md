@@ -185,7 +185,8 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
   one), and O becomes the active account. When the save does not finish, the step takes out what it wrote: the new
   keychain entries and H's lines in hosts.yml. What it can't take out, it names. gh giving no answer, or having
   accounts with none active, is not "no account": nothing is saved then. Nor is it when the keychain has an entry
-  gh:H already: another gh config dir, or an old login, owns that one.
+  gh:H already: another gh config dir, or an old login, owns that one. In a Linux keyring only O's entry and the
+  active one can be seen, through gh.
 - **No switch window.** Once gh has an account on a host, the active one never changes, not even for a moment, because
   other lanes run gh at the same time. A step minting for the account that is already active may use `gh auth login --with-token` (token on
   stdin). For any other account it never uses login followed by `gh auth switch`: it writes the token where gh keeps a

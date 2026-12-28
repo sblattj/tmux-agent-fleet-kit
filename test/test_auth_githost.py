@@ -970,6 +970,16 @@ class GitHostCase(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("WARN the token names no rights", out)
 
+    def test_a_long_list_still_finds_its_open_call(self):
+        self.config(self.entry(injector=False))
+        self.token("alice", alive=False)
+        ask = "repo,read:org," + ",".join("scope_number_%d_long" % i for i in range(20))
+        for _ in range(2):
+            rc, out = self.restore("--scopes", ask)
+            self.assertEqual((rc, len(self.decisions())), (1, 1), out)
+        self.assertNotIn("nothing was written", out)
+        self.assertEqual(len(self.rows("token-restore")), 2)
+
     def test_what_a_host_calls_a_scope_never_reaches_the_screen_or_the_log_unchecked(self):
         import fleet_githost_names as N
         pasted = "gho_" + "Zz9" * 12
