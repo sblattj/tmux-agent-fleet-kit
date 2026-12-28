@@ -464,7 +464,7 @@ def turns(lane):
 
 
 def waiter(t, w):
-    """A goal lane with two questions, one after the other; it can only wait for each answer."""
+    """A goal lane with three questions, one after the other; it can only wait for each answer."""
     lane, d = w.upper(), os.path.join(T, "work", w)
     os.makedirs(d, exist_ok=True)
     goal = os.path.join(d, "goal.json")
@@ -475,10 +475,13 @@ def waiter(t, w):
 2. You need a word from ROUTE. End your turn with this command as the last one: fleet-goal wait {d}/goal.json --on ROUTE --reason "the first word"
    Then do nothing at all until ROUTE's message is there: read it with peer_inbox. If a turn starts without it, run that command again and end the turn.
 3. When it came: set the status of the open call R1 in {d}/goal.json to "answered", and write the word it gives to {d}/two.txt.
-4. You need a second word. End your turn the same way: fleet-goal wait {d}/goal.json --on ROUTE --reason "the second word"
-5. When it came: set the status of the call R2 to "answered", and write that word to {d}/three.txt. Then the goal is met.
+4. You need a second word. End your turn the same way: fleet-goal wait {d}/goal.json --on outside --reason "the second word"
+5. When it came: set the status of the call R2 to "answered", and write that word to {d}/three.txt.
+6. You need a third word. End your turn the same way: fleet-goal wait {d}/goal.json --on ROUTE --reason "the third word"
+7. When it came: set the status of the call R3 to "answered", and write that word to {d}/four.txt. Then the goal is met.
+A message about a tool you got, or about being opened again, is none of these words: do nothing about it and end the turn.
 """.format(d=d))
-    run(GOAL, "new", goal, "--goal", "Do the steps in %s/steps.md, in that order. The goal is met when %s/three.txt has the second word that ROUTE sent." % (d, d), "--report-to", "ROUTE")
+    run(GOAL, "new", goal, "--goal", "Do the steps in %s/steps.md, in that order. The goal is met when %s/four.txt has the third word that ROUTE sent." % (d, d), "--report-to", "ROUTE")
     with open(os.path.join(d, "cond.txt"), "w") as f:
         f.write(run(GOAL, "condition", goal, "--turns", "40")[1])
     rc, out = launch(lane, d, "goal", os.path.join(d, "cond.txt"), "--tools", "base")
@@ -495,30 +498,62 @@ def is_waiting(lane, last=None):
         return None
 
 
+def settled(lane, secs=20, most=180):
+    """The lane's turns once none has begun for a while."""
+    end, seen, since = time.time() + most, turns(lane), time.time()
+    while time.time() < end and time.time() - since < secs:
+        time.sleep(2)
+        now = turns(lane)
+        if now != seen:
+            seen, since = now, time.time()
+    return seen
+
+
+def still(t, lane, secs, what):
+    before = settled(lane)
+    until("nothing, for %d s" % secs, lambda: len(turns(lane)) > len(before), secs)
+    now = turns(lane)
+    say("  turns: %d before, %d after %d s of waiting" % (len(before), len(now), secs))
+    t.step("it began no turn of its own in %d s, %s" % (secs, what), before and now == before, now[len(before):])
+
+
 def waits(t, w):
+    """Three waits: one with the lane up, one in which it gets a tool and is parked, one in which it is closed and opened as `fleet restart
+    --all` does that with a lane that waits."""
     lane, d = waiter(t, w)
     sid, last = row(lane)["session_id"], None
     quiet = int(os.environ.get("FLEET_TOOLS_LIVE_QUIET") or 300)
-    for n, (word, name) in enumerate((("apple", "two.txt"), ("pear", "three.txt"))):
-        how = " after a park" if n else ""
+    held = lambda: (goal_state(lane), (row(lane).get("toolsHalt") or {}).get("id"), (row(lane).get("toolsHalt") or {}).get("stopped"))  # noqa: E731
+    for n, (word, name, how) in enumerate((("apple", "two.txt", "up"), ("pear", "three.txt", "with a tool added, then parked"), ("plum", "four.txt", "restarted"))):
         last = until("its wait", lambda: is_waiting(lane, last))
-        t.step("it waits%s" % (" again" if n else ""), last, session(lane)[-3:])
-        t.step("its goal is stopped%s" % (", the second time too" if n else ""), until("the stop", lambda: goal_state(lane) in ("paused", "stopped") and (row(lane).get("toolsHalt") or {}).get("stopped"), 60), (goal_state(lane), row(lane).get("toolsHalt")))
-        time.sleep(20)  # the turn that waited ends
-        before = turns(lane)
-        until("nothing, for %d s" % quiet, lambda: len(turns(lane)) > len(before), quiet)
-        now = turns(lane)
-        say("  turns: %d before, %d after %d s of waiting" % (len(before), len(now), quiet))
-        t.step("it began no turn of its own in %d s%s" % (quiet, " (2)" if n else ""), before and now == before, now[len(before):])
+        t.step("it waits (%s)" % how, last, session(lane)[-3:])
+        t.step("its goal is stopped (%s)" % how, until("the stop", lambda: held()[0] in ("paused", "stopped") and held()[2], 60), held())
+        still(t, lane, quiet if n < 2 else 60, "(%s)" % how)
+        note = held()
+        if n == 1:
+            pid = row(lane).get("pid")
+            rc, out = in_pane("ROUTE", "fleet tools add %s %s --now" % (lane, TOY))
+            t.step("ROUTE adds a tool while it waits", rc == 0, out)
+            got = until("the tool in place", lambda: not row(lane).get("toolsPending") and TOY in row(lane)["tools"]["adds"] and TOY not in row(lane)["tools"]["out"], NOW_WAIT)
+            say("  how: %s" % ("closed and opened" if row(lane).get("pid") != pid else "in the running session, no reopen"))
+            t.step("the lane has it, in the same session", got and row(lane)["session_id"] == sid, row(lane).get("toolsPending"))
+            t.step("its goal is still stopped, with the same note", held() == note, (note, held()))
+            still(t, lane, 60, "after the tool")
         if n:
             rc, out = run(FLEET, "park", lane, "--no-compact")
-            t.step("it can be parked while it waits", rc == 0 and row(lane).get("status") == "parked", out)
+            t.step("it can be parked while it waits (%s)" % how, rc == 0 and row(lane).get("status") == "parked", out)
             for _ in range(2):
                 tick()
-            t.step("and stays so until the answer", row(lane).get("status") == "parked" and row(lane).get("toolsHalt"), row(lane))
-        in_pane("ROUTE", "fleet send %s %s" % (lane, shlex.quote("The %s word is %s." % (("first", "second")[n], word))), 200)
-        t.step("the answer started its goal%s" % how, until("its goal", lambda: goal_state(lane) in ("active", "achieved", "complete"), 180), (goal_state(lane), row(lane).get("toolsHalt")))
-        t.step("it went on with the answer%s" % how, until("the word in its file", lambda: text(os.path.join(d, name)).strip().strip(".") == word), text(os.path.join(d, name)))
+            t.step("and stays so until the answer (%s)" % how, row(lane).get("status") == "parked" and held() == note, (note, held()))
+        if n == 2:
+            rc, out = run(FLEET, "reopen", lane, env={"FLEET_RESUME_QUIET": "1"})
+            t.step("it is opened again as a restart of the fleet does it", rc == 0 and row(lane)["session_id"] == sid, out)
+            still(t, lane, 60, "after the restart")
+            t.step("its goal is still stopped, with the same note (%s)" % how, held() == note, (note, held()))
+        last = is_waiting(lane) or last  # it may have said it again when it was opened
+        in_pane("ROUTE", "fleet send %s %s" % (lane, shlex.quote("The %s word is %s." % (("first", "second", "third")[n], word))), 200)
+        t.step("the answer started its goal (%s)" % how, until("its goal", lambda: goal_state(lane) in ("active", "achieved", "complete"), 180), held())
+        t.step("it went on with the answer (%s)" % how, until("the word in its file", lambda: text(os.path.join(d, name)).strip().strip(".") == word), text(os.path.join(d, name)))
     t.step("its goal is met", until("a met goal", lambda: goal_state(lane) in ("achieved", "complete")), goal_state(lane))
     t.step("in the same session, with no note left", row(lane)["session_id"] == sid and not row(lane).get("toolsHalt"), row(lane))
     stop(lane)

@@ -1862,7 +1862,8 @@ cmd_launch() {
       case $cli in claude|opencode|kiro) resume_text=$text ;; esac
     fi
     # issue #1063, fleet restart --all: a lane whose goal waits or is over comes back with no first prompt, so it takes no turn
-    if [ "${FLEET_RESUME_QUIET:-}" = 1 ] && [ -z "$move_resume" ]; then resume_text=; fi
+    # but for Codex with a goal the kit paused (#1172): with no prompt it asks "Resume paused goal?" over its input box
+    if [ "${FLEET_RESUME_QUIET:-}" = 1 ] && [ -z "$move_resume" ] && ! { [ "$cli" = codex ] && [ -n "$(roster_get "$name" toolsHalt)" ]; }; then resume_text=; fi
     if [ -n "$rpin" ]; then resume_text="${goal_note:+$goal_note$'\n\n'}$(cat "$rpin")"; fi
   fi
   # issue #152: one lane per independent item. A new worker launch (goal or prompt, not a relaunch) whose goal statement

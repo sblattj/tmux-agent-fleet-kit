@@ -489,7 +489,8 @@ class Export:
             if not isinstance(row, dict) or row.get("role") != "worker":
                 continue
             live = row.get("status") == "live"
-            paused = row.get("goalState") == "stopped" and "wait" in (row.get("toolsHalt") or {})  # by the kit, while it waits
+            halt = row.get("toolsHalt") or {}
+            paused = row.get("goalState") == "stopped" and "wait" in halt and halt.get("sid") == row.get("session_id")  # by the kit, while it waits
             unfinished = row.get("status") == "parked" and (row.get("goalState") == "active" or paused)
             waits = unfinished and (
                 row.get("startFromGoal") is True or os.path.exists(os.path.join(self.state, "goal-wait", name + ".json")))

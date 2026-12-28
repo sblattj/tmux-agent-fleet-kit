@@ -547,6 +547,8 @@ def goal_back(lane, up=False):
                                                   "It may be stopped: /goal resume in its pane starts it" % (lane, "while it waited" if waits else "to bring it a tool"),
                                                   "tools-goal-%s" % halt["id"], wake_existing=True)[0]:
             return
+    if waits and seen[0] == "gone" and row.get("cli") == "codex" and (mesh.read_goal_wait(lane) or {}).get("at") == halt["wait"]:
+        os.remove(mesh.goal_wait_path(lane))  # a person cleared it: an answer that is still to come would set it again
     _note(lane, halt)
 
 
@@ -573,7 +575,7 @@ def _stuck(lane, row):
 def _tell_stuck(lane, row):
     """ROUTE hears it once, and tick says it until the goal runs."""
     halt = row[HALTED]
-    if not halt.get("told") and _deliver("fleet", mesh.orch_name(), _stuck(lane, row), "wait-goal-%s" % halt["id"], wake_existing=True)[0]:
+    if not halt.get("told") and _deliver("fleet", mesh.orch_name(), _stuck(lane, row), "wait-goal-%s-%s" % (halt["id"], halt["wait"]), wake_existing=True)[0]:
         _note(lane, halt, told=True)
 
 
@@ -622,7 +624,9 @@ def wait_stop(lane, note):
                 if time.monotonic() > end:  # a re-arm that takes its time: the wait is over
                     return
                 time.sleep(0.2)
-        _untype(lane, _row(lane))  # what an earlier stop left in the box
+        if (_row(lane).get(HALTED) or {}).get("unsent"):  # an earlier stop is still in the box: it goes, and the note stays for this one
+            _note(lane, note, unsent=None, sent=True)
+        _untype(lane, _row(lane))
         halt = _row(lane).get(HALTED) or {}
         if halt.get("id") != note or halt.get("stopped"):  # an earlier stop, for the wait before this one, did it
             return
@@ -1061,8 +1065,11 @@ def _tell(lane):
         by = str(m.get("by") or "route:").split(":", 1)[0]
         text = asks.approved_text(m["ids"], m["names"], m.get("why") or "", row, by, live=bool(m.get("live")))
         # wake_existing: a run that was killed after it wrote the message may not have woken the lane or its goal yet
-        ok, said = _deliver(mesh.orch_name(), lane, text, "tools-add-%s-lane" % m["id"], wake_existing=not down, reopen=False,
-                            record_only=down)
+        # a word from ROUTE ends a wait. When the kit stopped the goal for one that is for another's answer, and the lane didn't ask for
+        # this, it goes on waiting and reads this after it. A wait on ROUTE can be for this in words of its own: it ends, as before
+        other = not down and not m["ids"] and _waits_on(lane, row) and "ROUTE" not in ((mesh.read_goal_wait(lane) or {}).get("holds") or {}).values()
+        ok, said = _deliver("fleet" if other else mesh.orch_name(), lane, text, "tools-add-%s-lane" % m["id"], wake_existing=not down and not other,
+                            reopen=False, record_only=down or bool(other))
         if not ok:
             raise Wait("the tool is there, but the lane could not be told yet: %s" % said)
         if down:
@@ -1415,7 +1422,7 @@ def tick():
             halt = row.get(HALTED) if isinstance(row, dict) else None
             back = halt and (halt.get("unsent") or not _waits_on(lane, row))
             if back and not _alive(lane, row):  # one that is down gets it back with its start, which nobody may ask for
-                back = _tell_stuck(lane, row) if halt.get("tries") and "wait" in halt and not _over(row) else None
+                back = _tell_stuck(lane, row) if halt.get("tries") and "wait" in halt and not _over(row) and _goal(lane, row)[0] != "active" else None
         except Wait:
             continue
         except Exception as e:  # noqa: BLE001  one lane's damaged record is not the others'

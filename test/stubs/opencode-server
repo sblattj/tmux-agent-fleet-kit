@@ -36,6 +36,10 @@
 #   real route, which answers only when the turn ends.
 #   OC_STUB_NEED_CMD=<path to opencode.json> (issue #801): like OpenCode 1.19.0, the command route knows a command only
 #   from the config's "command" map: one it lacks answers 500 and arms nothing (live 1.19.0: no turn, no model request).
+# OC_STUB_TURNS=1 (issue #1172): the goal command takes "halt" and "resume", a resumed session is known, and the server has
+#   turns: one for each text it is given ("prompt"), and while the goal is active one of its own each 0.3 s ("own"), in
+#   $FLEET_STATE/<lane>.turns, with their messages marked as the goal plugin does. It writes OpenCode's log below XDG_DATA_HOME,
+#   by which the kit sees that it is idle, and draws the empty input box of a captured screen. /config gives the config the kit started it with, /mcp what $FLEET_STATE/oc-mcp.json held then.
 # OC_STUB_NOMINE=1: a fresh launch never makes its own session. Settings come from the env, overridden per launch by
 # $FLEET_STATE/oc-stub.json ({"OC_STUB_STATUS": "0", ...}) read at start.
 # argv is recorded to $FLEET_STATE/oc-argv/<port>. A tmux pane does not inherit the test's env, so the tests bake
@@ -77,6 +81,14 @@ def stored(text):
     head, _, body = text[len("/goal "):].partition("\n")
     words = [w[1:-1] if len(w) > 1 and w[0] == w[-1] and w[0] in "\"'" else w for w in re.findall(r"\"[^\"]*\"|'[^']*'|\S+", head)]
     return "New active goal: " + " ".join(words) + ("\n" + body if body else "") + "\n\nLimits: 50 auto-continues."
+with_turns = cfg.get("OC_STUB_TURNS") == "1"
+if with_turns and given:
+    sessions.append({"id": given, "directory": lane_dir, "time": {"created": started - 1000}})
+try:
+    with open(os.path.join(state, "oc-mcp.json")) as fh:
+        mcp = json.load(fh)
+except (OSError, ValueError):
+    mcp = {}
 status = {}
 lock = threading.Lock()
 
@@ -87,6 +99,53 @@ def arm(sid):
     goal = {"sessionID": sid, "goalId": "g1", "objective": "goal", "stopped": False, "terminalState": None, "blockedReason": ""}
     with open(os.path.join(d, "state.json"), "w") as fh:
         json.dump({"version": 1, "goals": [goal], "results": [], "archives": [], "orderedSessions": []}, fh)
+
+def goal_file(sid):
+    return os.path.join(lane_dir, ".opencode", "goals", "state.json.sessions", hashlib.sha256(sid.encode()).hexdigest(), "state.json")
+
+def set_stopped(sid, stopped):
+    try:
+        with open(goal_file(sid)) as fh:
+            doc = json.load(fh)
+        doc["goals"][0]["stopped"] = stopped
+        with open(goal_file(sid) + ".new", "w") as fh:
+            json.dump(doc, fh)
+        os.replace(goal_file(sid) + ".new", goal_file(sid))
+    except (OSError, ValueError, LookupError):
+        pass
+
+came = []
+
+def message(text, kind=None):
+    mark = {"synthetic": True, "metadata": {"opencode-goal-plugin": {"kind": kind}}} if kind else {}
+    came.append({"info": {"role": "user", "time": {"created": time.time() * 1000}}, "parts": [dict({"type": "text", "text": text}, **mark)]})
+
+def turn(kind, text=""):
+    message(text or "go on", "continuation" if kind == "own" else None)
+    with open(os.path.join(state, os.environ["FLEET_NAME"] + ".turns"), "a") as fh:
+        fh.write(kind + "\n")
+
+def log(what):
+    path = os.path.join(os.environ["XDG_DATA_HOME"], "opencode", "log", "opencode.log")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a") as fh:
+        fh.write("timestamp=%s level=INFO run=run%d %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()), os.getpid(), what))
+
+def pursue():
+    while True:
+        time.sleep(0.3)
+        try:
+            with open(goal_file(given or "ses_MINE%d" % port)) as fh:
+                if not json.load(fh)["goals"][0]["stopped"]:
+                    turn("own")
+        except (OSError, ValueError, LookupError):
+            pass
+
+if with_turns:
+    log('message="creating instance" directory=' + lane_dir)
+    if prompt:
+        turn("prompt", stored(prompt) if prompt.startswith("/goal ") else prompt)
+    threading.Thread(target=pursue, daemon=True).start()
 
 def command_agent(body):
     """The agent OpenCode 1.19.0 runs a command as (issue #981): the command entry's, the lane's own config over the box's
@@ -139,8 +198,19 @@ class H(http.server.BaseHTTPRequestHandler):
         with open(os.path.join(state, "oc-command.jsonl"), "a") as fh:
             fh.write(json.dumps({"path": self.path, "body": body, "agent": command_agent(body)}) + "\n")
         m = re.fullmatch(r"/session/([^/]+)/command", self.path)
+        if with_turns and re.fullmatch(r"/session/[^/]+/(prompt_async|message)", self.path):
+            turn("prompt", "\n".join(p.get("text", "") for p in json.loads(body).get("parts") or []))
+            return self.reply(200, {"info": {"role": "assistant"}, "parts": []})
+        if with_turns and self.path == "/log":
+            log("message=" + json.loads(body)["message"])
+            return self.reply(200, True)
         if not m:
             return self.reply(404, {})
+        if with_turns and json.loads(body).get("arguments") in ("halt", "resume"):
+            halt = json.loads(body)["arguments"] == "halt"
+            set_stopped(m.group(1), halt)
+            message("<goal_command_result>\nGoal %s: the goal" % ("paused" if halt else "resumed"), "command")
+            return self.reply(200, {"info": {"role": "assistant"}, "parts": []})
         if cfg.get("OC_STUB_NEED_CMD"):
             try:
                 with open(cfg["OC_STUB_NEED_CMD"]) as fh:
@@ -181,9 +251,17 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
             return
         with lock:
+            if with_turns and self.path == "/config":
+                return self.reply(200, json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}"))
+            if with_turns and self.path.split("?")[0] in ("/permission", "/question"):
+                return self.reply(200, [])
+            if with_turns and self.path == "/path":
+                return self.reply(200, {"directory": lane_dir})
+            if with_turns and self.path == "/mcp":
+                return self.reply(200, mcp)
             if self.path == "/session":
                 return self.reply(200, list(sessions))
-            if self.path == "/session/status":
+            if self.path == "/session/status" or with_turns and self.path.startswith("/session/status?"):
                 return self.reply(200, dict(status))
             if self.path.startswith("/session/") and self.path.endswith("/message"):
                 sid = self.path.split("/")[2]
@@ -191,6 +269,8 @@ class H(http.server.BaseHTTPRequestHandler):
                     return self.reply(404, {"name": "NotFoundError"})
                 other = prompt.rstrip("\n") + "2" if cfg.get("OC_STUB_LONGER") == "1" else "another lane's prompt"
                 text = stored(prompt if sid in same else other)
+                if with_turns and sid == (given or "ses_MINE%d" % port):
+                    return self.reply(200, list(came))
                 return self.reply(200, [{"info": {"role": "user"}, "parts": [{"type": "text", "text": text}]}])
             if self.path.startswith("/session/"):
                 sid = self.path[len("/session/"):]
@@ -198,4 +278,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, {"id": sid}) if ok else self.reply(404, {"name": "NotFoundError"})
         self.reply(404, {})
 
+if with_turns:  # its empty input box, as captured from the real one
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fixtures", "opencode_screens.json"), encoding="utf-8") as fh:
+        shot = json.load(fh)["1.19.0"]["idle"]
+    os.system("stty -echo 2>/dev/null")
+    out = "\x1b[0m\x1b[2J" + "".join("\x1b[%d;1H%s\x1b[0m" % (i + 1, ln) for i, ln in enumerate(shot["screen"].split("\n")))
+    sys.stdout.buffer.write((out + "\x1b[%d;%dH" % (shot["cy"] + 1, shot["cx"] + 1)).encode("utf-8"))
+    sys.stdout.buffer.flush()
 ThreadingServer(("127.0.0.1", port), H).serve_forever()

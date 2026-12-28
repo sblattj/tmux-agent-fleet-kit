@@ -2728,7 +2728,7 @@ def cmd_restoreplan(args):
             action, why = "skip", "role " + role
         elif gs == "active":
             action, why = "restore", "goal active, pane dead"
-        elif "wait" in (e.get("toolsHalt") or {}) and (gs == "stopped" or gs == "none" and e.get("session_id") in GOAL_UNREAD):
+        elif (e.get("toolsHalt") or {}).get("wait") and e["toolsHalt"].get("sid") == e.get("session_id") and (gs == "stopped" or gs == "none" and e.get("session_id") in GOAL_UNREAD):
             # issue #1172: the kit stopped it, and starts it again. OpenCode can't say so any more when it is down
             action, why = "restore", "its goal is stopped while it waits, pane dead"
         else:

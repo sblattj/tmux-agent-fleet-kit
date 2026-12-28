@@ -6164,6 +6164,7 @@ Parts 4 to 6 below are how a launch uses the first two.
     before the fifth, ROUTE hears which lane it is and the command that starts the goal by hand (`told`), and `fleet tick` prints that as a `TOOLS` line until the goal runs.
   - A lane that waits again before the first wait has ended keeps the `id` of its note, and only `wait` changes: a stop that is on its way counts for the new wait. `sent` says that a stop went
     out and wasn't seen to land. An add doesn't stop a goal that has such a note; it waits until the lane is free, which it soon is.
+    When the lane didn't ask for that tool and its wait isn't on ROUTE, the line that the tool is there comes from `fleet`, into its inbox only: from ROUTE it would end the wait.
   - One stop is tried for each wait. When it can't be sent, for example because a person has text in Codex's box, the lane waits with its goal running, as before #1172. One that is left in the
     box keeps the note, with `unsent`, and `fleet tick` takes it out as above, also while the lane waits.
   - `fleet-lifecycle scan` doesn't list a parked lane with such a note as stale (`fleet cleanup`), `fleet restore` brings one back whose pane died, and `fleet export` takes a parked one along. Claude, Kiro and agy lanes get no note and wait as before.

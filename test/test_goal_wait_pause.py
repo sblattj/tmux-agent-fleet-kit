@@ -445,6 +445,19 @@ class Lane:
             out = mesh.goal_rearm_now("w", out=io.StringIO())
             self.assertEqual((out[0], self.goal_now(), self.sent), (0, "active", ["typed the goal"]), out)
 
+    def test_a_goal_a_person_cleared_stays_so_when_the_goal_file_changes_before_the_answer(self):
+        self.waits()
+        self.goal_is(None)
+        time.sleep(1.1)
+        with open(self.goal, encoding="utf-8") as f:
+            doc = json.load(f)
+        with open(self.goal, "w", encoding="utf-8") as f:
+            json.dump(dict(doc, nextAction="something else"), f)
+        self.settle()
+        self.assertIsNone(self.note())
+        self.answer()
+        self.stays("gone")
+
     def test_a_goal_a_person_resumed_is_left_alone(self):
         self.waits()
         self.goal_is("active")
@@ -464,6 +477,37 @@ class Lane:
         self.goal_is("stopped", "h", "ses_2")
         self.stays()
         self.assertIsNone(self.note())
+
+    def brought(self, ids=()):
+        """The end of an add: the lane is told that it has the tool. -> what its inbox got"""
+        self.row(toolsPending=ap.new_mark(["browser"], list(ids), "why", "route:x", [], None))
+        os.makedirs(os.path.dirname(mesh._inbox_path("w")), exist_ok=True)
+        with open(mesh._inbox_path("w"), "a+", encoding="utf-8") as f:
+            f.seek(0)
+            before = len(f.readlines())
+        ap._tell("w")
+        self.row(toolsPending=None)
+        with open(mesh._inbox_path("w"), encoding="utf-8") as f:
+            return [json.loads(x)["from"] for x in f.readlines()[before:]]
+
+    def test_a_tool_that_comes_while_it_waits_for_something_else_is_no_answer(self):
+        self.waits()
+        note = self.note()
+        self.assertEqual(self.brought(), ["fleet"])
+        self.assertEqual((self.spawned, self.note()), ([], note))
+        self.stays()
+        self.answer()
+        self.goes_on()
+
+    def test_the_tool_it_asked_for_ends_its_wait(self):
+        self.waits()
+        self.assertEqual(self.brought(["T7"]), ["ROUTE"])
+        self.goes_on()
+
+    def test_a_tool_that_comes_while_it_waits_for_route_ends_that_wait(self):
+        self.waits("--on", "ROUTE", "--reason", "a browser, please")  # it may well be this one
+        self.assertEqual(self.brought(), ["ROUTE"])
+        self.goes_on()
 
     def test_an_add_that_stopped_it_starts_it(self):
         self.goal_wait()
@@ -523,6 +567,31 @@ class Lane:
         ap.main(["goal-back", "w"])
         self.assertEqual((self.goal_now(), self.sent, self.note()), ("active", ["resume"], None))
 
+    def test_a_second_wait_whose_start_fails_is_told_as_well(self):
+        self.waits()
+        first = self.note()["id"]
+        self.deaf = True
+        os.remove(mesh.goal_wait_path("w"))
+        for _ in range(4):
+            self.settle()
+        time.sleep(1.1)
+        self.goal_wait()
+        self.stop_it()
+        self.assertEqual(self.note()["id"], first, "control: the same stop, for another wait")
+        os.remove(mesh.goal_wait_path("w"))
+        for _ in range(4):
+            self.settle()
+        self.assertEqual(len([t for t in self.to_route() if "The goal of w was stopped" in t]), 2)
+
+    def test_a_running_goal_of_a_parked_lane_is_not_told_as_stopped(self):
+        self.waits()
+        self.deaf = True
+        self.answer()
+        self.settle()
+        self.goal_is("active")
+        self.row(status="parked")
+        self.assertEqual((self.tick(), [t for t in self.to_route() if "The goal of w was stopped" in t]), ("", []))
+
     def test_a_waiting_lane_whose_pane_died_is_brought_back(self):
         plan = [LIFE, "restore", "--dry-run", "--json"]
         self.waits()
@@ -532,6 +601,9 @@ class Lane:
             p = subprocess.run(plan, env=dict(os.environ), capture_output=True, text=True, timeout=120)
             return "stopped while it waits" in p.stdout, p.stdout + p.stderr
         self.assertTrue(says()[0], says()[1])
+        note = self.note()
+        self.row(toolsHalt=dict(note, sid="ses_0"))
+        self.assertFalse(says()[0], "the note is of another session")
         self.row(toolsHalt=None)
         self.assertFalse(says()[0], "control: a person stopped it")
 
@@ -575,6 +647,16 @@ class Codex(Lane, tgr.RearmBase):
         self.left_in_the_box()
         self.tick()
         self.assertEqual((self.box, self.goal_now(), self.note(), self.row().get("toolsTyped")), ("", "active", None, None))
+
+    def test_a_wait_right_after_an_unsent_stop_stops_the_goal(self):
+        self.left_in_the_box()
+        time.sleep(1.1)
+        self.goal_wait()
+        self.stop_it()
+        self.assertEqual((self.goal_now(), self.box, self.note().get("stopped")), ("stopped", "", True))
+        self.sent.clear()
+        self.answer()
+        self.goes_on()
 
     def test_an_unsent_stop_that_a_person_sends(self):
         for first in (lambda: None, self.tick):  # the answer, or fleet tick, is there first

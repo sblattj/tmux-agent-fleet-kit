@@ -29,13 +29,16 @@ if name.endswith("BLANK"):
     time.sleep(30)
     sys.exit(0)
 (state / f"{name}.argv.json").write_text(json.dumps(argv))
-sid = argv[-1] if len(argv) >= 2 and argv[-2] == "resume" else str(uuid.uuid4())
+sid = argv[argv.index("resume") + 1] if "resume" in argv[:-1] else str(uuid.uuid4())  # a first prompt may follow it
 (state / f"{name}.sid").write_text(sid)
 # Q822: the update menu as Codex 0.174 draws it. A ...UPDATE lane always gets it, a ...UPDATESTUCK lane gets one that
 # ignores Esc, and with $FLEET_STATE/stub-codex.update-unless-off any lane gets it unless argv turns the check off.
 stuck = name.endswith("UPDATESTUCK")
 update = name.endswith(("UPDATE", "UPDATESTUCK")) or (
     (state / "stub-codex.update-unless-off").exists() and "check_for_update_on_startup=false" not in argv)
+# Issue #1172: with $FLEET_STATE/stub-codex.turns it has turns: one for each text it is given ("prompt"), and while its goal is
+# active one of its own after each 0.3 s without a key ("own"). They go into <name>.turns and, as Codex writes them, the rollout.
+turns = (state / "stub-codex.turns").exists()
 trust = name.endswith("TRUST")
 missing = name.endswith("MISSING")
 startup = argv[-1] if argv and argv[-1].startswith("/goal ") else ""
@@ -152,7 +155,24 @@ def draw():
 
 
 
+def turn(kind, text=""):
+    rows = [{"type": "task_started", **({"turn_attribution": {"turn_trigger": "goal"}} if kind == "own" else {})}, *([{"type": "user_message", "message": text}] if text else []), {"type": "task_complete"}]
+    now = time.time()
+    at = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % (now % 1 * 1000)
+    rollout.write("".join(json.dumps({"timestamp": at, "type": "event_msg", "payload": p}) + "\n" for p in rows))
+    rollout.flush()
+    with (state / f"{name}.turns").open("a") as log:
+        log.write(kind + "\n")
+
+
+def pursues():
+    with sqlite3.connect(home / "goals_1.sqlite") as db:
+        return db.execute("select 1 from thread_goals where thread_id=? and status='active'", (sid,)).fetchone()
+
+
 draw()
+if turns and "resume" in argv and argv[-1] != sid:
+    turn("prompt", argv[-1])
 if startup:
     rollout.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": startup}}) + "\n")
     rollout.flush()
@@ -172,6 +192,10 @@ while True:
             spawn()
         if not select.select([sys.stdin.fileno()], [], [], 0.1)[0]:
             continue
+    if turns and not select.select([sys.stdin.fileno()], [], [], 0.3)[0]:
+        if pursues() and not draft:
+            turn("own")
+        continue
     raw = os.read(sys.stdin.fileno(), 4096)
     if not raw:
         break
@@ -227,8 +251,12 @@ while True:
                 if draft == "/goal clear":
                     db.execute("delete from thread_goals where thread_id=?", (sid,))
                 elif draft == "/goal resume":
-                    db.execute("update thread_goals set status='active' where thread_id=? and status='blocked'", (sid,))
+                    db.execute("update thread_goals set status='active' where thread_id=? and status in ('blocked', 'paused')", (sid,))
+                elif draft == "/goal pause":
+                    db.execute("update thread_goals set status='paused' where thread_id=? and status='active'", (sid,))
                 else:
                     db.execute("insert or replace into thread_goals values (?, 'active', ?, ?)", (sid, draft[6:], str(uuid.uuid4())))
+        elif turns and draft.strip() and not draft.startswith("/"):
+            turn("prompt", draft)
         draft = ""
     draw()
