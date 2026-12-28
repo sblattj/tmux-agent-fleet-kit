@@ -702,3 +702,4 @@ test_outbox_last_word.py	405.0
 test_outbox_last_word_kept.py	800.0
 test_claude_background_default.py	45.0
 test_auth_claude_button.py	3.2
+test_release_gate_github.py	40.0

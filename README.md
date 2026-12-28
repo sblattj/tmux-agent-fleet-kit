@@ -2567,7 +2567,7 @@ fleet test-slot status [--json]      # test slots: 2/4 held, 4 jobs each (18 cor
 - **Lock names** are letters, digits and `_.:-`: `orbstack:<machine>`, `browser`, `port:<N>`.
 - Parallel `python3 test/run_all.py` commands automatically wait for a slot or reuse a verified inherited slot, including named files, `--set` and `--part` (#867). Once admitted, the runner runs at most 8 test files at once, or the requested width or the slot share when that is less. Below that it goes by the load other work makes (#611): the one-minute load minus 1.5 for each test it runs itself (and for each worker of a release gate's Linux leg while that works in its VM), taken off the cores, but never under 4. It looks again before each new test, so a busy start is back at 8 once the other work ends, and each change is printed with the load, its own share and the rest. A whole-suite run that would start under its full width first waits up to 10 minutes for the Mac to get quiet (room for the full width, or other work on at most a third of the cores). On a GitHub runner (`GITHUB_ACTIONS=true`) the workflow's `-j` stands and no slot is taken. Partition membership stays fixed. Serial runs and `--list` skip admission.
 - The state is `$FLEET_STATE/test-slots/`, one small JSON file per held slot, waiter or lock, changed only under one file lock, so racing takers never get the same slot.
-- `fleet release-gate` holds one slot for the whole gate (#861): it takes one as `release-gate:<sha>` (or reuses the caller's, under `fleet test-slot run -- fleet release-gate run` or after the lane's own `take` with `FLEET_TEST_SLOT` exported), and both legs run inside it: concurrent legs split the slot’s jobs, rounding up for Mac and allowing at least one worker per leg. An 18-core Mac defaults to one 16-job slot with eight workers per leg. A Mac leg running alone gets the whole share (its runner still runs at most 8 at once), and the Linux leg, whose OrbStack machine shares this Mac's CPU, also takes a free gate machine. With every slot held a gate starts no leg until one frees (it prints `test-slot: waiting for ...`, and exits 3 with no record if none frees within `--timeout`), so a gate queues behind a lane's suite instead of starving it.
+- `fleet release-gate` holds one slot for the whole gate, or until only GitHub's run is left to wait for (#861): it takes one as `release-gate:<sha>` (or reuses the caller's, under `fleet test-slot run -- fleet release-gate run` or after the lane's own `take` with `FLEET_TEST_SLOT` exported), and both legs run inside it: concurrent legs split the slot’s jobs, rounding up for Mac and allowing at least one worker per leg. An 18-core Mac defaults to one 16-job slot with eight workers per leg. A Mac leg running alone gets the whole share (its runner still runs at most 8 at once), and the Linux leg, whose OrbStack machine shares this Mac's CPU, also takes a free gate machine. With every slot held a gate starts no leg until one frees (it prints `test-slot: waiting for ...`, and exits 3 with no record if none frees within `--timeout`), so a gate queues behind a lane's suite instead of starving it.
 
 ### ROUTE lane eval (live, opt-in)
 
@@ -2713,6 +2713,7 @@ FLEET_OPENCODE_LIVE=1 test/test_opencode_live.sh           # the same on your re
 bash test/test_show.sh                        # fleet show: every mode, mosh viewer, shim drops chafa's set-option, FLEET_DESK_PASSTHROUGH default on, =0 opt-out, never off
 python3 test/test_signin_view.py              # fleet signin-view and fleet auth tab: takeover states, tab link, screen fits width and rows, CDP screencast acked and capped against a headless test browser (skipped when none)
 bash test/test_show_hold_iterm_excalidraw.sh  # fleet show --hold redraws for a late client or a resize, FLEET_GFX=iterm, Excalidraw export, --section, --sections, --full (#857)
+python3 -m unittest test/test_release_gate_github.py  # fleet release-gate, GitHub's Linux result (#611): what counts, each refusal with its reason, the VM leg when GitHub is down, after-tag, a loud failure that moves no tag
 python3 -m unittest test/test_release_gate.py  # fleet release-gate: legs in parallel, pass, fail, crash, sha mismatch, missing linux leg, timeout, refusals, one leg is not a release pass, the real mac leg, the playbook
 FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli claude   # launches 2 real lanes: the probe can't shell or write, a worker can
 FLEET_PROBE_ACH=1 test/test_probe_ach.sh                  # the same bar through ach on claude, opencode and kiro (model calls)
@@ -3258,14 +3259,15 @@ Other open-source tools also run several coding agents at once. Each row below c
 
 ## Releasing the kit
 
-A kit release is gated on this box, not on GitHub Actions (#646). `fleet release-gate` runs the whole suite for the exact release commit on this Mac and in an OrbStack Linux machine at the same time, and the tag goes out only when both passed. GitHub Actions still runs on the `v*` tag push, as a confirmation after the fact: the whole suite on both systems. The push of the release commit to main runs Linux only, so the two runs do not queue for the same macOS runners (#702).
+A kit release is gated on two proofs for the exact release commit: the whole suite on this Mac, run here by `fleet release-gate` (#646), and the whole suite on Linux. The Linux proof is GitHub's own Linux run of that commit (#611), or the Linux suite in an OrbStack machine on this Mac (the VM leg) when GitHub can't be used. The tag goes out only when both passed. With GitHub's proof the VM leg runs right after the tag, and the release isn't installed on the fleet's own machines until it passes. GitHub Actions also runs the whole suite on both systems on the `v*` tag push, as a confirmation after the fact. The push of the release commit to main runs Linux only, so the two runs do not queue for the same macOS runners (#702).
 
 ```
-fleet release-gate run [--commit SHA] [--legs mac,linux] [--repo DIR] [--timeout SECS] [--logdir DIR]
-fleet release-gate status SHA [--json]
+fleet release-gate run [--commit SHA] [--legs mac,linux|mac,github] [--repo DIR] [--timeout SECS] [--logdir DIR]
+fleet release-gate after-tag TAG [--repo DIR] [--timeout SECS] [--logdir DIR]
+fleet release-gate status SHA|TAG [--json] [--install]
 ```
 
-- `run` checks the commit (default `HEAD`) out in a clean detached worktree under a temp dir and runs two legs there in parallel. The mac leg is `test/run_all.py -j <its share of the slot, at most 8>`. The linux leg is `test/release_gate_linux_leg.sh <sha> <logdir>`, which runs the Linux suite for that commit inside an OrbStack machine (never Docker). Each leg prints one line as it ends, then the gate prints the overall line:
+- `run` checks the commit (default `HEAD`) out in a clean detached worktree under a temp dir and runs the legs there in parallel (by default the first two). The mac leg is `test/run_all.py -j <its share of the slot, at most 8>`. The linux leg is `test/release_gate_linux_leg.sh <sha> <logdir>`, which runs the Linux suite for that commit inside an OrbStack machine (never Docker). Each leg prints one line as it ends, then the gate prints the overall line:
 
   ```
   GATE-LEG mac PASS 3f2a...e91c 842s ~/.local/state/fleet/release-gate/logs/3f2a...e91c-20261212T191000/mac.log
@@ -3273,19 +3275,31 @@ fleet release-gate status SHA [--json]
   GATE PASS 3f2a...e91c ~/.local/state/fleet/release-gate/3f2a...e91c.json
   ```
 
+- The github leg (`--legs mac,github`, #611) runs no test here and needs no test slot (once only GitHub is waited for, the gate gives its slot back): it reads GitHub's result with `gh` and waits while the run is still going. It passes only when the newest run of `tests.yml` that was started by hand for the same full sha, in this repository (the checkout's `origin`), finished green in its newest attempt, with all 26 Linux parts there once and green, and `suite complete` green too (the job that checks that every test file ran). Anything else is a FAIL with a one-line reason: only a pull request's run (it may test a merge commit), another sha, an older run for the sha that was started again after the newest one and isn't green (a new run settles it), a part missing, cancelled, skipped, failed or of another split, GitHub not reachable, an answer that can't be read. GitHub doesn't show a run's inputs, so "the whole suite" rests on the part names and `suite complete`.
 - A leg passes only when it exits 0 and its last line is `GATE-LEG <leg> PASS <the same full SHA>`. A non-zero exit, a crash, a missing leg script, a different SHA or a leg over `--timeout` (default 7200 s) is a FAIL.
 - It refuses a tree with uncommitted changes to tracked files, a `--commit` that is not a commit, and a gate worktree that is not at that commit (exit 2, nothing recorded).
-- The result goes to `$FLEET_STATE/release-gate/<sha>.json`: `sha`, `legs.mac` and `legs.linux` (each `verdict`, `secs`, `log`, `started`, `ended`, plus `rc` and `reason`), and `overall`. `overall` is PASS only when both legs passed for that SHA. `--legs linux` reruns one leg and keeps the other leg's earlier result for the same SHA.
-- `status SHA` prints the record and exits 0 only on an overall PASS (1 for FAIL or a missing leg, 3 for no record).
+- The result goes to `$FLEET_STATE/release-gate/<sha>.json`: `sha`, `legs.mac`, `legs.linux` (always the VM) and `legs.github` (each `verdict`, `secs`, `log`, `started`, `ended`, plus `rc` and `reason`), and `overall`. `legs.github.proof` names GitHub's run, attempt and URL, and `linux_proof` says which Linux results passed: `vm`, `github`, `github+vm` or `none`. `overall` is PASS only when the Mac leg passed for that SHA and so did the VM leg or, while the VM leg has no result, the github leg. A failed VM leg is never outvoted by GitHub. `--legs linux` reruns one leg and keeps the other leg's earlier result for the same SHA.
+- `status SHA` prints the record and exits 0 only on an overall PASS (1 for FAIL or a missing leg, 3 for no record). With a github leg in the record it names the Linux proof on the `GATE` line and says when the VM leg is still missing. `status SHA|TAG --install` exits 0 only when the Mac leg and the VM leg both passed.
 - Both legs run `run_all.py --retry-failed` (#941), and so does every CI part. A leg that passed with flaky files prints `GATE-FLAKY <leg> <sha> <files>`, the record's `legs.<leg>.flaky` lists them, the `GATE` line ends with `(FLAKY: <leg> <files> ...)`, `status` prints the same, and each one appends a `{leg, file, sha, at}` row to `$FLEET_STATE/release-gate/flaky.jsonl`, the history of which files flake. The Linux leg also fails when its 26 parts together had more than 5 files fail on their first run (`check_parts.py`), the same cap CI's `suite complete` applies per system; CI lists each part's flaky files in its job summary, warns on each, and uploads their logs.
 
 The order for a release:
 
 1. Land everything for the release on `main` and pull it into the release checkout, with a clean tree.
 2. Make the release commit and the annotated tag locally (the `cut-release` script does this and stops before the push).
-3. Gate that commit: `fleet release-gate run --commit "$(git rev-parse HEAD)"`. A FAIL means fix, amend the release commit, move the local tag to it and gate again.
-4. The blocking check: `fleet release-gate status "$(git rev-parse vX.Y.Z^{commit})"` must exit 0 for the commit the tag points at. Do not push without it.
-5. Push the branch and the tag (`git push origin main`, `git push origin vX.Y.Z`), then create the GitHub Release.
+3. Put that commit, and not the tag, on a GitHub branch, start GitHub's Linux run on it, and gate it. The Mac leg and GitHub's run go at the same time:
+
+   ```
+   git push origin HEAD:refs/heads/release/vX.Y.Z
+   gh workflow run tests.yml --ref release/vX.Y.Z -f macos=none
+   fleet release-gate run --commit "$(git rev-parse HEAD)" --legs mac,github
+   ```
+
+   A FAIL means fix, amend the release commit, move the local tag to it (the tag isn't published yet) and do this step again, with `--force-with-lease` on the push to the release branch: the new commit has a new sha, so no earlier result counts for it. If only GitHub's side failed and its run was started again, by you or by the `rerun-no-runner` workflow, `--legs github` reads it again and keeps the Mac result. When GitHub is down, use the VM leg before the tag: `fleet release-gate run --commit "$(git rev-parse HEAD)"`, or `--legs linux` beside a Mac leg that already passed. Once the VM leg has failed for a commit, a time limit included, only a VM leg that passes clears it (`--legs linux`), not GitHub's run.
+4. The blocking check: `fleet release-gate status "$(git rev-parse vX.Y.Z^{commit})"` must exit 0 for the commit the tag points at. Do not push the tag without it. It reads the record and doesn't ask GitHub again: if GitHub's run was started again since, gate with `--legs github` once more first.
+5. Push the branch and the tag (`git push origin main`, `git push origin vX.Y.Z`), then create the GitHub Release. Delete the `release/vX.Y.Z` branch.
+   - Right after the tag, run the VM leg for the tagged commit, unless it ran in step 3: `fleet release-gate after-tag vX.Y.Z`.
+   - **The release isn't installed on the fleet's own machines until the VM leg passes:** `fleet release-gate status vX.Y.Z --install` must exit 0.
+   - If the VM leg fails, `status` starts the bad news with `!!! VM LEG FAILED AFTER THE TAG`. The tag and the release are never moved or deleted. Read the log: a fault of the run (a busy machine, a time limit) means `after-tag` again, a real fault gets a new patch release.
 6. Wait for the Fleet UI page (#1021). Publishing the release starts the `ready-page` workflow, which builds the page from the tag and adds `fleet-page-X.Y.Z.tar.gz` and `.json` to the release. **The release is not done until both are there and check out.** In the release checkout, at the tag:
 
    ```

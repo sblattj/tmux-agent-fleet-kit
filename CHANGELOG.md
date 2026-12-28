@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- A kit release can be tagged on GitHub's Linux result for exactly the same commit, so the tag no longer waits for the Linux VM on the Mac (refs #611). `fleet release-gate run --legs mac,github` runs the Mac tests here and reads GitHub's run, which must be the whole suite: all 26 Linux parts and `suite complete` green. The Mac tests stay required.
+  - Right after the tag, `fleet release-gate after-tag TAG` runs the VM tests for the tagged commit. `fleet release-gate status TAG --install` says whether they passed; the release isn't installed on the fleet's own machines before that. A failure there shows loudly in `status`, and no tag or release is moved.
+  - When GitHub can't be used, the VM tests before the tag still allow it, as before. The gate's record says which Linux result it holds.
+
 ### Changed
 
 - The kit's own test runner (`test/run_all.py`) waits for a quiet Mac and goes back up to 8 tests at once when there is room (refs #611).

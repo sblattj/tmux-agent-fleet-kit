@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """fleet-release-gate: the local release gate (issue #646). Dispatched as `fleet release-gate`.
 
-    fleet release-gate run [--commit SHA] [--legs mac,linux] [--repo DIR] [--timeout SECS] [--logdir DIR]
-    fleet release-gate status SHA [--repo DIR] [--json]
+    fleet release-gate run [--commit SHA] [--legs mac,linux|mac,github] [--repo DIR] [--timeout SECS] [--logdir DIR]
+    fleet release-gate after-tag TAG [--repo DIR] [--timeout SECS] [--logdir DIR]
+    fleet release-gate status SHA|TAG [--repo DIR] [--json] [--install]
 
 run   gates one exact commit (default HEAD) of the kit checkout DIR (default: the git checkout of the current
       directory). It refuses (exit 2) a tree with uncommitted changes to tracked files, a SHA that does not resolve
@@ -18,6 +19,10 @@ run   gates one exact commit (default HEAD) of the kit checkout DIR (default: th
                in the first free machine of a pool (TAFK_GATE_MACHINES, default 2: tafk-gate-ubuntu2604, then -2, ...;
                TAFK_GATE_MACHINE pins one), holding its `orbstack:<machine>` test-slot lock: two gates run side by
                side, and one with every machine busy queues instead of FAILing on the machine's run lock
+        github the other Linux proof (refs #611, lib/fleet_gate_github.py): no test runs here, it reads GitHub's result
+               of the newest hand-started tests.yml run for this exact commit (`gh workflow run tests.yml --ref
+               BRANCH -f macos=none`) and waits while that run is still going. PASS only when all 26 Linux parts and
+               "suite complete" are green in the newest attempt; anything else is FAIL with a one-line reason
       A leg waits for its machine lock within its --timeout; `fleet test-slot status` shows who holds them.
       Each leg is called as `<leg command> <sha> <logdir>` with that worktree as its directory and TAFK_GATE_REPO set
       to the release checkout (where the linux leg reads the commit's objects), and writes
@@ -34,18 +39,27 @@ run   gates one exact commit (default HEAD) of the kit checkout DIR (default: th
       after a line per leg with flaky files: GATE-FLAKY <leg> <sha> <file> ...
       then the record's overall line:       GATE PASS|FAIL <sha> <record path> [(FLAKY: <leg> <file> ...; ...)]
       Records $FLEET_STATE/release-gate/<sha>.json (written atomically):
-        {sha, legs: {mac|linux: {verdict, secs, log, started, ended, rc, reason, flaky}}, overall, updated}
+        {sha, legs: {mac|linux|github: {verdict, secs, log, started, ended, rc, reason, flaky[, proof]}}, overall,
+         linux_proof: vm|github|github+vm|none, install_ok, tag, updated}
       and appends one row per flaky file to $FLEET_STATE/release-gate/flaky.jsonl ({at, sha, leg, file}), so a file
       that keeps coming back flaky shows up there.
       A run of some legs keeps the other legs' earlier results for the same SHA, so a failed leg can be run again
-      alone. overall is PASS only when both mac and linux are PASS. Exit 0 when every leg it ran passed, else 1.
+      alone. overall is PASS, and the tag allowed, only when mac is PASS and so is linux (the VM) or, with no linux result
+      yet, github. A failed linux leg is never outvoted by GitHub. Exit: with the mac leg and
+      another one, 0 on GATE PASS, else 1; with fewer legs, 0 when every leg it ran passed, else 1 (status is the check).
+after-tag runs the linux leg (the VM) for the commit TAG points at and records it: the run that a tag allowed on
+      GitHub's result still owes. A failure is printed as `!!! VM LEG FAILED AFTER THE TAG ...` here and in status. It never
+      makes, moves or deletes a tag.
 status prints the record of SHA (a full SHA, or any name the repo resolves) and its legs; exit 0 only on overall
       PASS, 1 when the record says FAIL or is incomplete, 3 when there is no record. This is the check the release
-      playbook (README, "Releasing the kit") blocks the tag push on.
+      playbook (README, "Releasing the kit") blocks the tag push on. --install exits 0 only when the mac and the linux (VM) leg both passed: the check
+      before a release goes on the fleet's own machines.
 
 Env: FLEET_STATE (default ~/.local/state/fleet). Test seams: FLEET_RELEASE_GATE_MAC_LEG and
 FLEET_RELEASE_GATE_LINUX_LEG replace a leg's command (a path, called with <sha> <logdir>).
-Internal: `fleet-release-gate mac-leg <sha> <logdir>` is the default mac leg.
+FLEET_RELEASE_GATE_GITHUB_WAIT, _POLL and _CALL: seconds the github leg waits at most (0: one look; default: for a run
+still going until --timeout, else 600), between looks (30) and for one answer (60).
+Internal: `fleet-release-gate mac-leg <sha> <logdir>` is the default mac leg, `github-leg` the github one.
 """
 import argparse
 import datetime
@@ -64,9 +78,10 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SELF = os.path.realpath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+import fleet_gate_github  # noqa: E402
 import fleet_tmux_restart_hold  # noqa: E402
 SLOT = os.path.join(os.path.dirname(SELF), "fleet-test-slot")
-LEGS = ("mac", "linux")
+LEGS = ("mac", "linux", "github")  # linux is always the VM's result, github GitHub's: never one for the other
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 GRACE = 30  # seconds a leg's group gets after TERM before KILL (more than run_all's 20 s stop watchdog)
 
@@ -131,14 +146,34 @@ def load_record(sha):
     return rec if rec.get("sha") == sha else None
 
 
+def passed(legs, leg):
+    got = legs.get(leg) or {}
+    if leg == "github":  # worth nothing without the run it stands for
+        p = got.get("proof")
+        if not (isinstance(p, dict) and isinstance(p.get("run"), int) and isinstance(p.get("attempt"), int)):
+            return False
+    return got.get("verdict") == "PASS"
+
+
+def linux_proof(legs):
+    """Which Linux results passed: "vm", "github", "github+vm" or "none"."""
+    return "+".join(n for l, n in (("github", "github"), ("linux", "vm")) if passed(legs, l)) or "none"
+
+
 def overall(legs):
-    return "PASS" if all((legs.get(l) or {}).get("verdict") == "PASS" for l in LEGS) else "FAIL"
+    """May the tag be made? The mac leg, and the VM's Linux leg or, while that one has no result, GitHub's."""
+    return "PASS" if passed(legs, "mac") and passed(legs, "linux" if legs.get("linux") else "github") else "FAIL"
 
 
-def write_record(sha, legs):
+def install_ok(legs):
+    return passed(legs, "mac") and passed(legs, "linux")
+
+
+def write_record(sha, legs, tag=None):
     d = state_dir()
     os.makedirs(d, exist_ok=True)
-    rec = {"sha": sha, "legs": legs, "overall": overall(legs), "updated": now_iso()}
+    rec = {"sha": sha, "legs": legs, "overall": overall(legs), "linux_proof": linux_proof(legs),
+           "install_ok": install_ok(legs), "tag": tag, "updated": now_iso()}
     fd, tmp = tempfile.mkstemp(dir=d, prefix=f".{sha}.", suffix=".tmp")
     with os.fdopen(fd, "w") as f:
         json.dump(rec, f, indent=2, sort_keys=True)
@@ -147,12 +182,38 @@ def write_record(sha, legs):
     return rec
 
 
+def proof_text(legs):
+    """' (Linux proof: ...)' for the GATE line, or "" when GitHub's result was never asked for."""
+    if not legs.get("github"):
+        return ""
+    names = {"vm": "VM leg"}
+    if passed(legs, "github"):
+        names["github"] = "GitHub run {run} attempt {attempt}".format(**legs["github"]["proof"])
+    return " (Linux proof: " + (" and ".join(names[n] for n in linux_proof(legs).split("+") if n in names) or "none") + ")"
+
+
+def vm_failed_after_tag(rec):
+    """The loud line for a commit whose VM leg failed after it was tagged, or may have been (GitHub was asked). Else ""."""
+    tag = rec.get("tag")
+    if not rec["legs"].get("linux") or passed(rec["legs"], "linux"):
+        return ""
+    if not tag:
+        return (f"!!! VM LEG FAILED {rec['sha']}: do not tag it, whatever GitHub's run says. If it is tagged already, do not "
+                "install it on the fleet's own machines, and leave the tag and release as they are"
+                if rec["legs"].get("github") else "")
+    return (f"!!! VM LEG FAILED AFTER THE TAG {tag} {rec['sha']}: do not install {tag} on the fleet's own machines. The tag and "
+            f"release stay as they are. A fault of the run: `fleet release-gate after-tag {tag}` again. A real fault: "
+            "a new patch release")
+
+
 def leg_command(leg):
     env = os.environ.get(f"FLEET_RELEASE_GATE_{leg.upper()}_LEG")
     if env:
         return [env]
     if leg == "mac":
         return [sys.executable, SELF, "mac-leg"]
+    if leg == "github":
+        return [sys.executable, SELF, "github-leg"]
     return ["bash", os.path.join(ROOT, "test", "release_gate_linux_leg.sh")]
 
 
@@ -342,9 +403,10 @@ class Leg:
     def start(self, legs):
         self.started, self.t0 = now_iso(), time.monotonic()
         cmd = leg_command(self.leg)
+        wrap = [] if self.leg == "github" else slot_wrap(self.leg, self.sha, self.timeout)  # github runs no test here
         self.logf = open(self.log, "wb")
         try:
-            self.proc = subprocess.Popen(slot_wrap(self.leg, self.sha, self.timeout) + cmd + [self.sha, self.logdir], cwd=self.cwd, stdout=self.logf,
+            self.proc = subprocess.Popen(wrap + cmd + [self.sha, self.logdir], cwd=self.cwd, stdout=self.logf,
                                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
                                          env=dict(leg_env(self.leg, legs), TAFK_GATE_REPO=self.repo))
         except OSError as e:
@@ -398,9 +460,19 @@ class Leg:
         busy = still_busy(self.log)
         if busy:
             verdict, reason = "FAIL", f"{reason}; {busy}" if reason else busy
-        return {"verdict": verdict, "secs": int(round(self.t1 - self.t0)), "log": self.log,
+        proof = None
+        if self.leg == "github":
+            proof, why = fleet_gate_github.from_log(self.log)
+            if verdict == "PASS" and not proof:
+                verdict, reason = "FAIL", "the leg named no GitHub run"
+            elif verdict != "PASS" and why:
+                reason = f"{reason}; {why}" if self.timed_out or self.stopped else why
+        res = {"verdict": verdict, "secs": int(round(self.t1 - self.t0)), "log": self.log,
                 "started": self.started, "ended": self.ended, "rc": self.rc, "reason": reason,
                 "flaky": flaky_files(self.log)}
+        if verdict == "PASS" and proof:
+            res["proof"] = proof
+        return res
 
 
 def lock(sha):
@@ -421,15 +493,15 @@ def lock(sha):
         return path
 
 
-def cmd_run(a):
+def cmd_run(a, tag=None):
     pause = os.path.join(os.path.dirname(state_dir()), "pause.json")
     if os.path.lexists(pause):
         refuse("the fleet is paused. Retry after fleet resume.")
     repo = repo_root(a.repo)
-    legs = [l.strip() for l in a.legs.split(",") if l.strip()]
+    legs = list(dict.fromkeys(l.strip() for l in a.legs.split(",") if l.strip()))  # each leg once
     bad = [l for l in legs if l not in LEGS]
     if bad or not legs:
-        refuse(f"--legs takes mac, linux or mac,linux, not {a.legs!r}")
+        refuse(f"--legs takes mac, linux and github, split by commas, not {a.legs!r}")
     dirty = git(repo, "status", "--porcelain", "--untracked-files=no")
     if dirty:
         refuse(f"uncommitted changes to tracked files in {repo}; commit them so the gate tests what you tag")
@@ -452,8 +524,10 @@ def cmd_run(a):
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     slot, took = None, False
     try:
-        lib, slot, took = take_gate_slot(sha, a.timeout, stop)
-        if slot is None:
+        tests_here = legs != ["github"]
+        if tests_here:
+            lib, slot, took = take_gate_slot(sha, a.timeout, stop)
+        if tests_here and slot is None:
             if stop:
                 return 128 + stop[0]
             print(f"release-gate: BUSY: no free test slot after {int(a.timeout)}s; no leg started", flush=True)
@@ -474,10 +548,17 @@ def cmd_run(a):
         lock_print = threading.Lock()
 
         def finish(r):
+            nonlocal took
             r.wait()
             res = r.result()
-            done[r.leg] = res
             with lock_print:
+                done[r.leg] = res
+                if took and all(l in done for l in legs if l != "github"):  # only GitHub is waited for: no test runs here
+                    try:
+                        lib.free_slot(lib.state_dir(), holder=f"release-gate:{sha[:12]}", pid=os.getpid())
+                        took = False
+                    except OSError as e:  # freed at the end instead
+                        print(f"release-gate: the test slot is not free yet: {e}", flush=True)
                 if "STILL BUSY: " in res["reason"]:
                     print("release-gate: " + res["reason"], flush=True)
                 if res["flaky"]:
@@ -491,13 +572,18 @@ def cmd_run(a):
         for t in threads:
             while t.is_alive():
                 t.join(0.5)  # short joins so a signal reaches on_signal
-        prev = (load_record(sha) or {}).get("legs") or {}
+        old_rec = load_record(sha) or {}
+        prev = old_rec.get("legs") or {}
         merged = {l: prev[l] for l in LEGS if l in prev and l not in done}
         merged.update(done)
-        rec = write_record(sha, merged)
-        missing = [l for l in LEGS if l not in merged]
+        rec = write_record(sha, merged, tag or old_rec.get("tag"))
+        missing = [l for l in ("mac", "linux") if l not in merged]
         tail = f" (no result for {', '.join(missing)})" if missing else ""
-        print(f"GATE {rec['overall']} {sha} {record_path(sha)}{tail}{flaky_tail(merged)}", flush=True)
+        if vm_failed_after_tag(rec):
+            print(vm_failed_after_tag(rec), flush=True)
+        print(f"GATE {rec['overall']} {sha} {record_path(sha)}{tail}{proof_text(merged)}{flaky_tail(merged)}", flush=True)
+        if "mac" in legs and len(legs) > 1:  # a whole gate: the exit code says what the GATE line says
+            return 0 if rec["overall"] == "PASS" else 1
         return 0 if all(done[l]["verdict"] == "PASS" for l in legs) else 1
     finally:
         runs = []  # a signal from here on stops no leg and does not cut the cleanup short
@@ -515,6 +601,14 @@ def cmd_run(a):
             signal.signal(s, h)
 
 
+def cmd_after_tag(a):
+    repo = repo_root(a.repo)
+    if not git(repo, "show-ref", "--verify", f"refs/tags/{a.tag}", check=False):  # an exact name, not v1~1
+        refuse(f"{a.tag!r} is not a tag in {repo}")
+    a.commit, a.legs = resolve(repo, f"refs/tags/{a.tag}"), "linux"
+    return cmd_run(a, a.tag)
+
+
 def cmd_status(a):
     name = a.sha
     if not SHA_RE.match(name):
@@ -523,7 +617,9 @@ def cmd_status(a):
     if rec is None:
         print(f"GATE NONE {name} (no record at {record_path(name)})")
         return 3
-    rec["overall"] = overall(rec.get("legs") or {})  # never trust a stored overall over the legs
+    legs = rec["legs"] = rec.get("legs") or {}
+    # never trust a stored verdict over the legs
+    rec.update(overall=overall(legs), linux_proof=linux_proof(legs), install_ok=install_ok(legs))
     if a.json:
         print(json.dumps(rec, indent=2, sort_keys=True))
     else:
@@ -534,10 +630,17 @@ def cmd_status(a):
                 if r.get("flaky"):
                     print(f"GATE-FLAKY {l} {name} {' '.join(r['flaky'])}")
                 print(f"GATE-LEG {l} {r['verdict']} {name} {r['secs']}s {r['log']}{why}")
-            else:
+            elif l == "linux" and passed(legs, "github"):
+                print(f"GATE-LEG linux MISSING {name} (the VM leg has not run: after the tag, `fleet release-gate "
+                      f"after-tag {rec.get('tag') or 'TAG'}`, before any install)")
+            elif l != "github":
                 print(f"GATE-LEG {l} MISSING {name}")
-        print(f"GATE {rec['overall']} {name} {record_path(name)}{flaky_tail(rec.get('legs') or {})}")
-    return 0 if rec["overall"] == "PASS" else 1
+        if vm_failed_after_tag(rec):
+            print(vm_failed_after_tag(rec))
+        print(f"GATE {rec['overall']} {name} {record_path(name)}{proof_text(legs)}{flaky_tail(legs)}")
+        if a.install:
+            print(f"INSTALL {'OK' if rec['install_ok'] else 'NOT YET'} {name}: needs the mac leg and the VM's linux leg")
+    return 0 if (rec["install_ok"] if a.install else rec["overall"] == "PASS") else 1
 
 
 def cmd_mac_leg(a):
@@ -574,13 +677,22 @@ def main(argv):
     r.add_argument("--repo")
     r.add_argument("--timeout", type=float, default=7200.0)
     r.add_argument("--logdir")
+    t = sp.add_parser("after-tag")
+    t.add_argument("tag")
+    t.add_argument("--repo")
+    t.add_argument("--timeout", type=float, default=7200.0)
+    t.add_argument("--logdir")
     s = sp.add_parser("status")
     s.add_argument("sha")
     s.add_argument("--repo")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--install", action="store_true")
     m = sp.add_parser("mac-leg")
     m.add_argument("sha")
     m.add_argument("logdir")
+    g = sp.add_parser("github-leg")
+    g.add_argument("sha")
+    g.add_argument("logdir")
     a = p.parse_args(argv)
     if a.cmd == "run":
         return cmd_run(a)
@@ -588,6 +700,11 @@ def main(argv):
         return cmd_status(a)
     if a.cmd == "mac-leg":
         return cmd_mac_leg(a)
+    if a.cmd == "after-tag":
+        return cmd_after_tag(a)
+    if a.cmd == "github-leg":
+        return fleet_gate_github.leg(a.sha, git(os.environ.get("TAFK_GATE_REPO") or os.getcwd(), "remote", "get-url",
+                                                "origin", check=False))
     print(__doc__.strip())
     return 2
 
