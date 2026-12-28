@@ -5894,8 +5894,8 @@ Parts 4 to 6 below are how a launch uses the first two.
 
 - `role` is `worker` or `probe`. `answer` and `adds` are a comma list or a list of names: `all`, or `base` plus `skills`,
   `agents` (brings `web`), `web`, `browser`, `desktop` (never in `adds`), `mcp:NAME`, `tool:NAME` (`Workflow`,
-  `ScheduleWakeup`, `ReportFindings`, `Artifact`, `Monitor`). A probe: `all`, or `base` plus `web`, `mcp:NAME`;
-  `advisor` is refused until it is shown live that it reaches a probe (`NOT_YET`).
+  `ScheduleWakeup`, `ReportFindings`, `Artifact`, `Monitor`). A probe: `base` plus
+  `web`, `advisor` and `mcp:NAME`, or `all` of those (section 10).
   Names are exact, case included.
 - The caller passes in what the box has: `servers` (every MCP server name in that CLI's config), `denied` (what
   `mcp-deny --strict ROLE` printed), `probe_servers` (`{server: [its read-only tools]}`). The resolver reads only the
@@ -5980,7 +5980,7 @@ Parts 4 to 6 below are how a launch uses the first two.
 
 - `fleet launch --tools ANSWER`, or `"tools": [...]` in the goal file (`fleet-goal new --tools a,b`). Both and different
   is refused; order doesn't count. `--needs browser|desktop`, `--keep-tools X`, `--mcp A` and `--mcp-only A` beside an
-  answer add their names to it. A desk and a probe take no `--tools`.
+  answer add their names to it. A desk takes no `--tools`; a probe takes the names of section 10.
 - **No answer is not `all`: the lane starts exactly as before, with the worker block (`Workflow`, `ScheduleWakeup`,
   `ReportFindings`) out, and its row says `unanswered`; `--tools all` lifts that block too.** Not sure means `all`.
 - A Claude lane gets exactly the set: `--disallowed-tools` (the two human tools first), `deniedMcpServers` and `env` in
@@ -6191,3 +6191,27 @@ Parts 4 to 6 below are how a launch uses the first two.
 - **`fleet move`** (with `--back` and `--dry-run` too) refuses a lane that was given `browser` or `mcp:cdp-toolkit` by name, also an add still on its way, when a
   launch on the other CLI could not give it; the check is the launcher's own, as a dry run with the lane's saved `--env`, `--mcp` and `--mcp-only`, and nothing is closed first. An answer of `all` is not
   refused: it means what that CLI has.
+
+**10. A probe's tools** (issue #1166)
+
+- A probe can be given only read-only tools from a fixed list. `base` is what every probe has: `Read`, `Grep`, `Glob`,
+  `WebFetch` on Claude, its agent file's own set elsewhere. On top of it `PROBE_EXTRAS` in `lib/fleet_tools.py`: `web` (Claude,
+  OpenCode 1) and `advisor` (Claude; it needs the person's `advisorModel`), and `mcp:NAME` for a server `mcp.json` lists
+  under `roles.probe` with its `tools`. `all` is that whole list for the probe's CLI, never a worker's `all`. Any other name
+  is refused at the launch, at `fleet tools add`, in an ask and through `--mcp` and `--mcp-only`, and the shell, edit, write,
+  subagent, sending and decision tools stay denied whatever the list says. A saved name that has left the list is
+  dropped with a note at the next start.
+- A launch without an answer starts the probe as before; its row says `unanswered`, and `fleet ls` shows `tools=unanswered`.
+- **`probe_tool_ask` `{name, why}`** (MCP server `fleet-probe`): a probe asks for itself, and only while its question is
+  open. The ask has the shape of a lane's (7) and ROUTE answers it with the same `fleet tools add` and `deny`. A name that was denied
+  can't be asked for again.
+- **While it waits it is not stopped:** `keep-tool-ask` and `keep-tool-add` in place of `park-stalled`, and `fleet cleanup`,
+  `fleet-probe stalled` and the call probes' own rule leave it alone. An answer ends the wait and starts the probe's idle
+  time anew (`answeredAt`), so one that is idle for any other reason is stopped as before. An open ask holds a probe for
+  40 minutes at most, a yes for 30, also when no tick runs.
+- After a yes the tool is brought as in 8, on the same session and with the question open, and the probe hears `Added` once
+  the check saw it. Only a probe whose question is open is opened for it.
+- **30 minutes:** ROUTE is reminded at 10 and 20. At 30 the tick closes the ask: `state` `denied`, `answeredBy` `fleet:late`,
+  and `tell` (`lane`, `route`) until each has heard it once. The probe is told to finish without the tool and to say in its report
+  what it could not check. DECIDE gets no line about a probe's ask. The close and a yes take the same roster lock: the
+  one that comes second is refused with the reason.

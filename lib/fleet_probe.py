@@ -85,7 +85,8 @@ CHOICES = C.CHOICES
 # Which CLIs can host a probe lane: the CLI must drop its shell tool, its write/edit tools, and every MCP server but
 # fleet (mesh), fleet-probe and the mcp.json roles.probe servers behind their tools allowlist proxy. Default refuse. `fleet launch --role probe` asks `can-host` (LANDER-NOTES patch).
 PROBE_HOSTS = {
-    "claude": (True, "--tools Read,Grep,Glob,WebFetch (built-ins; MCP unaffected), --strict-mcp-config with only "
+    "claude": (True, "--tools Read,Grep,Glob,WebFetch and what its answer adds from the read-only list in lib/fleet_tools.py "
+                     "(built-ins; MCP unaffected), --strict-mcp-config with only "
                      "fleet, fleet-probe and mcp.json roles.probe servers behind their tools allowlist proxy "
                      "(lib/fleet_mcp_filter.py), settings deny Bash/Edit/Write/NotebookEdit"),
     "opencode": (True, "agent tools: '*' false, then read/grep/glob/list/webfetch and fleet*/fleet-probe* true; "
@@ -1726,6 +1727,33 @@ def idle_for(r, act, t):
     return int(t - max(to_epoch(r.get("startedAt")), to_epoch(r.get("lastSeenAt")), float(f.get("lastActive") or 0)))
 
 
+def tool_wait(r, t):
+    """Does it wait for a tool it has asked for? Then it isn't stuck, for as long as that ask may stay open (#1166)."""
+    import fleet_tools_watch
+    return fleet_tools_watch.probe_holds(r.get("lane"), t)
+
+
+def tool_ask(pid, name, why):
+    """probe_tool_ask: a probe asks for a tool, for itself only. -> what it reads"""
+    import contextlib
+    import io
+    import fleet_tools_ask
+    r = row(pid)
+    if not r or r.get("status") not in ("queued", "running"):
+        raise ValueError("probe %s is %s" % (pid, r.get("status") if r else "not known"))
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            fleet_tools_ask.ask(str(name or "").strip(), str(why or ""), lane=r["lane"])
+    except fleet_tools_ask.Nothing as e:
+        return str(e)
+    except fleet_tools_ask.Refused as e:
+        probe_log(pid, "tool-ask", {"name": name}, False, 0, str(e))
+        raise ValueError("refused: %s" % e)
+    probe_log(pid, "tool-ask", {"name": name}, True, 0, None)
+    return said.getvalue().strip()
+
+
 def stalled(apply=False):
     if apply:
         guard(("", "route"), "park stalled probes")
@@ -1740,13 +1768,15 @@ def stalled(apply=False):
         if name_taken(r, act):
             continue
         idle = idle_for(r, act, t)
-        if idle is None or idle <= C.STALL_SEC:
+        if idle is None or idle <= C.STALL_SEC or tool_wait(r, t):
             continue
         item = {"id": r["id"], "lane": r["lane"], "target": r["target"], "idleSec": idle, "parked": None}
         if apply:
             cur = row(r["id"]) or {}
             if cur.get("status") not in ("queued", "running") or cur.get("lastSeenAt") != r.get("lastSeenAt"):
                 continue  # it reported or read something while we looked
+            if tool_wait(r, now_epoch()):
+                continue  # or asked for a tool
             if f and f.get("status") == "live":
                 try:
                     p = subprocess.run([mesh.fleet_bin(), "park", r["lane"], "--no-compact"], stdout=subprocess.PIPE,
@@ -1883,6 +1913,8 @@ MCP_TOOLS = [
               "solutions": {"type": "array", "maxItems": 3, "items": _schema(
                   {"fix": _S, "quotes": {"type": "array", "items": _S}, "cost": _S}, ["fix"])}},
              ["found"]), None),
+    ("probe_tool_ask", "Ask for a read-only tool you don't have (web, advisor or mcp:NAME), once, with why. Then end your turn;"
+     " the answer comes here.", _schema({"name": _S, "why": _S}, ["name", "why"]), None),
 ]
 
 
@@ -1892,7 +1924,9 @@ def mcp_call(name, args):
         return {"content": [{"type": "text", "text": "unknown tool: %s" % name}], "isError": True}
     pid = os.environ.get("FLEET_NAME") or ""
     try:
-        if spec[3] is None:
+        if name == "probe_tool_ask":
+            text = tool_ask(pid, (args or {}).get("name"), (args or {}).get("why"))
+        elif spec[3] is None:
             r, note = report(pid, bool((args or {}).get("found")), (args or {}).get("summary") or "",
                              (args or {}).get("quotes") or [], (args or {}).get("url"),
                              (args or {}).get("solutions") or None, (args or {}).get("answer"))

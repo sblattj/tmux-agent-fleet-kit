@@ -179,6 +179,11 @@ def resolve(cfg, role, add="", only=None):
     for n in _split(add):
         if n not in names:
             names.append(n)
+    if role == "probe":  # whatever flag, answer or saved launch names it
+        off = [n for n in names if n in cfg["servers"] and n not in cfg["roles"].get("probe", [])]
+        if off:
+            raise ConfigError("server %s is not one of the read-only servers a probe can have: %s lists those under roles.probe"
+                              % (", ".join(off), config_path()))
     out = {}
     for n in names:
         if n not in cfg["servers"]:
@@ -200,6 +205,17 @@ def resolve(cfg, role, add="", only=None):
                                   % (n, ", ".join(gw)))
         out[n] = wrap_filter(n, spec, tools) if tools else spec
     return out
+
+
+def probe_listed(cfg, names):
+    """The names that are listed for probes now; says which ones are not."""
+    if names == "none":
+        return "none"
+    listed = cfg["roles"].get("probe", [])
+    gone = [n for n in _split(names) if n not in listed]
+    if gone:
+        sys.stderr.write("warn: %s: not listed for probes in mcp.json, so this probe starts without\n" % ", ".join(gone))
+    return ",".join(n for n in _split(names) if n in listed)
 
 
 def _which(cmd):
@@ -399,6 +415,9 @@ def main(argv):
             print(config_path())
             return 0
         cfg = load()
+        if verb == "probe-listed":  # the launcher's: of NAMES (a comma list), those a probe can have now
+            print(probe_listed(cfg, argv[0] if argv else ""))
+            return 0
         if verb == "agy-agent":  # issue #666: the per-lane agy agent (role agent + mcpServers) on stdout
             role = _opt(argv, "--role", "worker")
             add = _opt(argv, "--add", "")

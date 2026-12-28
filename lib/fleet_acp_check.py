@@ -19,7 +19,7 @@ check never looks at the env var. An ACP lane passes only when all of these hold
   preset=allow-all     kiro: the lane home's settings/permissions.yaml carries the allow-all policy (issue #294)
   AskUserQuestion-allowed  claude: the session's _meta disallows AskUserQuestion (issue #296)
   probe-perm-policy=V  role probe (issue #318): the canary must be rejected instead (perm-policy=V above is skipped)
-  probe-tools          claude role probe: the _meta carries tools Read,Grep,Glob,WebFetch and strictMcpConfig true
+  probe-tools          claude role probe: the _meta carries only read-only tools from the fixed list and strictMcpConfig true
   unexpected-requests=N  rows in NAME.perm.jsonl since this host started flagged downgrade, timedOut or noOption
 
     fleet_acp_check.py check NAME [--json]   exit 0 and "OK NAME session=SID ..." when all hold, else exit 1 and
@@ -37,8 +37,14 @@ import fleet_acp_perm  # noqa: E402
 # agy (issue #320): default, the mode that asks, so every tool call reaches the host policy and its deny rules
 MODE = {"claude": "bypassPermissions", "codex": "agent-full-access", "agy": "default"}
 KIRO_PRESET = "  - allow-all"
-# issue #318: the claude probe's built-ins over ACP, the same list bin/fleet's tmux probe passes as --tools
-PROBE_TOOLS = ["Read", "Grep", "Glob", "WebFetch"]
+
+
+def probe_tools_ok(tools):
+    """Issue #318: a claude probe's built-ins over ACP are all on the read-only list (lib/fleet_tools.py), its base is there."""
+    import fleet_tools
+    base = fleet_tools.PROBE_BASE["claude"]
+    known = base + tuple(t for x in fleet_tools.PROBE_EXTRAS.values() for t in x.get("claude", ()))
+    return isinstance(tools, list) and set(base) <= set(tools) <= set(known)
 
 
 def perm_rows(name, since, sid=None):
@@ -108,7 +114,7 @@ def evaluate(status, cfg, rows, preset_ok=None):
         if "AskUserQuestion" not in (opts.get("disallowedTools") or []):
             miss.append("AskUserQuestion-allowed")
         # issue #318: under bypass the tools allowlist is a probe's only guard (#301 Q2), so the session must carry it
-        if probe and (opts.get("tools") != PROBE_TOOLS or opts.get("strictMcpConfig") is not True):
+        if probe and (not probe_tools_ok(opts.get("tools")) or opts.get("strictMcpConfig") is not True):
             miss.append("probe-tools")
     n = sum(1 for r in rows if fleet_acp_perm.flagged(r))
     if n:

@@ -38,6 +38,7 @@ STEPS = ("waiting", "live", "closing", "opening", "back", "telling")
 ON_ITS_WAY = "approved, on its way, not there yet"
 ID = re.compile(r"T([1-9][0-9]{0,8})")
 WHY_MAX = 300
+LATE, LATE_BY = 1800, "fleet:late"  # a probe's ask that nobody answered is closed then, and by whom its row says it was
 USAGE = "usage: fleet tools [LANE] | fleet tools ask NAME --why TEXT\n" \
         "       fleet tools add LANE NAME[,NAME] [--why TEXT] [--now] | fleet tools deny ID --why TEXT   (ROUTE or the human)"
 
@@ -66,7 +67,8 @@ def _tools(name, row):
     """The row's `tools`, whole, or Refused: a record that can't be read is a human's to mend, never overwritten."""
     rec = row.get("tools")
     if rec is None:  # a lane from before the answers: only the kit's own block and the Artifact tool can be out
-        return {"answer": launch.UNANSWERED, "out": _blocked(row) + _artifact_out(name, row), "by": None, "at": None, "adds": [], "asks": []}
+        out = launch.probe_out(row.get("cli") or "claude") if _is_probe(row) else _blocked(row) + _artifact_out(name, row)
+        return {"answer": launch.UNANSWERED, "out": out, "by": None, "at": None, "adds": [], "asks": []}
     asks, out = (rec.get("asks"), rec.get("out")) if isinstance(rec, dict) else (None, None)
     if launch.damaged(rec) or not (asks is None or isinstance(asks, list) and all(map(_good_ask, asks))) \
             or not (out is None or isinstance(out, list) and all(isinstance(n, str) for n in out)):
@@ -74,7 +76,7 @@ def _tools(name, row):
                       "`tools` of %s in %s and mend it" % (name, name, fleet_roster.roster_path(launch.state_dir())))
     adds = list(rec.get("adds") or [])
     if out is None:  # an imported lane that has not started here: each add waits for that start
-        out = adds + [n for n in (_blocked(row) + _artifact_out(name, row) if rec["answer"] == launch.UNANSWERED else [])
+        out = adds + [n for n in (_blocked(row) + _artifact_out(name, row) if rec["answer"] == launch.UNANSWERED and not _is_probe(row) else [])
                       if n not in adds]
     return dict(rec, adds=adds, asks=[dict(a) for a in asks or []], out=list(out))
 
@@ -99,15 +101,29 @@ def _is_worker(row):
     return row.get("role") in (None, "", "worker")
 
 
+def _is_probe(row):
+    return row.get("role") == "probe"
+
+
+def _role(row):
+    return "probe" if _is_probe(row) else "worker"
+
+
+def _held_back(row, tools):
+    """What a lane without an answer doesn't have: the launcher's own block in a worker, and in a probe whatever of the
+    read-only list it was started without."""
+    return [n for n in tools["out"] if n not in tools["adds"]] if _is_probe(row) else _blocked(row)
+
+
 def _lane(roster, name):
-    """The row of a worker lane that can still get a tool, or Refused."""
+    """The row of a worker or a probe that can still get a tool, or Refused."""
     if "@" in name:
         raise Refused("%s is a lane of another fleet: its own ROUTE answers there" % ascii(name))
     row = roster.get(name)
     if not isinstance(row, dict):
         raise Refused("no lane %s in the roster" % ascii(name))
-    if not _is_worker(row):
-        raise Refused("%s is a %s: its tools are its role's, only a worker's can change" % (name, one_line(str(row["role"]))))
+    if not (_is_worker(row) or _is_probe(row)):
+        raise Refused("%s is a %s: its tools are its role's, only a worker's or a probe's can change" % (name, one_line(str(row["role"]))))
     if row.get("status") in ("done", "archived"):
         raise Refused("%s is %s, so nothing was changed or sent. A new lane gets its tools at its launch" % (
             name, row["status"]))
@@ -226,8 +242,8 @@ def _artifact_out(name, row):
 
 
 def _full(row):
-    """A CLI that leaves nothing out, whatever the answer."""
-    return "%s starts with everything" % row["cli"] if row.get("cli") in ("kiro", "agy") else \
+    """A CLI that leaves nothing out, whatever the answer. Never so for a probe: its role is a list of what it has."""
+    return "" if _is_probe(row) else "%s starts with everything" % row["cli"] if row.get("cli") in ("kiro", "agy") else \
         "OpenCode 2 starts with everything" if row.get("opencodeApi") == "v2" else ""
 
 
@@ -249,9 +265,13 @@ class Box:
     def __init__(self, name, row, names):
         self.name, self.cli, self.unread = name, row.get("cli") or "claude", []
         self.full = _full(row)
+        self.v2 = row.get("opencodeApi") == "v2"
         env, cwd = _lane_env(name), row["dir"] if row.get("dir") and isinstance(row["dir"], str) else os.getcwd()
         try:
-            denied = launch._denied(self.cli, fleet_roles.mcp_deny_strict("worker"))
+            denied = launch._denied(self.cli, fleet_roles.mcp_deny_strict(_role(row)))
+            if _is_probe(row):
+                self._read_only(denied)
+                return
             self.b = launch._box_here(self.cli, cwd, denied, names, env)
             box, deny, _, _ = launch._servers(self.cli, cwd, env, denied, self.unread, self.b)
         except (fleet_roles.McpDenyError, ToolsError) as e:
@@ -259,6 +279,17 @@ class Box:
         self.known = fleet_tools._Names("worker", self.cli, box, deny, {})
         self.choices = ["all"] + [n for n in self.known.choices if n not in ("desktop", "base", "tool:Monitor")
                                   and not self.known.elsewhere(n)]
+
+    def _read_only(self, denied):
+        """A probe: the fixed list and nothing else (lib/fleet_tools.py), whatever its CLI has on this box."""
+        try:
+            servers = fleet_tools.probe_servers(fleet_mcp_direct.load())
+        except fleet_mcp_direct.ConfigError as e:
+            raise Refused("mcp.json: %s" % e)
+        self.b, self.known = None, fleet_tools._Names("probe", self.cli, [], denied, servers)
+        elsewhere = self.known.elsewhere
+        self.known.elsewhere = lambda n: elsewhere(n) or self.v2 and n in fleet_tools.PROBE_EXTRAS
+        self.choices = ["all"] + [n for n in self.known.choices if n != "base" and not self.known.elsewhere(n)]
 
     def covers(self, have, name):
         """Does a lane with these names have this one already?"""
@@ -335,9 +366,9 @@ def _still_out(box, row, tools, names):
         if box.cli == "claude" and not _unstarted(row) and "tool:Artifact" not in tools["out"]:
             have.append("tool:Artifact")  # roles.toml artifact_tool = "on" gave it, whatever the answer
         return [n for n in names if not _given(box, tools, have, n)]
-    if box.cli != "claude":
+    if box.cli != "claude" and not _is_probe(row):
         raise Nothing("nothing to add: %s was started without an answer, so with everything" % box.name)
-    out = _blocked(row) + [n for n in tools["out"] if n == "tool:Artifact"]
+    out = _held_back(row, tools) + [n for n in tools["out"] if n == "tool:Artifact"]
     if "all" in names:
         names = names + [n for n in out if n != "tool:Artifact"]
     return [n for n in dict.fromkeys(names) if n in out and n not in tools["adds"]]
@@ -347,7 +378,7 @@ def _waits(box, row, tools, name):
     """Is it one of _waiting, or does such a name bring it?"""
     waiting = _waiting(tools)
     if tools["answer"] == launch.UNANSWERED:
-        return name in waiting or name == "all" and bool(waiting) and not _blocked(row)
+        return name in waiting or name == "all" and bool(waiting) and not _held_back(row, tools)
     given = [n for n in _answered(tools) + tools["adds"] if n not in waiting]
     return name in waiting or bool(waiting) and box.covers(waiting, name) and (name in tools["out"] or not box.covers(given, name))
 
@@ -392,7 +423,7 @@ def _add(row, tools, names, has=False):
     start, so a name in both adds and out is one that waits for a reopen. has: the lane has it already, only not for good."""
     tools["adds"] += [n for n in names if n not in tools["adds"]]
     tools["out"] += [n for n in names if n not in tools["out"] and not has]
-    if tools["answer"] == launch.UNANSWERED:  # what its reopen goes by
+    if tools["answer"] == launch.UNANSWERED and not _is_probe(row):  # what its reopen goes by
         row["keepTools"] = ",".join(dict.fromkeys(_csv(row.get("keepTools")) + [n[len("tool:"):] for n in names]))
 
 
@@ -416,12 +447,14 @@ def _deliver(sender, to, text):
     return re.match(r"(reopened \S+; )?(delivered|queued)", said) is not None and "reopen FAILED" not in said, said
 
 
-def asked_text(ask, before):
+def asked_text(ask, before, probe=False):
     text = '%s: %s asks for %s. Its words: "%s"' % (ask["id"], ask["by"], launch._shown(ask["name"]), ask["why"])
     if before:
         text += ' It was denied before, %s: "%s"' % (before["id"], before.get("answer") or "")
-    return text + "\nYes: fleet tools add %s %s\nNo: fleet tools deny %s --why TEXT\nUnsure means add." % (
+    text += "\nYes: fleet tools add %s %s\nNo: fleet tools deny %s --why TEXT\nUnsure means add." % (
         shlex.quote(ask["by"]), shlex.quote(ask["name"]), ask["id"])
+    return text + (" It is a probe and waits for your answer. After %d minutes it finishes without the tool." % (
+        LATE // 60) if probe else "")
 
 
 def wait_line(row, what):
@@ -431,6 +464,8 @@ def wait_line(row, what):
 
 
 def _tail(row, what):
+    if _is_probe(row):
+        return "Go on with your question."
     text = "This answers %s only: any other hold ROUTE set, such as a PUBLISH GO, still stands." % what
     if row.get("goalFile") and (row.get("cli") == "opencode" or row.get("transport") == "acp"):  # nothing re-arms their goal
         text += " Go on with %s, but not with a step ROUTE still holds." % row["goalFile"]
@@ -448,7 +483,8 @@ def approved_text(ids, names, why, row, kind, had=False, live=False):
     text = "%s approved%s: %s.%s" % (what, _who(kind), _s(names), " Why: %s." % why.rstrip(".") if why else "")
     if had:
         return "%s Your last start didn't leave it out, so there is no reopen to wait for: go on. %s" % (text, _tail(row, what))
-    text += " Added: %s. Try it now, even if it failed before; if it isn't there, tell ROUTE what you see (peer_send)." % _s(names)
+    text += " Added: %s. Try it now, even if it failed before; if it isn't there, %s." % (
+        _s(names), "say so in your report" if _is_probe(row) else "tell ROUTE what you see (peer_send)")
     if live:
         text += " You have it in this session; your subagents may not."
     else:
@@ -457,9 +493,18 @@ def approved_text(ids, names, why, row, kind, had=False, live=False):
     return "%s %s" % (text, _tail(row, what))
 
 
+WITHOUT = "Finish your question with the tools you have, and say in your report what you could not check."
+
+
+def late_text(ask):
+    """What a probe hears when nobody answered its ask."""
+    return "%s is closed: nobody answered your ask for %s in %d minutes. %s" % (ask["id"], launch._shown(ask["name"]), LATE // 60, WITHOUT)
+
+
 def denied_text(ask, row, kind):
     return "%s denied%s: %s. Why: %s. Go on without it. %s" % (
-        ask["id"], _who(kind), launch._shown(ask["name"]), ask["answer"].rstrip("."), _tail(row, ask["id"]))
+        ask["id"], _who(kind), launch._shown(ask["name"]), ask["answer"].rstrip("."),
+        WITHOUT if _is_probe(row) else _tail(row, ask["id"]))
 
 
 # ---- the verbs ---------------------------------------------------------------------------------------------------
@@ -473,13 +518,14 @@ def _asker():
     return name
 
 
-def ask(name, why):
+def ask(name, why, lane=None):
+    """lane: a probe, which asks through its own MCP server (lib/fleet_probe.py) and has no shell to be found by."""
     why = one_line(why)
     if not why:
-        raise Refused("say what you need it for: fleet tools ask NAME --why TEXT")
+        raise Refused("say what you need it for: %s" % ("why" if lane else "fleet tools ask NAME --why TEXT"))
     if "," in name:
         raise Refused("one tool per ask, so that ROUTE can say yes to one and no to another")
-    lane = _asker()
+    lane = lane or _asker()
 
     def look(row):
         box = Box(lane, row, [name])
@@ -491,6 +537,8 @@ def ask(name, why):
         for a in same:
             if a["state"] == OPEN:
                 raise Nothing("asked already, %s: ROUTE has not answered yet" % a["id"])
+            if a["state"] == DENIED and _is_probe(row):  # else it could wait for ever, one ask after the other
+                raise Refused("%s was answered with no: %s. Go on without it. %s" % (a["id"], a.get("answer") or "no reason given", WITHOUT))
         if not _still_out(box, row, tools, [one]):
             if isinstance(row.get(MARK), dict) and any(a["state"] == COMING for a in same) or _coming(row, one):
                 raise Nothing("%s is %s. You hear it when it is there. Keep working on the rest; when nothing else is left, %s" % (
@@ -506,11 +554,14 @@ def ask(name, why):
 
     new, before, row = _change(lane, look, edit)
     _log("ask", lane, id=new["id"], name=new["name"], why=why)
-    ok, said = _deliver(lane, fleet_mesh.orch_name(), asked_text(new, before))
+    ok, said = _deliver(lane, fleet_mesh.orch_name(), asked_text(new, before, _is_probe(row)))
     print("Asked, %s. Keep working on the rest. When nothing is left, or at a good stopping point, %s." % (
         new["id"], wait_line(row, new["id"])))
     if row.get("goalFile"):
         print("That tells the kit it may close and reopen you in this session; background commands and monitors will end.")
+    if _is_probe(row):
+        print("You are not stopped while it is open. You hear the answer here; after %d minutes without one you go on without it." % (LATE // 60))
+        return 0  # if ROUTE didn't hear it, its reminders say it
     if ok:
         return 0
     print("ROUTE may not have heard it (%s). Send it with peer_send:\n%s" % (said, asked_text(new, before)), file=sys.stderr)
@@ -580,6 +631,54 @@ def _on_its_way(row):
     return (mark.get("names") or []) + (mark.get("more") or [])
 
 
+def close_late(lane, which, now):
+    """Close a probe's ask that nobody has answered, under the roster lock: a yes or a no that came first stands, and one
+    that comes after is refused by add() and deny(). -> was it closed now"""
+    def edit(roster, row, tools, seen):
+        for a in tools["asks"]:
+            if a["id"] == which and a["state"] == OPEN and _is_probe(row):
+                a.update(state=DENIED, answeredAt=now, answeredBy=LATE_BY, answer="nobody answered in %d minutes" % (LATE // 60),
+                         tell=["lane", "route"])
+                return a
+        raise Nothing("it is answered")
+    try:
+        found = _change(lane, lambda row: None, edit)
+    except (Nothing, Refused):
+        return False
+    _log("ask-late", lane, id=which, name=found["name"])
+    return True
+
+
+def tell_late(lane, row):
+    """Say it to the probe and to ROUTE, each once: what could not be written now is written at the next tick."""
+    for a in row["tools"]["asks"]:
+        if a.get("answeredBy") != LATE_BY or not a.get("tell"):
+            continue
+        name = launch._shown(a["name"])
+        texts = {"lane": (lane, late_text(a)), "route": (fleet_mesh.orch_name(), "%s closed: nobody answered %s's ask for %s in %d "
+                 "minutes. The probe finishes without it and says in its report what it could not check. Nothing to do." % (
+                     a["id"], lane, name, LATE // 60))}
+        left = []
+        for to in a["tell"]:
+            if to in texts:
+                try:
+                    said = fleet_mesh.deliver("fleet", *texts[to], reopen=False, message_key="tool-ask-late-%s-%s-%s" % (lane, a["id"], to))
+                    ok = re.match(r"delivered|queued", said) is not None
+                except Exception:  # noqa: BLE001  tried again
+                    ok = False
+                left += [] if ok else [to]
+
+        def edit(roster, now, tools, seen, which=a["id"], left=left):
+            for x in tools["asks"]:
+                if x["id"] == which:
+                    x.pop("tell", None)
+                    x.update({"tell": left} if left else {})
+        try:
+            _change(lane, lambda row: None, edit)
+        except Refused:
+            pass
+
+
 def _coming(row, name):
     return name in _on_its_way(row)
 
@@ -633,6 +732,10 @@ def add(lane, given, why, now=False):
 
     def edit(roster, row, tools, seen):
         coming = [a for a in tools["asks"] if a["state"] == COMING]
+        late = [a for a in tools["asks"] if a.get("answeredBy") == LATE_BY and a["state"] == DENIED and a["name"] in seen[1]]
+        if late:
+            raise Refused("%s was closed unanswered after %d minutes, and %s was told to finish without %s. Nothing was changed or sent" % (
+                late[0]["id"], LATE // 60, lane, launch._shown(late[0]["name"])))
         row[MARK] = mark = _record(row)  # None too for a damaged one, which nothing would ever bring: this yes writes it anew
         if mark and mark.get("laneId") and row.get("laneId") and mark["laneId"] != row["laneId"]:
             mark = None  # an earlier lane's of this name
@@ -668,7 +771,7 @@ def add(lane, given, why, now=False):
                 continue
             if a["state"] == OPEN and (a["name"] in good or tools["answer"] != launch.UNANSWERED and a["name"] in asked
                                        or a["name"] in tools["adds"]
-                                       or a["name"] == "all" and tools["answer"] == launch.UNANSWERED and not _blocked(row)):
+                                       or a["name"] == "all" and tools["answer"] == launch.UNANSWERED and not _held_back(row, tools)):
                 a.update(state=APPROVED, answeredAt=launch._now(), answeredBy="%s:%s" % (kind, name), answer=why)
                 done.append(a)
                 if a["name"] == "tool:Artifact" and a["name"] not in tools["adds"]:
@@ -817,7 +920,7 @@ def _cancel(lane, row, tools, ask):
         raise Refused("%s was closed for %s a moment ago and comes back with it, so it can't be denied any more. Nothing was "
                       "changed or sent" % (lane, launch._shown(name)))
     rest = [n for n in tools["adds"] if n != name]
-    order = fleet_tools._Names("worker", row.get("cli") or "claude", [], [], {}).order
+    order = fleet_tools._Names(_role(row), row.get("cli") or "claude", [], [], {}).order
     wider = [n for n in rest if order([n, name]) == order([n])]
     names = [name]
     if name == "all" and tools["answer"] == launch.UNANSWERED and isinstance(mark, dict):  # its tools, but for those with a yes of their own
@@ -830,7 +933,7 @@ def _cancel(lane, row, tools, ask):
         raise Refused("%s was added to %s as part of %s, so it can't be taken back alone. Nothing was changed or sent" % (
             launch._shown(name), lane, _s(wider or tools["adds"])))
     tools["adds"] = [n for n in tools["adds"] if n not in names]
-    if tools["answer"] == launch.UNANSWERED:
+    if tools["answer"] == launch.UNANSWERED and not _is_probe(row):
         row["keepTools"] = ",".join(n for n in _csv(row.get("keepTools")) if "tool:" + n not in names)
     if isinstance(mark, dict):
         ns, ids = ("more", "moreIds") if later else ("names", "ids")
@@ -865,18 +968,18 @@ def show(lane):
     roster = _load()
     if lane is None:
         lane = fleet_caller.resolve_caller_lane()[2]
-        if not isinstance(roster.get(lane), dict) or not _is_worker(roster[lane]):
+        if not isinstance(roster.get(lane), dict) or not (_is_worker(roster[lane]) or _is_probe(roster[lane])):
             return _show_open(roster)
     row = roster.get(lane)
     if not isinstance(row, dict):
         raise Refused("no lane %s in the roster" % ascii(lane))
-    if not _is_worker(row):
+    if not (_is_worker(row) or _is_probe(row)):
         raise Refused("%s is a %s: its tools are its role's" % (lane, one_line(str(row["role"]))))
     tools, cli = _tools(lane, row), row.get("cli") or "claude"
     print("%s (%s)" % (lane, cli))
-    print("given at launch: %s" % ("no answer, so everything but what is left out" if tools["answer"] == launch.UNANSWERED
+    print("given at launch: %s" % (("no answer, so the usual set of a probe" if _is_probe(row) else "no answer, so everything but what is left out") if tools["answer"] == launch.UNANSWERED
                                    else _s(fleet_tools._split(tools["answer"]))))
-    names, full = fleet_tools._Names("worker", cli, [], [], {}), _full(row)
+    names, full = fleet_tools._Names(_role(row), cli, [], [], {}), _full(row)
     order, waiting = names.order, _waiting(tools)
     since = [n for n in tools["adds"] if n not in waiting]
     left = [n for n in tools["out"] if not waiting or order(waiting + [n]) != order(waiting)]

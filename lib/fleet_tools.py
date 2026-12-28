@@ -45,8 +45,9 @@ CLAUDE_ONLY = ("tool:Workflow", "tool:ScheduleWakeup", "tool:ReportFindings", "t
 
 # Probes: an allow list. The extras are read-only; what each CLI calls them. No entry: that CLI can't give it (yet).
 PROBE_BASE = {"claude": ("Read", "Grep", "Glob", "WebFetch")}
-PROBE_EXTRAS = {"web": {"claude": ("WebSearch",), "opencode": ("websearch",)}}
-NOT_YET = {("probe", "advisor"): "not shown to reach a probe, whose tools are an allow list"}
+# The advisor is no tool of the allow list: Claude's API adds it by itself, unless this switch is on.
+PROBE_EXTRAS = {"advisor": {"claude": ()}, "web": {"claude": ("WebSearch",), "opencode": ("websearch",)}}
+NO_ADVISOR = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
 
 _norm = fleet_roles.norm_server
 _TOOL = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
@@ -67,6 +68,22 @@ class NotOnThisCli(ToolsError):
 
 def _uniq(items):
     return list(dict.fromkeys(items))
+
+
+def probe_servers(cfg):
+    """{server: [its read-only tools]} from mcp.json (lib/fleet_mcp_direct.py load): only what is listed for probes there
+    and names its tools. A server without such a list, or with a gateway tool that runs any other, is none for a probe."""
+    own, out = {_norm(x) for x in OWN_SERVERS}, {}
+    for s in cfg["roles"].get("probe") or []:
+        tools = (cfg["servers"].get(s) or {}).get("tools")
+        if _norm(s) not in own and _plain_tools(tools):
+            out[s] = list(tools)
+    return out
+
+
+def _plain_tools(tools):
+    return isinstance(tools, (list, tuple)) and bool(tools) and all(
+        isinstance(t, str) and _TOOL.fullmatch(t) and not t.endswith("call_tool") for t in tools)
 
 
 def _strings(what, value):
@@ -176,7 +193,8 @@ def _put_blocks_last(result, role, cli, servers, denied):
         blocks = list(HUMAN_TOOLS) + _role_part(name, "permissions", "deny")
         got["deny"] = _uniq(blocks + got["deny"])
         if any(_ALL_SKILLS.fullmatch(d) for d in got["deny"]):  # no list left to cap or to talk about
-            got["env"] = {}
+            for k in SKILLS_CAP:
+                got["env"].pop(k, None)
             _drop_skills_note(r)
         if got["tools"] is not None:
             low = {b.lower() for b in blocks}
@@ -256,8 +274,6 @@ class _Names:
             return None
         if name == "desktop" and adding and self.role == "worker":
             return "desktop can be given only at launch: a lane that has it can't reopen"
-        if (self.role, name) in NOT_YET:
-            return "%s can't be given to a %s yet: %s" % (name, self.role, NOT_YET[self.role, name])
         if kind == "tool" and rest.lower() in self.blocked_tools():
             return "%s is blocked for a %s: no answer can name it" % (name, self.role)
         if name == "all" or name in self.choices:
@@ -310,7 +326,8 @@ class _Names:
             apart = () if self.role == "probe" else ("desktop", "tool:Artifact")
             return ["all"] + [n for n in apart if n in names]
         names = set(names) | {"base"} | ({"web"} if "agents" in names else set())
-        return [g for g in GROUPS if g in names] + sorted(n for n in names if ":" in n)
+        first = GROUPS if self.role == "worker" else ("base",) + tuple(PROBE_EXTRAS)
+        return [g for g in first if g in names] + sorted(n for n in names if ":" in n)
 
 
 # ---- the sets ----------------------------------------------------------------------------------------------------
@@ -362,9 +379,11 @@ def _probe_set(r, cli, have, box, probe_servers):
     extras = [n for n in PROBE_EXTRAS if have(n) and cli in PROBE_EXTRAS[n]]
     more = [t for n in extras for t in PROBE_EXTRAS[n][cli]]
     if cli == "claude":
-        r["set"] = {"tools": _uniq(list(PROBE_BASE["claude"]) + more), "deny": [], "env": {}}
+        r["set"] = {"tools": _uniq(list(PROBE_BASE["claude"]) + more), "deny": [],
+                    "env": {} if "advisor" in extras else {NO_ADVISOR: "1"}}
         r["servers"] = {s: list(probe_servers[s]) for s in box if have("mcp:" + s)}
-        r["out"] = [n for n in PROBE_EXTRAS if n not in extras] + ["mcp:" + s for s in box if s not in r["servers"]]
+        r["out"] = [n for n in PROBE_EXTRAS if n not in extras]
+        r["out"] += ["mcp:" + s for s in box if s not in r["servers"]]
     elif cli == "opencode":
         on = [k for k, v in _role_part("probe.opencode.json", "tools").items() if v is True]
         r["set"] = {"permission": {}, "tools": {k: True for k in on + more}}
@@ -380,8 +399,7 @@ def _check_probe_servers(probe_servers):
     for s, tools in probe_servers.items():
         if not isinstance(s, str) or not s or _norm(s) in own:
             raise ToolsError("a probe server needs a name, and can't be the fleet's own: %s" % ascii(s))
-        if not isinstance(tools, (list, tuple)) or not tools or not all(
-                isinstance(t, str) and _TOOL.fullmatch(t) and not t.endswith("call_tool") for t in tools):
+        if not _plain_tools(tools):
             raise ToolsError("the probe server %s needs a list of its read-only tools, by name" % ascii(s))
 
 

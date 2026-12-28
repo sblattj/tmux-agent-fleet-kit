@@ -1168,7 +1168,7 @@ class TestMcp(Base):
                         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}])
         self.assertEqual(out[0]["result"]["serverInfo"]["name"], "fleet-probe")
         names = [t["name"] for t in out[1]["result"]["tools"]]
-        want = ["probe_" + v.replace("-", "_") for v in C.READ_VERBS] + ["probe_report"]
+        want = ["probe_" + v.replace("-", "_") for v in C.READ_VERBS] + ["probe_report", "probe_tool_ask"]
         self.assertEqual(names, want)
         for bad in ("write", "post", "comment", "push", "edit", "send", "launch", "decision"):
             self.assertFalse([n for n in names if bad in n], bad)

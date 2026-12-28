@@ -55,6 +55,7 @@ CLAUDE_AI_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
 CLAUDE_AI = "claude.ai "  # how Claude Code names the servers of the account's connectors
 # The one place that tells a lane how to get a tool it lacks (lib/fleet_tools_ask.py).
 HOW_TO_ASK = "Need one: `fleet tools ask NAME --why TEXT`. A rule that names a skill: read its SKILL.md."
+HOW_A_PROBE_ASKS = "Need one: call probe_tool_ask."  # it has no shell
 
 
 def state_dir():
@@ -452,6 +453,7 @@ def _names_saved(v):
     if not isinstance(v, list) or not _good(v):
         return False
     known = fleet_tools._Names("worker", "claude", [], [], {}).choices
+    known = known + list(fleet_tools.PROBE_EXTRAS)
     return any(n in known or n in ("all", "browser") or n.startswith(("mcp:", "tool:")) for n in v)
 
 
@@ -571,9 +573,13 @@ def make(o):
     a = read_answer(o)
     out = {"given": a["given"], "source": a["source"], "notes": a["notes"], "record": a["record"], "mcp_add": ""}
     fresh = {"answer": UNANSWERED, "out": [], "by": None, "at": None, "adds": [], "asks": []}
+    if o.role == "probe" and not a["given"] and (out["record"] or {}).get("adds"):
+        return _probe(o, a, out, dict(out["record"]))
     if not a["given"]:
         if a["source"] == "none":
-            out["record"] = dict(fresh, by=_caller(), at=_now())
+            out["record"] = dict(fresh, by=_caller(), at=_now(), out=probe_out(o.cli, _csv(o.mcp_attached)) if o.role == "probe" else [])
+        elif o.role == "probe" and out["record"]:
+            out["record"] = dict(out["record"], out=probe_out(o.cli, _csv(o.mcp_attached)))
         elif out["record"] and o.cli == "claude":  # an add a role file blocks since; bin/fleet puts the launcher's block to it
             known = fleet_tools._Names(o.role, o.cli, [], [], {})
             out["record"] = dict(out["record"], out=[n for n in out["record"].get("adds") or [] if known.why_not(n, True)])
@@ -587,7 +593,7 @@ def make(o):
                 out["cut"] = other_clis.cut(o.cli, b, [], blocked, _csv(o.mcp_attached), None, "")
         return out
     if o.role == "probe":
-        raise ToolsError("a probe's tools are fixed: it takes no --tools yet")
+        return _probe(o, a, out, dict(a["record"] or dict(fresh, by=_caller(), at=_now())))
     lane_env = dict(e.split("=", 1) for e in o.env if "=" in e)
     denied, unread = _denied(o.cli, json.loads(o.deny)), []
     saved = a["saved"] or getattr(o, "tools_saved", False)  # a server that is gone since is dropped with a note
@@ -658,6 +664,52 @@ def make(o):
     out["record"]["out"] = left
     out.update(deny=got["deny"], servers_off=off, env=env, kept=",".join(kept),
                blocked=",".join(t for t in BLOCK if t in got["deny"]), line=line(left))
+    return out
+
+
+def probe_out(cli, attached=None):
+    """What a probe without an answer was started without: the extras its CLI can give, and the listed servers that
+    --mcp-only left out (attached; None: not known, so none)."""
+    left = [n for n, by in fleet_tools.PROBE_EXTRAS.items() if cli in by]
+    if cli == "claude" and attached is not None:
+        left += ["mcp:" + n for n in sorted(fleet_tools.probe_servers(fleet_mcp_direct.load())) if n not in attached]
+    return left
+
+
+def _probe(o, a, out, rec):
+    """A probe's set: only what is on the read-only list (lib/fleet_tools.py). Without an answer it keeps what it started
+    with, and gets the tools ROUTE has added since."""
+    cfg = fleet_mcp_direct.load()
+    servers = fleet_tools.probe_servers(cfg)
+    answer, attached = a["answer"], [n for n in _csv(o.mcp_attached) if n in servers]
+    if not a["given"]:
+        answer = ["base"] + (["mcp:" + n for n in attached] if o.cli == "claude" else [])
+    saved = a["saved"] or getattr(o, "tools_saved", False)
+    denied = _denied(o.cli, json.loads(o.deny))
+    r = fleet_tools.resolve("probe", o.cli, answer, adds=rec.get("adds") or [], denied=denied, probe_servers=servers,
+                            saved=saved)
+    out["notes"] += r["notes"]
+    left = list(r["out"])
+    env = dict(r["set"].get("env") or {})
+    names = r["names"]
+    if o.cli == "opencode" and o.gen == "v2":  # its web search and how it is switched on were not measured
+        if any(n in fleet_tools.PROBE_EXTRAS for n in names) and not saved:
+            raise fleet_tools.ToolsError("OpenCode 2 can't give a probe %s; leave it out, or launch it with --cli claude" % ", ".join(
+                n for n in names if n in fleet_tools.PROBE_EXTRAS))
+        names, left = [n for n in names if n not in fleet_tools.PROBE_EXTRAS and n != "all"], []
+    if o.cli == "claude":
+        if a["given"] or "advisor" in names:
+            env.setdefault(fleet_tools.NO_ADVISOR, None)  # None: the launcher takes the switch away, a lean start's too
+        else:
+            env = {}  # as it started
+    elif o.cli == "opencode" and any(n in names for n in ("web", "all")):
+        env["OPENCODE_ENABLE_EXA"] = "1"  # OpenCode offers its web search only with this
+    left = _with_missing(left, r["dropped"])
+    out["record"] = dict(rec, answer=UNANSWERED if not a["given"] else a["answer"] if saved else r["answer"], out=left)
+    on = [t for t, v in (r["set"]["tools"] if o.cli == "opencode" else {}).items() if v is True]
+    out["probe"] = {"tools": on if o.cli == "opencode" else r["set"]["tools"], "servers": list(r["servers"]), "env": env}
+    # without an answer it is as its start had it, and a start with the full home files has the advisor
+    out["line"] = line([n for n in left if a["given"] or n != "advisor"], HOW_A_PROBE_ASKS, "here")
     return out
 
 
@@ -738,12 +790,12 @@ def _direct_only(cli, cwd, lane_env, b=None):
     return [n for n in fleet_mcp_direct.load()["servers"] if n not in seen]
 
 
-def line(out):
+def line(out, how=None, where="here and in your subagents"):
     """What the lane reads about it at every start; "" when nothing is left out."""
     if not out:
         return ""
-    return "Left out here and in your subagents: %s. A left-out tool looks like it doesn't exist. %s" % (
-        ", ".join(_shown(n) for n in out), HOW_TO_ASK)
+    return "Left out %s: %s. A left-out tool looks like it doesn't exist. %s" % (
+        where, ", ".join(_shown(n) for n in out), how or HOW_TO_ASK)
 
 
 def _shown(name):

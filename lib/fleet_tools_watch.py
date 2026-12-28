@@ -1,6 +1,6 @@
 """Who waits for a tool, shown and said (issue #1163). INTERFACES.md, "Lean tools", 9.
 
-  fleet_tools_watch.py ls       NAME<TAB>tools=... [ask=T7:browser 12m] [tools-pending=browser], for each worker lane
+  fleet_tools_watch.py ls       NAME<TAB>tools=... [ask=T7:browser 12m] [tools-pending=browser], for each worker and probe
   fleet_tools_watch.py remind   an ask nobody answered, an add that can't go on, a roles.toml no lane can start with
 
 `fleet ls` runs the first, `fleet tick` and its 2-minute job the second. waits() is also what keeps tick from saying park,
@@ -25,12 +25,17 @@ LINES = 20          # in one message to ROUTE
 LOOK_FOR, ONE_LOOK = 30, 12  # seconds to find out what holds the adds up, all and each; the rest is said without a reason
 LANE = re.compile(r"[A-Za-z0-9._-]+\Z")  # a damaged key could print a line for another lane
 OPEN, COMING = "open", "coming"  # lib/fleet_tools_ask.py
+LATE, GRACE = 1800, 600  # a probe's ask is closed after LATE; were no tick there to close it, it holds the probe GRACE longer
 
 
 # ---- the row: light, since tick asks it for every lane ------------------------------------------------------------
 
 def _worker(row):
     return row.get("role") in (None, "", "worker")
+
+
+def _probe(row):
+    return row.get("role") == "probe"
 
 
 def _asks(row):
@@ -53,19 +58,47 @@ def _mark(row):
 
 
 def waits(row):
-    """(the asks nobody answered, the names that are on their way) of a worker's row."""
-    if not _worker(row):
+    """(the asks nobody answered, the names that are on their way) of a worker's or a probe's row."""
+    if not (_worker(row) or _probe(row)):
         return [], []
     m, asks = _mark(row) or {}, _asks(row)
     return [a for a in asks if a.get("state") == OPEN], \
         _names(m.get("names"), m.get("more"), [a.get("name") for a in asks if a.get("state") == COMING])
 
 
+def holds(row, now):
+    """What a lane waits for: "ask", "add" or "". A probe is held for that only so long: it has no goal that would end the
+    wait, and one that was forgotten may not stand open for ever."""
+    asks, coming = waits(row)
+    if _probe(row):
+        asks = [a for a in asks if 0 <= now - epoch(a.get("at")) < LATE + GRACE]
+        since = max([epoch(a.get("answeredAt")) for a in _asks(row) if a.get("state") == COMING] + [epoch((_mark(row) or {}).get("at"))])
+        coming = coming if now - since < LATE else []
+    return "ask" if asks else "add" if coming else ""
+
+
+def answered(row):
+    """When a probe's last ask was answered: its wait ends there, and its idle time starts."""
+    return max([epoch(a.get("answeredAt")) for a in _asks(row)] or [0.0]) if _probe(row) else 0.0
+
+
+def probe_holds(lane, now):
+    """holds() of a probe lane, read now."""
+    row = _roster().get(lane)
+    return holds(row, now) if isinstance(row, dict) and _probe(row) else ""
+
+
+def to_say(row):
+    """Is there something for remind() in this row?"""
+    asks, coming = waits(row)
+    return bool(asks or coming or _probe(row) and any(a.get("tell") for a in _asks(row)))
+
+
 def _ends(row):
     """Does its row hold an earlier lane's add? The next tick ends it or makes it this lane's own, so nothing is said until then."""
     import fleet_tools_apply as apply
     try:
-        m = apply._mark(row) if _worker(row) else None
+        m = apply._mark(row)
         apply.asks._tools("", row)
         return bool(m) and apply._earlier(row, m) and not row.get("nightParked")
     except Exception:  # noqa: BLE001  the tick can't read it either, so nothing ends it
@@ -80,7 +113,7 @@ def _add(row):
         return None
     import fleet_tools_apply as apply
     try:
-        m = apply._mark(row) if _worker(row) and _mark(row) else None
+        m = apply._mark(row) if _mark(row) else None
     except Exception:  # noqa: BLE001  one lane's damaged record never keeps the others' reminders back
         m = None
     if m or not names or _ends(row):
@@ -133,7 +166,7 @@ def _csv(names):
 def column(row, damaged, now):
     rec, (asks, coming) = row.get("tools"), waits(row)
     if rec is None:
-        text = "all(old)"
+        text = "unanswered" if _probe(row) else "all(old)"
     elif damaged(rec) or not isinstance(rec.get("asks") or [], list) or not isinstance(rec.get("out") or [], list):
         text = "?"
     else:
@@ -142,9 +175,9 @@ def column(row, damaged, now):
         m = _mark(row) or {}
         told = _names(m.get("names")) if m.get("step") == "telling" else []  # these were seen, only the lane wasn't told yet
         coming = [n for n in _names(coming, late) if n not in told or n in (out or [])]
-        text = "all(unanswered)" if rec["answer"] == "unanswered" else _csv(rec["answer"])
+        text = ("unanswered" if _probe(row) else "all(unanswered)") if rec["answer"] == "unanswered" else _csv(rec["answer"])
         text += "".join("+" + _word(n) for n in adds if n not in late)
-        if (row.get("cli") in ("kiro", "agy") or row.get("opencodeApi") == "v2") and not text.startswith("all"):
+        if (row.get("cli") in ("kiro", "agy") or row.get("opencodeApi") == "v2") and not _probe(row) and not text.startswith("all"):
             text += "(has-all)"  # that CLI leaves nothing out, whatever the answer
     text = "tools=" + text
     if asks:
@@ -162,7 +195,7 @@ def ls():
             seen[key] = launch.damaged(rec)
         return seen[key]
     for name, row in _roster().items():
-        if isinstance(row, dict) and _worker(row) and LANE.match(name):
+        if isinstance(row, dict) and (_worker(row) or _probe(row)) and LANE.match(name):
             try:
                 text = column(row, damaged, now)
             except Exception:  # noqa: BLE001  one lane's damaged record never hides the others
@@ -239,12 +272,19 @@ def _remind(state, now):
         if not isinstance(row, dict) or not LANE.match(lane) or row.get("status") in ("done", "archived"):
             continue
         who = "%s:%s" % (lane, row.get("laneId") or "")
+        if _probe(row):
+            import fleet_tools_ask as asks
+            closed = [asks.close_late(lane, a["id"], time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))) for a in waits(row)[0]
+                      if isinstance(a.get("id"), str) and now - epoch(a.get("at")) >= LATE]
+            if any(closed) or any(a.get("tell") for a in _asks(row)):
+                row = _roster().get(lane) or {}
+                asks.tell_late(lane, row)
         for a in waits(row)[0]:
             key = "ask:%s:%s" % (who, a.get("id"))
             keep.add(key)
             if due(seen, key, epoch(a.get("at")), ASK_EVERY, now):
-                lines.append(ask_line(lane, a, now))
-            if key in seen and seen[key]["n"] >= TELL_DECIDE and not seen[key].get("decide"):
+                lines.append(ask_line(lane, a, now) + (". A probe: after %d minutes it finishes without" % (LATE // 60) if _probe(row) else ""))
+            if key in seen and seen[key]["n"] >= TELL_DECIDE and not _probe(row) and not seen[key].get("decide"):
                 late.append((key, lane, a))
         m = _add(row)
         if m:

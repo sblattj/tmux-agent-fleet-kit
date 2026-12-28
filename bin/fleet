@@ -771,9 +771,18 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
       goalcmd=$(jq -c --argjson p "$(jq -c .plugin <<< "$lean")" --arg a "$selected_profile" --arg f "$ldir/$name.role.md" \
         '. * {agent: {($a): {prompt: "{file:\($f)}"}}, plugin: [$p]}' <<< "$goalcmd") || die "could not build the lean probe config"
     fi
+    if [ -n "$probeset" ]; then # what its answer adds to the agent's own allow list, and the line about the rest
+      goalcmd=$(jq -c --argjson p "$probeset" --arg a "$selected_profile" \
+        '. * {agent: {($a): {tools: ($p.tools | map({(.): true}) | add)}}}' <<< "$goalcmd") || die "could not build the probe's tool config"
+      if [ -n "$toolsline" ]; then
+        if [ "$dry" = 0 ]; then mkdir -p "$ldir"; printf '%s\n' "$toolsline" > "$ldir/$name.probe-tools.md" || die "could not write $ldir/$name.probe-tools.md"; fi
+        goalcmd=$(jq -c --arg f "$ldir/$name.probe-tools.md" '.instructions += [$f]' <<< "$goalcmd") || die "could not build the probe's tool config"
+      fi
+    fi
     occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$goalcmd") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
     exports="export OPENCODE_DISABLE_AUTOUPDATE=1"
     [ "$occ" = '{}' ] || exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
+    [ -z "$probeset" ] || exports=$exports$(jq -r '.env | to_entries[] | select(.value != null) | "\nexport \(.key)=\(.value | @sh)"' <<< "$probeset")
     return 0
   fi
   occ=$goalcmd
@@ -925,7 +934,7 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
   # (so a reopen re-sends all of it). Raw values, never parsed back out of rflags. extraArgs keys become --<key> on the
   # claude child; claude has no --n (the adapter dies "unknown option '--n'", PROVEN), so the session name rides as
   # --name. The mesh is mcpServers (the host's mcp), the model a set_config_option, the mode a session/set_mode.
-  # A probe (issue #318, proven in #301 Q2) gets the tmux probe's --tools Read,Grep,Glob,WebFetch --strict-mcp-config
+  # A probe (issue #318, proven in #301 Q2) gets the tmux probe's --tools and --strict-mcp-config
   # as options tools + strictMcpConfig, and no plugin-dir; its fleet and fleet-probe servers are mcpServers.
   local envj kv ca=()
   for kv in ${cenv[@]+"${cenv[@]}"}; do ca+=("${kv%%=*}" "${kv#*=}"); done
@@ -933,10 +942,10 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
   # issue #1024: with direct servers the SDK sends mcpServers in its initialize request (stdin), not as --mcp-config JSON
   # on the claude child's argv; CLAUDE_CODE_EXECUTABLE otherwise picks argv delivery. Options come after the adapter's own.
   jq -cn --arg s "${rset:-$rdir/$role.claude.json}" --arg p "$rprompt" --arg d "$ROOT" --arg n "$name" --arg deny "$deny" \
-    --slurpfile env <(printf '%s' "$envj") --arg role "$role" --arg effort "$effort" --arg direct "$mcpnames" '$env[0] as $env | {claudeCode:{options:({
+    --slurpfile env <(printf '%s' "$envj") --arg role "$role" --arg effort "$effort" --arg direct "$mcpnames" --arg ptools "${ptools:-}" '$env[0] as $env | {claudeCode:{options:({
       extraArgs:({settings:$s, "append-system-prompt-file":$p, name:$n} + (if $effort == "" then {} else {effort:$effort} end) + (if $role == "probe" then {} else {"plugin-dir":$d} end)),
       disallowedTools:($deny|split(",")|map(select(.!=""))), env:$env}
-      + (if $role == "probe" then {tools:["Read","Grep","Glob","WebFetch"], strictMcpConfig:true} else {} end)
+      + (if $role == "probe" then {tools:($ptools | split(",") | map(select(. != ""))), strictMcpConfig:true} else {} end)
       + (if $direct == "" then {} else {mcpServersDelivery:"initialize"} end))}}'
 }
 
@@ -1270,7 +1279,7 @@ publish_lane_launch() {
   # and is without the Artifact tool when that is switched off, where the lane's own --env has the last word. Its record
   # comes with the adds a role file blocks in `out`.
   if [ -n "$toolsrec" ]; then
-    if [ "$cli:$toolsgiven" = claude:0 ]; then
+    if [ "$role:$cli:$toolsgiven" = worker:claude:0 ]; then
       for e in ${envs[@]+"${envs[@]}"}; do case $e in CLAUDE_CODE_DISABLE_ARTIFACT=*) art=${e#*=} ;; esac; done
       toolsrec=$(jq -c --arg b "$blocked" --arg art "$art" 'if . == null then . else .out = ((.out // []) as $not | ($b | split(",") | map(select(. != "") | "tool:" + .))
         + if $art | test("^\\s*(1|true|yes|on)\\s*$"; "i") then ["tool:Artifact"] else [] end | . + ($not - .)) end' <<< "$toolsrec")
@@ -1492,7 +1501,7 @@ cmd_desktop() { # fleet desktop check [--goal FILE]: read-only, any role
 cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 fsforced=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local tools= toolsset=0 toolssaved= browsersaved= browserwhy= browserdropped= toolsgiven=0 toolsonly= toolsrec= toolsset_json= toolscut= toolsline= toolssrc= mcpstrict= targs=()
+  local tools= toolsset=0 toolssaved= browsersaved= browserwhy= browserdropped= toolsgiven=0 toolsonly= toolsrec= toolsset_json= probeset= toolscut= toolsline= toolssrc= mcpstrict= targs=()
   local clisrcflag= clireason=
   local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0 savedenv=0
   while [ $# -gt 0 ]; do
@@ -1585,7 +1594,7 @@ cmd_launch() {
       # a saved answer asked for the browser, not the person at the keyboard: see drop_saved_browser
       [ "$(jq -r .saved <<< "$tpick")" != true ] || case ",$need1," in *,browser,*) browsersaved=1 ;; esac
       needs=${needs:+$needs${need1:+,}}$need1 ;;
-    *) [ "$toolsset" = 0 ] || die "--tools is for a worker: a desk's tools are its role's" ;;
+    *) [ "$toolsset" = 0 ] || die "--tools is for a worker or a probe: a desk's tools are its role's" ;;
   esac
   for need1 in ${needs//,/ }; do
     case $need1 in
@@ -2155,13 +2164,17 @@ cmd_launch() {
     mcpadd=$(jq -r '.mcp.add // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
     mcponly=$(jq -r '.mcp.only // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
   fi
+  if [ "$resume:$role" = 1:probe ]; then  # a server that is no longer listed for probes is left out, and said: the lane still starts
+    mcpadd=$(python3 "$ROOT/lib/fleet_mcp_direct.py" probe-listed "$mcpadd") || die "direct MCP (mcp.json) could not be read"
+    [ -z "$mcponly" ] || { mcponly=$(python3 "$ROOT/lib/fleet_mcp_direct.py" probe-listed "$mcponly") || die "direct MCP (mcp.json) could not be read"; mcponly=${mcponly:-none}; }
+  fi
   local mcpargs=(--role "$role") mcpnames= mcperr
   [ -z "$mcpadd" ] || mcpargs+=(--add "$mcpadd")
   [ -z "$mcponly" ] || mcpargs+=(--only "$mcponly")
   # A probe gets only roles.probe servers, each behind its tools allowlist proxy (fleet_mcp_direct.py refuses one
   # without a list, or one that allows a call_tool gateway).
   mcpnames=$(python3 "$ROOT/lib/fleet_mcp_direct.py" names "${mcpargs[@]}" 2>&1) || die "direct MCP (mcp.json): ${mcpnames#FAIL }"
-  local ocgen=
+  local ocgen= ptools=Read,Grep,Glob,WebFetch  # a Claude probe's allow list: without an answer, the same built-ins as ever
   if [ "${#targs[@]}" != 0 ]; then  # the lane's tools: the whole answer, now that its CLI, folder and env are known
     local ti tadd toolspy=python3 toolscfg= tk tv
     targs+=(--cli "$cli" --dir "$dir" --deny "$mcpstrict" "--mcp-attached=$mcpnames")
@@ -2196,7 +2209,13 @@ cmd_launch() {
       [ -z "$mcponly" ] || mcpargs+=(--only "$mcponly")
       mcpnames=$(python3 "$ROOT/lib/fleet_mcp_direct.py" names "${mcpargs[@]}" 2>&1) || die "direct MCP (mcp.json): ${mcpnames#FAIL }"
     fi
-    [ "$cli" = claude ] && [ "$toolsgiven" = 1 ] || toolsset_json=
+    probeset=$(jq -c '.probe // empty' <<< "$toolsset_json")
+    if [ -n "$probeset" ]; then  # a probe's whole set comes from the read-only list (lib/fleet_tools.py), its servers too
+      mcpadd= mcponly=$(jq -r 'if .servers == [] then "none" else .servers | join(",") end' <<< "$probeset") mcpargs=(--role probe --only "$mcponly")
+      mcpnames=$(python3 "$ROOT/lib/fleet_mcp_direct.py" names "${mcpargs[@]}" 2>&1) || die "direct MCP (mcp.json): ${mcpnames#FAIL }"
+      if [ "$cli" = claude ]; then ptools=$(jq -r '.tools | join(",")' <<< "$probeset"); [ -n "$ptools" ] || die "$name not started: its tool answer leaves it no tools"; fi
+    fi
+    [ "$cli:$role" = claude:worker ] && [ "$toolsgiven" = 1 ] || toolsset_json=
   elif [ -n "$(roster_get "$name" tools)" ]; then toolsrec=null  # the name was a worker's and is a desk's now
   fi
   if [ -n "$mcpnames" ]; then
@@ -2359,6 +2378,10 @@ cmd_launch() {
         mcpdeny=$(jq -c --argjson m "$mcpdeny" '($m + .servers_off) | unique' <<< "$toolsset_json") || die "could not read the lane's tool set"
         rsetjson=$(printf '%s' "$rsetjson" | jq --argjson t "$toolsset_json" '.env += $t.env') || die "could not add the tool set to the lane settings"
       fi
+      if [ -n "$probeset" ]; then  # after the lean start's own switches; null takes one of those away
+        rsetjson=$(printf '%s' "$rsetjson" | jq --argjson p "$probeset" '.env = ((.env // {}) + $p.env | with_entries(select(.value != null)))') \
+          || die "could not add the probe's tool set to its settings"
+      fi
       if [ "$mcpdeny" != '[]' ]; then
         rsetjson=$(printf '%s' "$rsetjson" | jq --argjson m "$mcpdeny" \
           '. + {deniedMcpServers: (((.deniedMcpServers // []) + ($m | map({serverName: .}))) | unique_by(.serverName))}') \
@@ -2410,7 +2433,7 @@ cmd_launch() {
           pmcp=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli claude "${mcpargs[@]}" --base "$pmcp" 2>&1) || die "direct MCP: ${pmcp#FAIL }"
           mcpfilejson=$pmcp pmcp=$mcpfile  # issue #1024: direct servers' env values go in a 0600 file, never on argv
         fi
-        rflags="$rflags --tools Read,Grep,Glob,WebFetch --strict-mcp-config --mcp-config $(printf '%q' "$pmcp")"
+        rflags="$rflags --tools $(printf '%q' "$ptools") --strict-mcp-config --mcp-config $(printf '%q' "$pmcp")"
       else
         # issue #79: the kit as a plugin, in place from this checkout, so the lane has the fleet:<name> skills with no
         # install; it replaces an installed copy of the plugin for this session. Probe gets no plugin (above).

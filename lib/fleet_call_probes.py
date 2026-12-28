@@ -1351,7 +1351,7 @@ class Pass:
         idle = P.idle_for(r, act, now)
         if idle is None:
             self.remind(r)
-        elif idle > C.STALL_SEC:
+        elif idle > C.STALL_SEC and not P.tool_wait(r, now):
             stop(r["id"], r.get("lastSeenAt"))
 
     def remind(self, r):

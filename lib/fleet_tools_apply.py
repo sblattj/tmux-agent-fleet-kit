@@ -189,6 +189,8 @@ def newer_turn(row, at):
 def agreed(lane, row, m, facts, up=True):
     """None when the lane waits for this add, by its own `fleet-goal wait` that still holds; else why not. One that isn't
     running (up) has nothing to lose, so its wait is enough: an OpenCode lane's turns can only be asked of its own server."""
+    if asks._is_probe(row):  # it has no goal and no command of its own to wait with: its ask is its wait, once its turn is over
+        return None if m["ids"] else "it didn't ask for this"
     w = mesh.read_goal_wait(lane) if facts.get("goalWait") else None
     if not isinstance(w, dict):
         return "it isn't on a wait"
@@ -263,8 +265,37 @@ def _server(name):
     return fleet_tools.BROWSER if name == "browser" else name[4:] if name.startswith("mcp:") else None
 
 
+def _probe_held(lane, row, name):
+    """The same for a probe, whose start lists what it has."""
+    cli, body = row.get("cli") or "claude", _script(lane)
+    if body is None:
+        return "its launch script can't be read"
+    if cli == "opencode":
+        if "OPENCODE_ENABLE_EXA=1" not in body:
+            return "it was started without OpenCode's web search"
+        try:
+            tools = oc._ask(row.get("port"), "/config", time.monotonic() + HTTP_WAIT)["agent"]["fleet-probe"]["tools"]
+            return None if all(tools.get(t) is True for t in fleet_tools.PROBE_EXTRAS.get(name, {}).get(cli, ())) else "its server doesn't list it"
+        except (oc.ServerError, AttributeError, OSError, ValueError, KeyError, TypeError):
+            return "its server doesn't answer"
+    if row.get("transport") == "acp":
+        return None  # its row's `out` says it, from the same start
+    if name == "advisor":
+        try:
+            with open(os.path.join(launch.state_dir(), "launch", lane + ".settings.json"), encoding="utf-8") as f:
+                off = (json.load(f).get("env") or {}).get(fleet_tools.NO_ADVISOR)
+        except (OSError, ValueError, AttributeError):
+            return "its settings can't be read"
+        return "it was started with the advisor switched off" if off else None
+    has = {t for part in re.findall(r"--tools[= ]([^\s'\"]+)", body) for t in part.split(",")}
+    lacks = [t for t in fleet_tools.PROBE_EXTRAS.get(name, {}).get(cli, ()) if t not in has]
+    return "it was started without %s" % ", ".join(lacks) if lacks else None
+
+
 def _held(lane, row, name):
     """Why the running session doesn't have it, by what it was started with (OpenCode 1: by what its server says); or None."""
+    if asks._is_probe(row):
+        return _probe_held(lane, row, name)
     cli, server = row.get("cli") or "claude", _server(name)
     if cli == "opencode" and row.get("opencodeApi") != "v2":
         return _opencode_lacks(row, name)
@@ -383,7 +414,7 @@ def _live_plan(row, names, end, box):
     """(the patterns, the session's rules, the allows to put behind them) when a permission alone holds these tools back;
     None when one of them needs a reopen. An allow here would win over every other rule it matches, so there is none when it
     could match a rule of the role, of the human, of another agent or of a server that is left out."""
-    if row.get("cli") != "opencode" or row.get("opencodeApi") == "v2" or row.get("transport") == "acp":
+    if row.get("cli") != "opencode" or row.get("opencodeApi") == "v2" or row.get("transport") == "acp" or asks._is_probe(row):
         return None
     config, mcp = oc._ask(row.get("port"), "/config", end), None
     wanted = [p for n in names for p in _patterns(n)]
@@ -447,7 +478,7 @@ def _gates(lane, row, m):
     if move.pending(lane):
         raise Wait("it is being moved to another CLI")
     try:
-        fleet_roles.mcp_deny_strict("worker")
+        fleet_roles.mcp_deny_strict(asks._role(row))
         return asks.Box(lane, row, m["names"])
     except (fleet_roles.McpDenyError, asks.Refused) as e:
         raise Wait(str(e)) from None
@@ -491,7 +522,7 @@ def _start_it(lane, fd, no_proof):
 def _undo(row, tools, names):
     """The names are no longer added: the next start leaves them out again."""
     tools["adds"] = [n for n in tools["adds"] if n not in names]
-    if tools["answer"] == launch.UNANSWERED:
+    if tools["answer"] == launch.UNANSWERED and not asks._is_probe(row):
         gone = [n[len("tool:"):] for n in names if n.startswith("tool:")]
         row["keepTools"] = ",".join(n for n in asks._csv(row.get("keepTools")) if n not in gone)
 
@@ -605,7 +636,8 @@ def _deliver(sender, to, text, key, **more):
 
 
 def _tell_desks(lane, m, text, kind=""):
-    for to in [mesh.orch_name()] + ([mesh.desk_name()] if m.get("final") else []):
+    # a probe's ask is ROUTE's alone: it ends by itself (lib/fleet_tools_watch.py)
+    for to in [mesh.orch_name()] + ([mesh.desk_name()] if m.get("final") and not asks._is_probe(_row(lane)) else []):
         ok, said = _deliver("fleet", to, text, "tools-add-%s-%s%s" % (m["id"], to, kind and "-" + kind), wake_existing=True)
         if not ok:
             raise Wait("%s could not be told yet: %s" % (to, said))
@@ -645,8 +677,9 @@ def _tell(lane):
         _tell_desks(lane, m, text, more + "lost-down" if down else more)  # said before while it ran: this is news
         # from the fleet, not from ROUTE: its wait is not answered by this. Down: its inbox may say Added from before that look
         if m.get("closed") and (not down or m.get("looks")):
-            text = "Your session was closed and opened again for %s, but it didn't come: %s. ROUTE knows. Go on without it; a " \
-                "wait for it still stands." % (asks._s(m["missing"]), str(m.get("failed") or "").rstrip("."))
+            text = "Your session was closed and opened again for %s, but it didn't come: %s. ROUTE knows. Go on without it%s." % (
+                    asks._s(m["missing"]), str(m.get("failed") or "").rstrip("."), " as far as you can" if asks._is_probe(row) else
+                    "; a wait for it still stands")
             _deliver("fleet", lane, text, "tools-add-%s-lane-no%s" % (m["id"], more), reopen=False,
                      record_only=down or bool(mesh.read_goal_wait(lane)))
         asks._log("add-failed", lane, ids=m.get("missingIds"), names=m["missing"], why=m.get("failed"))
@@ -664,11 +697,17 @@ def _tell(lane):
 
 def _wanted(lane, row, m):
     """Does a lane that isn't running get opened for this add? Only one that waits for it; any other gets it at its next start."""
-    if row.get("nightParked") or row.get("status") not in (None, "live", "parked"):
+    if row.get("nightParked") or row.get("status") not in (None, "live", "parked") or asks._is_probe(row) and not _probe_open(lane):
         return False
     if not agreed(lane, row, m, _facts(lane), up=False):
         return True
     return bool(m["ids"]) and not row.get("goalFile")
+
+
+def _probe_open(lane):
+    """Is its question still open? One that has reported, or was stopped, is never opened again for a tool."""
+    import fleet_probe
+    return any(r.get("lane") == lane and r.get("status") in ("queued", "running") for r in fleet_probe.rows())
 
 
 def _over(row):
@@ -945,7 +984,7 @@ def tick():
     todo = []
     for lane, row in asks._load().items():
         try:
-            m = _mark(row) if isinstance(row, dict) and asks._is_worker(row) else None
+            m = _mark(row) if isinstance(row, dict) and (asks._is_worker(row) or asks._is_probe(row)) else None
         except Exception as e:  # noqa: BLE001  one lane's damaged record is not the others'
             mesh.log("tools-apply %s: tick could not read its add: %s: %s" % (lane, type(e).__name__, e))
             continue

@@ -1297,8 +1297,26 @@ def tools_wait(e):
     if lib not in sys.path:
         sys.path.insert(0, lib)
     import fleet_tools_watch
-    asks, coming = fleet_tools_watch.waits(e)
-    return "ask" if asks else "add" if coming else ""
+    return fleet_tools_watch.holds(e, NOW)
+
+
+def tools_answered(e):
+    """When a probe's ask was last answered; 0 for any other lane."""
+    if e.get("role") != "probe" or not tools_to_say(e, True):
+        return 0
+    import fleet_tools_watch
+    return fleet_tools_watch.answered(e)
+
+
+def tools_to_say(e, any_ask=False):
+    """Does a reminder about this lane's asks have something to do? any_ask: has it a record of tools at all?"""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or not (e.get("toolsPending") or e.get("tools")):
+        return False
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    import fleet_tools_watch
+    return any_ask or fleet_tools_watch.to_say(e)
 
 
 def facts(name, e, act):
@@ -1311,7 +1329,7 @@ def facts(name, e, act):
     launched = max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt")))
     un, young = inbox(name, e)  # before the turn: a line read by now has its turn open, or done, by the next line
     own, turn = own_activity(name, e, launched)
-    last = max(to_epoch(e.get("lastActive")), before_idle_compact(name, e, own))
+    last = max(to_epoch(e.get("lastActive")), before_idle_compact(name, e, own), tools_answered(e))
     midturn = turn if alive or e.get("cli") == "opencode" else False  # an OpenCode server answers for itself just now
     if not alive:
         turn = False
@@ -1346,7 +1364,8 @@ def facts(name, e, act):
                                                 # #782: not on the tick its cron wake is due (the park would cut that turn);
                                                 # #836: never a desk adopted by pid, which has no pane to park
     elif status == "live" and role == "probe" and alive and last and NOW - last > probe_limits()[0]:
-        action = "park-stalled"
+        # issue #1166: one that waits for a tool it asked for isn't stalled
+        action = "keep-tool-" + tools if tools else "park-stalled"
     elif role in RETIRED_ROLES and not alive:  # the four desks replaced these; a live one is left alone, as
         action = "forget"                       # `fleet forget` without --force refuses a live pane
     return {"name": name, "cli": e.get("cli"), "role": role, "tier": e.get("model") or "-", "status": status,
@@ -1787,7 +1806,7 @@ def tools_tick(args):
         return
     rows = [e for e in load_roster().values() if isinstance(e, dict)]
     pending = any(e.get("toolsPending") for e in rows)
-    if pending or any(tools_wait(e) for e in rows) or os.path.lexists(os.path.join(STATE, "roles-broken.json")):
+    if pending or any(tools_to_say(e) for e in rows) or os.path.lexists(os.path.join(STATE, "roles-broken.json")):
         tools_run(args, lib, "fleet_tools_watch.py", "remind", 60)
     if pending:
         tools_run(args, lib, "fleet_tools_apply.py", "tick", 110)
@@ -1974,7 +1993,7 @@ def cmd_facts(args):
 def left_open_probes(fs):
     """Issue #493: probes whose lane is parked while their row is still open, past the stall limit. An earlier cleanup
     parked the lane and its `fleet probe stalled --apply` failed; until the row is closed the repo stays BUSY."""
-    lanes = {f["name"]: f for f in fs if f["role"] == "probe" and f["status"] != "live"}
+    lanes = {f["name"]: f for f in fs if f["role"] == "probe" and f["status"] != "live" and not f["toolsWait"]}
     if not lanes:
         return []
     lib = os.environ.get("FLEET_KIT_LIB") or ""
@@ -2687,7 +2706,7 @@ def cmd_restoreplan(args):
                 action, why = "skip", "not a standing desk; fleet tick looks after its jobs and starts it when one needs it"
             else:
                 action, why = "desk", "desk pane dead"
-        elif role == "worker" and isinstance(e.get("toolsPending"), dict) and e["toolsPending"].get("step") not in (None, "waiting", "live") \
+        elif role in ("worker", "probe") and isinstance(e.get("toolsPending"), dict) and e["toolsPending"].get("step") not in (None, "waiting", "live") \
                 and status != "done" \
                 and not (e["toolsPending"].get("laneId") and e.get("laneId") and e["toolsPending"]["laneId"] != e["laneId"]) \
                 and not e.get("nightParked"):  # issue #1161: that code knows how far it is, and tells the lane

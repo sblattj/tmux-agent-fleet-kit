@@ -71,12 +71,12 @@ def at(doc, path):
 
 def answers(role, cli):
     """Every answer that has a chance: each name alone, all of them, and `all`."""
-    extra = ["web", "mcp:docs"] if role == "probe" else ["skills", "agents", "web", "browser", "mcp:docs"]
+    extra = ["web", "advisor", "mcp:docs"] if role == "probe" else ["skills", "agents", "web", "browser", "mcp:docs"]
     if cli == "claude" and role == "worker":
         extra += ["desktop", "tool:Workflow", "tool:ScheduleWakeup", "tool:ReportFindings", "tool:Artifact",
                   "tool:Monitor"]
     if role == "probe" and cli != "claude":
-        extra = []
+        extra = ["web"] if cli == "opencode" else []
     return [["base"], ["all"]] + [["base", x] for x in extra] + ([["base"] + extra] if extra else [])
 
 
@@ -424,7 +424,8 @@ class Sets(unittest.TestCase):
                     self.assertEqual("skills stay" in " ".join(r["notes"]), cli == "codex" and answer == "base")
             self.assertEqual(resolve("worker", cli, "base")["set"], resolve("worker", cli, "skills")["set"])
         for cli in PROBE_CLIS:
-            self.assertFalse(resolve("probe", cli, "base")["set"].get("env"))
+            env = resolve("probe", cli, "base")["set"].get("env") or {}
+            self.assertEqual(env, {ft.NO_ADVISOR: "1"} if cli == "claude" else {})
 
     def test_claude_never_puts_a_shell_rule_in_the_deny_list(self):
         # a Bash deny rule turns the skip-the-dangerous-rm-dialog setting off; the role guard's hook holds those
@@ -515,7 +516,7 @@ class Probe(unittest.TestCase):
 
     def test_base_is_what_bin_fleet_gives_today(self):
         with open(os.path.join(ROOT, "bin", "fleet")) as f:
-            self.assertIn("--tools " + ",".join(self.BASE), f.read())
+            self.assertIn(" ptools=" + ",".join(self.BASE) + " ", f.read())
         r = resolve("probe", "claude", "base")
         self.assertEqual(r["set"]["tools"], self.BASE)
         self.assertEqual(r["servers"], {})
@@ -526,7 +527,7 @@ class Probe(unittest.TestCase):
         r = resolve("probe", "claude", "all")
         self.assertEqual(r["set"]["tools"], self.BASE + ["WebSearch"])
         self.assertEqual((r["servers"], r["names"]), (PROBE_SERVERS, ["all"]))
-        self.assertEqual(resolve("probe", "claude", "base")["out"], ["web", "mcp:docs"])
+        self.assertEqual(sorted(resolve("probe", "claude", "base")["out"]), ["advisor", "mcp:docs", "web"])
 
     def test_a_workers_names_are_refused(self):
         for n in ("skills", "agents", "browser", "desktop", "tool:Workflow", "tool:Monitor", "mcp:cdp-toolkit",
@@ -534,13 +535,22 @@ class Probe(unittest.TestCase):
             with self.subTest(n), self.assertRaises(ft.ToolsError):
                 resolve("probe", "claude", n)
 
-    def test_the_advisor_is_refused_until_it_is_proven(self):
-        for cli in ("claude", "opencode", "kiro"):
-            with self.subTest(cli), self.assertRaisesRegex(ft.ToolsError, "advisor can't be given to a probe yet"):
+    def test_the_advisor_is_a_switch_on_claude_only(self):
+        for answer in ("advisor", "all"):
+            r = resolve("probe", "claude", answer)
+            self.assertNotEqual((r["set"].get("env") or {}).get(ft.NO_ADVISOR), "1")
+            self.assertNotIn("advisor", r["set"]["tools"])  # it has no name there
+        for cli in ("opencode", "kiro"):
+            with self.subTest(cli), self.assertRaises(ft.NotOnThisCli):
                 resolve("probe", cli, "advisor")
-        r = resolve("probe", "claude", "base,advisor", adds="advisor", saved=True)
-        self.assertEqual((r["names"], len(r["notes"])), (["base"], 1))
-        self.assertRegex(r["notes"][0], "^dropped: advisor")
+        with self.assertRaises(ft.ToolsError):
+            resolve("worker", "claude", "advisor")
+
+    def test_a_saved_name_that_is_not_on_the_list_is_dropped(self):
+        r = resolve("probe", "claude", "base,browser", adds="mcp:gone,web", saved=True)
+        self.assertEqual((r["names"], r["set"]["tools"]), (["base", "web"], self.BASE + ["WebSearch"]))
+        self.assertEqual(len([n for n in r["notes"] if n.startswith("dropped: ")]), len(r["notes"]))
+        self.assertTrue(r["notes"])
 
     def test_a_probe_server_needs_a_list_of_plain_tools(self):
         for tools in (None, [], "read", ["read", 7], ["*"], ["call_tool"], ["a b"], [""]):
