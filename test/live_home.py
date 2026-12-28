@@ -14,8 +14,11 @@
                                            Exit 2 with the reason on stdout when it cannot (no login in either, or the
                                            token expires within LIVE_HOME_MIN_TOKEN_MIN minutes, default 45: a refresh
                                            in the scratch copy would rotate the refresh token and strand the real login)
-  live_home.py codex-home DIR              same for a scratch CODEX_HOME: a copy of the real auth.json; exit 2 when codex
-                                           would refresh it during the run (last_refresh older than 7 days)
+  live_home.py codex-home DIR [--dead-refresh]
+                                           same for a scratch CODEX_HOME: a copy of the real auth.json; exit 2 when codex
+                                           would refresh it during the run (last_refresh older than 7 days). With
+                                           --dead-refresh the copy holds a made-up refresh token, so it can't renew
+                                           itself and so can't use up the real one (#1170)
   live_home.py record FILE                 add a credential copy the caller made itself to the copies check has to hash
 
 The real home root is LIVE_HOME_REAL (default $HOME), so the self-test (test/test_live_home.sh) points the guard at a
@@ -293,7 +296,10 @@ def claude_home(d, trusted):
     return 0
 
 
-def codex_home(d):
+DEAD_REFRESH = "not-a-real-refresh-token"
+
+
+def codex_home(d, dead=False):
     src = os.path.join(real_root(), ".codex", "auth.json")
     if not os.path.isfile(src):
         print("no codex login (%s)" % src)
@@ -307,11 +313,23 @@ def codex_home(d):
     if age is not None and age > 7 * 86400:
         print("codex would refresh its token during the run (last_refresh over 7 days ago): run codex once first")
         return 2
+    with open(src, "rb") as f:
+        body = f.read()
+    if dead:
+        try:
+            doc = json.loads(body)
+            if not isinstance(doc["tokens"]["refresh_token"], str):
+                raise TypeError
+        except (ValueError, KeyError, TypeError):  # never fall back to a copy that can renew itself
+            print("the codex login (%s) has no refresh token to take out" % src)
+            return 2
+        doc["tokens"]["refresh_token"] = DEAD_REFRESH
+        body = json.dumps(doc).encode()
     os.makedirs(d, exist_ok=True)
     dst = os.path.join(d, "auth.json")
     fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # codex opens it read-write; a refresh is caught
-    with open(src, "rb") as f, os.fdopen(fd, "wb") as g:
-        g.write(f.read())
+    with os.fdopen(fd, "wb") as g:
+        g.write(body)
     record_copy(dst, os.environ.get("LIVE_HOME_SNAPDIR"))
     return 0
 
@@ -323,8 +341,8 @@ def main(a):
         return check(a[1])
     if a[:1] == ["claude-home"] and len(a) >= 2:
         return claude_home(a[1], a[2:])
-    if a[:1] == ["codex-home"] and len(a) == 2:
-        return codex_home(a[1])
+    if a[:1] == ["codex-home"] and (len(a) == 2 or a[2:] == ["--dead-refresh"]):
+        return codex_home(a[1], len(a) == 3)
     if a[:1] == ["record"] and len(a) == 2:  # a credential copy a caller made itself: hashed and removed at check
         record_copy(os.path.abspath(a[1]), os.environ.get("LIVE_HOME_SNAPDIR"))
         return 0

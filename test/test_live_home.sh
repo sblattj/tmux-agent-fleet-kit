@@ -153,6 +153,18 @@ fresh; ( live_home_codex "$S/cx" >/dev/null; echo "$CODEX_HOME" > "$S/env" )
 t "codex-home: exports CODEX_HOME, auth.json a copy not a link" bash -c '[ "$(cat "$1")" = "$2" ] && [ ! -L "$2/auth.json" ] && cmp -s "$2/auth.json" "$3"' _ "$S/env" "$S/cx" "$T/home/.codex/auth.json"
 t "  nothing was written to the real home: PASS" live_home_end
 t "  and the check removed the auth.json copy" test ! -e "$S/cx/auth.json"
+# --dead-refresh (#1170): everything but the refresh token is the real login's, and there is no way back to a full copy
+fresh; printf '{"tokens":{"access_token":"fake-a","refresh_token":"fake-r","account_id":"i"},"last_refresh":"%s"}' "$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)" > "$T/home/.codex/auth.json"; live_home_begin "$S"
+out=$(live_home_codex "$S/cx" --dead-refresh); rc=$?
+t "codex-home --dead-refresh: makes the copy, says nothing" bash -c '[ "$1" = 0 ] && [ -z "$2" ]' _ "$rc" "$out"
+t "  only the refresh token differs from the real login" python3 -c 'import json, sys
+a, b = (json.load(open(p)) for p in sys.argv[1:])
+assert a["tokens"].pop("refresh_token") == "fake-r" and b["tokens"].pop("refresh_token") == "not-a-real-refresh-token" and a == b' "$T/home/.codex/auth.json" "$S/cx/auth.json"
+t "  its owner alone can read it" python3 -c 'import os, sys; assert os.stat(sys.argv[1]).st_mode & 0o777 == 0o600' "$S/cx/auth.json"
+t "  the check passes and takes the copy away" bash -c '. "$1"; live_home_end && [ ! -e "$2" ]' _ "$HERE/live_home.sh" "$S/cx/auth.json"
+fresh; out=$(live_home_codex "$S/cx" --dead-refresh); rc=$?  # this fake login has no refresh token
+t "codex-home --dead-refresh: a login it can't change is not copied (rc 2)" bash -c '[ "$1" = 2 ] && [ ! -e "$2" ] && printf "%s" "$3" | grep -q "no refresh token to take out"' _ "$rc" "$S/cx/auth.json" "$out"
+
 fresh; live_home_codex "$S/cx" >/dev/null
 echo '{"tokens":{"x":1}}' > "$S/cx/auth.json"
 t "a codex refresh in the scratch copy: FAIL" not live_home_end
