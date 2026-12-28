@@ -187,8 +187,8 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
-# the watcher, in a session of its own, so that what ends this run doesn't end it
-( exec python3 -c 'import os, sys; os.setsid(); os.execvp("bash", ["bash"] + sys.argv[1:])' \
+# the watcher, in a session of its own and nobody's child, so that what ends this run, or all of its children, doesn't end it
+( exec python3 -c 'import os, sys; os.fork() and os._exit(0); os.setsid(); os.execvp("bash", ["bash"] + sys.argv[1:])' \
   "$HERE/tools_live_watch.sh" $$ "$T" "$LIMIT" ) > /dev/null 2>&1 < /dev/null &
 disown
 
