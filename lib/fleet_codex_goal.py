@@ -585,8 +585,20 @@ def _leave_replace_menu(pane, permitted):
             _note("%s: Codex asked whether to replace its goal; kept the one it has" % pane)
 
 
-PAUSED_ASK = ("Resume paused goal?", "Leave paused", "esc back")
 PAUSED_ASK_WAIT = 5  # Codex draws an empty box first and the question a moment later
+PAUSED_ASK_TRIES = 2
+_PAUSED_ASK = [re.compile(x) for x in (r"^\s*Resume paused goal\?\s*$", r"^\s*(?:[›>❯]\s*)?1\. Resume goal\b",
+                                       r"^\s*(?:[›>❯]\s*)?2\. Leave paused\b", r"\besc back\s*$")]
+
+
+def _paused_ask_drawn(text):
+    """Codex's whole question, its four lines in their order, and no turn running: the same words in a chat don't count."""
+    lines, at = text.split("\n"), 0
+    for want in _PAUSED_ASK:
+        at = next((i + 1 for i in range(at, len(lines)) if want.search(lines[i])), None)
+        if at is None:
+            return False
+    return "esc to interrupt" not in text
 
 
 def _leave_paused_menu(name, pane, sid, wait, permitted):
@@ -595,25 +607,30 @@ def _leave_paused_menu(name, pane, sid, wait, permitted):
     once the question is answered, or the box has stayed empty for PAUSED_ASK_WAIT; the caller's own typing says the rest."""
     if (goal_row(name, sid) or [None])[0] != "paused":
         return
-    free = None
+    free, tries = None, 0
 
     def settled():
-        nonlocal free
+        nonlocal free, tries
+        if not permitted():
+            raise RuntimeError("the pane no longer belongs to this lane or the lane is parking")
         state = _screen(pane)[0]
         if state == "empty":
             free = free or time.monotonic()
             return time.monotonic() - free >= PAUSED_ASK_WAIT
         free = None
-        _check_blocked(pane, state, permitted)
+        if not _paused_ask_drawn(mesh._pane_text(pane) or ""):
+            _check_blocked(pane, state, permitted)
+            return False
+        if tries >= PAUSED_ASK_TRIES:
+            return True
         with mesh._PaneLock(pane) as locked:
-            if not locked or not permitted() or mesh.human_active(pane):
+            if (not locked or not permitted() or mesh.human_active(pane) or _screen(pane)[0] == "empty"
+                    or not _paused_ask_drawn(mesh._pane_text(pane) or "")):
                 return False
-            text = " ".join((mesh._pane_text(pane) or "").split())
-            if _screen(pane)[0] == "empty" or not all(t in text for t in PAUSED_ASK):
-                return False
+            tries += 1
             mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "Escape"))
         _note("%s: Codex asked whether to resume its paused goal; left it paused" % pane)
-        return _poll(lambda: _screen(pane)[0] == "empty", 2)
+        return _poll(lambda: _screen(pane)[0] == "empty", 3)
 
     _poll(settled, max(wait, PAUSED_ASK_WAIT + 1))
 

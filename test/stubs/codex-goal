@@ -227,6 +227,7 @@ while True:
             if "\r" in data:
                 with sqlite3.connect(home / "goals_1.sqlite") as db:
                     db.execute("update thread_goals set status='active' where thread_id=?", (sid,))
+            (state / f"{name}.goalmenu").write_text("enter" if "\r" in data else "esc")
             ask = False
             draw()
         continue

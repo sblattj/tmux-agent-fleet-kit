@@ -187,7 +187,7 @@ printf '{"type":"response_item","payload":{"type":"message","role":"assistant","
 moves "$L" "--cli opencode" opencode
 waits opencode "$L"
 moves "$L" --back codex; eq "move --back to codex: in its old session" "$S" "$(sid "$L")"
-t "move --back to codex: its question about the paused goal was drawn" test -e "$FLEET_STATE/$L.goalmenu"
+eq "move --back to codex: its question was answered with Esc, which leaves the old goal paused" esc "$(cat "$FLEET_STATE/$L.goalmenu")"
 "$FLEET" stop "$L" >/dev/null 2>&1
 
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAILED"; exit 1; }
