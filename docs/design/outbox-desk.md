@@ -673,7 +673,7 @@ reconciliation.
 
 Before each change of `ledger.json`, `approvals.jsonl` or `holds.json` the old file is copied to `backups/`. `fleet outbox
 backups` lists the copies; `fleet outbox restore COPY` shows what one would bring back (`--apply` is off in
-this version). The reasons are in lib/fleet_outbox_backup.py.
+this version). How the copies work is in lib/fleet_outbox_backup.py.
 
 ### Did it land? (`adapter.delivered`, issue #778)
 
