@@ -1,6 +1,7 @@
 """Issue #1183: the fleet server starts from Python's saved bytecode, and a Bash call in a Claude lane starts one check
 program, not two, with the same answers. Counts of files compiled and of programs started, never seconds.
 """
+# own-tmux: starts no tmux server; the command is text for the check to refuse
 import json
 import os
 import shutil
