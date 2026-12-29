@@ -7714,6 +7714,7 @@ def _pr_policy():
 
 _OPT_DOWN = re.compile(r"\s*[\(\[]?\s*downside:\s*(.+?)\s*[\)\]]?\s*$", re.I)
 _OPT_REC = re.compile(r"\(\s*(?:[a-z]\s*,\s*)?rec(?:ommended)?\s*\)|\[\s*(?:[a-z]\s*,\s*)?rec(?:ommended)?\s*\]", re.I)
+_OPT_REC_END = re.compile(r"(?:%s)\s*$" % _OPT_REC.pattern, re.I)  # "keep it (downside: slow) (rec)" (issue #1195)
 _OPT_LETTER = re.compile(r"^\s*\(?([a-z])(?:\s*,\s*rec(?:ommended)?)?\)\s+", re.I)
 
 
@@ -7735,6 +7736,9 @@ def parse_option(o):
                 item["irreversible"] = False  # refresh / close as overtaken post nothing, so a moved PR never refuses them
         return item
     s, down = str(o), None
+    tail = _OPT_REC_END.search(s)
+    if tail:
+        s = s[:tail.start()]
     m = _OPT_DOWN.search(s)
     if m:
         down, s = m.group(1).strip(), s[:m.start()]
@@ -7742,7 +7746,7 @@ def parse_option(o):
     letter = lm.group(1).lower() if lm else None
     if lm:
         s = s[lm.end():]
-    rec = bool(_OPT_REC.search(s)) or bool(lm and "rec" in lm.group(0).lower())
+    rec = bool(tail or _OPT_REC.search(s)) or bool(lm and "rec" in lm.group(0).lower())
     s = " ".join(_OPT_REC.sub(" ", s).split()).strip(" ,;-")
     item = {"letter": letter, "text": s, "rec": rec}
     if down:

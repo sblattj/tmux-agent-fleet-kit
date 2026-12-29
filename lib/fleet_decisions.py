@@ -4818,7 +4818,9 @@ def main(argv):
             while i < len(rest):
                 f = rest[i]
                 if f == "--options":
-                    opts = [o.strip() for o in rest[i + 1].split(",") if o.strip()]
+                    # the comma in "(a, rec) keep it" separates no options (issue #1195)
+                    opts = [o.strip() for o in re.split(r",(?!\s*rec(?:ommended)?\s*[\)\]])", rest[i + 1], flags=re.I)
+                            if o.strip()]
                     i += 2
                 elif f == "--allow":
                     allow = [o.strip() for o in rest[i + 1].split(",") if o.strip()]

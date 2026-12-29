@@ -133,8 +133,20 @@ class Refused(Base):
     def test_every_spelling_of_a_rec(self):
         for opts in (["keep it on (recommended)", "off"], ["[rec] keep it on", "off"], ["(a, rec) keep it on", "(b) off"],
                      [{"text": "keep it on", "rec": True}, {"text": "off"}],
-                     [{"text": "keep it on (rec)"}, {"text": "off"}]):
+                     [{"text": "keep it on (rec)"}, {"text": "off"}], ["keep it on (downside: costs more) (rec)", "off"]):
             self.refused(self.mcp(opts, self.lane("INBOX", "inbox")), opts)
+        self.refused(self.cli(["(a, rec) keep it on", "(b) off"], self.lane("INBOX", "inbox")))
+
+    def test_a_tag_after_the_downside_and_one_with_a_comma_are_stored_right(self):
+        env = self.lane("lane-a", "worker")
+        self.opened(self.mcp(["keep it on (downside: costs more) (rec)", "off"], env, question="One?"), 1)
+        self.opened(self.cli(["(a, rec) keep it on", "(b) off"], env, question="Two?"), 2)
+        one, two = (r["options"] for r in self.rows())
+        self.assertEqual((one[0]["text"], one[0]["rec"], one[0]["downside"]), ("keep it on", True, "costs more"))
+        self.assertEqual([(o["text"], o["rec"]) for o in two], [("keep it on", True), ("off", False)])
+
+    def test_the_sender_counts_when_the_session_has_no_name(self):
+        self.refused(self.mcp(REC, self.lane(), **{"from": "INBOX"}))
 
     def test_a_call_that_would_join_another_lanes(self):
         subject = {"ref": "acme/widget#12", "headSha": "a" * 40, "state": "open", "reviewDecision": "none"}
@@ -302,6 +314,19 @@ class TheRecord(Base):
         self.reground(env)
         self.assertEqual(self.files(), ["INBOX.json"])
         self.opened(self.mcp(REC, env))
+
+    def test_the_report_is_the_process_that_was_started(self):
+        # a stop sent to `fleet reground` must reach the report: a source's parent is the pid the caller started
+        d = self.t / "config" / "skills"
+        d.mkdir()
+        out = self.t / "parent"
+        cmd = ["sh", "-c", "echo $PPID > '%s'; echo '{\"text\": \"x\"}'" % out]
+        (d / "regrounding-on-every-source-before-recommending.local.md").write_text(
+            "```reground\n%s\n```\n" % json.dumps({"sources": [{"name": "feed", "cmd": cmd}]}))
+        p = subprocess.Popen([FLEET, "reground"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.lane("INBOX", "inbox"))
+        p.communicate(timeout=120)
+        self.assertEqual((p.returncode, int(out.read_text())), (0, p.pid))
+        self.assertEqual(self.files(), ["INBOX.json"])
 
     def test_a_name_with_a_slash_stays_in_the_folder(self):
         self.reground(self.lane("../x/y", "inbox"))

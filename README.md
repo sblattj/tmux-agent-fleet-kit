@@ -419,9 +419,10 @@ It never answers a call, approves or sends a draft, or posts. The one file it wr
 
 **A recommendation from INBOX, AUTH or OUTBOX needs it** (#1195). These three desks can open a call with a recommended option only when `fleet reground` ran in that desk's own lane in the last 60 minutes. Otherwise `decision_open` and `fleet decisions ask` refuse, write nothing, and say what to do: run it, or ask without a recommendation. A call without one always goes through, and so do other lanes' calls, a revised call and the calls the kit opens itself. `reground_check = "off"` in `roles.toml` turns the check off.
 
-- The check knows that the report ran, not that the desk read it or that the recommendation follows from it. A recommendation written only in the question's words isn't seen.
+- The check knows that the report ran, not that the desk read it or that the recommendation follows from it. A recommendation written only in words, with no `(rec)`, `[recommended]` or `(a, rec)` tag on an option, isn't seen.
 - The note is `$FLEET_STATE/reground/<lane>.json` with the time and the `--topic` words. `sources`, `check-quote` and `--help` don't count, nor does a report that failed.
 - OUTBOX on Codex runs its shell in a sandbox that can't write the note, so there it asks without a recommendation.
+- A Codex lane's fleet server isn't told `FLEET_CONFIG_DIR` or `FLEET_ROLES_FILE`, so with `roles.toml` in a place of your own, `off` may not reach it.
 
 ## Browser and Monitor requirements
 

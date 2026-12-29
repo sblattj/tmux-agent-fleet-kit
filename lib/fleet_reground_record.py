@@ -1,8 +1,8 @@
 """The note that `fleet reground` ran in a lane, and the check decision_open makes on it (issue #1195).
 
-  fleet_reground_record.py note [ARGS...]   bin/fleet runs this after `fleet reground ARGS` exited 0. In a lane, and only
-                                            when ARGS asked for the whole report, it writes
-                                            $FLEET_STATE/reground/<lane>.json: {"at", "topic"}. Always exits 0.
+  fleet_reground_record.py run [ARGS...]    what `fleet reground ARGS` runs: the report, its output and exit code. Then, in a
+                                            lane and only when ARGS asked for the whole report and it exited 0, it writes
+                                            $FLEET_STATE/reground/<lane>.json: {"at", "topic"}.
 
 fleet_reground.py itself stays read-only. INBOX, AUTH and OUTBOX need a note of their own from the last 60 minutes to open a
 call with a recommended option; roles.toml `reground_check` = "on" (kit default) | "off".
@@ -71,10 +71,9 @@ def fresh(state, lane, now=None):
     return 0 <= ((now or dt.datetime.now(dt.timezone.utc)) - t).total_seconds() < MAX_AGE
 
 
-def main(argv):
-    if argv[:1] != ["note"]:
-        return 0
-    whole, topic = whole_report(argv[1:])
+def note(argv):
+    """Write this lane's note when ARGV asked for the whole report. Never fails."""
+    whole, topic = whole_report(argv)
     lane = here()[0] if whole else ""
     if lane:
         try:
@@ -82,7 +81,21 @@ def main(argv):
         except (OSError, KeyError, UnicodeError) as e:
             sys.stderr.write("fleet reground: could not note that it ran (%s), so a call with a rec may be refused\n"
                              % type(e).__name__)
-    return 0
+
+
+def main(argv):
+    if argv[:1] != ["run"]:
+        sys.stderr.write("usage: fleet_reground_record.py run [ARGS...]\n")
+        return 2
+    import fleet_reground
+    rc = fleet_reground.main(argv[1:])
+    if rc == 0:
+        try:
+            sys.stdout.flush()
+        except OSError:  # nobody got the whole report; Python's own exit reports the broken pipe, as before
+            return rc
+        note(argv[1:])
+    return rc
 
 
 if __name__ == "__main__":
