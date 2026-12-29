@@ -325,7 +325,8 @@ class Lane:
                     if word == "halt":
                         self.goal_wait()
                     real(word)
-                with mock.patch.object(self, "command", command):
+                # a longer limit for this test: its own step takes over 0.3 s on a busy machine. It ends as soon as the goal has stopped
+                with mock.patch.object(self, "command", command), mock.patch.object(ap, "BACK_WAIT", 30):
                     ap.wait_stop("w", first)
                 ap.wait_stop("w", self.note()["id"])
                 self.assertEqual((self.goal_now(), self.sent, self.note().get("stopped")), ("stopped", ["halt"], True))
