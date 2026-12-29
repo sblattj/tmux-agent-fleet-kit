@@ -768,12 +768,14 @@ def check_mcp():
     if not srv:
         return [item("mcp", "fleet MCP entry", cj, "optional", None, "not registered user-wide; the fleet plugin serves it (plugin:fleet:fleet) in lanes too (they get --plugin-dir, #756). A user-wide entry next to the plugin loads it twice")]
     want = os.path.join(ROOT, "lib", "fleet_mesh.py")
+    small = os.path.join(ROOT, "lib", "fleet_mesh_serve.py")  # what it hands over to (#1183)
     args = [os.path.realpath(a) if os.path.isabs(a) else a for a in (srv.get("args") or [])]
     twice = mesh_twice_user()
     if twice:  # issue #756: the plugin serves the mesh too, so every session of yours lists each tool twice
         return [item("mcp", "fleet MCP entry", cj, "foreign", "claude mcp remove --scope user fleet", twice)]
-    if os.path.realpath(want) in args:
-        return [item("mcp", "fleet MCP entry", cj, "linked", detail="python3 %s serve" % want)]
+    for path in (want, small):
+        if os.path.realpath(path) in args:
+            return [item("mcp", "fleet MCP entry", cj, "linked", detail="python3 %s serve" % path)]
     return [item("mcp", "fleet MCP entry", cj, "foreign",
                  "claude mcp remove --scope user fleet && fleet install claude --mesh",
                  "runs %s, not this kit" % " ".join([srv.get("command") or ""] + (srv.get("args") or [])))]

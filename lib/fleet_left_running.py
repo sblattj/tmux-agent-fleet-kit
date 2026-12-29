@@ -28,7 +28,7 @@ def _elapsed(text):
 
 SHELLS = ("sh", "bash", "zsh", "dash", "fish", "ksh")
 RUNS_A_SCRIPT = re.compile(r"(?i)^(node|nodejs|bun|bunx|npx|npm|pnpm|deno|uv|uvx|ruby|python[0-9.]*)$")
-HELPER = re.compile(r"(?i)^(?!.*test)(mcp|lsp|gopls|tsserver|rust-analyzer|pyright|caffeinate|fleet_mesh|.*[-_.]mcp|mcp[-_]server.*|"
+HELPER = re.compile(r"(?i)^(?!.*test)(mcp|lsp|gopls|tsserver|rust-analyzer|pyright|caffeinate|fleet_mesh(_serve)?|.*[-_.]mcp|mcp[-_]server.*|"
                     r".*mcp-server|.*[-_]lsp|.*(language[-_]?server|langserver)|.*crashpad.*)$")
 ENTRY = ("index", "server", "cli", "main", "start", "__main__")  # files named for their folder
 

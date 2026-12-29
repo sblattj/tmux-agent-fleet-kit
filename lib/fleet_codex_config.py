@@ -150,7 +150,7 @@ def update(source, path, state, trust, uninstall):
         old_args = re.fullmatch(r'\[("(?:\\.|[^"\\])*"),"serve",?\]', value(args_key))
         owned = (
             not special and value(command_key) == '"python3"' and old_args
-            and unquote(old_args[1]).endswith("/lib/fleet_mesh.py")
+            and unquote(old_args[1]).endswith(("/lib/fleet_mesh.py", "/lib/fleet_mesh_serve.py"))
             and value(state_key).startswith('"')
             and MCP in tables and ENV in tables
         )

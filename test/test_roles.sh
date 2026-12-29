@@ -387,7 +387,7 @@ for r in $ROLES; do
   t "dry-run claude --role $r exports FLEET_ROLE=$r" has "$out" "FLEET_ROLE=$r"
   t "dry-run claude --role $r exports FLEET_MESH=<abs>/lib/fleet_mesh.py" has "$out" "FLEET_MESH=$ROOT/lib/fleet_mesh.py"
   # issue #756: the --plugin-dir plugin serves the mesh (plugin:fleet:fleet); a launcher entry beside it loaded it twice
-  t "dry-run claude --role $r loads the mesh once (no fleet_mesh.py --mcp-config next to the plugin)" bash -c '! printf "%s" "$1" | grep -- "--mcp-config" | grep -qF "$2"' _ "$out" "$ROOT/lib/fleet_mesh.py"
+  t "dry-run claude --role $r loads the mesh once (no fleet_mesh --mcp-config next to the plugin)" bash -c '! printf "%s" "$1" | grep -- "--mcp-config" | grep -qF "$2"' _ "$out" "$ROOT/lib/fleet_mesh"
   # issue #79: the kit loads as the fleet plugin in place, so fleet:<name> skills need no install
   t "dry-run claude --role $r loads the kit as a plugin (--plugin-dir <abs kit>)" has "$out" "--plugin-dir $ROOT"
 done
@@ -404,7 +404,7 @@ t "dry-run claude --role probe is a probe launch (--strict-mcp-config)" has "$ou
 t "dry-run claude --role probe loads no plugin (no --plugin-dir; its allowlist stays exact)" bash -c '! printf "%s" "$1" | grep -q -- "--plugin-dir"' _ "$out"
 out=$(dry --cli claude --dir "$T" N1 resume 11111111-2222-3333-4444-555555555555)
 t "dry-run claude resume also gets the mesh (the plugin, --plugin-dir, #756)" bash -c 'printf "%s" "$1" | grep -- "--resume" | grep -qF -- "--plugin-dir $2"' _ "$out" "$ROOT"
-t "dry-run claude resume loads the mesh once (no fleet_mesh.py --mcp-config)" bash -c '! printf "%s" "$1" | grep -- "--resume" | grep -- "--mcp-config" | grep -qF "$2"' _ "$out" "$ROOT/lib/fleet_mesh.py"
+t "dry-run claude resume loads the mesh once (no fleet_mesh --mcp-config)" bash -c '! printf "%s" "$1" | grep -- "--resume" | grep -- "--mcp-config" | grep -qF "$2"' _ "$out" "$ROOT/lib/fleet_mesh"
 out=$(dry --cli claude --dir "$T" N1 prompt "$T/prompt.txt")
 t "default role is worker (settings)" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e --slurpfile r "$2" "del(.env, .autoCompactEnabled) == \$r[0]"' _ "$out" "$ROOT/roles/worker.claude.json"
 t "default role is worker (FLEET_ROLE)" has "$out" "FLEET_ROLE=worker"
@@ -558,7 +558,7 @@ argv=$(cat "$FLEET_STATE/stub-claude.argv" 2>/dev/null)
 t "stub argv has --settings <state>/launch/ORCH.settings.json, the route role file plus the compaction keys (#704)" bash -c 'printf "%s\n" "$1" | grep -qx -- "$2" && jq -e --slurpfile r "$3" "del(.env, .autoCompactEnabled) == (\$r[0] | del(.env))" "$2"' _ "$argv" "$FLEET_STATE/launch/ORCH.settings.json" "$ROOT/roles/route.claude.json"
 t "stub argv has --append-system-prompt-file" has "$argv" "--append-system-prompt-file"
 t "stub argv: the arg after --plugin-dir is <abs kit>, whose plugin serves the mesh (#756)" bash -c 'printf "%s\n" "$1" | grep -A1 -x -- "--plugin-dir" | tail -1 | grep -qx -- "$2"' _ "$argv" "$ROOT"
-t "stub argv: no --mcp-config fleet entry next to the plugin (#756)" bash -c '! printf "%s\n" "$1" | grep -A1 -x -- "--mcp-config" | grep -qF fleet_mesh.py' _ "$argv"
+t "stub argv: no --mcp-config fleet entry next to the plugin (#756)" bash -c '! printf "%s\n" "$1" | grep -A1 -x -- "--mcp-config" | grep -qF fleet_mesh' _ "$argv"
 t "control: the --plugin-dir check rejects another path" bash -c '! printf "%s\n" "$1" | grep -A1 -x -- "--plugin-dir" | tail -1 | grep -qx -- /nope' _ "$argv"
 t "window env has FLEET_MESH=<abs>/lib/fleet_mesh.py" grep -qx "FLEET_MESH=$ROOT/lib/fleet_mesh.py" "$FLEET_STATE/stub-claude.env"
 t "roster ORCH has role=route" bash -c 'test "$(jq -r .ORCH.role "$1")" = route' _ "$FLEET_STATE/roster.json"

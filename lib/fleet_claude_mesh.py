@@ -86,7 +86,7 @@ def launcher_entry(cwd, extra=()):
     return "plugin", None
 
 
-MESH = re.compile(r"fleet_mesh\.py")
+MESH = re.compile(r"fleet_mesh(_serve)?\.py")
 
 
 def twice_tmux(path):

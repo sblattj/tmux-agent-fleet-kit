@@ -527,13 +527,13 @@ def has_mesh(name, entry):
         try:
             with open(os.path.join(state_dir(), "launch", "%s.sh" % name)) as f:
                 rec = f.read()
-            if "fleet_mesh.py" in rec or "--plugin-dir" in rec:
+            if re.search(r"fleet_mesh(_serve)?\.py", rec) or "--plugin-dir" in rec:
                 return True
         except OSError:
             pass
         try:  # issue #1024: with direct servers the --mcp-config is this 0600 file, not inline JSON
             with open(os.path.join(state_dir(), "launch", "%s.mcp.json" % name)) as f:
-                if "fleet_mesh.py" in f.read():
+                if re.search(r"fleet_mesh(_serve)?\.py", f.read()):
                     return True
         except OSError:
             pass
@@ -10650,6 +10650,7 @@ def handle(msg, kiro=False):
 # (inbox + tmux notice). `fleet_mesh.py stale` (and `fleet tick`) lists stale servers, older ones by start time.
 
 MESH_FILE = os.path.abspath(__file__)
+SERVE_FILE = os.path.join(os.path.dirname(MESH_FILE), "fleet_mesh_serve.py")  # starts serve() from saved bytecode (#1183)
 LOADED_HASH = None  # set by serve(); None outside a server, so CLI runs are never stale
 REEXEC_MAX = 20  # re-execs one process may do (a bound against a loop)
 
@@ -10657,6 +10658,11 @@ REEXEC_MAX = 20  # re-execs one process may do (a bound against a loop)
 def code_hash(path=None):
     with open(path or MESH_FILE, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()[:12]
+
+
+def serve_program():
+    """The file to start the server with. An older kit put back on disk has no SERVE_FILE."""
+    return SERVE_FILE if os.path.isfile(SERVE_FILE) else MESH_FILE
 
 
 def mesh_stale():
@@ -10701,8 +10707,8 @@ def try_reexec(pending):
         return "re-exec bound reached"
     # run the new file once first: a syntax or import-time error must not kill the client's MCP session
     try:
-        disk = code_hash()
-        got = subprocess.run([sys.executable, MESH_FILE, "version"], capture_output=True, text=True, timeout=15,
+        disk, program = code_hash(), serve_program()
+        got = subprocess.run([sys.executable, program, "version"], capture_output=True, text=True, timeout=15,
                              stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as e:
         return "could not run the code on disk: %s" % e
@@ -10715,7 +10721,7 @@ def try_reexec(pending):
     sys.stdout.flush()
     sys.stderr.flush()
     try:
-        os.execv(sys.executable, [sys.executable, MESH_FILE, "serve", *sys.argv[2:]])
+        os.execv(sys.executable, [sys.executable, program, "serve", *sys.argv[2:]])
     except OSError as e:
         return "exec failed: %s" % e
 
@@ -10816,7 +10822,7 @@ def _lane_of(pid, ppid_of):
 
 
 def stale_servers():
-    """[(pid, lane, why)] for live `fleet_mesh.py serve` processes of this kit that run older code than the disk."""
+    """[(pid, lane, why)] for live server processes of this kit (either start file) that run older code than the disk."""
     rows = _ps_rows()
     ppid_of = {p: pp for p, pp, _, _ in rows}
     try:
@@ -10826,10 +10832,10 @@ def stale_servers():
     out = []
     for pid, _, started, cmd in rows:
         argv = cmd.split()
-        if "serve" not in argv or not any(a.endswith("fleet_mesh.py") for a in argv):
+        path = next((a for a in argv if a.endswith(("fleet_mesh.py", "fleet_mesh_serve.py"))), None)
+        if "serve" not in argv or not path:
             continue
-        path = next(a for a in argv if a.endswith("fleet_mesh.py"))
-        if os.path.realpath(path) != os.path.realpath(MESH_FILE):
+        if os.path.realpath(path) not in (os.path.realpath(MESH_FILE), os.path.realpath(SERVE_FILE)):
             continue  # another kit checkout's server
         rec = _read_json(os.path.join(_mesh_dir(), "%d.json" % pid)) or {}
         if rec.get("hash"):
@@ -11353,4 +11359,10 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["serve"] and serve_program() == SERVE_FILE:
+        # issue #1183: a script is compiled in full on every start, and the memory for that stays. Same process, same pipes
+        try:
+            os.execv(sys.executable, [sys.executable, SERVE_FILE, *sys.argv[1:]])
+        except OSError as e:
+            log("server start: %s; going on without saved bytecode" % e)
     sys.exit(main(sys.argv))

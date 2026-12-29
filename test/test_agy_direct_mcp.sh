@@ -111,7 +111,7 @@ rm -f "$MESHCFG"
 out=$(dry --cli agy --role route R1 prompt "$T/prompt.txt")
 has "no mesh: a plain warning naming the fix" "$out" "warn: agy has no fleet server in $MESHCFG; R1 gets the mesh from its launch agent (fix for every agy session: fleet install agy)"
 eq "no mesh, route: the lane agent lists the mesh" "$(servers_of "$(agent_of "$out")" | jq -c 'map(.name)')" '["fleet"]'
-eq "no mesh: the mesh is this kit's" "$(servers_of "$(agent_of "$out")" | jq -r '.[0].args[0]')" "$SRC/lib/fleet_mesh.py"
+eq "no mesh: the mesh is this kit's" "$(servers_of "$(agent_of "$out")" | jq -r '.[0].args[0]')" "$SRC/lib/fleet_mesh_serve.py"
 printf '{"mcpServers":{"fleet":{"command":"python3","args":["x","serve"],"disabled":true}}}\n' > "$MESHCFG"
 out=$(dry --cli agy --role route R1 prompt "$T/prompt.txt")
 has "a disabled fleet server counts as missing" "$out" "no fleet server"

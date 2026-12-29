@@ -81,7 +81,7 @@ has "lib: a --settings file deny -> keep" "$(entry --settings "$T/extra.json")" 
 out=$(dry --cli claude W1 prompt "$T/prompt.txt")
 eq "worker: no --mcp-config at all (the plugin serves the mesh)" "$(servers "$out")" none
 has "worker: --plugin-dir is the kit" "$out" "--plugin-dir $SRC"
-hasnt "worker: no fleet_mesh.py on the command line" "$(printf '%s\n' "$out" | grep -- '--plugin-dir')" "fleet_mesh.py"
+hasnt "worker: no fleet_mesh.py on the command line" "$(printf '%s\n' "$out" | grep -- '--plugin-dir')" "fleet_mesh"
 for r in route decide auth outbox; do
   out=$(dry --cli claude --role "$r" "D$r" prompt "$T/prompt.txt")
   eq "desk role $r: no launcher fleet entry" "$(servers "$out")" none
@@ -99,11 +99,14 @@ rm -f "$US" "$XDG_CONFIG_HOME/fleet/mcp.json"
 mkdir -p "$FLEET_STATE/decide"
 for p in P1 A3; do printf '{"id":"%s","lane":"%s","status":"queued","target":"ACME/widgets"}\n' "$p" "$p" >> "$FLEET_STATE/decide/probes.jsonl"; done
 calls() { cat "$T/tmux.calls" 2>/dev/null; }
-eq "no tmux call from any launch above" "$(calls | wc -l | tr -d ' ')" 0
+# each reads the lane's environment, for a hook limit in the lane's own Claude config folder (issue #1183)
+eq "no tmux call from any launch above but reads of the environment" "$(calls | grep -cvE '^-uL [^ ]+ show-environment -g$')" 0
+rm -f "$T/tmux.calls"
 out=$(dry --cli claude --role probe P1 prompt "$T/prompt.txt")
 eq "probe: unchanged, its own fleet and fleet-probe" "$(servers "$out")" '["fleet","fleet-probe"]'
 has "probe: --strict-mcp-config" "$out" "--strict-mcp-config"
 hasnt "probe: no plugin" "$out" "--plugin-dir"
+hasnt "probe: has no role hook, so Claude is started without its pid (#1183)" "$out" FLEET_CLAUDE_PID
 # it reads the lane's environment, for the home files it leaves out (issue #1130)
 eq "probe: no tmux call but reads of the environment" "$(calls | grep -cvE '^-uL [^ ]+ show-environment -g$')" 0
 rm -f "$T/tmux.calls"
@@ -111,7 +114,7 @@ rm -f "$T/tmux.calls"
 # ---- (3) ACP: the host's mcpServers carry no fleet mesh next to plugin-dir
 acpcfg() { printf '%s\n' "$1" | sed -n '/^## acp config/,$p' | sed '1d' | python3 -c 'import json,sys; d=json.JSONDecoder(); s=sys.stdin.read(); print(json.dumps(d.raw_decode(s.lstrip())[0]))'; }
 cfg=$(acpcfg "$(dry --cli claude --transport acp A1 prompt "$T/prompt.txt")")
-eq "acp worker: no fleet_mesh.py in mcpServers" "$(jq '[.mcpServers[] | tostring | select(test("fleet_mesh.py"))] | length' <<< "$cfg")" 0
+eq "acp worker: no fleet_mesh.py in mcpServers" "$(jq '[.mcpServers[] | tostring | select(test("fleet_mesh"))] | length' <<< "$cfg")" 0
 eq "acp worker: plugin-dir in extraArgs" "$(jq -r '.meta.claudeCode.options.extraArgs["plugin-dir"]' <<< "$cfg")" "$SRC"
 printf '{"deniedMcpServers":[{"serverName":"plugin:fleet:fleet"}]}\n' > "$US"
 cfg=$(acpcfg "$(dry --cli claude --transport acp A2 prompt "$T/prompt.txt")")
