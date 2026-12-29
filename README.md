@@ -2792,6 +2792,8 @@ bash test/test_remote.sh     # fleet remote: sandboxed sshd/firewall stubs, trip
 bash test/test_bootstrap.sh  # fleet bootstrap / curl|bash: throwaway HOME, stub brew and CLIs, tripwire sudo, root script run in a sandbox
 bash test/test_bootstrap_new_person.sh  # a new person: deps, Claude Code cask, own name and GitHub user, no host data, rerun identical, release-tag clone
 python3 -m unittest test/test_lighter_server_and_bash_check.py   # the server starts from saved bytecode; one check program per Bash call in a Claude lane, same answers as two (#1183)
+python3 -m unittest test/test_records_read_once.py   # the calls file and the roster are read once per change; a watcher pass lists the panes once (#1184)
+python3 -m unittest test/test_outbox_answer_one_try.py   # an answer about an unclear send names one try; a look at the chat uses that try's text and chat (#1140)
 python3 -m unittest test/test_mesh_stale.py   # stale mesh servers: re-exec in place keeps the stdio session, refuse typed wakes, tick lists them
 python3 -m unittest test/test_decisions.py   # DECISIONS UI: cards, pick relay, badges, refresh A/B, server auth, tmux fallback, removed state
 python3 -m unittest test/test_decisions_store.py   # one store, one id (#58): desk take/add, aliases, answer closes both, fleet decisions doctor

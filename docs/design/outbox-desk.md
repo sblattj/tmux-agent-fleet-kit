@@ -631,9 +631,9 @@ sends again by itself. After `not sent` the same draft needs a new card and a ne
 the time of the spent approval, a verified or staged draft copied by hand (`copy`), from the copy time while the
 text is still the copied one, and (#607) a verified or staged draft with a live approval OUTBOX hasn't sent yet, from
 the time of that approval, since the human may have sent it by hand. For an approved draft whose text lives in
-whosaid (the `whosaid` format, `source: adapter`), the check reads whosaid's text through `adapter.show` into a
-private file that exists only while the check runs. Under the lock the draft must still hold that same unused
-approval with no send in progress; an approval spent, voided or replaced while the chat was read changes nothing,
+whosaid (the `whosaid` format, `source: adapter`), the check reads whosaid's text through `adapter.show`. Every
+draft's check gets a private copy of the text, deleted when the check ends. Under the lock the draft must still hold
+that same unused approval with no send in progress; an approval spent, voided or replaced while the chat was read changes nothing,
 and the send path settles it. A draft settles as `sent` (`sentBy: sync`, the post's id as `messageId`) only when
 the command exits 0 with `match.count` 1, and the one matched post is the signed-in user's (`mine: true`),
 `matches: true`, at or after that time, with a message id that is a real id. A near-miss, someone else's identical
