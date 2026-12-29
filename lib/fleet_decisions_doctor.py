@@ -9,14 +9,15 @@ working copy under the same id. The doctor reads both and lists what breaks that
   dropped    an open row the desk never took
   twin       a desk item that copies a row under another id (its text says "mesh Q<n>", same asker)
   unrowed    a desk item with no decisions.jsonl row (a goal-only call from before the one store)
-  dupid      one id used by two desk items
+  dupid      one id used by two desk items, or an item whose aliases name another call's row
   damaged    a store line that cannot be decoded as a call row
 
   fleet decisions doctor [--json]    read-only; exit 0 clean, 1 findings
   fleet decisions doctor --apply     back up both stores and the log to $FLEET_STATE/archive/doctor-<ts>/, then:
                                      twin -> the desk item takes the row id, its old id goes in `aliases` (both
                                      stores) and its old text in `short`; unrowed -> a row with the item's own id
-                                     (origin "desk"); ghost -> the row takes the desk answer; stale -> the row
+                                     (origin "desk"); ghost -> the row takes the desk answer (with none there,
+                                     the desk item opens again); stale -> the row
                                      reopens (its answer kept in earlierAnswers[]), so no open call is lost,
                                      unless the row was closed as overtaken (#384): then the desk item closes too;
                                      dropped -> taken verbatim onto the desk.
@@ -114,6 +115,14 @@ def scan(rows=None, goal=None, key=None, damaged=()):
                 find["unrowed"].append({"id": iid, "status": it.get("status"),
                                         "label": m.group(1) if m else None})
             continue
+        if row["id"] != rid:  # only the desk item says that both ids are this call
+            if row["id"] in claimed or not _same_asker(row.get("from"), it.get("from")):
+                find["dupid"].append({"id": row["id"], "desk": iid})
+            else:
+                claimed.add(row["id"])
+                find["twin"].append({"id": iid, "row": row["id"], "rowStatus": row.get("status"),
+                                     "deskStatus": it.get("status")})
+            continue
         _status_pair(find, rid, row, it)
     for t in find["twin"]:  # a twin's status pair is checked against its row too
         _status_pair(find, t["row"], by_id[t["row"]], seen[t["id"]], desk_id=t["id"])
@@ -204,6 +213,9 @@ def apply():
             actions.append("twin %s -> %s (alias kept)" % (old, row["id"]))
         for u in find["unrowed"]:
             it = idx[u["id"]]
+            if it.get("status") in ("answered", mesh.ELSEWHERE) and mesh.blank_answer(it.get("answer")):
+                actions.append("unrowed %s left for repair: the desk closed it with no answer" % it["id"])
+                continue
             q = it.get("question") or ""
             rec = {"id": it["id"], "at": it.get("at") or stamp, "from": it.get("from"), "question": q,
                    "options": it.get("options") or [], "status": it.get("status") or "open",
@@ -228,6 +240,12 @@ def apply():
                 actions.append("ghost %s closed as overtaken, as on the desk" % gh["id"])
                 continue
             copy = desk[gh["desk"]]
+            if gh["answer"] is None or (isinstance(gh["answer"], str) and mesh.blank_answer(gh["answer"])):
+                for field in ("answer", "answeredAt", "elsewhereLine"):  # nobody answered: never drop an open call
+                    copy.pop(field, None)
+                copy["status"] = "open"
+                actions.append("ghost %s open again on the desk: it was closed there with no answer" % gh["id"])
+                continue
             recorded = dict(row, status=gh["deskStatus"], answer=gh.get("answer"),
                             answeredAt=copy.get("answeredAt"), aliases=[*mesh._decision_identities(row), gh["desk"]])
             try:
