@@ -540,6 +540,10 @@ class Codex(OwedBase):
         super().setUp()
         import fleet_codex_goal
         self.cg = fleet_codex_goal
+        # its own Codex home: with the machine's, `fleet-goal wait` finds no goal of "thr-1" there and notes it as cleared
+        home = mock.patch.dict(os.environ, {"CODEX_HOME": os.path.join(self.tmp, "codex")})
+        home.start()
+        self.addCleanup(home.stop)
         self.wait("cx")
         self.running = ["› ", "  Working (esc to interrupt)"]
         self.patch(self.cg, "goal_row", lambda *a: ("complete", "x", "g1"))
