@@ -76,7 +76,8 @@ def _proc_table():
 
 
 def _chain(pid, table):
-    """[pid, parent, ..., 1]; raises when the chain can't be traced to pid 1."""
+    """[pid, parent, ..., 1]; raises when the chain can't be traced to its top. A parent of 0 is a top too: that parent is
+    outside this container or machine (`docker exec`, a VM's shell), so 0 is no process here and is not in the list."""
     out, seen = [], set()
     while pid not in seen:
         seen.add(pid)
@@ -86,6 +87,8 @@ def _chain(pid, table):
         if pid not in table:
             raise OSError("pid %d vanished from ps while tracing the caller" % pid)
         pid = table[pid][0]
+        if pid == 0:
+            return out
     raise OSError("process ancestry loops at pid %d" % pid)
 
 

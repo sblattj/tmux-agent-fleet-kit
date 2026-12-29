@@ -180,6 +180,105 @@ class Unattended(Base):
         self.refused(self.as_("lane:worker:W1", PICK, PATH=stub + os.pathsep + self.env["PATH"]), "under lane W1")
 
 
+# What a shell entered from outside a container or VM sees on Linux: the top process has parent 0, which ps doesn't list,
+# and asking for pid 0 fails. TOP is the parent the top process gets here.
+OUTSIDE = """
+import json, os, sys
+sys.path.insert(0, %r)
+import fleet_caller as c
+table, envs, ps, asked = c._proc_table, c._launch_envs, c._ps, []
+def _proc_table():
+    t = {p: (TOP if up <= 1 else up, comm) for p, (up, comm) in table().items() if p > 1}
+    if TOP: t[1] = (0, "init")
+    asked.append(t)
+    return t
+def _launch_envs(pids):
+    if 0 in pids: raise OSError("pid 0 vanished while reading its environment")
+    return envs([p for p in pids if p != 1])
+def _ps(args):
+    if "-p" in args and "0" in args[args.index("-p") + 1].split(","): raise OSError("ps exited 1")
+    return ps(args)
+c._proc_table, c._launch_envs, c._ps = _proc_table, _launch_envs, _ps
+""" % LIB
+
+
+class ParentOutside(Base):
+    """A top process whose parent is outside (pid 0) is judged like one under pid 1: no more trusted, no less."""
+
+    def code(self, top, code):
+        return [sys.executable, "-c", OUTSIDE.replace("TOP", str(top)) + code]
+
+    def pick(self, top=0):
+        return self.code(top, "import fleet_decisions as d\nd.pick('Q1', option='a')")
+
+    def test_the_human_passes(self):
+        self.recorded(self.as_("human", self.pick()), "no-terminal")
+
+    def test_a_lane_and_a_role_are_refused(self):
+        self.refused(self.as_("lane:worker:W1", self.pick()), "under lane W1")
+        self.refused(self.as_("env:worker", self.pick()), "launched as role worker")
+
+    def test_a_parent_that_vanished_is_still_refused(self):
+        gone = "_t = c._proc_table\nc._proc_table = lambda: {p: v for p, v in _t().items() if p != os.getppid()}\n"
+        self.refused(self.as_("human", self.code(0, gone + "import fleet_decisions as d\nd.pick('Q1', option='a')")),
+                     "vanished from ps")
+
+    ASK = ("def said(f):\n    try: return f()\n    except OSError as e: return [type(e).__name__, str(e)]\n"
+           "got = [said(f) for f in (c.resolve_caller_lane, c.answer_caller, c.tools_caller)]\n"
+           "chain = c._chain(os.getpid(), asked[-1])\n"
+           "print('SAID ' + json.dumps([got, chain[-1] == 1, 0 in chain, asked[-1][[p for p in chain if p > 1][-1]][0]]))\n")
+
+    def same(self, run, *want):
+        """The outbox's, the answers' and the tools' verdict, first under pid 1, then under a parent of 0."""
+        got = {}
+        for top in (1, 0):
+            rc, out = run(self.code(top, self.ASK))
+            self.assertIn("SAID ", out)
+            got[top] = json.loads(out.split("SAID ", 1)[1].splitlines()[0])
+        self.assertEqual(got[1][1:], [True, False, 1], "control: this one ends at pid 1")
+        self.assertEqual(got[0][1:], [False, False, 0], "control: this one ends at a process with parent 0")
+        said = [re.sub(r"pid \d+", "pid N", json.dumps(got[top][0])) for top in (1, 0)]
+        self.assertEqual(said[0], said[1])
+        for verdict, words in zip(got[0][0], want):
+            self.assertRegex(json.dumps(verdict), words)
+
+    def under(self, name, *verb):
+        """argv of a stand-in for the kit program `name`: it runs a command as its child."""
+        path = os.path.join(self.t, name)
+        with open(path, "w") as f:
+            f.write("import json, subprocess, sys\nsys.exit(subprocess.run(json.load(open(sys.argv[0] + '.json'))).returncode)\n")
+
+        def run(argv):
+            with open(path + ".json", "w") as f:
+                json.dump(argv, f)
+            return self.as_("human", [sys.executable, path] + list(verb))
+        return run
+
+    def test_every_rule_says_the_same_as_under_pid_1(self):
+        for mode, want in (("human", ('"human"', '"no-terminal"', "no terminal")),
+                           ("lane:worker:W1", ('"lane", "it runs under lane W1', "under lane W1", "under lane W1")),
+                           ("roster:worker:W2", ('"lane", "it runs under lane W2', "under lane W2", "under lane W2")),
+                           ("lane:route:ROUTE", ('"lane", ', "under lane ROUTE", '"route"')),
+                           ("lane:decide:DECIDE", ('"decide"', '"decide"', "under lane DECIDE")),
+                           ("env:worker", ('"lane", "an ancestor', "launched as role worker", "launched as role worker")),
+                           ("env:decide", ('"lane", "an ancestor', '"decide-unverified"', "launched as role decide"))):
+            with self.subTest(mode):
+                self.same(lambda argv: self.as_(mode, argv), *want)
+
+    def test_a_shell_with_a_terminal(self):
+        tty = [sys.executable, "-c", "import pty, sys\nsys.exit(pty.spawn(sys.argv[1:]) >> 8)"]
+        self.same(lambda argv: self.as_("human", tty + argv), '"human"', '"terminal"', '"human", "terminal"')
+
+    def test_a_side_run(self):
+        side = [sys.executable, "-c", "import subprocess, sys\nsys.exit(subprocess.run(sys.argv[1:]).returncode)"]
+        self.same(lambda argv: self.as_("human", side + argv, FLEET_SIDE="s1"), '"human"', "under a side run", "NotAllowed")
+
+    def test_the_kits_timer_and_its_server(self):
+        self.same(self.under("fleet_schedule.py", "job"), '"human"', "under the fleet's schedule", "under the fleet's schedule")
+        self.same(self.under("fleet-lifecycle", "tick"), '"human"', "under `fleet tick`", "under `fleet tick`")
+        self.same(self.under("fleet_ui.py", "serve"), '"human"', '"page"', "NotAllowed")
+
+
 class Page(Base):
     def serve(self, mode, argv):
         out = open(os.path.join(self.t, "serve.out"), "w+")
@@ -296,6 +395,16 @@ class Panes(Base):
     def test_a_pane_command_launched_as_a_lane_is_refused(self):
         self.refused(self.in_pane(["env", "FLEET_ROLE=worker", "bash", "-c", 'env -u FLEET_ROLE "$@"; exit $?', "_"]
                                   + PICK), "launched as role worker")
+
+    def test_a_pane_says_the_same_when_the_server_s_parent_is_outside(self):
+        def run(argv):
+            for name in ("rc", "pane.out"):
+                if os.path.exists(os.path.join(self.t, name)):
+                    os.remove(os.path.join(self.t, name))
+            return self.in_pane(argv)
+        ParentOutside.same(self, run, '"lane"', '"fleet-pane"', '"human", "fleet-pane"')
+
+    code, ASK = ParentOutside.code, ParentOutside.ASK
 
 
 if __name__ == "__main__":
