@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One check for everything that acts on the human's answer (fleet_mesh.check_answer): the answer's own line in the
-decisions log decides. Every way to answer counts; an answer whose line is late waits; one without a line doesn't count,
-and the reason is one plain line. The places that act on it have their own test beside their other tests:
+decisions log decides. Every way to answer counts; an answer whose line is late waits; if the line is missing, nothing is
+done and one plain line says why. The places that act on it have their own test beside their other tests:
 test_watch_repos, test_pr_sweep_repos, test_inbox_sources, test_account_routing, test_outbox_send_delivered and
 test_outbox_living_unclear. Run: python3 test/test_answer_check.py"""
 import io

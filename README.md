@@ -1981,7 +1981,7 @@ fleet decisions tui                   # terminal fallback; j/k move, a/b/c pick,
 fleet decisions pick Q12 --version <token> a   # the token is the call's pickVersion from `ll`; or --text "own words" | --edit "changed rec" | --refuse "why"
 fleet decisions overtaken Q12 --reason "the PR was closed"   # DECIDE or you: close a call events overtook, without an answer
 fleet decisions overtaken Q12 --rule "Q8" --option a         # the same close, under a standing rule you gave in Q8
-fleet decisions ask "Ship it?" --summary "Ship the fix today?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer, 3 closed as overtaken
+fleet decisions ask "Ship it?" --summary "Ship the fix today?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer, or none that counts yet, 3 closed as overtaken
 fleet decisions queue                 # DECIDE pane: up to two stable pending calls and a remaining count
 fleet decisions queue mode quiet      # switch to the quiet pane (classic | toggle; bare mode shows the view)
 fleet decisions queue release on      # release push: the release's calls go first in the pane (ends by itself after 6h); off | status
@@ -2805,6 +2805,7 @@ python3 -m unittest test/test_refute.py   # refute before open (#62): a refuted 
 python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed, recheckAfter, card age
 python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR re-check before a post (#140)
 python3 -m unittest test/test_pr_policy.py   # PR action policy (#552): prefilled rec, matched row on every card, dry run, #140 refusals kept
+python3 test/test_answer_check.py   # one check for everything that acts on the human's answer
 python3 -m unittest test/test_overtaken.py   # close a call events overtook: no answer, no wake, every reader agrees (#384)
 python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call, one block each, fits 60 and 160 columns (#141, #283); `lc`: one line each, the same ids (#612); `lr`: one line each with the rec's text and the desk's differing rec (#758)
 python3 -m unittest test/test_call_labels.py test/test_call_labels_display.py   # the label each call starts with, what counts as shown, follow-up references (#1052)
