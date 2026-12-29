@@ -182,7 +182,8 @@ class Verdict(unittest.TestCase):
 
     def test_the_newest_answer_on_the_pr_counts(self):
         later = "2026-01-02T00:00:00Z"
-        for name, newer in (("leave it", dict(answer="b")), ("the other act", dict(act="request-changes"))):
+        for name, newer in (("leave it", dict(answer="b")), ("the other act", dict(act="request-changes")),
+                            ("said elsewhere", dict(answer="b", status="answered-elsewhere"))):
             with self.subTest(name):
                 self.clear()
                 self.call("Q1")
@@ -191,6 +192,7 @@ class Verdict(unittest.TestCase):
         self.clear()
         self.call("Q1")
         self.call("Q2", answer="b", ref="example/one#2", answeredAt=later)  # another PR says nothing about this one
+        self.call("Q3", answer="b", head=OLD, answeredAt=later)  # and neither does another commit
         self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)
 
     def test_a_short_commit_and_a_renamed_repo_are_the_same_pr(self):
@@ -246,6 +248,7 @@ class Verdict(unittest.TestCase):
                  "changed later": (dict(rev=2), "changed after it was answered"),
                  "no answered revision": (dict(answeredRev=None), "changed after it was answered"),
                  "answered by a lane": (dict(by="lane-one"), "no line in the answer log"),
+                 "the desk's name on a lane's answer": (dict(by="lane-one", line_changes={"by": "DECIDE"}), "no line in the answer log"),
                  "no log line": (dict(log=False), "no line in the answer log")}
         for field, value in (("human", False), ("deliveryId", "other"), ("verbatim", "b"), ("by", "lane-one")):
             cases["log line with another " + field] = (dict(line_changes={field: value}), "no line in the answer log")
@@ -273,6 +276,17 @@ class Verdict(unittest.TestCase):
         self.call()
         (self.root / "pr.json").write_text(json.dumps({"headRefOid": HEAD, "url": "https://git.example.com/example/one/pull/1"}))
         self.refused(APPROVE, "only name a PR on github.com")
+        self.pr(HEAD)
+        self.refused(("api", "--hostname", "git.example.com", REVIEWS, "-f", "event=APPROVE"), "only name a PR on github.com")
+        self.refused(("api", "https://git.example.com/api/v3/" + REVIEWS, "-f", "event=APPROVE"), "only name a PR on github.com")
+
+    def test_two_repos_or_two_commits_are_refused(self):
+        self.call()
+        for args in ((*APPROVE[:3], "--repo", "example/one", "-R", "example/other", "-a"),
+                     (*APPROVE[:3], "-R", "example/other", "--repo", "example/one", "-a")):
+            self.refused(args, "more than one repo")
+        self.refused(("api", REVIEWS, "-f", "event=APPROVE", "-f", "commit_id=" + HEAD, "-f", "commit_id=" + OLD),
+                     "more than one commit")
 
     def test_a_review_of_another_commit_than_the_head_is_refused(self):
         self.call()
@@ -306,9 +320,17 @@ class Verdict(unittest.TestCase):
                 self.assertEqual(self.gh("pr", "comment", "1", *R, "-b", "x"), (0, 1))  # the rest goes on
                 path.rmdir()
 
-    def test_a_damaged_line_is_named(self):
-        (self.state / "decisions.jsonl").write_text("{broken\n")
-        self.refused(APPROVE, "1 line of the record can't be read")
+    def test_a_damaged_line_refuses_even_beside_a_yes(self):
+        self.call()
+        with (self.state / "decisions.jsonl").open("a") as f:
+            f.write("{broken\n")  # it can hold a newer no
+        self.refused(APPROVE, "1 line of the record of the human's answers can't be read", "Tell ROUTE")
+
+    def test_a_check_that_did_not_run_refuses(self):
+        self.call()
+        (self.bin / "python3").write_text("#!/bin/sh\ncase $* in *fleet_pr_verdict.py*) exit 1 ;; esac\nexec %s \"$@\"\n" % sys.executable)
+        (self.bin / "python3").chmod(0o700)
+        self.refused(APPROVE, "did not run")
 
     # ---- every way to write one
     def test_every_spelling_of_the_two_acts_is_checked(self):
@@ -345,7 +367,9 @@ class Verdict(unittest.TestCase):
                 (("--approve=true", "pr", "review", "1", *R), None),
                 (("--body=x", "pr", "review", "1", *R, "--approve"), None),
                 (("api", "graphql", "--input", "-"), json.dumps(
-                    {"query": whole[6:], "variables": {"i": {"event": "REQUEST_CHANGES"}}}))]:
+                    {"query": whole[6:], "variables": {"i": {"event": "REQUEST_CHANGES"}}})),
+                (("api", "graphql", "--input", "-"), json.dumps(
+                    {"query": by_variable[6:].replace("!", ""), "variables": '{"e":"APPROVE"}'}))]:
             with self.subTest(args=args, text=text):
                 self.refused(args, "yes", text=text)
 
@@ -358,17 +382,19 @@ class Verdict(unittest.TestCase):
             "    q: 'pr review -b \"it\'\'s: ok\" -a'\n    two: ok\n    say: pr review --comment\n    ls: '!gh pr list | cat'\n"
             "    post: api repos/example/one/pulls/1/reviews -f\n    in: api repos/example/one/pulls/1/reviews --input -\n"
             "    gq: api graphql --input -\n    any: '!gh pr review \"$@\"'\n    cm: '!gh pr review \"$1\" --comment -b \"$2\"'\n"
-            "    mine: '!gh pr list --search \"review-requested:@me\" --json url | jq -r \".[].url\"'\n    last: \'pr review -a\'\n# a comment\nbrowser:\n")
+            "    mine: '!gh pr list --search \"review-requested:@me\" --json url | jq -r \".[].url\"'\n    last: \'pr review -a\'\n"
+            "    sub: '!bash -c \"gh pr review $1 --approve\"'\n    out: '!echo \"$(gh pr review $1 --approve)\"'\n"
+            "    tick: '!echo \"`gh pr review $1 --approve`\"'\n    say2: '!bash -c \"gh pr comment $1 -b ok\"'\n# a comment\nbrowser:\n")
         for args in (("ok", "1"), ("rv", "1", "-a"), ("multi", "1"), ("q", "1"), ("two", "1"), ("last", "1"),
                      ("post", "event=APPROVE"), (*R, "last", "1")):
             with self.subTest(args=args):
                 self.refused(args, "no recorded yes")
-        for args in (("sh1", "1"), ("any", "1", "-a")):
+        for args in (("sh1", "1"), ("any", "1", "-a"), ("sub", "1"), ("out", "1"), ("tick", "1")):
             with self.subTest(args=args):
                 self.refused(args, "an alias for a shell command", "Run that `gh` command itself")
         self.refused(("in",), "no recorded yes", text='{"event":"APPROVE"}')
         for args, text in ((("co", "1"), None), (("say", "1", "-b", "approve"), None), (("rv", "1", "-cb", "x"), None),
-                           (("ls",), None), (("not-one", "1"), None), (("post", "event=COMMENT"), None),
+                           (("ls",), None), (("say2", "1"), None), (("not-one", "1"), None), (("post", "event=COMMENT"), None),
                            (("mine",), None), (("cm", "1", "use -a here"), None), (("in",), '{"event":"COMMENT"}'),
                            (("gq",), '{"query":"query{viewer{login}}"}'), (("any", "1", "-cb", "x"), None)):
             with self.subTest(args=args):
@@ -376,6 +402,14 @@ class Verdict(unittest.TestCase):
         self.call()
         self.assertEqual(self.gh("ok", "1"), (0, 1), self.said)  # with the yes an alias posts too
         self.assertEqual(self.lines("posts")[-1][0], ["ok", "1"])
+        self.clear()
+        for text in ("aliases: {co: pr checkout, ok: pr review --approve}\n", "\"aliases\":\n    ok: pr review --approve\n",
+                     "aliases: {co: pr checkout,\n    \"ok\": \"pr review --approve\"}\n",
+                     "aliases: {\n  ok: 'pr review --approve'\n}\nbrowser:\n"):
+            with self.subTest(text):
+                (conf / "config.yml").write_text(text)
+                self.refused(("ok", "1"), "no recorded yes")
+                self.assertEqual(self.gh("co", "1"), (0, 1), self.said)
 
     def test_an_input_that_can_be_read_once_reaches_gh(self):
         def run(line):
@@ -390,6 +424,8 @@ class Verdict(unittest.TestCase):
             with self.subTest(line):
                 self.assertEqual(run(line), 0, self.said)
                 self.assertEqual(self.lines("posts")[-1][1], sent)
+        self.assertEqual(run("gh pr review 1 -R example/one -c -b 'see a=@/dev/null'"), 0, self.said)
+        self.assertEqual(self.lines("posts")[-1][0][-1], "see a=@/dev/null")  # a comment's own words
         self.assertEqual(run("gh api %s --input <(printf %%s '{\"event\":\"APPROVE\"}')" % REVIEWS), 3)
         self.assertIn("no recorded yes", self.said)
         self.assertEqual(list((self.root / "tmp").iterdir()), [])
@@ -447,6 +483,17 @@ class Verdict(unittest.TestCase):
             self.assertEqual(checks(), 0, args)
         self.gh(*APPROVE)
         self.assertEqual(checks(), 1)  # control
+
+    def test_a_new_pr_labelled_review_is_still_recorded(self):
+        (self.bin / "gh").write_text("#!/bin/sh\necho https://github.com/example/one/pull/7\n")
+        for label in ("other", "review"):
+            with self.subTest(label):
+                p = subprocess.run(["gh", "pr", "create", "--title", "x", "--label", label, "--body", "b"], env=self.env,
+                                   cwd=str(self.root), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=LIMIT)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                ledger = self.state / "pr-ledger.jsonl"
+                self.assertEqual(len(ledger.read_text().splitlines()), 1, p.stderr)
+                ledger.unlink()
 
     def test_a_shell_that_is_no_lane_is_untouched(self):
         env = {k: v for k, v in self.env.items() if k != "FLEET_NAME"}

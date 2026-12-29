@@ -38,6 +38,7 @@ HINT = re.compile(r"approve|request[-_ ]?changes", re.I)
 REVIEWS = re.compile(r"(?:repos/([^/]+)/([^/]+)|repositories/[0-9]+)/pulls/([0-9]+)/reviews(?:/[0-9]+/events)?", re.I)
 MUTATION = re.compile(r"\b(?:addPullRequestReview|submitPullRequestReview)\b")
 STRINGS = re.compile(r'"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*')
+FLOW = re.compile(r"""("[^"]+"|'[^']+'|[^\s:,{}"']+)\s*:\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^,}]*)""")
 MARKER = re.compile(r"<!-- fleet-pr-grant:([0-9a-f]{32}) -->\s*\Z")
 PR_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/pull/([0-9]+)", re.I)
 VIEW_SECONDS = 20
@@ -103,6 +104,8 @@ def review_command(rest):
             return None
         raise CantTell("it doesn't say which review it posts; add --comment, --approve or --request-changes")
     repos = flags["-R"] + flags["--repo"]
+    if len(set(repos)) > 1:
+        raise CantTell("it names more than one repo")
     key = None
     if len(words) == 1 and re.fullmatch(r"#?[0-9]+", words[0]) and repos and gh.repo_name(repos[-1]):
         key = "%s#%d" % (gh.repo_name(repos[-1]), int(words[0].lstrip("#")))
@@ -191,6 +194,8 @@ def graphql(flags, source):
         pairs += json_pairs(source.read(name))
     values = {}
     for k, v in pairs:
+        if k == "variables" and isinstance(v, str):
+            v = dict(json_pairs(v))
         values.update(v if k == "variables" and isinstance(v, dict) else {k: v})
     query = STRINGS.sub('""', " ".join(str(v) for k, v in pairs if k == "query"))
     if not MUTATION.search(query):
@@ -245,10 +250,18 @@ def aliases():
             lines = f.read().splitlines()
     except OSError:
         return {}
-    out, name, inside = {}, None, False
+    out, name, inside, flow = {}, None, False, None
     for line in lines:
         if line[:1] not in ("", " ", "#"):
-            inside = line.startswith("aliases:")
+            m = re.match(r"""(["']?)aliases\1\s*:\s*(.*)""", line)
+            inside, flow = bool(m), [m[2]] if m and m[2].startswith("{") else flow if line[0] == "}" else None
+            if flow:  # {name: "what it stands for", ...}
+                for k, v in FLOW.findall(" ".join(flow)):
+                    out[plain(k)] = (0, [v])
+        elif flow and inside:
+            flow.append(line.strip())
+            for k, v in FLOW.findall(" ".join(flow)):
+                out[plain(k)] = (0, [v])
         elif inside and line.strip() and line[0] != "#":
             indent = len(line) - len(line.lstrip())
             m = re.match(r"""\s+(?:"([^"]+)"|'([^']+)'|([^\s:#]+))\s*:(?:\s+(.*))?$""", line)
@@ -288,12 +301,15 @@ def fill(words, rest):
 
 def shell_alias(text, rest):
     """Raises CantTell when a `gh` command in this shell alias makes one of the two acts, or can't be read."""
-    reader = shlex.shlex(text.replace("\n", ";"), posix=True, punctuation_chars=";|&()")
+    reader = shlex.shlex(re.sub(r"[\n`]", ";", text), posix=True, punctuation_chars=";|&()")
     reader.whitespace_split, reader.commenters = True, ""
     try:
         words = list(reader)
     except ValueError:
         words = text.split()
+    for w in words:  # bash -c "gh ...", "$(gh ...)"
+        if w != text and re.search(r"\bgh\s", w):
+            shell_alias(w, rest)
     part = []
     for w in words + [";"]:
         if w and not set(w) <= set(";|&()"):
@@ -495,8 +511,10 @@ def gate(args, saved):
     except (OSError, ValueError) as e:
         return None, "the record of the human's answers can't be read (%s), so nothing shows a yes to %s this PR. Nothing " \
             "was posted. Tell ROUTE; it has to be repaired first" % (e, SAYS[act])
-    lost = ". %d line%s of the record can't be read; the yes may be there. Tell ROUTE" % (
-        damaged, "" if damaged == 1 else "s") if damaged else ""
+    if damaged:  # the human's newest answer may be in it
+        return None, "%d line%s of the record of the human's answers can't be read, so nothing shows a yes to %s this PR. " \
+            "Nothing was posted. Tell ROUTE; it has to be repaired first (fleet decisions doctor)" % (
+                damaged, "" if damaged == 1 else "s", SAYS[act])
     every = rows
     rows = [r for r in rows if offers(r, act) and ref_of(r) and (not post.key or ref_of(r) == post.key.casefold())]
     key, head = post.key, None
@@ -515,7 +533,7 @@ def gate(args, saved):
     try:
         # the human's newest answer on this PR at this commit is the one that counts
         newest = max(((str(r.get("answeredAt") or ""), i, r["id"]) for i, r in enumerate(every) if rows
-                      and r.get("status") == "answered" and ref_of(r) in names and any(offers(r, a) for a in SAYS)
+                      and r.get("status") in ("answered", mesh().ELSEWHERE) and ref_of(r) in names and any(offers(r, a) for a in SAYS)
                       and not subject_fault(r, head)), default=(None, None, None))[2]
         with used() as (f, states):
             for row in reversed(rows):
@@ -534,7 +552,7 @@ def gate(args, saved):
     except (OSError, ValueError, KeyError, TypeError) as e:
         return None, "the record of the human's answers can't be read (%s), so nothing shows a yes to %s %s. Nothing was " \
             "posted. Tell ROUTE; it has to be repaired first" % (e, SAYS[act], key)
-    return None, "%s%s. %s%s" % (no, ": " + "; ".join(whys[:3]) if whys else "", ask(act, key, head), lost)
+    return None, "%s%s. %s" % (no, ": " + "; ".join(whys[:3]) if whys else "", ask(act, key, head))
 
 
 def main(argv):

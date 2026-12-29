@@ -4684,14 +4684,17 @@ the call to open.
 - Checked: `gh pr review` with `--approve` or `--request-changes`, and `gh api` with `event` APPROVE or REQUEST_CHANGES on
   `pulls/N/reviews` or `reviews/ID/events`, from fields, files, stdin or the query string. `gh pr review` with no act is refused
   too. The two GraphQL mutations are refused with either act, since they name no PR number. A `gh` alias (read from gh's own
-  `config.yml`) is checked as the command it stands for; one for a shell command is refused when it makes either act.
+  `config.yml`) is checked as the command it stands for; one for a shell command is refused when a `gh` command written in it makes
+  either act (a script it calls is not read).
 - A yes is a call that is `answered` with a picked option, by a signed line in the answer log, and not changed or amended since.
   The option's `action` is `approve` or `request-changes`, `subject.ref` is the PR, and `subject.headSha` is its head now, read
   with `gh pr view` (20 s limit). A `commit_id` in the review has to be that head too.
-- Of several answers on the PR at that commit, only the human's newest counts.
+- Of several answers on the PR at that commit to calls that offer either act, one given elsewhere included, only the human's
+  newest counts.
 - One yes covers one post (`pr-verdicts.jsonl`). It stays used when `gh` fails or its end was not seen, since the review can be
   posted all the same: look at the PR, and ask again if the review isn't there.
-- A calls file, answer log or `pr-verdicts.jsonl` that can't be read refuses the review and says so.
+- A calls file, answer log or `pr-verdicts.jsonl` that can't be read refuses the review and says so. So does one damaged line
+  in the calls file, since it can hold a newer answer.
 - `fleet pr-grant run` posts under its own standing grant: its review passes while its receipt is `started`.
 - Not checked: comments, replies, comment-only and pending reviews, every other `gh` command, and a shell with no `FLEET_NAME`.
   This is a check on the normal way of posting, not a wall.
