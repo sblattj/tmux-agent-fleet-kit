@@ -239,7 +239,7 @@ def step(name):
     import fleet_account_dialog as ad  # lazy: it imports this module
     if mesh.paused():  # issue #1053: nothing is typed; the watcher looks again after the resume
         return "none"
-    got = ad.entry_of(name)
+    got = ad.first_look(name)
     if not got:
         return "none"
     entry, sid, pane = got
@@ -247,11 +247,11 @@ def step(name):
     d = load()
     st = d["lanes"].get(name)
     if not stop:
-        if st and outcome(sid, st["row"]) == "ok":
+        if st and outcome(sid, st["row"]) == "ok" and ad.still_so(name, got):
             del d["lanes"][name]
             save(d)
         return "none"
-    if not ad._pane_there(pane):  # parked or stopped: its transcript still ends at the limit
+    if not ad._seen(pane):  # parked or stopped: its transcript still ends at the limit
         return "none"
     if mesh.lane_parking(name) or mesh.claude_session_status(sid) not in ("idle", "waiting", "shell"):
         return "none"
@@ -260,7 +260,10 @@ def step(name):
     acct = acct_key(now_ids)
     before = json.dumps(d, sort_keys=True)
     note_block(d, stop)
-    if not st or st.get("sid") != sid or st.get("row") != stop["row"] or st.get("acct") != acct:
+    new = not st or st.get("sid") != sid or st.get("row") != stop["row"] or st.get("acct") != acct
+    if (new or json.dumps(d, sort_keys=True) != before) and not ad.still_so(name, got):
+        return "none"
+    if new:
         again = bool(st) and st.get("sid") == sid and st.get("row") != stop["row"] and st.get("tries") \
             and outcome(sid, st["row"]) == "again"
         st = {"sid": sid, "row": stop["row"], "acct": acct, "tries": 0, "hits": (st.get("hits", 0) + 1) if again else 0}
@@ -274,6 +277,10 @@ def step(name):
 def _step(name, entry, sid, pane, stop, d, st, acct, now_ids, at, ad):
     if st.get("gaveUp") or blocked(d, acct, stop, at):
         return "none"
+    got = ad.still_so(name, (entry, sid, pane))
+    if not got:
+        return "none"
+    entry = got[0]
     if st["hits"] >= MAX_TRIES or st["tries"] >= MAX_TRIES:
         if at - st.get("at", 0) < secs("REPLY"):
             return "none"

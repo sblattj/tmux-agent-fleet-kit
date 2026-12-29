@@ -61,6 +61,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -734,12 +735,40 @@ def _hand_over(name, res):
 def entry_of(name):
     """(entry, sid, pane) of a live Claude tmux lane in its own pane (issue #388), or None. sid is what its process
     runs now."""
-    e = mesh.load_roster().get(name)
+    e = mesh.roster_row(name)
     if (not isinstance(e, dict) or (e.get("cli") or "claude") != "claude" or e.get("transport") == "acp"
             or e.get("status", "live") != "live" or not e.get("pane") or not e.get("session_id")
             or mesh.not_own_pane(name, e)):
         return None
     return e, mesh.swapped_session(e) or e["session_id"], e["pane"]
+
+
+_PASS = threading.local()  # .look: the running scan()'s list of panes, in the thread that scans
+
+
+def first_look(name, find=None):
+    """find(name) (entry_of) for a step that only asks whether there is something to do. Inside scan() every lane is
+    looked up in the pass's one list of panes; what a step then does to a pane starts with still_so()."""
+    look = getattr(_PASS, "look", None)
+    if look is None:
+        return (find or entry_of)(name)
+    with mesh.pane_owner().sharing(look):
+        return (find or entry_of)(name)
+
+
+def _seen(pane):
+    """_pane_there(pane), from the pass's list of panes when there is one."""
+    look = getattr(_PASS, "look", None)
+    return pane in look.snap if look is not None and look.snap else _pane_there(pane)
+
+
+def still_so(name, got, find=None):
+    """The lane read again right before a step acts on it (issue #388): the new (entry, sid, pane), or None when it is
+    not in the pane or the session `got` named any more. Outside scan() `got` was read just now."""
+    if getattr(_PASS, "look", None) is None:
+        return got
+    now = (find or entry_of)(name)
+    return now if now and now[1:] == got[1:] else None
 
 
 def _row(name, sid, pane):
@@ -821,7 +850,7 @@ def handle(name, how, only_continue=False, explicit=False):
     """Get lane `name` past the dialog by mode `how` (as pick() reads it for the session's two accounts; explicit: a
     --mode the caller typed); a lane whose turn was refused gets its one message first. The result string; "none" when
     there is nothing to do."""
-    got = entry_of(name)
+    got = first_look(name)
     if not got:
         return "none"
     e, sid, pane = got
@@ -829,13 +858,15 @@ def handle(name, how, only_continue=False, explicit=False):
     stop = None
     already = None
     if not _shows(pane):
-        if _row(name, sid, pane).get("commandSince") and _dialog_gone(pane):
+        if _row(name, sid, pane).get("commandSince") and _dialog_gone(pane) and still_so(name, got):
             _command_over(name, sid, pane)
-        stop = None if only_continue or not _pane_there(pane) else _refused_turn(sid)
+        stop = None if only_continue or not _seen(pane) else _refused_turn(sid)
         if not stop:
-            if "copy" in (asked, how) and _pane_there(pane):  # adopting a fork that exists presses no Copy
+            if "copy" in (asked, how) and _seen(pane):  # adopting a fork that exists presses no Copy
                 cpid, now_sid = _pane_claude_session(e, pane)
                 if now_sid and now_sid != e["session_id"]:
+                    if not still_so(name, got):
+                        return "none"
                     if not mesh._claude_transcript(now_sid):
                         return "none"  # nothing to adopt yet (or a headless child): the next round looks again (#877)
                     # a roster id with no transcript is no session to keep (a wrong adopt, #877): it moves back to the
@@ -848,6 +879,11 @@ def handle(name, how, only_continue=False, explicit=False):
                         already = "copied (%s -> %s)" % (e["session_id"], now_sid)
             if not already:
                 return "none"
+    if not already:
+        got = still_so(name, got)
+        if not got:
+            return "none"
+        e = got[0]
     if mesh.lane_parking(name):
         return "busy: the lane is being parked"
     if already:
@@ -908,21 +944,23 @@ def _rollover_holds(name):
 
 def _watch_lane(name):
     """The account dialog's step for one lane: "none" when there is nothing to do, else what happened."""
-    got = entry_of(name)
+    got = first_look(name)
     if not got:
         return "none"
     _, sid, pane = got
     if _rollover_holds(name):
         return "none"  # issue #862: the account rollover takes this lane in its own order
     row = _row(name, sid, pane)
-    if row.get("woke") and stopped.since(sid, row["woke"], stopped.LOGIN) == "ok" and not _shows(pane):
+    if row.get("woke") and stopped.since(sid, row["woke"], stopped.LOGIN) == "ok" and not _shows(pane) \
+            and still_so(name, got):
         _save_try(name, None)  # it went on: the next refused turn is a new case
     if gave_up(name, sid, pane):
         if _shows(pane):
             if row["gaveUp"] != "unmoved":
                 return "none"
         else:
-            if not _look(pane)[1] and not stopped.stop(sid, stopped.LOGIN):  # someone got it past: a later dialog is a new one
+            # someone got it past: a later dialog is a new one
+            if not _look(pane)[1] and not stopped.stop(sid, stopped.LOGIN) and still_so(name, got):
                 _save_try(name, None)
             return "none"
     how = mode()  # read again per lane: off by now, or a file read in the middle of a rewrite, presses nothing (issue #403)
@@ -962,16 +1000,21 @@ def scan(on):
              if isinstance(e, dict) and e.get("status", "live") == "live"}
     order = [d for d in DESK_ORDER if d in names] + sorted(n for n in names if n not in DESK_ORDER)
     out = []
-    for n in order:
-        for label, _, lane in on:
-            try:
-                res = lane(n)
-            except Exception as e:  # one lane's bad row must not stop the others
-                res = "error: %s" % e
-                mesh.log("%s %s: %s" % (label, n, res))
-            if res != "none":
-                out.append((n, "%s: %s" % (label, res)))
-                break
+    _PASS.look = look = mesh.pane_owner().Look()
+    try:
+        for n in order:
+            for label, _, lane in on:
+                try:
+                    res = lane(n)
+                except Exception as e:  # one lane's bad row must not stop the others
+                    res = "error: %s" % e
+                    mesh.log("%s %s: %s" % (label, n, res))
+                if res != "none":
+                    out.append((n, "%s: %s" % (label, res)))
+                    look.snap = None  # it did something, which can take a while: list the panes again
+                    break
+    finally:
+        _PASS.look = None
     return out
 
 

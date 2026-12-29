@@ -762,3 +762,4 @@ test_tools_refused_restart.sh	240.0
 test_tools_live.sh	0.1
 test_tools_role_text.py	3.0
 test_lane_checks_other_clis.py	24.0
+test_records_read_once.py	3.0
