@@ -1660,7 +1660,9 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   with counts and times. No draft, no approval, nothing staged, sent or recorded. The newest message's time comes with
   whose it is, `by the human` or `by someone else` (`author unknown` when the read can't tell, Jira), never a name (#949).
 - `fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
-  [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments] [--mention NAME ... | --clear-mentions]`:
+  [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments] [--mention NAME ... | --clear-mentions]
+  [--account ADDRESS --to ADDRESS ... [--cc ADDRESS ...] [--reply-thread ID --reply-message MESSAGE-ID]]` (the last line only
+  with `--app email`, #1003: an email the kit can send through Gmail; `--bcc` is refused):
   `OK ID drafted (chat C ...)`. A new or changed draft then puts one line `[outbox saved] Draft ID was saved by LANE. ...`
   in OUTBOX's inbox and wakes it once (#1104), after the ledger lock is released; nothing for the same draft saved again
   (`OUTBOX: not told again, nothing changed`), a refused add or OUTBOX's own. The line holds no text, person or chat and
@@ -2028,7 +2030,7 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 - `answer ID sent|not-sent --attempt A`: the live DECIDE desk only, the human's answer about an unclear delivery. `not-sent` sends
   nothing. An answer about an older attempt is refused.
 - `switches [--json]`: for teams, messages, jira, email and slack the switch, the way (`send` or `copy`) and the reason. `send` needs
-  `switches.<app>` JSON `true` (only `teams`, `messages` and `jira` have one), the app in `send.apps` (default `["teams"]`) or
+  `switches.<app>` JSON `true` (only `teams`, `messages`, `jira` and `outlook` have one, and `email` once `send.builtin` lists it), the app in `send.apps` (default `["teams"]`) or
   `send.builtin`, and `send.enabled`. An app in `send.apps` also needs `send.snapshot: true` and `{approval_file}` in `send.command`
   (the `whosaid` format reads drafts with `adapter.show`, default `whosaid drafts show ID --json`, #593); the reason names those that
   are missing. With the `whosaid` format only a draft that is

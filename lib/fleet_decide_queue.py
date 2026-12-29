@@ -1128,6 +1128,9 @@ def shown_card(number, cards):
     draft_id, version = mine.pop()
     if not draft_id or not version:
         raise ValueError("Send %s: the displayed draft preview needs an ID and version." % number)
+    why = fleet_decide_send.email_not_sent(draft_id, mesh.state_dir())
+    if why:
+        raise ValueError("Send %s can't be used: %s" % (number, why))
     return draft_id, version
 
 

@@ -325,6 +325,7 @@ test_outbox_codex_sandbox.sh	8.0
 test_outbox_desks.sh	17.5
 test_outbox_detect_sent_via_arrived.py	35.6
 test_outbox_dispatch.py	36.7
+test_outbox_email.py	200.0
 test_outbox_failed_send_keeps_approval.py	11.4
 test_outbox_full_text.py	45.0
 test_outbox_hand_press.py	701.6

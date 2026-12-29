@@ -32,6 +32,7 @@ import unicodedata
 import uuid
 from pathlib import Path
 
+import fleet_gmail_send as gmail
 import fleet_jira_command as jira_command
 import fleet_jira_mcp as jira_mcp
 import fleet_jira_send as jira
@@ -50,9 +51,10 @@ TICK_LOCK_WAIT = (float(os.environ["FLEET_OUTBOX_TICK_LOCK_WAIT"])
                   if os.environ.get("FLEET_OUTBOX_TICK_LOCK_WAIT") else 5)  # a tick waits this long for the ledger, then leaves it to the next one; tests shorten it: FLEET_OUTBOX_TICK_LOCK_WAIT (issue #611)
 
 SWITCHED_APPS = ("teams", "messages", "jira", "outlook")
-BUILTINS = {"messages": messages, "jira": jira, "outlook": outlook}  # the kit's own senders, by app (send.builtin)
+OWN_APPS = SWITCHED_APPS + ("email",)  # email (#1003) counts only when send.builtin lists it: alone, its switch never did anything
+BUILTINS = {"messages": messages, "jira": jira, "outlook": outlook, "email": gmail}  # the kit's own senders, by app (send.builtin)
 JIRA_SENDERS = {"rest": jira, "mcp": jira_mcp, "command": jira_command}  # by jira.sender (issue #724)
-OWN = (messages, jira, jira_mcp, jira_command, outlook)  # every module a send.builtin command can stand for
+OWN = (messages, jira, jira_mcp, jira_command, outlook, gmail)  # every module a send.builtin command can stand for
 SENDER = "OUTBOX"
 NOT_SENT = "not-sent"
 EARLIER_TEXT = "earlier-text-sent"
@@ -139,7 +141,7 @@ def row_ok(mid, m):
     if not all(optional(m.get(k), str) for k in ("chat", "app", "threadId", "sha", "from", "createdAt", "updatedAt",
                                                  "waitingSince", "mergedInto", "approval", "sendSnapshot", "stagedTab", "stagedBy")):
         return False
-    if not channel.row_ok(m):
+    if not channel.row_ok(m) or not gmail.row_ok(m):
         return False
     shown, merge = m.get("sendPreview"), m.get("merge")
     if not optional(m.get("sendNumber"), int) or not optional(shown, dict) or not strings(m.get("attachments")):
@@ -213,7 +215,8 @@ def log_names(m):
     mid = m.get("id")
     if m.get("orphan"):
         mid = "compose:" + hashlib.sha256(mid.encode("utf-8", "replace")).hexdigest()[:12]
-    return mid, None if adapter_label(m) else m.get("chat"), m["sha"] if is_hash(m.get("sha")) else None
+    # issue #1003: an email's chat is its To addresses
+    return mid, None if adapter_label(m) or m.get("email") else m.get("chat"), m["sha"] if is_hash(m.get("sha")) else None
 
 
 def listed(m, d):
@@ -324,7 +327,7 @@ def facts(m):
     bytes: the same path with new bytes is caught by the fingerprint itself, which reads the files again."""
     return ob.content(m.get("app"), m.get("chat"), m.get("threadId"), m.get("sha"),
                       [(path, None) for path in m.get("attachments") or []], m.get("mentions"), m.get("members"),
-                      subject=m.get("topic"), target=m.get("channelTarget"))
+                      subject=m.get("topic"), target=m.get("channelTarget"), mail=m.get("email"))
 
 
 def new_bytes(m, files):
@@ -711,8 +714,8 @@ def read_config(cfg, path):
     if set(codes) & set(send.get("unconfirmed_exit") or []):
         raise ob.Fail("outbox config %s: an exit code can't be both unconfirmed and not delivered" % path)
     # on only for a literal true, like send.enabled
-    return {"switches": {app: switches.get(app) is True for app in SWITCHED_APPS}, "sendApps": apps,
-            "sendBuiltin": builtin, "jira": cfg.get("jira"), "outlook": cfg.get("outlook"),
+    return {"switches": {app: switches.get(app) is True for app in (OWN_APPS if "email" in builtin else SWITCHED_APPS)}, "sendApps": apps,
+            "sendBuiltin": builtin, "jira": cfg.get("jira"), "outlook": cfg.get("outlook"), "email": cfg.get("email"),
             "notDeliveredExit": codes, "copy": {"command": copy.get("command")}}
 
 
@@ -733,6 +736,8 @@ def bound_chat(cfg, app, m):
     Empty for every other sender and while the app is off."""
     if app not in cfg["sendBuiltin"] or not cfg["switches"][app] or not cfg["send"]["enabled"]:
         return {}
+    if app == "email":  # issue #1003: where the kit asks Gmail, and the account outbox.json names
+        return {"chatId": gmail.chat_id(cfg["email"], m.get("email"))}
     if app == "outlook":  # issue #944: the host and the exact recipients, and the agent tab it was staged in
         return {"chatId": outlook.chat_id(cfg["outlook"], m.get("threadId")),
                 "tab": m.get("stagedTab") if m.get("stagedSurface") == "tab" else None}
@@ -749,6 +754,8 @@ def bound_chat(cfg, app, m):
 
 def chat_kind(chat):
     """"one person" or "a group" for a chat id of the kit's own sender. Another sender's ids say nothing about that."""
+    if isinstance(chat, str) and chat.startswith("gmail:"):  # issue #1003: To and Cc are on the card
+        return None
     where = messages.target(chat)
     return (where and {"person": "one person", "group": "a group"}[where[0]]) or outlook.kind(chat) or jira.kind(chat)
 
@@ -790,11 +797,17 @@ def refused_every_time(why):
     return any(x in why for x in SAME_EVERY_TIME)
 
 
+def may_go_again(command, out):
+    """Issue #1003: an approval of an email asks Gmail once. After any answer, a refusal too, it takes a new card."""
+    return own_sender(command) is not gmail or gmail.may_go_again(out)
+
+
 def ask_auth(command, out):
     """Issue #709: the Jira sender proved nothing went out because its token didn't resolve or was refused. AUTH owns
     tokens, so it gets one ask per such attempt (an attempt is the human's own send N, at most two per approval). The ask
     names the setting, never the host or a value. A failure to ask is printed and changes nothing else."""
-    what = command[0] == jira.BUILTIN and jira.AUTH_ASK.get(jira.code_of(out))
+    own = {jira.BUILTIN: jira, gmail.BUILTIN: gmail}.get(command[0])
+    what = own and own.AUTH_ASK.get(own.code_of(out))
     if not what:
         return
     fleet = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet")
@@ -804,8 +817,8 @@ def ask_auth(command, out):
         if p.returncode:
             raise OSError("exit %d" % p.returncode)
     except (OSError, subprocess.SubprocessError) as e:
-        print("WARN AUTH could not be asked for the Jira token (%s): hand it over with fleet auth ask --what \"%s\""
-              % (e, what))
+        print("WARN AUTH could not be asked for the %s (%s): hand it over with fleet auth ask --what \"%s\""
+              % ("Gmail token" if own is gmail else "Jira token", e, what))
 
 
 def takes_snapshot(send):
@@ -939,7 +952,7 @@ def no_sender(cfg, app, m):
 def way(cfg, app, m=None):
     """("send" | "copy", why). A send needs the app's switch, send.enabled and an adapter that is ready."""
     path = cfg["path"]
-    if app not in SWITCHED_APPS:
+    if app not in SWITCHED_APPS and not (app == "email" and app in cfg["sendBuiltin"]):
         return "copy", "the fleet doesn't send %s" % (app or "a draft with no --app")
     why = no_sender(cfg, app, m) if m is not None else None
     if why:  # before the switches: turning one on would not help
@@ -969,6 +982,11 @@ def way(cfg, app, m=None):
             return "send", "the switch is on: stage it first (fleet outbox stage %s) and the kit sends it from its own Outlook tab" % m["id"]
         return "send", "the switch is on and the kit sends it from its own Outlook tab%s" % (
             ", " + outlook.kind(outlook.chat_id(cfg["outlook"], m.get("threadId"))) if m is not None else "")
+    if own and app == "email":  # issue #1003
+        why = gmail.refusal(cfg["email"], m)
+        if why:
+            return "copy", "%s (email in %s)" % (why, path) if why == gmail.settings_error(cfg["email"]) else why
+        return "send", "the switch is on and the kit sends it once through Gmail, then looks for it in Sent"
     if own:
         why = messages.refusal(m)
         if why:
@@ -1008,7 +1026,7 @@ def cmd_switches(a):
         how, why = way(cfg, app)
         ready = app in cfg["sendBuiltin"] or app in cfg["sendApps"] and not missing_settings(cfg)
         out.append({"app": app, "switch": cfg["switches"].get(app),
-                    "adapter": app in SWITCHED_APPS and ready and cfg["send"]["enabled"],
+                    "adapter": (app in SWITCHED_APPS or app in cfg["sendBuiltin"]) and ready and cfg["send"]["enabled"],
                     "way": how, "reason": why})
     # issue #599: whosaid --version once, against what the raw outbox.json needs. A note, never a change of way: the
     # kit still tries the send, and a whosaid without the feature refuses it.
@@ -2542,6 +2560,8 @@ def unverified(command, receipt):
 def read_back_proven(command, receipt):
     """Issue #945: True when the command sender or the REST sender read the posted comment back by its id and it said
     the approved text, so the ledger can record sentProof readback as the MCP path does. Other senders: False."""
+    if own_sender(command) is gmail:  # issue #1003: it exits 0 only after it found the email in Sent
+        return True
     return own_sender(command) in (jira_command, jira) and jira.verdict_of(receipt) == "match"
 
 
