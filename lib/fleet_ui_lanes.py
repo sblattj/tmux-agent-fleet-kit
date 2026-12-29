@@ -290,7 +290,8 @@ def _no_pane_alive(name):
     import fleet_acp_handoff  # lazy, as in fleet-lifecycle
     import fleet_acp_host
     try:
-        return fleet_acp_host.alive(name) or fleet_acp_handoff.handoff_live(name)
+        # a short wait: the app asks every 1.5 s, and a frozen host must not hold up the whole list for 3 s each
+        return fleet_acp_host.alive(name, 1.0) or fleet_acp_handoff.handoff_live(name)
     except Exception:  # a damaged handoff file is one lane's problem, never the whole list's
         return False
 

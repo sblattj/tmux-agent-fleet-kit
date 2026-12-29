@@ -1384,7 +1384,8 @@ launch_rollback_arm() { # name move-stage -> before the launch's row write: reme
     # issue #1011: no session yet, only a goal to start from (fleet reopen): a failed start leaves the lane as it was
     [ "$(jq -r '.startFromGoal // false' <<< "$row")" = true ] || return 0
     LAUNCH_ROLLBACK=$(jq -c --arg at "$(now)" '{status:"parked", parkedAt:(.parkedAt // $at), pane:null, pid:null, session_id:null,
-      startFromGoal:true, goalFile:.goalFile, goalState:"active", launchPending:false}' <<< "$row")
+      startFromGoal:true, goalFile:.goalFile, goalState:"active", launchPending:false}
+      + (if .transport == "acp" then {transport:"acp"} else {} end)' <<< "$row")
     LAUNCH_ROLLBACK_NAME=$name LAUNCH_ROLLBACK_PID=${BASHPID:-$$}
     return 0
   fi
@@ -1393,6 +1394,10 @@ launch_rollback_arm() { # name move-stage -> before the launch's row write: reme
   if [ "$(jq -r '(.lastWorking // {}) | has(.cli // "claude") | not' <<< "$row" 2>/dev/null)" = true ]; then
     roster_merge "$name" "$(jq -c --argjson s "$LAUNCH_ROLLBACK" \
       '{lastWorking: ((.lastWorking // {}) + {($s.cli // "claude"): ($s + {at: (.resumedAt // .at)})})}' <<< "$row")" || true
+  fi
+  # issue #1196: a failed tmux start of a lane with no pane leaves it one (after lastWorking, which keeps settings only)
+  if [ "$(jq -r '.transport // empty' <<< "$row")" = acp ]; then
+    LAUNCH_ROLLBACK=$(jq -c '. + {transport:"acp", pane:null}' <<< "$LAUNCH_ROLLBACK")
   fi
 }
 
@@ -4624,7 +4629,11 @@ if is_paused; then
       || { printf 'FAIL %s: %s\n' "$pause_verb" "${hold_why:-the fleet is paused: nothing new starts until fleet resume}" >&2; exit 1; }
   fi
 fi
-case $STATE_OK:$sub in 1:launch|1:ls|1:send|1:stop) case " $* " in *" --dry-run "*) ;; *) roster_heal ;; esac ;; esac
+# send has no dry run, and its message may hold that word
+case $STATE_OK:$sub in
+  1:send) roster_heal ;;
+  1:launch|1:ls|1:stop) case " $* " in *" --dry-run "*) ;; *) roster_heal ;; esac ;;
+esac
 case $sub in
   launch) cmd_launch "$@" ;;
   move)

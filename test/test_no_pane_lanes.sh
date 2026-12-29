@@ -99,13 +99,20 @@ patch_row mv '{"transport":"acp"}'
 moved_works "saved wrong, then fleet ls"
 tt "the row is healed" test "$(row mv transport)" = tmux
 patch_row mv '{"transport":"acp"}'
-run "$FLEET" send mv "again"; ok "saved wrong, send first: send"
+run "$FLEET" send mv "run it with --dry-run first"; ok "saved wrong, send first: send"
 tt "saved wrong, send first: the wake went to the pane" bash -c 'printf "%s" "$1" | grep -q "tmux send-keys"' _ "$out"
 patch_row mv '{"transport":"acp"}'
 run "$FLEET" park --force --no-compact mv; ok "saved wrong, park first: park"
 patch_row mv '{"status":"live"}'
 run "$FLEET" reopen --no-proof mv; patch_row mv '{"transport":"acp"}'
 run "$FLEET" stop mv; ok "saved wrong, stop first: stop"
+# ---- (4) a start in a pane that fails leaves a no-pane lane as it was
+run "$FLEET" park --force --no-compact mv
+launch --transport acp mv resume "$sid"; ok "no pane again"
+run "$FLEET" park --force --no-compact mv; ok "park it again"
+run env FLEET_CLAUDE_BIN=/usr/bin/false FLEET_PROOF_TIMEOUT=5 "$FLEET" launch --cli claude --dir "$T" --transport tmux mv resume "$sid"
+tt "a CLI that exits fails the start in a pane" test "$rc" != 0
+tt "the failed start keeps it a lane with no pane" test "$(row mv transport) $(row mv pane)" = "acp none"
 launch --transport acp np2 prompt "$T/first.txt"; ok "launch a second no-pane lane"
 "$FLEET" ls >/dev/null 2>&1
 tt "a real no-pane lane keeps its kind" test "$(row np2 transport) $(row np2 pane)" = "acp none"

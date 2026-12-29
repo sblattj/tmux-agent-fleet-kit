@@ -7,6 +7,7 @@
 - Two faults of lanes that run without a tmux pane (`--transport acp`) (fixes #1196).
   - The app's lane list showed a running one as `gone`. It now asks the lane's ACP host, or looks for the TUI the lane was handed off to, as `fleet ls` does. A dead one still shows as gone.
   - A lane moved out of tmux and back kept the no-pane kind on its record: it listed as dead, stop failed with "no live ACP host" and messages did not wake it. A tmux start now records its kind. A record already saved wrong is repaired by the next `fleet` command that reads lanes (`ls`, `send`, `stop`, `launch`, park, reopen, tick).
+  - A start in a pane that fails now leaves a lane with no pane as it was.
 
 ## v1.0.52 (2026-12-29)
 
