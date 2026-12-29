@@ -701,11 +701,13 @@ def esc(v):
 CALL_ANSWERED = ('answered', 'answered-elsewhere')
 # Words that say a phase or gate is not done: alone, or before a mark ("failed: 3 of 9").
 # "Failed 42 before, 0 after" and "Not a bug: ..." are fine.
-NOT_DONE = re.compile(r'\s*((fail(ed|s|ure|ing)?|errors?|no|none|n/?a|todo|tbd|pending|wip|started|running|partial(ly)?|'
-                      r'incomplete|unfinished|unmet|blocked|skipped|in[ _-]?progress|false)\s*([.,;:!(]|$)'
-                      r'|blocked (on|by)\b|not (yet|done|run|met|finished|started|tested|checked|passing|passed|working|'
-                      r'proven|landed|ready)\b)', re.I)
-SOME_FAILED = re.compile(r'\b[1-9]\d* (failed|failures?|failing|errors?)\b(?! before)', re.I)
+NOT_DONE = re.compile(r'\s*((fail(ed|s|ure|ing)?|errors?|no|none|n/?a|todo|tbd|pending|waiting|wip|started|running|'
+                      r'partial(ly)?|incomplete|unfinished|unmet|blocked|skipped|in[ _-]?progress|false)'
+                      r'\s*(\.(?=\s|$)|[,;:!]|\((?!as expected)|-\s|$)|blocked (on|by)\b|not (yet|done|run|met|finished|started|'
+                      r'tested|checked|passing|passed|working|proven|landed|ready)\b'
+                      r'|(?-i:FAIL(ED)?)\b(?!.*\b(before|after|base|now|then|pass(es|ed)?)\b))', re.I | re.S)
+SOME_FAILED = re.compile(r'\b[1-9]\d* (failed|failures?|failing|errors?)\s*([.,;:!(]|$)', re.I)
+SAYS_FAILED = re.compile(r'\s*(\d+ passed, )?' + SOME_FAILED.pattern, re.I)  # evidence is free text: only at its start
 
 
 def entry_why_not(e):
@@ -722,10 +724,10 @@ def entry_why_not(e):
         for k in ('pass', 'passed', 'ok', 'met', 'done', 'status', 'state', 'result', 'verdict', 'outcome'):
             v = x.get(k)
             if isinstance(v, str):
-                no = (NOT_DONE.match(v) or SOME_FAILED.search(v) or re.match(r'\s*(not|never|half)\b', v, re.I)
+                no = (NOT_DONE.match(v) or SOME_FAILED.search(v) or re.match(r'\s*(not(?! an?\b)|never|half)\b', v, re.I)
                       or k == 'status' and v.strip().lower() == 'open')
             else:
-                no = v is False or isinstance(v, int) and v == 0 and k != 'result'
+                no = v is False or isinstance(v, int) and v == 0 and k in ('pass', 'passed', 'ok', 'met', 'done')
             if no:
                 return 'that says %s: %s' % (k, esc(str(v).strip()[:60]))
         return None
@@ -736,7 +738,7 @@ def entry_why_not(e):
     found = leaves(ev)
     if not found:
         return 'without evidence'
-    bad = [x for x in found if isinstance(x, str) and NOT_DONE.match(x)]
+    bad = [x for x in found if isinstance(x, str) and (NOT_DONE.match(x) or SAYS_FAILED.match(x))]
     if len(bad) == len(found):
         return 'whose evidence is "%s"' % esc(bad[0].strip()[:60])
     return says(e)
@@ -809,9 +811,12 @@ def reports_sent(to):
         lane, fleet, label = fleet_relay.parse_address(to)
         with fleet_relay.on_relay(fleet_relay.pick_relay(fleet, label, lane)):
             cfg = fleet_relay.load_config()
-            now = fleet_relay.resolve_peer(cfg, fleet) if cfg else fleet  # a row has the fleet's name of today
+
+            def today(name):  # a row, and reportTo, may have a name from before a rename
+                return fleet_relay.resolve_peer(cfg, name) if cfg else name
+
             return [(it.get('id'), it.get('from_lane'), it.get('ts') or 0, it.get('sentAt'), str(it.get('text')))
-                    for _, it in fleet_relay.read_items() if isinstance(it, dict) and (it.get('to_lane'), it.get('to')) == (lane, now)]
+                    for _, it in fleet_relay.read_items() if isinstance(it, dict) and (it.get('to_lane'), today(it.get('to'))) == (lane, today(fleet))]
     path = fleet_mesh._inbox_path(fleet_mesh.live_name(to, sure=True))
     out = []
     for r in fleet_relay.state_rows(path) if os.path.lexists(path) else ():

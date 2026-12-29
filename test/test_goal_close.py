@@ -250,6 +250,16 @@ class Closes(Base):
         self.closed(self.close())
         self.assertIn("already", self.closed(self.close()))
         self.assertEqual(sent()[2:], [("ROUTE", "alpha")])
+        # The fleet gets its new name after the close: the row still has the old one.
+        relay = os.path.join(self.state, "relay.json")
+        with open(relay) as f:
+            cfg = json.load(f)
+        cfg["renamed_peers"]["alpha"] = {"new": "gamma"}
+        cfg["peers"]["gamma"] = cfg["peers"].pop("alpha")
+        with open(relay, "w") as f:
+            json.dump(cfg, f)
+        self.assertIn("already", self.closed(self.close()))
+        self.assertEqual(len(sent()), 3)
 
     def test_two_closes_at_once_send_one_report(self):
         ps = [subprocess.Popen([GOAL, "close", self.goal, "--report", "try %d" % i], env=self.env, text=True,
@@ -384,7 +394,11 @@ class ClosesNothing(Base):
                   {"evidence": "not passing"}, {"evidence": "blocked on Q5"}, {"evidence": ["TODO"]}, {"evidence": [""]},
                   {"evidence": {"pass": False}}, {"evidence": "ran it", "result": "2 failed, 7 passed"},
                   {"evidence": "ran it", "status": "skipped"}, {"evidence": "ran it", "status": "running"},
-                  {"evidence": "ran it", "passed": 0}, {"evidence": "ran it", "outcome": "FAIL"}):
+                  {"evidence": "ran it", "passed": 0}, {"evidence": "ran it", "outcome": "FAIL"},
+                  {"evidence": "2 failed"}, {"evidence": "2 failed, 7 passed"}, {"evidence": "7 passed, 2 failed"},
+                  {"evidence": "FAILED tests/test_x.py::test_a"}, {"evidence": "FAIL check_a: KeyError"},
+                  {"evidence": "FAIL - 3 of 9"}, {"evidence": "ran it", "result": "FAIL check_a"},
+                  {"evidence": "ran it", "status": "waiting"}):
             with self.subTest(e):
                 d = self.complete()
                 d["done"][2] = dict({"gate": "G1-tests"}, **e)
@@ -395,6 +409,10 @@ class ClosesNothing(Base):
                   {"result": "red then green"}, {"result": "error-free"}, {"status": "no regressions"},
                   {"evidence": "PR 12", "state": "open"}, {"evidence": "TODO list cleared, 9 passed"},
                   {"evidence": "Not a bug: the option is off by default"}, {"evidence": "not needed: ROUTE said go"},
+                  {"evidence": {"cmd": "pytest", "status": 0}}, {"status": 0}, {"result": "3 failures fixed, 30 passed"},
+                  {"result": "fixed 2 failing tests, all 30 pass"}, {"result": "2 failed at base, 0 now"},
+                  {"evidence": "failed (as expected) at base, passes now"}, {"result": "not a single failure"},
+                  {"evidence": "FAIL before the fix, PASS after"}, {"evidence": "2 failed before, 0 after"}, {"evidence": "Waiting.tsx at 9eab79c6, pushed"},
                   {"evidence": {"log": "a.txt", "failed": 0}}, {"evidence": 30, "result": "10 failed before, 0 failed now"}):
             with self.subTest(e):
                 d = self.complete()
