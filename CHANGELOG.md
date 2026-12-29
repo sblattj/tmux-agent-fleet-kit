@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.0.51 (2026-12-29)
+
+### Fixed
+
+- In a container or VM shell on Linux (`docker exec`, OrbStack's `orb`) the kit no longer refuses the person by mistake (fixes #1185). Such a shell has parent process 0, which the kit read like a real process, so answers, the outbox, tool choices and the Fleet UI all failed there. Now the shell gets the same verdict as one under pid 1: a person passes, a lane is refused as before.
+- `test_roster_one_lock.py` also passes when the test run is a script's background job, which ignores SIGINT and SIGQUIT (refs #1185).
+
 ## v1.0.50 (2026-12-29)
 
 ### Added
