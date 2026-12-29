@@ -2791,6 +2791,7 @@ python3 -m unittest test/test_wake_low_pane.py   # a Claude pane too low to show
 bash test/test_remote.sh     # fleet remote: sandboxed sshd/firewall stubs, tripwire sudo, private tmux socket; never touches this host
 bash test/test_bootstrap.sh  # fleet bootstrap / curl|bash: throwaway HOME, stub brew and CLIs, tripwire sudo, root script run in a sandbox
 bash test/test_bootstrap_new_person.sh  # a new person: deps, Claude Code cask, own name and GitHub user, no host data, rerun identical, release-tag clone
+python3 -m unittest test/test_lighter_server_and_bash_check.py   # the server starts from saved bytecode; one check program per Bash call in a Claude lane, same answers as two (#1183)
 python3 -m unittest test/test_mesh_stale.py   # stale mesh servers: re-exec in place keeps the stdio session, refuse typed wakes, tick lists them
 python3 -m unittest test/test_decisions.py   # DECISIONS UI: cards, pick relay, badges, refresh A/B, server auth, tmux fallback, removed state
 python3 -m unittest test/test_decisions_store.py   # one store, one id (#58): desk take/add, aliases, answer closes both, fleet decisions doctor

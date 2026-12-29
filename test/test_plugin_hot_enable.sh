@@ -102,7 +102,7 @@ eq "fresh start (root = the kit): cdp-toolkit answers initialize" "$(spawn cdp-t
 # ---- 2. #95: the plugin root has no such file (a root dir that does not exist)
 eq "#95 root dir missing: cdp-toolkit answers initialize, no ENOENT" "$(spawn cdp-toolkit "$MISSING")" "OK stub-cdp-toolkit"
 eq "#95 root dir missing: the mesh server answers initialize" "$(spawn fleet "$MISSING")" "OK fleet-mesh"
-has "#95 root dir missing: stderr says which copy it ran instead" "$(cat "$tmp/stderr-fleet")" "running $SRC/lib/fleet_mesh.py"
+has "#95 root dir missing: stderr says which copy it ran instead" "$(cat "$tmp/stderr-fleet")" "running $SRC/lib/fleet_mesh_serve.py"
 # the same with the placeholder left as is, and with it empty (CLAUDE_PLUGIN_ROOT unset, as in #113)
 eq "#95 placeholder not substituted: cdp-toolkit answers" "$(spawn cdp-toolkit '${CLAUDE_PLUGIN_ROOT}')" "OK stub-cdp-toolkit"
 eq "#95 placeholder empty: the mesh server answers" "$(spawn fleet "")" "OK fleet-mesh"

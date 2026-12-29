@@ -269,6 +269,7 @@ test_lifecycle.sh	73.9
 test_lifecycle_park.sh	39.2
 test_lifecycle_park_kiro_agy.sh	36.3
 test_lifecycle_sides.sh	35.8
+test_lighter_server_and_bash_check.py	30.0
 test_limit_resume.py	2.6
 test_limit_resume.sh	54.6
 test_limit_resume_blocked.sh	53.7

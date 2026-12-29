@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+
+- The fleet server of each session uses less memory (refs #1183): about 20 MB at its start instead of 59, and 70 MB instead of 99 after the same 22 calls (Python 3.15 on a Mac). Python now runs it from its saved bytecode and no longer compiles it again on every start.
+  - A session gets it at its next start. A server that is already running gets it when it reloads itself after the update.
+  - A Codex, Kiro, OpenCode or agy config that an installer wrote needs no change. It names the old file, which hands over to the new one: the same memory, but that start takes 0.18 s instead of 0.11 s.
+- A shell command in a Claude lane in tmux starts one check program, not two (refs #1183). The role guard now also runs the plugin's check for commands that would open a dialog. Both refuse and allow the same commands with the same words.
+  - When both refuse the same command, you now always see the role guard's reason. Before, it was the one of whichever check ended last.
+  - Very long commands still run both checks, as before.
+  - Lanes get it at their next start. A Claude session that a lane starts, a Claude lane over ACP and a session outside the fleet keep the checks they had. So does a lane whose managed settings limit hooks when it starts (`strictPluginOnlyCustomization`, `allowManagedHooksOnly`), or that runs on a Mac with a configuration profile for Claude Code.
+
 ## v1.0.51 (2026-12-29)
 
 ### Fixed

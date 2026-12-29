@@ -32,7 +32,7 @@ eq "marketplace.json: name fleet-kit" "$(jq -r .name "$M")" fleet-kit
 eq "marketplace.json: one plugin, fleet, from the repo root" "$(jq -c '[.plugins[] | {name, source}]' "$M")" '[{"name":"fleet","source":"./"}]'
 # issue #95: both servers start through one sh -c launcher that falls back to the kit of the `fleet` on PATH when the
 # plugin root has no such file yet (a mid-session enable); test_plugin_hot_enable.sh spawns them both ways
-eq "plugin.json mcpServers: the mesh server runs fleet_mesh.py serve under the plugin root" "$(jq -c '.mcpServers.fleet | [.command, .args[0]] + .args[2:]' "$P")" '["sh","-c","fleet-plugin","${CLAUDE_PLUGIN_ROOT}","lib/fleet_mesh.py","serve"]'
+eq "plugin.json mcpServers: the mesh server runs fleet_mesh_serve.py serve under the plugin root" "$(jq -c '.mcpServers.fleet | [.command, .args[0]] + .args[2:]' "$P")" '["sh","-c","fleet-plugin","${CLAUDE_PLUGIN_ROOT}","lib/fleet_mesh_serve.py","serve"]'
 eq "plugin.json mcpServers: cdp-toolkit goes through the pin wrapper" "$(jq -c '.mcpServers["cdp-toolkit"] | [.command, .args[0]] + .args[2:]' "$P")" '["sh","-c","fleet-plugin","${CLAUDE_PLUGIN_ROOT}","bin/fleet-cdp-toolkit","mcp"]'
 eq "plugin.json mcpServers: one launcher script for both" "$(jq -r '[.mcpServers[].args[1]] | unique | length' "$P")" 1
 # issue #113: no .mcp.json at the repo root. Claude Code also reads it as the PROJECT config of any session whose cwd

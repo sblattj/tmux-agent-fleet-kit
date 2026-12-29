@@ -89,7 +89,7 @@ cfg=$(cfg_of "$out"); occ=$(occ_of "$out")
 t "dry run: the agent command is the native ACP agent (stub argv here)" bash -c 'jq -e ".argv|length>0" <<< "$1"' _ "$cfg"
 t "dry run: the script unsets OPENCODE_CONFIG, OPENCODE_PERMISSION and prompt/experimental overrides" bash -c 'printf "%s\n" "$1" | grep -E "^unset .*\bOPENCODE_CONFIG\b" | grep -q "OPENCODE_PERMISSION" && printf "%s\n" "$1" | grep -q "OPENCODE_DISABLE_AUTOUPDATE=1"' _ "$out"
 t "dry run: OPENCODE_CONFIG_CONTENT disables autoupdate, allows unattended tools, denies question/plan tools" bash -c 'jq -e ".autoupdate==false and .permission[\"*\"]==\"allow\" and .permission.bash==\"allow\" and .permission.external_directory==\"allow\" and .permission.question==\"deny\" and .permission.plan_enter==\"deny\" and .permission.plan_exit==\"deny\"" <<< "$1"' _ "$occ"
-t "dry run: OPENCODE_CONFIG_CONTENT has the fleet mesh" bash -c 'jq -e --arg m "$2" ".mcp.fleet.command==[\"python3\",\$m,\"serve\"] and .mcp.fleet.enabled" <<< "$1"' _ "$occ" "$(cd "$HERE/../lib" && pwd -P)/fleet_mesh.py"
+t "dry run: OPENCODE_CONFIG_CONTENT has the fleet mesh" bash -c 'jq -e --arg m "$2" ".mcp.fleet.command==[\"python3\",\$m,\"serve\"] and .mcp.fleet.enabled" <<< "$1"' _ "$occ" "$(cd "$HERE/../lib" && pwd -P)/fleet_mesh_serve.py"
 t "dry run: the mesh is not sent a second time in mcpServers" bash -c 'jq -e ".mcpServers==[]" <<< "$1"' _ "$cfg"
 t "dry run: config mode=fleet-worker, required" bash -c 'jq -e ".config.mode==\"fleet-worker\" and .requireConfig==[\"mode\"]" <<< "$1"' _ "$cfg"
 t "dry run: the shell's OPENCODE_CONFIG is not re-exported" bash -c '! printf "%s\n" "$1" | grep -q "^export OPENCODE_CONFIG="' _ "$out"

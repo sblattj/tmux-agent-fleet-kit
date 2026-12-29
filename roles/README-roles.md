@@ -93,6 +93,7 @@ stay open). The first two also run in the Claude plugin's own Bash hook (`lib/fl
 `FLEET_NAME` is set, so a Claude session that a lane or its helper starts is checked without the lane's `--settings`.
 A `codex exec` or `opencode run` that a lane or its helper starts gets the same two from `lib/pr-shim`, and an OpenCode
 v1 lane from the plugin in its config (`lib/fleet_lane_guard_opencode.js`); all of them ask `fleet_role_guard.py hook lane`.
+In a Claude lane's own session the role guard runs the plugin's Bash check itself, so a command starts one program, not two (#1183).
 `test/fixtures/lane_guard_cases.json` is the one list of refused and allowed commands both are tested with.
 `test/test_codex_role_hooks.py` checks the profiles, the guard and a live codex run against a stub server.
 

@@ -92,7 +92,7 @@ cat > "$T/bin/python3" <<G
 run=$T sock=$FLEET_TMUX_SOCKET real=$REAL_PY
 G
 cat >> "$T/bin/python3" <<'G'
-case "${1:-} ${2:-}" in *"/fleet_mesh.py serve")
+case "${1:-} ${2:-}" in *"/fleet_mesh.py serve"|*"/fleet_mesh_serve.py serve")
   bad= got=
   for v in FLEET_STATE FLEET_CONFIG_DIR HOME CODEX_HOME TMUX_TMPDIR; do
     got="$got $v=${!v-}"; case ${!v-} in *..*) bad="$bad $v" ;; "$run"/*) ;; *) bad="$bad $v" ;; esac
@@ -292,7 +292,7 @@ done
 echo "export FLEET_NAME=PREFLIGHT FLEET_ROLE=worker; cd $(printf '%q' "$T/work")" > "$T/pre"
 case $CLI in
   claude) echo "$(printf '%q' "$BIN") --plugin-dir $(printf '%q' "$ROOT") mcp list" ;;
-  opencode) printf "export OPENCODE_CONFIG_CONTENT='%s'\n%q mcp list\n" "$(jq -nc --arg m "$ROOT/lib/fleet_mesh.py" '{mcp: {fleet: {type: "local", command: ["python3", $m, "serve"], enabled: true}}}')" "$BIN" ;;
+  opencode) printf "export OPENCODE_CONFIG_CONTENT='%s'\n%q mcp list\n" "$(jq -nc --arg m "$ROOT/lib/fleet_mesh_serve.py" '{mcp: {fleet: {type: "local", command: ["python3", $m, "serve"], enabled: true}}}')" "$BIN" ;;
   codex) printf '%q -I %q %q\n' "$REAL_PY" "$HERE/tools_live_codex_mcp.py" "$BIN" ;;
 esac >> "$T/pre"
 mv "$T/pre" "$T/run/human/cmd"

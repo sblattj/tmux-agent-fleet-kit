@@ -818,6 +818,14 @@ def answer(role, rule):
 
 
 def hook(role):
+    if role != "lane":
+        import fleet_bash_check
+        if fleet_bash_check.joined():  # issue #1183: this process also answers for the plugin's rm-dialog gate
+            return fleet_bash_check.hook(lambda: role_hook(role))
+    return role_hook(role)
+
+
+def role_hook(role):
     try:
         call = json.load(sys.stdin)
     except ValueError:

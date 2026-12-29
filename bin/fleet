@@ -814,7 +814,7 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
     [ -z "$direct" ] || occ=$(jq -c --argjson g "$goalcmd" '. * $g' <<< "$direct")
   fi
   perm='{"*":"allow","read":"allow","edit":"allow","glob":"allow","grep":"allow","list":"allow","bash":"allow","task":"allow","skill":"allow","lsp":"allow","webfetch":"allow","websearch":"allow","codesearch":"allow","external_directory":"allow","doom_loop":"allow","question":"deny","plan_enter":"deny","plan_exit":"deny"}'
-  mcp=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{fleet:{type:"local",command:["python3",$m,"serve"],enabled:true}}')
+  mcp=$(jq -cn --arg m "$ROOT/lib/fleet_mesh_serve.py" '{fleet:{type:"local",command:["python3",$m,"serve"],enabled:true}}')
   occ=$(jq -c --argjson perm "$perm" --argjson mcp "$mcp" \
     '({autoupdate: false, permission: $perm, mcp: $mcp} * .) | .autoupdate = false | .permission = ((.permission // {}) * $perm)' <<< "$occ") \
     || die "--cli opencode: could not build OPENCODE_CONFIG_CONTENT"
@@ -1056,7 +1056,7 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   local rules=
   if [ "$(rules_scope)" = lanes ] && [ -f "$FLEET_CONFIG_DIR/AGENTS.fleet.md" ]; then rules=$FLEET_CONFIG_DIR/AGENTS.fleet.md; fi
   ccfg=$("${profile_python:-python3}" "$ROOT/lib/fleet_acp_codex.py" config --role "$role" --name "$name" --state "$STATE" \
-    --mesh "$ROOT/lib/fleet_mesh.py" --cwd "$dir" --codex-home "$codex_home" ${rules:+--rules "$rules"}) \
+    --mesh "$ROOT/lib/fleet_mesh_serve.py" --cwd "$dir" --codex-home "$codex_home" ${rules:+--rules "$rules"}) \
     || die "--transport acp --cli codex: no CODEX_CONFIG for role $role"
   if [ -n "$effort" ]; then
     ccfg=$(jq -c --arg effort "$effort" '.model_reasoning_effort = $effort' <<< "$ccfg")
@@ -2528,6 +2528,7 @@ cmd_launch() {
           || meshsrc="keep: lib/fleet_claude_mesh.py failed (${meshsrc##*$'\n'})"
         if [ "$meshsrc" != plugin ]; then
           printf 'note: %s keeps the launcher fleet MCP entry, the plugin mesh is blocked (%s)\n' "$name" "${meshsrc#keep: }" >&2
+          # the old file name, which hands over (#1183): an allowlist in the settings may hold this exact command
           mcpj=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]}}}')
         fi
         if [ -n "$mcpnames" ]; then # issue #87: the role's direct servers go in the one --mcp-config
@@ -2593,7 +2594,7 @@ cmd_launch() {
       # $STATE/launch, never in the user's agy config. A probe never gets one (its agent keeps inheritMcp false).
       local agymesh=
       if [ "$role" != probe ] && ! jq -e '(.mcpServers.fleet // null) | type == "object" and .disabled != true' "$AGY_HOME/config/mcp_config.json" >/dev/null 2>&1; then
-        agymesh=$ROOT/lib/fleet_mesh.py
+        agymesh=$ROOT/lib/fleet_mesh_serve.py
         printf 'warn: agy has no fleet server in %s/config/mcp_config.json; %s gets the mesh from its launch agent (fix for every agy session: fleet install agy)\n' "$AGY_HOME" "$name" >&2
       fi
       if [ -f "$AGY_HOME/config/agents/fleet-$role.md" ]; then selected_profile=fleet-$role; rflags=" --agent $selected_profile"
@@ -2673,8 +2674,13 @@ cmd_launch() {
       exports="$exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok"; cenv+=("CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok")
       # issue #850: the prompt-cache TTL, before the --env lines so --env CLAUDE_CODE_PROMPT_CACHE_TTL=... wins
       if [ "$cacheeff" != auto ]; then exports="$exports CLAUDE_CODE_PROMPT_CACHE_TTL=$cacheeff"; cenv+=("CLAUDE_CODE_PROMPT_CACHE_TTL=$cacheeff"); fi
+      # issue #1183: Claude's own pid, so its role hook also runs the plugin's Bash check and the plugin's hook starts
+      # nothing. A Claude session started in the lane inherits the value but has another pid: it keeps the plugin's check.
+      local ownpid= ownhome=
+      ! ownhome=$(launch_config_env HOME) || ! CLAUDE_CONFIG_DIR=$(launch_config_env CLAUDE_CONFIG_DIR) HOME=${ownhome:-$HOME} python3 "$ROOT/lib/fleet_bash_check.py" may-join "$rdir/$role.claude.json" ||
+        ownpid="sh -c 'export FLEET_CLAUDE_PID=\$\$; exec \"\$@\"' sh "
       if [ "$resume" = 1 ]; then
-        cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --resume $sid"
+        cmd="$ownpid$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --resume $sid"
         if [ -n "$rpin" ]; then
           # issue #246: the prompt is read and removed by this run of the script, so it is the resumed session's first
           # turn once; a later rerun of the script resumes plainly
@@ -2683,7 +2689,7 @@ cmd_launch() {
           cmd="$cmd \${rp:+-- \"\$rp\"}"
         elif [ -n "$resume_arg" ]; then cmd="$cmd --$resume_arg"; fi
       else
-        cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --session-id $sid --$first"
+        cmd="$ownpid$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --session-id $sid --$first"
       fi ;;
     codex)
       if [ "$role" = outbox ]; then

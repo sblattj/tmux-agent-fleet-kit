@@ -150,7 +150,7 @@ else
         has "live claude probe: child argv carries --strict-mcp-config" "$o" "--strict-mcp-config"
         hasnt "live claude probe: no Write tool offered" "$o" "TOOL: Write"
         hasnt "live claude probe: no Bash tool offered" "$o" "TOOL: Bash"
-        mc=$(printf '%s\n' "$o" | sed -n 's/^CHILD [0-9]* //p' | sort -u | grep -v -e '--output-format stream-json' -e 'fleet_mesh.py serve' | grep -c . || true)
+        mc=$(printf '%s\n' "$o" | sed -n 's/^CHILD [0-9]* //p' | sort -u | grep -v -e '--output-format stream-json' -e 'fleet_mesh.py serve' -e 'fleet_mesh_serve.py serve' | grep -c . || true)
         if [ "$mc" = 0 ]; then pass "live claude probe: the only MCP child is the ACP-passed mesh"; else fail "live claude probe: $mc other child process(es) besides claude and the mesh"; fi
         absent "live claude probe: no file written though every request was approved" "$d/w.txt"
         absent "live claude probe: no shell command ran" "$d/b.txt"

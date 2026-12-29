@@ -18,7 +18,7 @@
           {
             "type": "command",
             "timeout": 10,
-            "command": "[ \"${FLEET_RM_DIALOG_GATE:-}\" = off ] || python3 \"${CLAUDE_PLUGIN_ROOT}/lib/fleet_rm_dialog_gate.py\" hook; exit 0"
+            "command": "[ \"${FLEET_RM_DIALOG_GATE:-}\" = off ] || { [ \"${FLEET_CLAUDE_PID:-}\" = \"$PPID\" ] && [ -f \"${FLEET_MESH%/*}/fleet_bash_check.py\" ]; } || python3 \"${CLAUDE_PLUGIN_ROOT}/lib/fleet_rm_dialog_gate.py\" hook; exit 0"
           }
         ]
       }
