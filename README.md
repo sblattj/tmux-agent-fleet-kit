@@ -1480,7 +1480,7 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   `lib/pr-shim` first on PATH. That `gh` runs the next `gh` on PATH (your own gh wrapper included, same args and env),
   passes stdout, stderr and the exit code through, and on a `gh pr create` that exits 0 records the PR URL with the
   lane name and its session id. It records when `gh` ends, so a create that Claude moved to the background gets its row
-  too, also when the turn or the session ended first (issue #1094). A create that failed gets none. Every other command and a shell outside a lane get the real gh untouched (while PR lanes are on, the shim first refuses a write to a PR another lane owns, see below). Claude
+  too, also when the turn or the session ended first (issue #1094). A create that failed gets none. Every other command and a shell outside a lane get the real gh untouched (while PR lanes are on, the shim first refuses a write to a PR another lane owns, see below). One more exception (issue #1192): a lane's approval, or request for changes, on a GitHub PR needs your recorded yes for that PR, that act and its current commit. One yes covers one review. Comments, replies and your own shell are not checked. It is a check on the normal way of posting, not a wall. Claude
   lanes also have a PostToolUse Bash hook for a create the shim did not see (`gh` by its full path); together they write
   one row per PR. A `gh pr create` from a terminal (a codex PTY
   command) runs under `script(1)`, so gh still has its terminal, and is recorded too (issue #238). A lane picks it up
@@ -2804,6 +2804,7 @@ python3 -m unittest test/test_refute.py   # refute before open (#62): a refuted 
 python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed, recheckAfter, card age
 python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR re-check before a post (#140)
 python3 -m unittest test/test_pr_policy.py   # PR action policy (#552): prefilled rec, matched row on every card, dry run, #140 refusals kept
+python3 -m unittest test/test_pr_verdict.py   # a lane's approval or request for changes needs the recorded yes for that PR, act and commit (#1192)
 python3 -m unittest test/test_overtaken.py   # close a call events overtook: no answer, no wake, every reader agrees (#384)
 python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call, one block each, fits 60 and 160 columns (#141, #283); `lc`: one line each, the same ids (#612); `lr`: one line each with the rec's text and the desk's differing rec (#758)
 python3 -m unittest test/test_call_labels.py test/test_call_labels_display.py   # the label each call starts with, what counts as shown, follow-up references (#1052)
