@@ -4669,7 +4669,7 @@ def main(argv):
                 res = pick(cid, text=r[1], kind="own", via="ui", frontend=fe, **binding)
             elif r[:1] == ["--edit"] and len(r) >= 2:
                 res = pick(cid, text=r[1], kind="edit", via="ui", frontend=fe, **binding)
-            elif r[:1] == ["--refuse"] and len(r) <= 2:
+            elif r[:1] == ["--refuse"] and "--text" not in r:
                 res = pick(cid, text=r[1] if len(r) > 1 else None, refuse=True, via="ui", frontend=fe, **binding)
             elif len(r) == 1:
                 res = pick(cid, option=r[0], via="ui", frontend=fe, **binding)

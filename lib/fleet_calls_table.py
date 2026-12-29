@@ -282,11 +282,11 @@ def desk_findings(store, warnings, goal_path=None):
 
 
 def closed_on_desk(rows=None, warnings=None):
-    """IDs whose store row is open but the desk already closed."""
+    """IDs whose store row is open but the desk already closed. A copy closed with an empty answer hides nothing."""
     warnings = warnings if warnings is not None else set()
     store = rows if rows is not None else display_rows(warnings)
     findings, _ = desk_findings(store, warnings)
-    return [item["id"] for item in findings["ghost"]]
+    return [item["id"] for item in findings["ghost"] if not item["blank"]]
 
 
 def desk_closed_reason(cid, goal_path):
@@ -303,6 +303,8 @@ def desk_closed_reason(cid, goal_path):
     for item in (row or {}, desk):
         if item.get("status") == mesh.OVERTAKEN:
             return "was closed as overtaken, not answered: " + (item.get("overtakenReason") or "no reason kept")
+        if item is desk and doctor.empty_report(desk):
+            continue
         if item.get("status") in doctor.CLOSED + ("tabled", "table-dropped"):
             if item is desk:
                 return "is already closed on the desk"

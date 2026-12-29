@@ -5,11 +5,12 @@
 ### Fixed
 
 - Four older faults in the code that keeps your calls (fixes #1191).
-  - An empty answer or an empty "answered elsewhere" report no longer closes a call. `fleet decisions doctor --apply` opens a call again that was closed with no answer.
-  - `fleet decisions doctor --apply` no longer crashes when a desk item and its call have different ids and only the item knows both. It joins them when the same lane asked the same question. An item that was answered also needs the same options, and a call asked before the answer. Otherwise the call stays open and the doctor names the pair.
-  - After the doctor gave a call a new id, an answer that DECIDE logged under the old id still counts as yours. Both copies must have asked the same question, with the same options, for the same lane. The call must have been asked before the answer and not changed since, and the line must be the newest one about that call. When DECIDE's copy didn't show the options, the answer doesn't count.
+  - An empty answer or an empty "answered elsewhere" report no longer closes a call. `fleet decisions doctor --apply` opens a call again that was closed with no answer, and until then the lists of open calls still show it when only DECIDE's copy was closed that way.
+  - `fleet decisions doctor --apply` no longer crashes when a desk item and its call have different ids and only the item knows both. It joins them when the same lane asked the same question. An item that was answered also has to show all that the call holds, options included, and the call must have been asked before the answer. Otherwise the call stays open and the doctor names the pair.
+  - After the doctor gave a call a new id, an answer that DECIDE logged under the old id still counts as yours. DECIDE's copy must have shown all that the call holds: the question, the options, the lane and any other detail. The doctor must have closed the call with that answer in the run that joined the two. The call must have been asked before the answer and not changed since, and the line must be the newest one about that call. Otherwise the answer doesn't count.
   - `fleet decisions recent` and the page's list of answered calls no longer crash on a damaged saved answer. They list the call as damaged and say what can't be read.
   - `fleet decisions pick <id> --refuse --text " "` no longer saves `--text` as your answer. It prints the usage line.
+  - `decision append` keeps the time it ran as `appendedAt` when the caller gives the call an earlier or later time of its own.
 
 ## v1.0.52 (2026-12-29)
 

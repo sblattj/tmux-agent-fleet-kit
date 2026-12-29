@@ -221,17 +221,23 @@ def check_answer_words(did, answer):
         raise ValueError("%s: the answer is empty, so the call stays open" % did)
 
 
+def asked_by(row, when):
+    """Was the call asked at or before the time `when`? By its own time and the one append saw; an unknown time is no."""
+    times = [_iso_epoch(t) for t in (when, row.get("at"), row.get("appendedAt") or row.get("at"))]
+    return None not in times and max(times[1:]) <= times[0]
+
+
 def old_id_answer_line(row):
     """The signed log line of the answer `row` holds when it was logged under the call's old id, before `fleet
     decisions doctor` gave it the id it has now. None unless all of it fits: the doctor saw that both ids asked the same
-    thing with the same options (`sameCallIds`), the call was asked before the answer and never revised or reopened, the
+    thing when it closed the call (`sameCallIds`), the call was asked before the answer and not changed since, the
     id belongs to no other call, the line is the newest one about this call under any of its ids, and its asker, words
     and time are those of the answer."""
     answer, times = row.get("answer"), (row.get("answeredAt"), row.get("givenAt"))
     ids = _decision_identities(row)
     log = answer_log()
     if (row.get("status") != "answered" or blank_answer(answer) or row.get("answerAmendment")
-            or _revisions().current_rev(row) != 1 or row.get("revisions") or row.get("earlierAnswers")
+            or _revisions().current_rev(row) != 1 or row.get("revisions") or row.get("earlierAnswers") or row.get("refreshedAt")
             or log.unresolved_damage(row)):  # a torn later line may be a change to it
         return None
     line = next((rec for rec in reversed(log.rows)
@@ -241,8 +247,7 @@ def old_id_answer_line(row):
             or not line.get("asker") or line["asker"] != row.get("from") or "amend" in line
             or line.get("verbatim") != answer or not isinstance(line.get("at"), str) or line["at"] not in times or not answer_signed(line, row)):
         return None
-    asked, given = _iso_epoch(row.get("at")), _iso_epoch(line["at"])
-    if asked is None or given is None or asked > given:  # nobody answers a question before it is asked
+    if not asked_by(row, line["at"]):  # nobody answers a question before it is asked
         return None
     old = line["id"]
 
@@ -11238,6 +11243,9 @@ def decision_cli(args):
             if not isinstance(rec, dict) or not rec.get("question"):
                 raise ValueError("append needs a JSON object with a question")
             check_question(rec["question"])  # issue #610: desk.sh add takes its question from argv
+            rec.pop("appendedAt", None)
+            if rec.get("at"):  # the caller's word for when it was asked, so keep the real time too (issue #1191)
+                rec["appendedAt"] = now()
             rec.setdefault("at", now())
             rec.setdefault("status", "open")
             rec.setdefault("answer", None)
