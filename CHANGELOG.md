@@ -18,6 +18,7 @@
   - When both refuse the same command, you now always see the role guard's reason. Before, it was the one of whichever check ended last.
   - Very long commands still run both checks, as before.
   - Lanes get it at their next start. A Claude session that a lane starts, a Claude lane over ACP and a session outside the fleet keep the checks they had. So does a lane whose managed settings limit hooks when it starts (`strictPluginOnlyCustomization`, `allowManagedHooksOnly`), or that runs on a Mac with a configuration profile for Claude Code.
+- The cdp-toolkit pin goes from 3.17.0 to 3.18.0 (fixes #1189). Its MCP server keeps one browser socket for its calls instead of opening one per call, a tall screenshot no longer stops it while the picture is put together, and heap snapshots and traces go to disk as they arrive.
 
 ## v1.0.51 (2026-12-29)
 
