@@ -8,7 +8,7 @@ OUTBOX's role text (`roles/outbox.md`) and the fleet rules hold the rules. This 
 ## Joined drafts
 
 - `add --join OLD` prints `MERGE NEW into OLD`. An add without it prints `NOTE ... stays apart`.
-- Store the one merged message via stdin: `fleet outbox merge OLD --token TOKEN --text-file -`, then verify it: a new version to the human. Token refused: another text arrived, reread all.
+- Store the one merged message via stdin: `fleet outbox merge OLD --token TOKEN --text-file -`, then verify it: a new version to the human.
 
 ## Staging in Teams
 

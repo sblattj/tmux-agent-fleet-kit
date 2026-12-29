@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Some role texts and skills are a little shorter (refs #1197), about 270 tokens in all. Most of it is in text a session reads only when it needs it. In made-up situations played with the old and the new text, no desk and no worker lane did worse.
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed

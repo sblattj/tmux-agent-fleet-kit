@@ -24,7 +24,7 @@ old_line	old_phrase	to_file	phrase
 12	live calls to INBOX ({{DECIDE}} while INBOX is off)	skills/fleet-rules-detail/SKILL.md	live calls to INBOX (DECIDE while INBOX is off); lessons of answered calls to DECIDE; browser work to worker lanes
 12	an old desk still running keeps its 0.x job	skills/fleet-rules-detail/SKILL.md	an old desk still running keeps its 0.x job
 13	{{ROUTE}} and {{DECIDE}} never park; others follow `idle_park`	rules/AGENTS.fleet.md	{{ROUTE}} and {{DECIDE}} never park, the others only with `idle_park` set
-13	each Claude desk follows `model` (no file: Opus)	skills/fleet-rules-detail/SKILL.md	others follow `idle_park` (no file or `off`: never); each Claude desk follows `model` (no file: Opus)
+13	each Claude desk follows `model` (no file: Opus)	skills/fleet-rules-detail/SKILL.md	others follow `idle_park`; each Claude desk follows `model` (no file: Opus)
 16	every question for {{HUMAN}} (lanes' and {{ROUTE}}'s) goes to {{DECIDE}}, never straight to {{HUMAN}}	rules/AGENTS.fleet.md	every question for {{HUMAN}} goes to {{DECIDE}} (`decision_open`, or a plain-text `peer_send`), never straight to {{HUMAN}}
 16	one short plain sentence, no jargon or ids	rules/AGENTS.fleet.md	with a `summary` of one short plain sentence, no jargon or ids
 17	The launcher disallows interactive ask-the-user tools in every session	rules/AGENTS.fleet.md	Interactive ask-the-user tools are off in every session

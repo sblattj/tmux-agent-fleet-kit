@@ -7,7 +7,6 @@ old_line	old_phrase	to_file	phrase
 8	`fleet outbox merge OLD` shows all texts	roles/outbox.md	`fleet outbox merge OLD` shows all texts
 8	write one message keeping what each says, store it via stdin with `fleet outbox merge OLD --token TOKEN --text-file -`, then verify (a new version to the human)	roles/outbox.md	write one message keeping what each says, store it as `fleet skills show fleet-rules-detail outbox.md` says, then verify (a new version to the human)
 8	write one message keeping what each says, store it via stdin with `fleet outbox merge OLD --token TOKEN --text-file -`, then verify (a new version to the human)	skills/fleet-rules-detail/outbox.md	`fleet outbox merge OLD --token TOKEN --text-file -`, then verify it: a new version to the human
-8	Token refused: another text arrived, reread all	skills/fleet-rules-detail/outbox.md	Token refused: another text arrived, reread all
 10	`fleet outbox verify ID`, then `fleet outbox stage ID` (fills a compose box via the adapter	roles/outbox.md	`fleet outbox verify ID`, then `fleet outbox stage ID` (fills a compose box via the adapter
 10	refused if already staged, `--replace` restages in its chat)	roles/outbox.md	refused if already staged, `--replace` restages in its chat)
 10	Teams stages in the desktop app, falling back to your agent tab only if that chat's app compose box holds text or the app is down, saying why (`--in-app` refuses instead	roles/outbox.md	Teams stages in the desktop app, or your agent tab if it can't (`fleet outbox switches` names which)
