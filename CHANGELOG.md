@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- An answer about an unclear outbox send, `sent` or `not sent`, settles the one try it names (refs #1140). Other tries of the same draft stay open. After `not sent` the draft stays held and DECIDE asks about each on its own; after `sent` the draft is closed and the text of another open try stays held until you answer for it. The question says whether it is about one try or the whole draft.
+- A look at the chat for an unclear send uses the text and the chat recorded for that try (refs #1140). When those aren't on record, or the draft's text is another one now, the draft stays unclear and you are asked.
+
 ## v1.0.51 (2026-12-29)
 
 ### Fixed

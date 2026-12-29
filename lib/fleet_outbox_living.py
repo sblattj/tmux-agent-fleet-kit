@@ -1255,7 +1255,23 @@ def stopped(m, rows):
     return next((r for r in reversed(rows) if r["approval"] == last.get("attempt") and r.get("outcome")), None)
 
 
-def not_sent(d, m, by, keep=None, reason=None):
+OTHER_TRY = "another try of it is still unclear, so it stays held and DECIDE asks about that"
+
+
+def other_tries(m, this):
+    """The tries of m besides this one that nobody has settled. An answer, and the kit's own proof, names one try."""
+    return [r for r in unsettled(ob.read_send_approvals(m["id"]), m["id"]) if r["approval"] != this]
+
+
+def wait_for(m, left, named=None):
+    """m stays unclear until the last of its open tries is settled. named: the one it named, which it keeps while that is
+    open, so its question still counts."""
+    if left:
+        ids = [r["approval"] for r in left]
+        m.update(state=ob.UNCLEAR, approval=named if named in ids else ids[-1])
+
+
+def not_sent(d, m, by, keep=None, reason=None, this=None):
     """Nothing went out. The approval stays spent; the draft needs a new preview and a new send. The journal is written
     first: a crash before the ledger leaves the draft unclear, and the same answer finishes it.
 
@@ -1263,16 +1279,19 @@ def not_sent(d, m, by, keep=None, reason=None):
     end). Its card still counts: a successor row with a new id (retry_id) and the same binding, words, decision and
     time carries it on, so the retry needs no new approval but is its own attempt, and still expires when the first
     approval would have. Other drafts for the same thread stay apart (#628), so what was approved is what would go
-    out. Returns (host, kept approval id or None); host is None now that nothing folds in here."""
+    out. this: the try it is about, by default the one the draft names; any other open try keeps the draft unclear.
+    Returns (host, kept approval id or None); host is None now that nothing folds in here."""
     rows = ob.read_send_approvals(m["id"])
-    this = attempt(m, rows)
+    this = this or attempt(m, rows)
+    left, named = other_tries(m, this), m.get("approval")
     for row in unsettled(rows, m["id"]):
-        ob.record_approval({**row, "outcome": NOT_SENT, "outcomeBy": by, "outcomeAt": ob.iso()})
+        if row["approval"] == this:
+            ob.record_approval({**row, "outcome": NOT_SENT, "outcomeBy": by, "outcomeAt": ob.iso()})
     # one retry (issue #630): the retry's own refusal spends the approval
     # issue #895: an approval from before the DECIDE desk was taken over ends with its own attempt
     void_now = any(r.get("takenOver") for r in rows if r.get("approval") == this)
     kept = (retry_id(this) if keep and keep.get("approval") == this and not keep.get("retryOf") and not m.get("merge")
-            and not void_now else None)
+            and not void_now and not left else None)
     revision = uuid.uuid4().hex
     reopen(m, this, by, ob.iso(), revision, kept=kept)
     m["waitingSince"] = ob.iso(now())
@@ -1288,6 +1307,7 @@ def not_sent(d, m, by, keep=None, reason=None):
         ob.record_approval(successor)
     ob.log("not-sent", m, attempt=this, settledBy=by, **({"nothingTyped": True} if by == "adapter" else {}),
            **({"kept": kept} if kept else {}), **({"reason": reason} if reason else {}))
+    wait_for(m, left, named)
     return host, kept
 
 
@@ -1295,7 +1315,8 @@ def settle(mid, this, answer, by, wait=None):
     with ob.Locked(wait):
         d = ob.load_ledger()
         m = ob.get(d, mid)
-        if not ob.allowed(m, "answer") or attempt(m, ob.read_send_approvals(mid)) != this:
+        rows = ob.read_send_approvals(mid)
+        if not ob.allowed(m, "answer") or this not in [attempt(m, rows), *(r["approval"] for r in unsettled(rows, mid))]:
             raise ob.Fail("that answer is about an older attempt (%s); %s is %s and nothing changed"
                           % (this, mid, m["state"]))
         if ob.snapshot_active(m):
@@ -1304,28 +1325,36 @@ def settle(mid, this, answer, by, wait=None):
         more = answer == "sent" and m.get("merge")
         if more:
             # repair-approvals made a draft unclear that holds other texts too: they stay, the old text is noted.
-            for row in unsettled(ob.read_send_approvals(mid), mid):
-                ob.record_approval({**row, "outcome": EARLIER_TEXT, "outcomeBy": by, "outcomeAt": ob.iso()})
+            for row in unsettled(rows, mid):
+                if row["approval"] == this:
+                    ob.record_approval({**row, "outcome": EARLIER_TEXT, "outcomeBy": by, "outcomeAt": ob.iso()})
             m.setdefault("sentOutside", {}).setdefault(mid, "unknown")
             m["merge"]["token"] = uuid.uuid4().hex[:12]
+            named = m.get("approval")
             for key in ("sendPreview", "approval", "sendSnapshot"):
                 m.pop(key, None)
             new_revision(m)
             ob.set_state(m, "drafted")
+            wait_for(m, other_tries(m, this), named)
             ob.log("sent-earlier-text", m, attempt=this, settledBy=by)
         elif answer == "sent":
+            if any(r["approval"] == this for r in rows):
+                m["approval"] = this  # the try he answered about, which mark-unsent takes back
             ob.set_state(m, "sent")
             m.update(sentAt=ob.iso(), sentBy=by, sentProof="confirmed")
             ob.log("sent", m, attempt=this, settledBy=by)
         else:
             ob.hand.answer_check(d, m)
-            ob.hand.answered(d, m, by)
-            host, _ = not_sent(d, m, by)
+            ob.hand.answered(d, m, by, this=this)
+            host, _ = not_sent(d, m, by, this=this)
         ob.save_ledger(d)
+        held = "; " + OTHER_TRY if m["state"] == ob.UNCLEAR else ""
     if more:
-        return "the earlier text of %s is sent; the texts that wait in it stay (fleet outbox merge %s)" % (mid, mid)
+        return "the earlier text of %s is sent; the texts that wait in it stay (fleet outbox merge %s)%s" % (mid, mid, held)
     if answer == "sent":
         return "%s is sent" % mid
+    if held:
+        return "%s wasn't sent by that try%s" % (mid, held)
     return "%s wasn't sent and nothing goes out by itself; %s" % (
         mid, "another draft waits for the same thread, so both are %s now (fleet outbox merge %s)"
         % (host["id"], host["id"]) if host else
@@ -1368,7 +1397,7 @@ def record_not_delivered(mid, approval, noted=None, reason=None, retry=True):
                     if r.get("id") == mid and r["approval"] == approval and r["used"] is False and "outcome" not in r and not r.get("voided")]
             if noted is None or late_ids(m, noted) or not retry:
                 rows = []
-            _, kept = not_sent(d, m, "adapter", keep=rows[0] if rows else None, reason=reason)
+            _, kept = not_sent(d, m, "adapter", keep=rows[0] if rows else None, reason=reason, this=approval)
             ob.save_ledger(d)
             return kept or "", ""
     return None, ""
@@ -1682,23 +1711,32 @@ def posted_candidates(d, cfg):
     text is still the current text; and, issue #607, approved but not sent yet, which the human may have sent by hand
     before OUTBOX did. Only Teams drafts with a thread whose text this box can read: its own file, or for an approved
     whosaid draft whosaid's text (adapter.show). Each comes with the time its post can count from: when the spent or
-    live approval was given, or when it was copied."""
+    live approval was given, or when it was copied. For a spent send the chat, the mentions and the sha256 of the text
+    are the ones its approval row recorded, which the draft may not have anymore. textSha is what posted_body wants the
+    text to be: "" when nothing is on record, so there is no look; None for whosaid's own text, checked as it is read."""
     out = []
     whosaid = cfg["adapter"].get("format") == "whosaid"
     for m in d.values():
-        thread = m.get("threadId")
+        thread, tried = m.get("threadId"), {}
         if (m.get("orphan") or m.get("merge") or m.get("source") == "compose" or app_of(m) != "teams"
-                or "teams" in cfg["sendBuiltin"] or not (isinstance(thread, str) and thread.strip())):
+                or "teams" in cfg["sendBuiltin"]):
+            continue
+        if m["state"] == ob.UNCLEAR:
+            rows = ob.read_send_approvals(m["id"])
+            this = attempt(m, rows)
+            tried = next((r for r in rows if r.get("approval") == this), {})
+            thread = tried.get("threadId") or thread
+        if not (isinstance(thread, str) and thread.strip()):
             continue
         mine = os.path.isfile(ob.body_path(m["id"])) and m.get("source") != "adapter"
         theirs = whosaid and m.get("source") == "adapter" and not m.get("whosaidCollision")
         if not (mine or theirs):
             continue
-        approval = None
+        approval, mentions = None, list(m.get("mentions") or []) if mine else None
+        text_sha = m.get("sha") or "" if mine else None
         if m["state"] == ob.UNCLEAR:  # any send attempt, also of a draft whose text lives in whosaid (#634)
-            rows = ob.read_send_approvals(m["id"])
-            this = attempt(m, rows)
-            since = next((r.get("at") for r in rows if r.get("approval") == this), None)
+            since, text_sha = tried.get("at"), tried.get("bodyHash") or ""
+            mentions = list(tried.get("mentions") or [])  # an approval leaves them out when there are none
         elif m["state"] in ob.READY and m.get("copiedAt") and m.get("copiedWhat") == ob.desk.what(m):
             # copied by hand: the kit's own file, or whosaid's text of it (the copy reads the same text)
             this, since = None, m["copiedAt"]
@@ -1712,7 +1750,9 @@ def posted_candidates(d, cfg):
         if isinstance(since, str) and ob.parse_iso(since) is not None:
             out.append({"id": m["id"], "state": m["state"], "attempt": this, "thread": thread, "since": since,
                         "sha": m.get("sha"), "copiedAt": m.get("copiedAt"), "approval": approval,
-                        "whosaid": not mine, "mentions": list(m.get("mentions") or []) if mine else []})
+                        "whosaid": not mine, "mentions": mentions, "textSha": text_sha,
+                        # the draft's own thread can show the post, but its absence there says nothing about the try
+                        "triedThread": m["state"] != ob.UNCLEAR or bool(tried.get("threadId"))})
     held = ob.hand.candidates(d, cfg)
     known = {c["id"] for c in held}
     return [c for c in out if c["id"] not in known] + held
@@ -1720,21 +1760,29 @@ def posted_candidates(d, cfg):
 
 @contextmanager
 def posted_body(c, cfg):
-    """The body file the check compares posts with: the draft's own file, or whosaid's current text of it in a
-    private file that exists only while the check runs."""
+    """The body file the check compares posts with: the draft's own text, or whosaid's current text of it, in a
+    private file that exists only while the check runs. The text has to be the one the look is about (textSha), and is
+    refused before the chat is read when it isn't."""
     if not c["whosaid"]:
-        yield ob.body_path(c["id"])
-        return
-    with ob.Locked():
-        m = dict(ob.get(ob.load_ledger(), c["id"]))
-    # after an unconfirmed send whosaid holds the draft as sent, which only the show verb reads (#634)
-    verb = "show" if m["state"] == ob.UNCLEAR else "preview"
-    payload = ob.whosaid_payload(m, {**cfg["adapter"], "show": show_argv(cfg["adapter"])}, verb)
-    text, c["mentions"] = payload[3], payload[5].get("mentions") or []
+        try:
+            body = Path(ob.body_path(c["id"])).read_bytes()
+        except OSError:
+            raise ob.Fail("the text of the draft can't be read")
+    else:
+        with ob.Locked():
+            m = dict(ob.get(ob.load_ledger(), c["id"]))
+        # after an unconfirmed send whosaid holds the draft as sent, which only the show verb reads (#634)
+        verb = "show" if m["state"] == ob.UNCLEAR else "preview"
+        payload = ob.whosaid_payload(m, {**cfg["adapter"], "show": show_argv(cfg["adapter"])}, verb)
+        body = payload[3].encode("utf-8")
+        if c["mentions"] is None:
+            c["mentions"] = payload[5].get("mentions") or []
+    if c["textSha"] is not None and hashlib.sha256(body).hexdigest() != c["textSha"]:
+        raise ob.Fail("the text of the draft isn't the text on record")
     with tempfile.TemporaryDirectory(prefix="outbox-posted-") as folder:
         path = os.path.join(folder, "body.md")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
+        with open(path, "wb") as f:
+            f.write(body)
         yield path
 
 
@@ -1942,6 +1990,8 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
                     verdict = read_chat(c, cfg, body, look_timeout, kit_match=only is not None)
             except ob.Fail as e:
                 verdict = ("unknown", "%s" % e)
+            if verdict is not None and verdict[0] == "absent" and not c.get("triedThread", True):
+                verdict = ("unknown", "the chat it was sent to isn't on record")
             if verdict is not None and verdict[0] != "absent":
                 break
         if verdict is None:
@@ -1968,7 +2018,10 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
                 continue  # a chat lookup cannot settle two separate presses
             if ob.hand.open_row(d, m["id"]):
                 continue  # a hand press is open: hand-sent or hand-cancel says how it went
-            if any(r.get("readback") == "differs" for r in unsettled(ob.read_send_approvals(m["id"]), m["id"])):
+            tries = unsettled(ob.read_send_approvals(m["id"]), m["id"])
+            if len({r["approval"] for r in tries}) > 1:  # a hand press writes two rows for one try
+                continue  # the look was about one of them
+            if any(r.get("readback") == "differs" for r in tries):
                 continue  # OUTBOX read its hand press back with other words: the human answers this one
             not_sent(d, m, "chat")
             if reopened is not None:
@@ -2175,19 +2228,23 @@ def ask_unclear(st, waiting, t, looks=None):
             continue  # it may work at the next tick
         try:
             if not find_question(m["id"], this, undone_at(m)):
+                about = ("This is about one try of it, and DECIDE asks about each other open one on its own"
+                         if other_tries(m, this) else
+                         "This is about its earlier text only; the texts that wait in it stay" if m.get("merge") else
+                         "The answer is for the whole draft")
                 # An ordinary question: a send call would refuse both answers.
                 mesh().t_decision_open({
                     "from": SENDER, "sendApproval": False, "options": ["sent"] if press == "differs" else ["sent", "not sent"],
                     "question": plain(
                     "%s OUTBOX pressed Send by hand for draft %s to %s and read the post back with other words, so "
-                    "something was posted. Type `sent` once you see it in the chat. Its text stays held until then."
-                    % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?") if press == "differs" else
+                    "something was posted. Type `sent` once you see it in the chat. Its text stays held until then. %s."
+                    % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?", about) if press == "differs" else
                     "%s Did this message arrive? Draft %s for %s in %s was being sent and nothing confirms it; %s. It is "
                     "never sent again by itself. `not sent` sends nothing: the draft then needs a new preview and a new "
-                    "send." % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?", m.get("app") or "the chat app",
+                    "send. %s." % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?", m.get("app") or "the chat app",
                                "the fleet can't check this chat" if unchecked else
                                "the chat was checked and doesn't confirm it" if looks.get(m["id"]) == "unsure" else
-                               checked if known else "the chat couldn't be checked"))})
+                               checked if known else "the chat couldn't be checked", about))})
             q["asked"] = True
         except Exception as e:
             print("WARN the question about %s is asked at a later tick: %s" % (m["id"], reason(e)))
