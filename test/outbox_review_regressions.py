@@ -39,6 +39,8 @@ with (root / "modes").open("a") as log:
 if mode == "posted":
     with (root / "posted-calls").open("a") as log:
         log.write(json.dumps(sys.argv[2:]) + "\\n")
+    # the text file exists only while the check runs, so keep what it holds
+    (root / "posted-body").write_text(Path(sys.argv[sys.argv.index("--body-file") + 1]).read_text())
     answer = json.loads((root / "posted-output").read_text())
     print(answer["print"], end="")
     sys.exit(answer["rc"])
@@ -731,7 +733,7 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(set((self.root / "modes").read_text().split()), {"posted"})
         call = json.loads((self.root / "posted-calls").read_text().splitlines()[-1])
         self.assertEqual(call[:6], ["posted-unclear", "--thread", thread, "--since", approved, "--body-file"])
-        self.assertEqual(Path(call[6]).read_text(), "Preview a fixture.")
+        self.assertEqual((self.root / "posted-body").read_text(), "Preview a fixture.")
         calls = len((self.root / "posted-calls").read_text().splitlines())
         self.run_fleet("sync")  # a sent draft isn't looked at again
         self.assertEqual(len((self.root / "posted-calls").read_text().splitlines()), calls)
