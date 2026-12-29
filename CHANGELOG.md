@@ -2,18 +2,6 @@
 
 ## Unreleased
 
-### Added
-
-- The kit can send an email through your own Gmail account, on your own `send NUMBER` for its card (refs #1003). Off by default, and nothing changes until you turn it on in outbox.json.
-  - The card shows the account, every To and Cc address, the subject, the text and whether it is a reply. A change of any of them needs a new card and a new `send NUMBER`.
-  - One approval makes one request. It counts as sent only when that same email is found in Sent; anything unsure is unclear, asks you, and is never tried again by itself.
-  - When Gmail refuses the email, nothing went out and the draft needs a new card and a new `send NUMBER`.
-  - Bcc and attachments are refused when the draft is added. docs/design/outbox-desk.md, "Email through Gmail", says how to turn it on.
-
-### Changed
-
-- `send NUMBER` for an email the kit doesn't send is refused at once in DECIDE, with the reason and the copy command, and nothing is recorded (refs #1003).
-
 ## v1.0.50 (2026-12-29)
 
 ### Added
@@ -31,6 +19,11 @@
   - One copy is made before each change. A burst of quick writes never pushes out what stood before it.
   - `fleet outbox backups` lists them. `fleet outbox restore COPY` shows what one would bring back; `--apply` does it.
   - A restore joins a copy into the live list, and the live row wins. Nothing it brings back can be sent without a new card and a new typed send.
+- The kit can send an email through your own Gmail account, on your own `send NUMBER` for its card (refs #1003). Off by default, and nothing changes until you turn it on in outbox.json.
+  - The card shows the account, every To and Cc address, the subject, the text and whether it is a reply. A change of any of them needs a new card and a new `send NUMBER`.
+  - One approval makes one request. It counts as sent only when that same email is found in Sent; anything unsure is unclear, asks you, and is never tried again by itself.
+  - When Gmail refuses the email, nothing went out and the draft needs a new card and a new `send NUMBER`.
+  - Bcc and attachments are refused when the draft is added. docs/design/outbox-desk.md, "Email through Gmail", says how to turn it on.
 - README, "Two fleets on one machine": the four settings that keep a second fleet of the same user apart, with an example to copy, and what both share (fixes #1137).
 - An agy lane or desk in tmux now asks the same role guard as Claude before each tool call (refs #436). A command its role denies is refused on its own, inside a compound command and in `sh -c`, and so are a desk's file writes and edits.
   - Lanes that already run get it at their next start. `fleet doctor` names the ones without it.
@@ -109,6 +102,7 @@
   - Lanes and tools still running v1.0.49 or older keep working next to it: each side waits for the other.
   - Going back to v1.0.49 or older needs no extra step, with one exception. If a roster write was killed with `kill -9` or by a power cut and nothing has written the roster or run a `fleet tick` since (a paused fleet's tick doesn't count), the older kit says `could not lock`. Then run `rm ~/.local/state/fleet/roster.lock.d` once (in `$FLEET_STATE` if you set it). Without `-r` it only ever removes that leftover file, never an older kit's lock.
 - The role check now covers all commands that change a peer's reach: only ROUTE or the human can give a relay peer more (fixes #1138). Any other role is told to ask ROUTE.
+- `send NUMBER` for an email the kit doesn't send is refused at once in DECIDE, with the reason and the copy command, and nothing is recorded (refs #1003).
 
 ### Fixed
 
