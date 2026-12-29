@@ -2678,7 +2678,7 @@ cmd_launch() {
       # nothing. A Claude session started in the lane inherits the value but has another pid: it keeps the plugin's check.
       local ownpid= ownhome=
       ! ownhome=$(launch_config_env HOME) || ! CLAUDE_CONFIG_DIR=$(launch_config_env CLAUDE_CONFIG_DIR) HOME=${ownhome:-$HOME} python3 "$ROOT/lib/fleet_bash_check.py" may-join "$rdir/$role.claude.json" ||
-        ownpid="sh -c 'export FLEET_CLAUDE_PID=\$\$; exec \"\$@\"' sh "
+        ownpid="sh -c 'export FLEET_CLAUDE_PID=\$\$; shopt -s execfail 2>/dev/null; exec \"\$@\"; exit 126' sh "  # bash 3.2 as sh ends a failed exec with 1: the check below looks for 126 or 127
       if [ "$resume" = 1 ]; then
         cmd="$ownpid$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --resume $sid"
         if [ -n "$rpin" ]; then
