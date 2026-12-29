@@ -759,6 +759,6 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
         except A.Refused:  # someone ended it already: the result above still stands
             pass
         if wrong:
-            A.tell_desk_wrong_account(row["id"], "claude", row["for"], row.get("ask"))
+            A.tell_desk_wrong_account(row["id"], "claude", row["for"], row.get("ask"), changed=rc == 4)
         for sig, was in caught.items():
             signal.signal(sig, was)

@@ -565,17 +565,18 @@ def number(match, rid=""):
     return row, res
 
 
-def tell_desk_wrong_account(rid, service, lane, ask_id=""):
+def tell_desk_wrong_account(rid, service, lane, ask_id="", changed=False):
     """#1194: a sign-in found another account, so the kit itself tells DECIDE, in one line with the service and the
     asking lane only (no address, identity or note). One per service, lane and ask (with no ask: per sign-in), so a
-    retry adds none. It never fails the caller: the sign-in result is already recorded, and this says so on stderr."""
+    retry adds none; changed (a login that ended on another account) is a second event and says it once too. It never fails the caller: the sign-in result is already recorded, and this says so on stderr."""
     desk = mesh.desk_name()
     service = service if service and "@" not in service else "unnamed"  # a --site token may hold an @
+    who = "an unnamed lane" if "@" in (lane or "") else lane or "human"  # nor is --for checked to be a lane name
     text = ("AUTH %s wrong account: the %s sign-in for %s did not land on the expected account "
-            "(details: fleet auth log)" % (rid, service, lane or "human"))
+            "(details: fleet auth log)" % (rid, service, who))
     try:
-        mesh.deliver(me(), desk, text, message_id="wrong-account:%s:%s:%s" % (service, lane, ask_id or rid),
-                     wake_duplicate=False)
+        mesh.deliver(me(), desk, text, message_id="wrong-account:%s:%s:%s%s" % (
+            service, lane, ask_id or rid, ":changed" if changed else ""), wake_duplicate=False)
     except Exception as ex:  # whatever stops the message, the caller's result and cleanup stand
         print("WARN %s was not told of the wrong account (%s): tell them yourself; the result of sign-in %s stands"
               % (desk, ex, rid), file=sys.stderr)

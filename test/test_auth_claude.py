@@ -177,7 +177,7 @@ class ClaudeLoginCase(unittest.TestCase):
         self.assertEqual(rc, 3, out)
         self.assertEqual(self.driver_calls(), ["whoami", "close"])
 
-    # ------------------------------------------------------------ DECIDE hears of a wrong account (#NNN)
+    # ------------------------------------------------------------ DECIDE hears of a wrong account (#1194)
 
     def desk(self):
         rows = read_jsonl(os.path.join(self.t, "state", "inbox", "DECIDE.jsonl"))
@@ -198,6 +198,15 @@ class ClaudeLoginCase(unittest.TestCase):
         self.assertEqual(rc, 4, out)
         self.assertEqual(self.desk(), [desk_line("A1", "claude", "human")])
         self.assert_clean()
+
+    def test_a_login_that_then_lands_on_another_account_is_told_again(self):
+        rc, out = self.run_fa("ask", "--what", "claude login expired", role="worker", name="W1")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_fa("claude-login", "--ask", "A1", FAKE_PAGE_FILE=os.path.join(FIX, "consent-other.html"))
+        self.assertEqual(rc, 3, out)
+        rc, out = self.run_fa("claude-login", "--ask", "A1", FAKE_CLAUDE_NEW_EMAIL="mallory@example.net")
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [desk_line(r["id"], "claude", "W1") for r in self.rows("started")])
 
     def test_an_ordinary_failure_tells_the_desk_nothing(self):
         for env, want in (({"FAKE_PAGE_FILE": os.path.join(FIX, "signin.html")}, 3),  # no account was read

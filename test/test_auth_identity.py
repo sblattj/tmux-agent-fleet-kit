@@ -624,7 +624,7 @@ class TestVerifiedByTheCaller(IdentityCase):
 
 
 class TestDeskToldOfAWrongAccount(IdentityCase):
-    """#NNN: the kit itself tells DECIDE, once, when `end` finds another account."""
+    """#1194: the kit itself tells DECIDE, once, when `end` finds another account."""
 
     def setUp(self):
         super().setUp()
@@ -670,6 +670,14 @@ class TestDeskToldOfAWrongAccount(IdentityCase):
         rc, out = self.run_fa("end", "A1", "--result", "ok")
         self.assertEqual(rc, 4, out)
         self.assertEqual(self.desk(), [desk_line("A1", "git.example.test", "human")])
+
+    def test_an_address_given_as_the_asking_lane_stays_out_of_the_line(self):
+        rc, out = self.run_fa("begin", "--what", "git host sign-in", "--site", "git.example.test", "--for",
+                              "someone@example.com")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_fa("end", "A1", "--result", "ok")
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "git.example.test", "an unnamed lane")])
 
     def test_the_desk_as_the_asking_lane_hears_it_once(self):
         rc, out = self.run_fa("begin", "--what", "git host sign-in", "--site", "git.example.test", "--for", "DECIDE")
