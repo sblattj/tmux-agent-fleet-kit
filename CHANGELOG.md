@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.50 (2026-12-29)
+
 ### Added
 
 - A kit release can be tagged on GitHub's Linux result for exactly the same commit, so the tag no longer waits for the Linux VM on the Mac (refs #611). `fleet release-gate run --legs mac,github` runs the Mac tests here and reads GitHub's run, which must be the whole suite: all 26 Linux parts and `suite complete` green. The Mac tests stay required.
