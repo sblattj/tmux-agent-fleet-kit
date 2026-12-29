@@ -571,9 +571,9 @@ def tell_desk_wrong_account(rid, service, lane, ask_id="", changed=False):
     retry adds none; changed (a login that ended on another account) is a second event and says it once too. It never fails the caller: the sign-in result is already recorded, and this says so on stderr."""
     desk = mesh.desk_name()
     service = service if service and "@" not in service else "unnamed"  # a --site token may hold an @
-    who = "an unnamed lane" if "@" in (lane or "") else lane or "human"  # nor is --for checked to be a lane name
+    lane = "an unnamed lane" if "@" in (lane or "") else lane or "human"  # nor is --for checked to be a lane name
     text = ("AUTH %s wrong account: the %s sign-in for %s did not land on the expected account "
-            "(details: fleet auth log)" % (rid, service, who))
+            "(details: fleet auth log)" % (rid, service, lane))
     try:
         mesh.deliver(me(), desk, text, message_id="wrong-account:%s:%s:%s%s" % (
             service, lane, ask_id or rid, ":changed" if changed else ""), wake_duplicate=False)
@@ -642,7 +642,8 @@ def end(rid, result, note="", site="", verified=None, cdp_base=""):
             os.remove(slot_path())
     res = None
     lane = st.get("for") or ""
-    if lane and lane not in ("human", me()):
+    # DECIDE as the asker of a wrong account gets only tell_desk_wrong_account's line: this one carries the identity
+    if lane and lane not in ("human", me()) and not (result == "wrong-account" and lane == mesh.desk_name()):
         try:
             mesh._check_name(lane)
             # name the ask this sign-in served: a lane waiting on it (fleet-goal wait on A<n>) re-arms only on a
@@ -659,7 +660,7 @@ def end(rid, result, note="", site="", verified=None, cdp_base=""):
             res = fleet_owed.send(mesh.deliver, me(), lane, text)
         except (OSError, ValueError):
             res = None
-    if result == "wrong-account" and not (res and lane == mesh.desk_name()):  # DECIDE asked: told just above
+    if result == "wrong-account":
         tell_desk_wrong_account(rid, row.get("site"), lane, st.get("ask"))
     return row, res
 

@@ -39,6 +39,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -342,7 +343,7 @@ def login(server, ask_id="", cli_name=""):
                   verified={"identityMatch": "unverified", "site": server,
                             "reason": "mcp-login checks the browser account before consent, not the grant after it"}
                   if rc == 0 else None)
-        except A.Refused:  # someone ended it already: the result above still stands
-            pass
+        except A.Refused as ex:  # ended by someone else, or a note refused: the result above still stands
+            print("WARN sign-in %s was not ended here: %s" % (row["id"], ex), file=sys.stderr)
         if rc == 3:  # 4 is a failed verify, not a wrong account
             A.tell_desk_wrong_account(row["id"], server, row["for"], row.get("ask"))

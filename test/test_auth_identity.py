@@ -678,13 +678,20 @@ class TestDeskToldOfAWrongAccount(IdentityCase):
         rc, out = self.run_fa("end", "A1", "--result", "ok")
         self.assertEqual(rc, 4, out)
         self.assertEqual(self.desk(), [desk_line("A1", "git.example.test", "an unnamed lane")])
+        rows = read_jsonl(os.path.join(self.st, "inbox", "DECIDE.jsonl"))
+        self.assertNotIn("@", json.dumps([r for r in rows if "wrong account" in r["text"]]))  # the id too
 
-    def test_the_desk_as_the_asking_lane_hears_it_once(self):
-        rc, out = self.run_fa("begin", "--what", "git host sign-in", "--site", "git.example.test", "--for", "DECIDE")
+    def test_the_desk_as_the_asking_lane_hears_only_that_line_once_per_ask(self):
+        rc, out = self.run_fa("ask", "--what", "git token expired", role="worker", name="DECIDE")
         self.assertEqual(rc, 0, out)
-        rc, out = self.run_fa("end", "A1", "--result", "ok")
-        self.assertEqual(rc, 4, out)
-        self.assertEqual(len(self.desk()), 1, self.desk())
+        for _ in range(2):
+            rc, out = self.run_fa("begin", "--what", "sign-in as someone@example.com", "--site", "git.example.test",
+                                  "--ask", "A1")
+            self.assertEqual(rc, 0, out)
+            started = [r["id"] for r in self.log() if r["event"] == "started"]
+            rc, out = self.run_fa("end", started[-1], "--result", "ok")
+            self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [desk_line(started[0], "git.example.test", "DECIDE")])
 
     def test_failed_and_cancelled_ends_send_nothing(self):
         for rid, result in (("A1", "failed"), ("A2", "cancelled")):

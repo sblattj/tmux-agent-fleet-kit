@@ -208,6 +208,33 @@ class ClaudeLoginCase(unittest.TestCase):
         self.assertEqual(rc, 4, out)
         self.assertEqual(self.desk(), [desk_line(r["id"], "claude", "W1") for r in self.rows("started")])
 
+    def test_a_short_whole_other_address_is_told_to_the_desk(self):
+        rc, out = self.run_fa("claude-login", FAKE_PAGE="Logged in as bo@other.example")
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "claude", "human")])
+
+    def test_an_address_masked_with_dots_is_not_reported_as_another_account(self):
+        for page in ("a...e", "al...e", "al\u2026e"):
+            rc, out = self.run_fa("claude-login", FAKE_PAGE="Logged in as %s@example.com" % page)
+            self.assertEqual(rc, 3, out)
+        self.assertEqual(self.desk(), [])
+
+    def test_another_account_whose_dots_start_after_three_characters_is_told(self):
+        rc, out = self.run_fa("claude-login", FAKE_PAGE="Logged in as mal...y@other.example")
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "claude", "human")])
+
+    def test_no_account_readable_after_the_code_tells_the_desk_nothing(self):
+        wrap = os.path.join(self.t, "torn_claude")
+        with open(wrap, "w") as f:  # the config is torn once the login is over
+            f.write('#!/bin/sh\n"%s" "$@"\nrc=$?\necho \'{"oauthAcc\' > "%s"\nexit $rc\n'
+                    % (os.path.join(FIX, "fake_claude"), self.cfg))
+        os.chmod(wrap, 0o755)
+        rc, out = self.run_fa("claude-login", "--expect-account", EMAIL, "--expect-org", ORG,
+                              FLEET_AUTH_CLAUDE=json.dumps([wrap]))
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [])
+
     def test_an_ordinary_failure_tells_the_desk_nothing(self):
         for env, want in (({"FAKE_PAGE_FILE": os.path.join(FIX, "signin.html")}, 3),  # no account was read
                           ({"FAKE_DRIVER_MODE": "fail"}, 1),

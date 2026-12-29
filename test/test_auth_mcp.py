@@ -285,6 +285,15 @@ class McpLoginCase(unittest.TestCase):
         self.assertEqual(rc, 3, out)
         self.assertEqual(self.desk(), [desk_line("A1", "acme", "human")])
 
+    def test_a_sign_in_that_could_not_be_ended_says_so(self):
+        rc, out = self.run_fa("mcp-login", "acme", FAKE_HOOK_MODE="mismatch")
+        self.assertNotIn("was not ended", out)
+        self.write_helpers({"hook": ["sh", "-c", '[ "$1" != consent ] || "%s" end A3 --result cancelled >&2; '
+                                     'exec "%s" "$@"' % (FA, os.path.join(FIX, "fake_hook")), "sh"]})
+        rc, out = self.run_fa("mcp-login", "acme", FAKE_HOOK_MODE="mismatch")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("sign-in A3 was not ended here: sign-in A3 already ended", out)
+
     def test_a_failed_step_or_verify_tells_the_desk_nothing(self):
         rc, out = self.run_fa("mcp-login", "acme", FAKE_HOOK_MODE="fail")
         self.assertEqual(rc, 1, out)
