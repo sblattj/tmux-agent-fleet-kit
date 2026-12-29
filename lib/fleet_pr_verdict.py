@@ -192,14 +192,14 @@ def graphql(flags, source):
     pairs = field_pairs(flags, source, lambda k: True)
     for name in flags["--input"]:
         pairs += json_pairs(source.read(name))
+    query = STRINGS.sub('""', " ".join(str(v) for k, v in pairs if k == "query"))
+    if not MUTATION.search(query):
+        return None
     values = {}
     for k, v in pairs:
         if k == "variables" and isinstance(v, str):
             v = dict(json_pairs(v))
         values.update(v if k == "variables" and isinstance(v, dict) else {k: v})
-    query = STRINGS.sub('""', " ".join(str(v) for k, v in pairs if k == "query"))
-    if not MUTATION.search(query):
-        return None
 
     def variable(name):
         """Its value; None when it is left out and may be; "unknown" when it can't be told."""
@@ -513,7 +513,7 @@ def gate(args, saved):
             "was posted. Tell ROUTE; it has to be repaired first" % (e, SAYS[act])
     if damaged:  # the human's newest answer may be in it
         return None, "%d line%s of the record of the human's answers can't be read, so nothing shows a yes to %s this PR. " \
-            "Nothing was posted. Tell ROUTE; it has to be repaired first (fleet decisions doctor)" % (
+            "Nothing was posted. Tell ROUTE; it has to be repaired by hand first (`fleet decisions doctor` shows it)" % (
                 damaged, "" if damaged == 1 else "s", SAYS[act])
     every = rows
     rows = [r for r in rows if offers(r, act) and ref_of(r) and (not post.key or ref_of(r) == post.key.casefold())]

@@ -100,7 +100,7 @@ if [ "$name" = gh ] && [ -n "${FLEET_NAME:-}" ] && [ -n "${FLEET_STATE:-}" ] && 
           case $prev:$a in
             --input:*) file=$a ;;
             *:--input=*) key=--input= file=${a#--input=} ;;
-            -F:*=@*|--field:*=@*|*:-F*=@*|*:--field=*=@*) key=${a%%=@*}=@ file=${a#*=@} ;;
+            -F:*=@*|-iF:*=@*|--field:*=@*|*:-F*=@*|*:-iF*=@*|*:--field=*=@*) key=${a%%=@*}=@ file=${a#*=@} ;;
           esac
           prev=$a
           case $file in ""|-|/dev/stdin|/dev/fd/0) ;; *)

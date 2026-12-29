@@ -420,7 +420,8 @@ class Verdict(unittest.TestCase):
         comment, query = '{"event":"COMMENT"}', "query{viewer{login}}"
         for line, sent in (("gh api %s --input <(printf %%s '%s')" % (REVIEWS, comment), comment),
                            ("gh api %s --input=<(printf %%s '%s')" % (REVIEWS, comment), comment),
-                           ("gh api graphql -F query=@<(printf %%s '%s')" % query, query)):
+                           ("gh api graphql -F query=@<(printf %%s '%s')" % query, query),
+                           ("gh api graphql -iF query=@<(printf %%s '%s')" % query, query)):
             with self.subTest(line):
                 self.assertEqual(run(line), 0, self.said)
                 self.assertEqual(self.lines("posts")[-1][1], sent)
@@ -462,6 +463,7 @@ class Verdict(unittest.TestCase):
                 (("api", "repos/example/one/pulls/1/requested_reviewers", "-f", "reviewers[]=x"), None),
                 (("api", "graphql", "-f", "query=query{viewer{login}}"), None), (("api", "graphql", "-f", question), None),
                 (("api", "graphql", "-f", pending), None),
+                (("api", "graphql", "-f", "query=query{viewer{login}} # review", "-f", "variables=approve"), None),
                 (("api", "graphql", "-f", "query=mutation{resolveReviewThread(input:{threadId:\"T\"}){clientMutationId}}"), None),
                 (("issue", "comment", "1", *R, "-b", "x"), None), (("--version",), None)]:
             with self.subTest(args=args):
