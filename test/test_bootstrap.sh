@@ -250,7 +250,7 @@ mk_sandbox; newhome cli; clear_brew; : > "$LOG"
 out=$(B bash "$ROOT/bin/fleet" bootstrap --dry-run 2>&1); rc=$?
 t "fleet bootstrap --dry-run exits 0" test "$rc" = 0
 t "fleet bootstrap runs the same steps" has "$out" "would run: brew install tmux mosh"
-t "fleet bootstrap --help names --verify" bash -c 'bash "$1" bootstrap --help | grep -q -- --verify' _ "$ROOT/bin/fleet"
+t "fleet bootstrap --help names --verify" B bash -c 'bash "$1" bootstrap --help | grep -q -- --verify' _ "$ROOT/bin/fleet"
 
 # =========================================================== (8) curl | bash
 mk_sandbox; newhome pipe; clear_brew; : > "$LOG"
