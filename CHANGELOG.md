@@ -8,6 +8,7 @@
   - A call without a recommendation always goes through. Other lanes, a revised call and the calls the kit opens itself are not checked.
   - `fleet reground` now leaves one small file per lane, `$FLEET_STATE/reground/<lane>.json`, with the time and the topic.
   - `reground_check = "off"` in `roles.toml` turns it off.
+  - Two ways to mark the recommended option that were missed now count, in every lane's calls: `keep it (downside: slow) (rec)`, and `(a, rec) keep it` in `fleet decisions ask --options`.
 
 ## v1.0.52 (2026-12-29)
 

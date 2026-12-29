@@ -328,6 +328,21 @@ class TheRecord(Base):
         self.assertEqual((p.returncode, int(out.read_text())), (0, p.pid))
         self.assertEqual(self.files(), ["INBOX.json"])
 
+    def test_a_report_nobody_could_read_leaves_no_record(self):
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            p = subprocess.run([FLEET, "reground"], stdout=w, stderr=subprocess.PIPE, env=self.lane("INBOX", "inbox"), timeout=120)
+        finally:
+            os.close(w)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.files(), [])
+
+    def test_a_closed_stdout_is_no_crash(self):
+        p = subprocess.run(["sh", "-c", 'exec "$0" reground sources >&-', FLEET], stderr=subprocess.PIPE, text=True,
+                           env=self.lane("INBOX", "inbox"), timeout=120)
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+
     def test_a_name_with_a_slash_stays_in_the_folder(self):
         self.reground(self.lane("../x/y", "inbox"))
         self.assertEqual(len(self.files()), 1)

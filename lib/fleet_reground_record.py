@@ -91,7 +91,8 @@ def main(argv):
     rc = fleet_reground.main(argv[1:])
     if rc == 0:
         try:
-            sys.stdout.flush()
+            if sys.stdout:  # None when the caller closed it
+                sys.stdout.flush()
         except OSError:  # nobody got the whole report; Python's own exit reports the broken pipe, as before
             return rc
         note(argv[1:])
