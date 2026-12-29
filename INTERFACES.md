@@ -4685,7 +4685,7 @@ the call to open.
   `pulls/N/reviews` or `reviews/ID/events`, from fields, files, stdin or the query string. `gh pr review` with no act is refused
   too. The two GraphQL mutations are refused with either act, since they name no PR number. A `gh` alias (read from gh's own
   `config.yml`) is checked as the command it stands for; one for a shell command is refused when a `gh` command written in it makes
-  either act, inside quotes too (a script it calls is not read).
+  either act, inside quotes too, so one that only quotes such a command in a comment is refused as well.
 - A yes is a call that is `answered` with a picked option, by a signed line in the answer log, and not changed or amended since.
   The option's `action` is `approve` or `request-changes`, `subject.ref` is the PR, and `subject.headSha` is its head now, read
   with `gh pr view` (20 s limit). A `commit_id` in the review has to be that head too.
