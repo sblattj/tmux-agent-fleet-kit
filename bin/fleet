@@ -242,7 +242,7 @@
 #                                                       which lanes a decision-desk call authorized (roster decisionIds,
 #                                                       issue #854); backfill fills rows whose goal file names a Qn: a dry
 #                                                       run by default, --apply (ROUTE or the human) writes them
-#   fleet pr-grant grant|stop|status|log|run ...        revocable GitHub PR grants and action receipts
+#   fleet pr-grant grant|stop|status|log|run|resolve-thread ...   revocable GitHub PR grants and action receipts
 #   fleet pr-lanes on|adopt|off|status|brief|check|dedicate|return|note|settle|posted|sync   one shared PR lane or a lane per PR, one owner each (#496)
 #   fleet pr-ledger backfill|record|ls|path ...         the PR ledger: backfill reads Claude Code's pr-link transcript records
 #                                                       and the creates it ran in the background (fleet tick runs it once

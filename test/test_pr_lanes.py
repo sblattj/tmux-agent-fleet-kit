@@ -1057,7 +1057,8 @@ class Owners(Box, unittest.TestCase):
         for args in (("api", "graphql", "-f", "query=mutation{resolveReviewThread(input:{threadId:\"T\"}){clientMutationId}}"),
                      ("api", "-X", "PATCH", "repos/example/one/issues/comments/5", "-f", "body=x")):
             self.assertEqual(self.gh(*args, lane=AUTHORED), (3, 0))
-            for text in ("pulls/NUMBER/comments/ID/replies", "--edit-last", "open a call"):
+            for text in ("pulls/NUMBER/comments/ID/replies", "--edit-last", "open a call",
+                         "fleet pr-grant resolve-thread OWNER/REPO#NUMBER THREAD_ID"):
                 self.assertIn(text, self.said)
         for args in (("api", "repos/example/one/pulls/2/comments/5/replies", "-f", "body=x"),  # what it says does work
                      ("pr", "comment", "2", "-R", "example/one", "--edit-last", "-b", "x")):

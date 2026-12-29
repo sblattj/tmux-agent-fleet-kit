@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `fleet pr-grant resolve-thread KEY THREAD_ID` resolves a review thread (refs #1193). A lane that had handed over one open PR could no longer resolve any thread, not even its own, so a person had to. The command looks the thread up first and resolves it only on the lane's own PR, only when the posting account started the thread and nobody else wrote in it, and only under an active PR grant. Whatever can't be read in full is refused. The plain `gh` call stays refused, and its message now names the command.
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed
