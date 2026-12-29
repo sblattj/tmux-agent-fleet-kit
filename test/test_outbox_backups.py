@@ -221,7 +221,7 @@ class Copies(LivingBase):
         self.assertLess(len(self.copies("ledger")), 80)
         kept = [n for n in self.copies("ledger") if (self.kept / n).read_bytes() == good]
         self.assertEqual(len(kept), 1)
-        self.fleet("restore", kept[0], "--apply", desk="human")
+        self.fleet("restore", kept[0], "--apply", desk="human", **self.restore_on())
         self.assertEqual(self.row("good-1")["state"], "verified")
         self.assertIn("made-up", self.ledger())
 

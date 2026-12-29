@@ -181,7 +181,7 @@
 #   fleet outbox add|verify|stage|drop|ll|show|sync|status|preview|approve|send|mark-sent|log|config ...
 #                merge|recheck|copy|answer|switches|snooze|unsnooze|tick  one draft per thread, reminders, unclear sends, app switches (#492)
 #                hand-begin|hand-sent|hand-cancel       OUTBOX records a press by hand: before it, after it, or not made
-#                backups|restore COPY [--apply]         copies of the outbox lists; join one back in, never sendable as is
+#                backups|restore COPY                   copies of the outbox lists; show what one would bring back (--apply is off in this version)
 #                                                       OUTBOX desk: one list of every outbound message to people, one
 #                                                       state each; sending is off by default and needs the human's
 #                                                       "send NUMBER" in DECIDE (lib/fleet_outbox.py, #151, #503)

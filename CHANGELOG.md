@@ -17,8 +17,7 @@
   - It stops accidents; it is no sandbox. README, "A work copy never uses the real fleet", says what it doesn't see.
 - The kit keeps copies of the outbox lists: drafts, approvals and held texts (refs #1140).
   - One copy is made before each change. A burst of quick writes never pushes out what stood before it.
-  - `fleet outbox backups` lists them. `fleet outbox restore COPY` shows what one would bring back; `--apply` does it.
-  - A restore joins a copy into the live list, and the live row wins. Nothing it brings back can be sent without a new card and a new typed send.
+  - `fleet outbox backups` lists them. `fleet outbox restore COPY` shows what one would bring back. `--apply` is off in this version.
 - README, "Two fleets on one machine": the four settings that keep a second fleet of the same user apart, with an example to copy, and what both share (fixes #1137).
 - An agy lane or desk in tmux now asks the same role guard as Claude before each tool call (refs #436). A command its role denies is refused on its own, inside a compound command and in `sh -c`, and so are a desk's file writes and edits.
   - Lanes that already run get it at their next start. `fleet doctor` names the ones without it.

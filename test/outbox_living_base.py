@@ -114,6 +114,32 @@ def removed(folder, wait=20):
                 raise
             time.sleep(.1)
 
+# restore --apply is off in this version. This turns it on in the kit a test starts, then runs the sitecustomize that the
+# rest of PYTHONPATH names, which Python alone would skip.
+RESTORE_ON = r'''
+import importlib.machinery, os, runpy, sys
+
+class On:
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        if name != "fleet_outbox_backup":
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        run = spec.loader.exec_module
+        def exec_module(module):
+            run(module)
+            assert module.APPLY is False
+            module.APPLY = True
+        spec.loader.exec_module = exec_module
+        return spec
+
+sys.meta_path.insert(0, On)
+for folder in os.environ["PYTHONPATH"].split(os.pathsep)[1:]:
+    if os.path.exists(os.path.join(folder, "sitecustomize.py")):
+        runpy.run_path(os.path.join(folder, "sitecustomize.py"))
+        break
+'''
+
 
 class LivingBase(unittest.TestCase):
     def setUp(self):
@@ -174,6 +200,14 @@ class LivingBase(unittest.TestCase):
         if rc is not None:
             self.assertEqual(p.returncode, rc, "%s: %s" % (args, p.stdout))
         return p.stdout
+
+    def restore_on(self, **env):
+        """The environment for a fleet call in which restore --apply is on."""
+        folder = self.root / "restore-on"
+        folder.mkdir(exist_ok=True)
+        (folder / "sitecustomize.py").write_text(RESTORE_ON)
+        more = env.get("PYTHONPATH") or self.env.get("PYTHONPATH")
+        return dict(env, PYTHONPATH=os.pathsep.join([str(folder)] + ([more] if more else [])))
 
     def add(self, mid, text, *extra, app="teams", thread="t-1", chat="Pat", rc=0, **env):
         where = (["--app", app] if app else []) + (["--thread", thread] if thread else [])

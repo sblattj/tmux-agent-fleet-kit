@@ -1,4 +1,5 @@
-"""fleet outbox, copies of the three lists: `fleet outbox backups` and `fleet outbox restore COPY [--apply]`.
+"""fleet outbox, copies of the three lists: `fleet outbox backups` and `fleet outbox restore COPY`.
+restore --apply is off in this version (APPLY).
 
 Right before a write changes ledger.json, approvals.jsonl or holds.json, the file as it is on disk goes to
 <outbox>/backups, under the lock the writer holds. A copy that fails says so once on stderr and never stops the write.
@@ -30,6 +31,9 @@ import sys
 import time
 
 ob = None  # fleet_outbox, bound by it
+APPLY = False             # restore --apply is off in this version
+OFF = ("restore --apply is off in this version; nothing was changed. `fleet outbox restore COPY` still shows what a copy "
+       "would bring back.")
 KEEP = 20
 HOURS, DAYS = 24, 14
 LIMIT = 20 * 1024 * 1024  # bytes per list
@@ -298,6 +302,8 @@ def _load(name):
 
 
 def cmd_restore(a):
+    if a.apply and not APPLY:
+        raise ob.Fail(OFF)
     kind = ob.card_caller("restore", "restores a list")
     which, copy = _load(a.copy)
     with ob.Locked():
@@ -315,7 +321,8 @@ def cmd_restore(a):
             print("OK nothing to restore: the live list has everything in this copy")
             return 0
         if not a.apply:
-            print("To do it: fleet outbox restore %s --apply" % a.copy)
+            if APPLY:
+                print("To do it: fleet outbox restore %s --apply" % a.copy)
             return 0
         for path in (ob.LEDGER, ob.APPROVALS, ob.hand.path()):
             try:
@@ -520,7 +527,7 @@ def add_parsers(sp):
     x = sp.add_parser("backups", help="list the copies kept of the outbox lists: list, time, size and rows, never a text")
     x.add_argument("--json", action="store_true")
     x = sp.add_parser("restore", help="DECIDE or the human's own shell: show what joining a copy into the live list would "
-                                      "change; nothing it brings back can be sent without a new card")
+                                      "change (--apply is off in this version)")
     x.add_argument("copy", metavar="COPY", help="a name from fleet outbox backups")
-    x.add_argument("--apply", action="store_true", help="do it, after copying the lists as they are now")
+    x.add_argument("--apply", action="store_true", help="off in this version")
     return {"backups": cmd_backups, "restore": cmd_restore}

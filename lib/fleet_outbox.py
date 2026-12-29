@@ -156,8 +156,8 @@ never counts.
                                     for an unverified send and its answer (#778)
   fleet outbox repair-approvals   discard damaged records and revoke affected pending sends
   fleet outbox backups [--json]     the copies kept of the ledger, the approvals and the holds, one from before each change
-  fleet outbox restore COPY [--apply]   DECIDE or the human: show (or do) what joining a copy into the live list changes;
-                                    nothing it brings back can be sent without a new card and a new send N
+  fleet outbox restore COPY         DECIDE or the human: show what joining a copy into the live list would change
+                                    (--apply is off in this version)
   fleet outbox log [--json]         the append-only log: ids and hashes, never bodies
   fleet outbox config               the resolved config (send on or off, adapter commands)
 

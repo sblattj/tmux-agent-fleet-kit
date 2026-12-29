@@ -34,7 +34,7 @@ class Restore(LivingBase):
         return name
 
     def restore(self, name, *more, desk="human", rc=0, **env):
-        return self.fleet("restore", name, *more, desk=desk, rc=rc, **env)
+        return self.fleet("restore", name, *more, desk=desk, rc=rc, **self.restore_on(**env))
 
     def lose(self, *ids):
         """Test code wrote its own rows over the ledger: these drafts are gone from it."""
@@ -68,6 +68,26 @@ class Restore(LivingBase):
         self.assertIn("only in the live list, stays: made-up (drafted)", out)
         self.assertNotIn("A line nobody", out)
         self.assertNotIn("Pat", out)
+
+    def test_apply_is_off_in_this_version_and_changes_nothing(self):
+        off = ("restore --apply is off in this version; nothing was changed. `fleet outbox restore COPY` still shows what a "
+               "copy would bring back.")
+        self.approved()
+        names = [self.plant(kind) for kind in ("ledger", "approvals")]
+        self.lose("d1")
+        before = self.tree()
+        for desk in ("human", "decide"):
+            for name in names + ["no-such-copy"]:
+                with self.subTest(desk=desk, name=name):
+                    self.assertEqual(self.fleet("restore", name, "--apply", desk=desk, rc=1).strip(), "FAIL " + off)
+                    self.assertEqual(self.tree(), before)
+            shown = self.fleet("restore", names[0], desk=desk)
+            self.assertIn("comes back: d1 as verified", shown)
+            self.assertNotIn("--apply", shown)
+            self.assertEqual(self.tree(), before)
+        self.assertIn("--apply", self.restore(names[0]))  # control: with the switch on it names the next step and does it
+        self.restore(names[0], "--apply")
+        self.assertIn("d1", self.ledger())
 
     def test_who_may_run_it(self):
         self.approved()
