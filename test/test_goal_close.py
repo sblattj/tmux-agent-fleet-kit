@@ -289,6 +289,8 @@ class Closes(Base):
                                                 env=dict(self.env, OTHER=other), capture_output=True, text=True, timeout=60)
                 self.refused(run("--report-file", "-"), "--report-file cannot be read")
                 self.closed(run("--report", SAID))
+                self.closed(run("--report-file", "-"))  # the report is there already
+                self.assertEqual(len(self.inbox()), 1)
 
     def test_route_that_cannot_be_reached_has_the_report_in_its_inbox(self):
         for what, row in (("no lane", None), ("reopen fails", {"name": "ROUTE", "cli": "claude", "role": "route",
@@ -315,9 +317,11 @@ class Closes(Base):
             fh.write("It's $HOME `x`\nline two\n")
         self.closed(self.close("--report-file", f))
         self.assertIn("It's $HOME `x`\nline two", self.inbox()[0]["text"])
-        shutil.rmtree(os.path.join(self.state, "inbox"))
-        self.closed(self.close("--report-file", "-", stdin="from stdin"))
-        self.assertIn("from stdin", self.inbox()[0]["text"])
+        for src in ("-", "/dev/stdin", "/dev/fd/0"):
+            with self.subTest(src):
+                shutil.rmtree(os.path.join(self.state, "inbox"))
+                self.closed(self.close("--report-file", src, stdin="from stdin"))
+                self.assertTrue(self.inbox()[0]["text"].startswith("from stdin\n"), self.inbox()[0]["text"])
 
     def test_the_report_goes_where_the_condition_said(self):
         cond = self.run_goal("condition", self.goal, "--report-to", "LEAD").stdout

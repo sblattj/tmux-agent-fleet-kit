@@ -73,7 +73,6 @@ export FLEET_GOAL_STDIN
 
 exec python3 - "$@" <<'PY'
 import datetime
-import errno
 import hashlib
 import json
 import os
@@ -906,16 +905,16 @@ def cmd_close(args):
     key = 'goal-close-' + hashlib.sha256(json.dumps(
         [os.path.realpath(path), sender, d['goal'], [p['id'] for p in d['phases']], gate_ids(d), d['done']],
         sort_keys=True).encode()).hexdigest()[:32]
-    text, row, by = fl.get('--report', ''), None, None
+    text, row, by, no_stdin = fl.get('--report', ''), None, None, False
     if '--report-file' in fl:
         try:
             # stdin is this program itself (python3 -), so the shell part hands the caller's stdin on as fd 3
             src, fd = fl['--report-file'], os.environ.get('FLEET_GOAL_STDIN')
-            if src != '-' or fd:
-                with open(int(fd) if src == '-' else src, encoding='utf-8', errors='replace') as fh:
+            stdin = src in ('-', '/dev/stdin', '/dev/fd/0')
+            if fd or not stdin:
+                with open(int(fd) if stdin else src, encoding='utf-8', errors='replace') as fh:
                     text = fh.read()
-            if src == '-' and not text.strip():  # some `env` programs hand a closed stdin on as /dev/null
-                raise OSError(errno.EBADF, 'stdin is closed or empty')
+            no_stdin = stdin and not text.strip()  # one reason for both: some `env` programs open a closed one as /dev/null
         except OSError as e:
             missing.append('--report-file cannot be read: %s' % e.strerror)
     text = text.strip()
@@ -925,6 +924,8 @@ def cmd_close(args):
         except (OSError, ValueError) as e:
             refuse(['the report to %s was not sent (its messages cannot be read: %s)' % (to, e)])
     if to and not text and not row:
+        if no_stdin:
+            missing.append('--report-file cannot be read: stdin is closed or empty')
         missing.append('no final report; add --report "<deliverable paths, what is proven and what is not>"')
     if text and not to:
         missing.append('the report has nowhere to go: the goal names no reportTo; add --report-to NAME, or leave out --report when nobody should get one')
