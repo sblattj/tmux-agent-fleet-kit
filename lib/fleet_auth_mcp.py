@@ -341,3 +341,5 @@ def login(server, ask_id="", cli_name=""):
               verified={"identityMatch": "unverified", "site": server,
                         "reason": "mcp-login checks the browser account before consent, not the grant after it"}
               if rc == 0 else None)
+        if rc == 3:  # 4 is a failed verify, not a wrong account
+            A.tell_desk_wrong_account(row["id"], server, row["for"], row.get("ask"))

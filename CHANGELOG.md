@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A sign-in that lands on the wrong account is now told to DECIDE by the kit itself, in one line with the service and the asking lane (fixes #1194). This covers `fleet auth end`, `fleet auth claude-login` and `fleet auth mcp-login`; a retry for the same ask adds no second line, and an ordinary failed step sends nothing. If DECIDE's inbox can't be written, the sign-in result stands and the output says so.
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed

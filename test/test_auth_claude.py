@@ -50,6 +50,11 @@ def load_kit():
     return fa
 
 
+def desk_line(rid, service, lane):
+    return ("AUTH %s wrong account: the %s sign-in for %s did not land on the expected account "
+            "(details: fleet auth log)" % (rid, service, lane))
+
+
 class ClaudeLoginCase(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.mkdtemp(prefix="cltest.")
@@ -171,6 +176,49 @@ class ClaudeLoginCase(unittest.TestCase):
         rc, out = self.run_fa("claude-login", FAKE_PAGE="Logged in as ali***@example.org")
         self.assertEqual(rc, 3, out)
         self.assertEqual(self.driver_calls(), ["whoami", "close"])
+
+    # ------------------------------------------------------------ DECIDE hears of a wrong account (#NNN)
+
+    def desk(self):
+        rows = read_jsonl(os.path.join(self.t, "state", "inbox", "DECIDE.jsonl"))
+        return [r["text"] for r in rows if not r["text"].startswith("AUTH heads-up:")]
+
+    def test_another_account_in_the_browser_is_told_to_the_desk_once_per_ask(self):
+        rc, out = self.run_fa("ask", "--what", "claude login expired", role="worker", name="W1")
+        self.assertEqual(rc, 0, out)
+        for _ in range(2):
+            rc, out = self.run_fa("claude-login", "--ask", "A1", FAKE_PAGE_FILE=os.path.join(FIX, "consent-other.html"))
+            self.assertEqual(rc, 3, out)
+        first = self.rows("started")[0]["id"]
+        self.assertEqual(self.desk(), [desk_line(first, "claude", "W1")])
+        self.assert_clean()
+
+    def test_another_account_after_the_code_is_told_to_the_desk(self):
+        rc, out = self.run_fa("claude-login", FAKE_CLAUDE_NEW_EMAIL="mallory@example.net")
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "claude", "human")])
+        self.assert_clean()
+
+    def test_an_ordinary_failure_tells_the_desk_nothing(self):
+        for env, want in (({"FAKE_PAGE_FILE": os.path.join(FIX, "signin.html")}, 3),  # no account was read
+                          ({"FAKE_DRIVER_MODE": "fail"}, 1),
+                          ({"FAKE_DRIVER_CODE": WRONG}, 1)):
+            rc, out = self.run_fa("claude-login", **env)
+            self.assertEqual(rc, want, out)
+        self.assertEqual(self.desk(), [])
+
+    def test_an_unwritable_desk_inbox_keeps_the_result_and_says_so(self):
+        box = os.path.join(self.t, "state", "inbox", "DECIDE.jsonl")
+        wrap = os.path.join(self.t, "breaking_driver")
+        with open(wrap, "w") as f:  # begin's heads-up is written by now: break the inbox mid-run
+            f.write('#!/bin/sh\n[ -d "%s" ] || { rm -f "%s"; mkdir "%s"; }\nexec "%s" "$@"\n'
+                    % (box, box, box, os.path.join(FIX, "fake_driver")))
+        os.chmod(wrap, 0o755)
+        rc, out = self.run_fa("claude-login", FAKE_PAGE_FILE=os.path.join(FIX, "consent-other.html"),
+                              FLEET_AUTH_CLAUDE_DRIVER=json.dumps([wrap]))
+        self.assertEqual(rc, 3, out)
+        self.assertIn("DECIDE was not told", out)
+        self.assertEqual([r["result"] for r in self.rows("ended")], ["failed"])
 
     # ------------------------------------------------------------ waiting for a fresh sign-in (#897)
 
