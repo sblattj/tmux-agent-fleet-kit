@@ -113,6 +113,9 @@ run "$FLEET" park --force --no-compact mv; ok "park it again"
 run env FLEET_CLAUDE_BIN=/usr/bin/false FLEET_PROOF_TIMEOUT=5 "$FLEET" launch --cli claude --dir "$T" --transport tmux mv resume "$sid"
 tt "a CLI that exits fails the start in a pane" test "$rc" != 0
 tt "the failed start keeps it a lane with no pane" test "$(row mv transport) $(row mv pane)" = "acp none"
+patch_row mv '{"pane":""}'
+run "$FLEET" ls; tt "an empty pane is no pane: the repair leaves the lane alone" test "$(row mv transport)" = acp
+patch_row mv '{"pane":null}'
 launch --transport acp np2 prompt "$T/first.txt"; ok "launch a second no-pane lane"
 "$FLEET" ls >/dev/null 2>&1
 tt "a real no-pane lane keeps its kind" test "$(row np2 transport) $(row np2 pane)" = "acp none"
