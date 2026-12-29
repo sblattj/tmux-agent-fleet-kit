@@ -219,6 +219,7 @@ keep-warm/pings.jsonl  one line per ping: {kind: "ping", at, name, session_id, c
                        .lock: one run, so one copy, at a time
 keep-warm/copy.json    {dir, pid} of the copy that runs now; a later run that still finds it ends that copy. keep-warm/errors.json: each
                        session's last trouble per step, so it is logged once
+reground/<lane>.json    the last whole `fleet reground` in one lane (issue #1195, 0600): {at, topic}; decision_open reads it
 log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [what is due and was woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
