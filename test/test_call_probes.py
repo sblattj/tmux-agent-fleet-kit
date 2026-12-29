@@ -66,6 +66,10 @@ class Starting(Base):
         self.call("Look at acme/widget#1")
         self.tick()
         pid = self.rows()[0]["id"]
+        with open(os.path.join(self.a.state, "decide", "probe-briefs", pid + ".md"), encoding="utf-8") as f:
+            brief = f.read()
+        self.assertNotIn("exactly once", brief)
+        self.assertIn("sent back", brief)
 
         def tool(**args):
             msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",

@@ -1577,7 +1577,8 @@ NO_FIX = ("[]", "no fix", "none")  # a problem probe's way to say it has no good
 
 
 def _said(v):
-    return isinstance(v, str) and bool(v.strip())
+    """Text with something in it a person can see: control and zero-width characters alone are empty."""
+    return isinstance(v, str) and any(c.isprintable() and not c.isspace() for c in v)
 
 
 def check_report(r, found, summary, quotes, solutions, answer):
@@ -1595,11 +1596,12 @@ def check_report(r, found, summary, quotes, solutions, answer):
         bad.append("answer is missing or empty: %s asked, send your full answer as text" % r["replyTo"])
     if isinstance(quotes, str):
         quotes = [quotes]
-    if not isinstance(quotes, list):
-        if found and quotes is not None:
-            bad.append("quotes must be a list of lines")
-        quotes = []
-    if found:
+    if found and quotes is not None and not (isinstance(quotes, list) and all(isinstance(q, str) for q in quotes)):
+        bad.append("quotes must be a list of text lines")
+    quotes = [q for q in quotes if isinstance(q, str)] if isinstance(quotes, list) else []
+    if not found:
+        solutions = None
+    else:
         if isinstance(solutions, str) and solutions.strip().lower() in NO_FIX:
             solutions = []
         if solutions is None or solutions == "":
@@ -1617,8 +1619,11 @@ def check_report(r, found, summary, quotes, solutions, answer):
                 if not _said(x.get("fix")):
                     bad.append("solution %d has no fix line" % n)
                 qs = x.get("quotes")
-                if not (_said(qs) or (isinstance(qs, list) and any(_said(q) for q in qs))):
+                qs = [qs] if isinstance(qs, str) else qs if isinstance(qs, list) else []
+                if not any(_said(q) for q in qs):
                     bad.append("solution %d has no quote" % n)
+                elif not all(isinstance(q, str) for q in qs):
+                    bad.append("solution %d has a quote that is not text" % n)
                 if not _said(x.get("cost")):
                     bad.append("solution %d has no cost" % n)
     if bad:
@@ -2146,7 +2151,11 @@ def main(argv):
             if bool(o.get("found")) == bool(o.get("nothing")):
                 raise ValueError("pass exactly one of --found / --nothing")
             pid = o.get("id") or os.environ.get("FLEET_NAME") or ""
-            sols = json.loads(o["solutions"]) if o.get("solutions") else None
+            sols = o.get("solutions") or None
+            try:
+                sols = json.loads(sols) if sols else None
+            except ValueError:
+                pass  # not JSON ("no fix", "none"): check_report judges the text, and only when found
             r, note = report(pid, bool(o.get("found")), o.get("summary") or "", o["quote"], o.get("url"), sols,
                              o.get("answer"))
             print("reported %s found=%s call=%s%s" % (pid, r["found"], r["callId"] or "-", (" (%s)" % note) if note else ""))

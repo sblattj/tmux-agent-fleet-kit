@@ -1219,7 +1219,7 @@ class TestReportFields(Base):
         self.assertEqual(P.row(pid)["status"], "queued", pid)
         self.assertEqual(mesh.decisions(), [])
         self.assertFalse([t for who in ("ROUTE", "DECIDE", "worker-7") for t in inbox(who)
-                          if t.startswith(("PROBE-DONE", "PROBE-ANSWER"))])
+                          if t.startswith(("PROBE-DONE %s " % pid, "PROBE-ANSWER %s " % pid))])
         self.assertFalse([r for r in logrows() if r.get("action") in ("probe-found", "probe-nothing")])
         self.assertTrue(os.path.isdir(P.scratch(pid)))
 
@@ -1317,6 +1317,45 @@ class TestReportFields(Base):
         rc, text = self.cli("--id", pid, "--found", "--summary", "s", "--solutions", "[]")
         self.assertEqual(rc, 0, text)
 
+    def test_the_cli_never_refuses_nothing_found_over_its_solutions_text(self):
+        pid = self.lane(problem=True)
+        rc, text = self.cli("--id", pid, "--found", "--summary", "s", "--solutions", "raise it")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("solutions must be a list", text)
+        self.untouched(pid)
+        rc, text = self.cli("--id", pid, "--found", "--summary", "s", "--solutions", "no fix")
+        self.assertEqual(rc, 0, text)
+        for val in ("none", "no fix", " ", "nothing", "{"):
+            for problem in (False, True):
+                pid = self.lane(problem=problem)
+                rc, text = self.cli("--id", pid, "--nothing", "--summary", "searched", "--solutions", val)
+                self.assertEqual(rc, 0, (val, problem, text))
+
+    def test_a_quote_that_is_not_text_is_sent_back(self):
+        pid = self.lane(problem=True)
+        for val in (5, None, {"x": 1}, ["y"]):
+            err, text = self.mcp(found=True, summary="s", solutions=[], quotes=[val, "real"])
+            self.assertTrue(err, val)
+            self.assertIn("quotes", text)
+            self.untouched(pid)
+            err, text = self.mcp(found=True, summary="s", solutions=[dict(self.FIX, quotes=[val, "real"])])
+            self.assertTrue(err, val)
+            self.assertIn("quote", text)
+            self.untouched(pid)
+
+    def test_a_summary_nobody_can_see_is_empty(self):
+        pid = self.lane()
+        for val in ("\x01\x02", "\u200b \x00"):
+            err, text = self.mcp(found=False, summary=val)
+            self.assertTrue(err, repr(val))
+            self.assertIn("summary", text)
+            self.untouched(pid)
+
+    def test_nothing_found_keeps_no_junk(self):
+        r = {"kind": "problem"}
+        got = P.check_report(r, False, "s", [None, 5, "searched app.py"], [{"fix": "f", "quotes": [5]}], None)
+        self.assertEqual(got, (False, "s", ["searched app.py"], None))
+
     def test_nothing_found_needs_no_quotes_or_fixes(self):
         """An honest nothing-found report is never refused, whatever a CLI puts in the fields it has nothing for."""
         for extra in ({}, {"quotes": []}, {"solutions": []}, {"solutions": None}, {"solutions": ""},
@@ -1339,12 +1378,17 @@ class TestReportFields(Base):
         spec = [t for t in P.MCP_TOOLS if t[0] == "probe_report"][0]
         self.assertEqual(spec[2]["required"], ["found", "summary"])
         self.assertIn("sent back", spec[1])
-        for problem in (False, True):
-            pid = self.lane(problem=problem)
+        for kw in ({}, {"problem": True}, {"reply_to": "worker-7"}):
+            pid = self.lane(**kw)
             with open(P.brief_path(pid)) as f:
                 brief = f.read()
             self.assertNotIn("exactly once", brief)
             self.assertIn("sent back", brief)
+        for name in ("probe.md", "probe.codex.toml"):
+            with open(os.path.join(ROOT, "roles", name)) as f:
+                role = f.read()
+            self.assertNotIn("exactly one `probe_report`", role)
+            self.assertIn("sent back", role)
 
 
 class TestCli(Base):
