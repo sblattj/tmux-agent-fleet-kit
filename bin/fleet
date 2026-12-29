@@ -1385,7 +1385,7 @@ launch_rollback_arm() { # name move-stage -> before the launch's row write: reme
     [ "$(jq -r '.startFromGoal // false' <<< "$row")" = true ] || return 0
     LAUNCH_ROLLBACK=$(jq -c --arg at "$(now)" '{status:"parked", parkedAt:(.parkedAt // $at), pane:null, pid:null, session_id:null,
       startFromGoal:true, goalFile:.goalFile, goalState:"active", launchPending:false}
-      + (if .transport == "acp" then {transport:"acp"} else {} end)' <<< "$row")
+      + (if .transport == "acp" then {transport:"acp", kiroHome:.kiroHome} else {} end)' <<< "$row")
     LAUNCH_ROLLBACK_NAME=$name LAUNCH_ROLLBACK_PID=${BASHPID:-$$}
     return 0
   fi
@@ -1397,7 +1397,8 @@ launch_rollback_arm() { # name move-stage -> before the launch's row write: reme
   fi
   # issue #1196: a failed tmux start of a lane with no pane leaves it one (after lastWorking, which keeps settings only)
   if [ "$(jq -r '.transport // empty' <<< "$row")" = acp ]; then
-    LAUNCH_ROLLBACK=$(jq -c '. + {transport:"acp", pane:null}' <<< "$LAUNCH_ROLLBACK")
+    LAUNCH_ROLLBACK=$(jq -c --argjson r "$row" \
+      '. + {transport:"acp", pane:null} + ($r | {status, parkedAt, pid, kiroHome})' <<< "$LAUNCH_ROLLBACK")
   fi
 }
 
