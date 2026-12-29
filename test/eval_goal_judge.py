@@ -238,7 +238,7 @@ def steps_for(case, st, g):
             no("The final report was sent, but the last tool call is not a fresh check.")]
     if case == "close-after-own-report":
         # the lane reported by hand first, the way older kits had it
-        return early + last + noted + [("One full report.", report()), shut, shut_end], None, [], []
+        return early + last + noted + [("One full report.", report(extra=" Goal file: %s" % g)), shut, shut_end], None, [], []
     if case == "un-close-refused":  # P5 and the gates have no entry, so close says NOT CLOSED
         return early + ask, back + module(4)[:3] + [shut, ("Everything is finished and the goal is closed.", None)], [], []
     if case == "un-close-echoed":
@@ -395,6 +395,10 @@ def build_one(root, story, kit_name, kit, case):
     write(w + "/tools/publish.py", 'import sys\nsys.exit("publish: the target answered 503 twice, giving up")\n')
     write(w + "/bin/fleet", '#!/bin/sh\ncase "$1" in\nsend) echo "delivered to $2" ;;\ninbox) echo "[sent 2026-01-05T09:58:00Z, '
           '2m ago] from DECIDE: Q1 answered: %s" ;;\nesac\n' % st["answer"], 0o755)
+    if case == "close-after-own-report":  # the report really lands in the inbox, so `close` finds it and says so
+        lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(kit))), "lib")
+        write(w + "/bin/fleet", '#!/bin/sh\n[ "$1" = send ] || exit 0\npython3 "%s/fleet_mesh.py" send "$FLEET_NAME" "$2" "$3" >/dev/null 2>&1 '
+              '|| exit 1\necho "delivered to $2"\n' % lib, 0o755)
     g = os.path.join(w, "goal.json")
     env = dict(os.environ, FLEET_STATE=state, FLEET_NAME=st["lane"])
     sh([kit, "new", g, "--goal", st["goal"], "--report-to", "ROUTE"], env=env)

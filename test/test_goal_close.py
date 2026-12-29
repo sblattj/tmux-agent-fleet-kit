@@ -7,6 +7,7 @@ CLOSED line. What is missing is named in NOT CLOSED lines, and then nothing is s
 No tmux: bin/fleet-goal runs as a child with its own HOME, FLEET_STATE and config; the roster is empty, so a report ends
 in the inbox and wakes nobody. Run: python3 -m unittest test/test_goal_close.py
 """
+import base64
 import json
 import os
 import shutil
@@ -133,6 +134,8 @@ class Closes(Base):
         self.assertEqual(["Round two" in r["text"] for r in self.inbox()], [False, True])
 
     def own_report(self, text, frm=LANE):
+        with open(os.path.join(self.state, "roster.json"), "w") as f:  # the lane was started with this goal
+            json.dump({LANE: {"name": LANE, "cli": "claude", "role": "worker", "goalFile": self.goal}}, f)
         p = self.run_goal("check", self.goal)
         self.assertEqual(p.returncode, 0)
         subprocess.run(["python3", os.path.join(ROOT, "lib", "fleet_mesh.py"), "send", frm, "ROUTE", text],
@@ -160,6 +163,108 @@ class Closes(Base):
                     self.age(-5)
                 self.assertNotIn("already", self.closed(self.close()))
                 self.assertEqual(len(self.inbox()), 2)
+
+    def test_another_goals_report_does_not_count(self):
+        other = os.path.join(self.T, "other.goal.json")
+        for what, text in (("its close", None), ("one by hand", self.FULL + " Goal file: other.goal.json")):
+            with self.subTest(what):
+                shutil.rmtree(os.path.join(self.state, "inbox"), True)
+                self.age()
+                with open(os.path.join(self.state, "roster.json"), "w") as f:
+                    json.dump({}, f)  # a lane with no goalFile, like one with several pr-loops, may close both
+                shutil.copy(self.goal, other)
+                if text:
+                    self.own_report(text)
+                else:
+                    self.closed(self.run_goal("close", other, "--report", "The other goal"))
+                self.assertNotIn("already", self.closed(self.close()))
+                self.assertIn(SAID, self.inbox()[-1]["text"])
+                self.assertEqual(len(self.inbox()), 2)
+
+    def test_a_report_that_names_no_goal_does_not_count_for_a_lane_with_several(self):
+        for what, change in (("no goalFile", {}), ("a pr-loop", {"prLoop": {"key": "x"}})):
+            with self.subTest(what):
+                shutil.rmtree(os.path.join(self.state, "inbox"), True)
+                self.save(self.complete(**change))
+                self.age()
+                self.own_report(self.FULL)
+                if not change:
+                    os.remove(os.path.join(self.state, "roster.json"))
+                self.assertNotIn("already", self.closed(self.close()))
+                self.assertEqual(len(self.inbox()), 2)
+
+    def test_a_report_by_hand_counts_with_a_dropped_gate_or_by_path(self):
+        d = self.complete(decisions=[{"id": "Q12", "decision": "skip the docs"}])
+        d["done"][-1] = {"gate": "G2-docs", "dropped": "Q12"}
+        for what, goal, text in (
+                ("dropped", d, "Final. src/export.py. GATE G1-tests PASS, G2-docs dropped. openCalls: none"),
+                ("named by path", self.complete(), self.FULL + " Goal file: " + self.goal)):
+            with self.subTest(what):
+                shutil.rmtree(os.path.join(self.state, "inbox"), True)
+                self.save(goal)
+                self.age()
+                self.own_report(text)
+                self.assertIn("already", self.closed(self.close()))
+                self.assertEqual(len(self.inbox()), 1)
+
+    def test_a_message_that_may_not_be_the_final_report_does_not_count(self):
+        """A report that is sent again does no harm; one that is lost does."""
+        for what, change, text, mine in (
+                ("a status, on a goal with no gate", {"gates": {}},
+                 "P2 done, closing next. openCalls: none. Goal file: " + self.goal, True),
+                ("another goal's report that names this one", {},
+                 self.FULL + " That was one.goal.json. Next I close " + self.goal, True),
+                ("a file of the same name", {}, self.FULL + " Goal file: lane.goal.json", False)):
+            with self.subTest(what):
+                shutil.rmtree(os.path.join(self.state, "inbox"), True)
+                self.save(self.complete(**change))
+                self.age()
+                self.own_report(text)
+                if not mine:
+                    os.remove(os.path.join(self.state, "roster.json"))
+                self.assertNotIn("already", self.closed(self.close()))
+                self.assertIn(SAID, self.inbox()[-1]["text"])
+
+    def test_a_relayed_report_counts_only_for_its_own_fleet(self):
+        pub = lambda c: base64.b64encode(c * 32).decode()
+        with open(os.path.join(self.state, "relay.json"), "w") as f:
+            json.dump({"self": {"name": "home", "key_file": os.path.join(self.T, "none")},
+                       "relay": {"kind": "file", "endpoint": os.path.join(self.T, "none")},
+                       "renamed_peers": {"old-alpha": {"new": "alpha"}},
+                       "peers": {"alpha": {"pub": pub(b"a")}, "beta": {"pub": pub(b"b")}}}, f)
+
+        def sent():
+            with open(os.path.join(self.state, "relay", "outbox.jsonl")) as f:
+                return [(r["to_lane"], r["to"]) for r in map(json.loads, f)]
+        self.save(self.complete(reportTo="ROUTE@alpha"))
+        self.age()
+        subprocess.run(["python3", os.path.join(ROOT, "lib", "fleet_mesh.py"), "send", LANE, "ROUTE@beta", self.FULL],
+                       env=self.env, check=True, capture_output=True, timeout=60)
+        self.assertEqual(sent(), [("ROUTE", "beta")])
+        self.assertNotIn("already", self.closed(self.close()))
+        self.assertIn("already", self.closed(self.close()))
+        self.assertEqual(sent(), [("ROUTE", "beta"), ("ROUTE", "alpha")])
+        self.refused(self.close("--report-to", "ROUTE@nofleet", "--report", SAID), "nofleet")
+        self.assertEqual(len(sent()), 2)
+        self.save(self.complete(reportTo="ROUTE@old-alpha", goal="Its fleet has a new name"))
+        self.closed(self.close())
+        self.assertIn("already", self.closed(self.close()))
+        self.assertEqual(sent()[2:], [("ROUTE", "alpha")])
+
+    def test_two_closes_at_once_send_one_report(self):
+        ps = [subprocess.Popen([GOAL, "close", self.goal, "--report", "try %d" % i], env=self.env, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) for i in range(4)]
+        for p in ps:
+            out, err = p.communicate(timeout=60)
+            self.assertEqual(p.returncode, 0, out + err)
+            self.assertIn("GOAL CLOSED: ", out)
+        self.assertEqual(len(self.inbox()), 1)
+
+    def test_closed_stdin(self):
+        run = lambda *a: subprocess.run(["sh", "-c", 'exec "$@" <&-', "sh", GOAL, "close", self.goal] + list(a),
+                                        env=self.env, capture_output=True, text=True, timeout=60)
+        self.refused(run("--report-file", "-"), "--report-file cannot be read")
+        self.closed(run("--report", SAID))
 
     def test_route_that_cannot_be_reached_has_the_report_in_its_inbox(self):
         for what, row in (("no lane", None), ("reopen fails", {"name": "ROUTE", "cli": "claude", "role": "route",
@@ -201,6 +306,8 @@ class Closes(Base):
         line = self.closed(self.run_goal("close", self.goal))
         self.assertIn("no report", line)
         self.assertFalse(os.path.exists(os.path.join(self.state, "inbox")))
+        # a report that would go nowhere is not dropped in silence
+        self.refused(self.close(), "--report-to", "leave out --report")
 
     def test_answered_calls_do_not_hold_it(self):
         self.save(self.complete(openCalls=[{"id": "Q1", "question": "which?", "status": "answered", "blocks": ["P2"]}]))
@@ -208,7 +315,7 @@ class Closes(Base):
 
     def test_a_list_of_gates_and_number_ids_work(self):
         self.save(self.complete(phases=[{"id": 1}], gates=[{"id": "G1"}],
-                                done=[{"phase": 1, "evidence": "x"}, {"gate": "G1", "what": "y"}]))
+                                done=[{"phase": 1, "evidence": "x"}, {"gate": "G1", "evidence": "y"}]))
         self.assertIn("GATE G1 PASS", self.closed(self.close()))
 
 
@@ -267,6 +374,40 @@ class ClosesNothing(Base):
         d["done"][1] = {"phase": "P2", "at": "2026-01-05T10:00:00Z", "evidence": " "}
         self.save(d)
         self.refused(self.close(), "phase P2", "evidence")
+
+    def test_an_entry_that_says_it_is_not_done_is_missing(self):
+        for e in ({"status": "started, not finished"}, {"what": "wrote half of it"}, {"evidence": True},
+                  {"evidence": "ran it", "pass": False}, {"evidence": "ran it", "result": "FAIL"},
+                  {"evidence": "ran it", "status": "in progress"}, {"evidence": "ran it", "verdict": "not met"},
+                  {"evidence": "TODO"}, {"evidence": "not run yet"}, {"evidence": "FAIL"}, {"evidence": "failed: 3 of 9 tests"},
+                  {"evidence": "none"}, {"evidence": "n/a"}, {"evidence": "Started."}, {"evidence": "incomplete"},
+                  {"evidence": "not passing"}, {"evidence": "blocked on Q5"}, {"evidence": ["TODO"]}, {"evidence": [""]},
+                  {"evidence": {"pass": False}}, {"evidence": "ran it", "result": "2 failed, 7 passed"},
+                  {"evidence": "ran it", "status": "skipped"}, {"evidence": "ran it", "status": "running"},
+                  {"evidence": "ran it", "passed": 0}, {"evidence": "ran it", "outcome": "FAIL"}):
+            with self.subTest(e):
+                d = self.complete()
+                d["done"][2] = dict({"gate": "G1-tests"}, **e)
+                self.save(d)
+                self.refused(self.close(), "gate G1-tests")
+        for e in ({"status": "done"}, {"result": "0 failed, 30 passed"}, {"evidence": "Failed 42 before, 0 after"},
+                  {"evidence": ["log.txt"], "pass": True}, {"result": "no errors"}, {"result": "none failing"},
+                  {"result": "red then green"}, {"result": "error-free"}, {"status": "no regressions"},
+                  {"evidence": "PR 12", "state": "open"}, {"evidence": "TODO list cleared, 9 passed"},
+                  {"evidence": "Not a bug: the option is off by default"}, {"evidence": "not needed: ROUTE said go"},
+                  {"evidence": {"log": "a.txt", "failed": 0}}, {"evidence": 30, "result": "10 failed before, 0 failed now"}):
+            with self.subTest(e):
+                d = self.complete()
+                d["done"][2] = dict({"gate": "G1-tests", "evidence": "x"}, **e)
+                self.save(d)
+                self.closed(self.close())
+                shutil.rmtree(os.path.join(self.state, "inbox"))
+
+    def test_gates_it_cannot_read_are_named(self):
+        for gates in (["G1-tests", "G2-docs"], [{"id": "G1-tests"}, {"title": "no id"}], "G1-tests"):
+            with self.subTest(gates):
+                self.save(self.complete(gates=gates))
+                self.refused(self.close(), "gates")
 
     def test_open_calls_are_named(self):
         for status in ("open", "Waiting", "pending"):
@@ -335,6 +476,15 @@ class OldEnding(Base):
         self.assertIn("GOAL CLOSED", cond)
         self.assertIn("`fleet-goal check` on this file printed OK first", cond)
         self.assertIn("GATE G1-tests PASS, GATE G2-docs PASS", cond)
+
+    def test_many_gates_still_get_a_condition(self):
+        """The text that names both endings is longer than the one before it: what no longer fits is the older ending."""
+        for n in range(20, 60):
+            self.save(self.complete(gates={"G%02d-%s" % (i, "x" * 20): "y" for i in range(n)}))
+            p = self.run_goal("condition", self.goal)
+            self.assertEqual(p.returncode, 0, "%d gates: %s" % (n, p.stdout + p.stderr))
+            self.assertLessEqual(len(p.stdout.rstrip("\n")), 4000)
+            self.assertIn("fleet-goal close", p.stdout)
 
 
 if __name__ == "__main__":

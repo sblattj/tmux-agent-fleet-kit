@@ -66,7 +66,7 @@ FLEET_GOAL_LIB=$(dirname "$SELF")/../lib  # `wait`, a `tools` answer and the che
 export FLEET_GOAL_LIB
 
 # the caller's stdin for `close --report-file -`: python3 reads this program from its own
-if [ "$1" = close ] && { : <&0; } 2>/dev/null; then exec 3<&0; fi
+if [ "$1" = close ] && ( exec 3<&0 ) 2>/dev/null; then exec 3<&0; fi
 
 exec python3 - "$@" <<'PY'
 import datetime
@@ -699,6 +699,47 @@ def esc(v):
 
 
 CALL_ANSWERED = ('answered', 'answered-elsewhere')
+# Words that say a phase or gate is not done: alone, or before a mark ("failed: 3 of 9").
+# "Failed 42 before, 0 after" and "Not a bug: ..." are fine.
+NOT_DONE = re.compile(r'\s*((fail(ed|s|ure|ing)?|errors?|no|none|n/?a|todo|tbd|pending|wip|started|running|partial(ly)?|'
+                      r'incomplete|unfinished|unmet|blocked|skipped|in[ _-]?progress|false)\s*([.,;:!(]|$)'
+                      r'|blocked (on|by)\b|not (yet|done|run|met|finished|started|tested|checked|passing|passed|working|'
+                      r'proven|landed|ready)\b)', re.I)
+SOME_FAILED = re.compile(r'\b[1-9]\d* (failed|failures?|failing|errors?)\b(?! before)', re.I)
+
+
+def entry_why_not(e):
+    """Issue #395: why this done[] entry does not say its phase or gate is done, or None. A word list can't read every
+    sentence: it stops an entry that plainly says the opposite."""
+    def leaves(v):
+        if isinstance(v, dict):
+            return [x for y in v.values() for x in leaves(y)]
+        if isinstance(v, list):
+            return [x for y in v for x in leaves(y)]
+        return [v] if isinstance(v, (int, float)) and not isinstance(v, bool) or isinstance(v, str) and v.strip() else []
+
+    def says(x):
+        for k in ('pass', 'passed', 'ok', 'met', 'done', 'status', 'state', 'result', 'verdict', 'outcome'):
+            v = x.get(k)
+            if isinstance(v, str):
+                no = (NOT_DONE.match(v) or SOME_FAILED.search(v) or re.match(r'\s*(not|never|half)\b', v, re.I)
+                      or k == 'status' and v.strip().lower() == 'open')
+            else:
+                no = v is False or isinstance(v, int) and v == 0 and k != 'result'
+            if no:
+                return 'that says %s: %s' % (k, esc(str(v).strip()[:60]))
+        return None
+
+    ev = e.get('evidence')
+    if isinstance(ev, dict) and says(ev):
+        return says(ev)
+    found = leaves(ev)
+    if not found:
+        return 'without evidence'
+    bad = [x for x in found if isinstance(x, str) and NOT_DONE.match(x)]
+    if len(bad) == len(found):
+        return 'whose evidence is "%s"' % esc(bad[0].strip()[:60])
+    return says(e)
 
 
 def drop_why_not(d, call):
@@ -729,6 +770,9 @@ def drop_why_not(d, call):
 def close_missing(d):
     """Issue #395: (what keeps the goal from being finished, {(kind, id): call} for what the human dropped)."""
     missing, dropped = [], {}
+    g = d.get('gates') or {}
+    if not isinstance(g, dict) and not (isinstance(g, list) and len(gate_ids(d)) == len(g)):
+        missing.append('gates cannot be read; write them like {"G1-tests": "<what must hold>"}')
     for kind, ids in (('phase', [str(p['id']) for p in d['phases']]), ('gate', [str(g) for g in gate_ids(d)])):
         for i in ids:
             mine = [e for e in d['done'] if isinstance(e, dict)
@@ -745,9 +789,9 @@ def close_missing(d):
                     missing.append('%s %s is marked %s, but %s' % (kind, esc(i), key, why))
                 else:
                     dropped[(kind, i)] = e[key]
-            elif not any(v not in (None, '', [], {}, False) and str(v).strip() for k, v in e.items()
-                         if k not in ('phase', 'step', 'id', 'gate') + AT_KEYS):
-                missing.append('%s %s has an entry in done[] without evidence; write it like %s' % (kind, esc(i), hint))
+            elif entry_why_not(e):
+                missing.append('%s %s has an entry in done[] %s; when it is done write it like %s'
+                               % (kind, esc(i), entry_why_not(e), hint))
     for q in d[open_key(d)]:
         st = str(q['status']).lower()
         if st in WAIT_OPEN:
@@ -764,8 +808,10 @@ def reports_sent(to):
     if '@' in to:
         lane, fleet, label = fleet_relay.parse_address(to)
         with fleet_relay.on_relay(fleet_relay.pick_relay(fleet, label, lane)):
+            cfg = fleet_relay.load_config()
+            now = fleet_relay.resolve_peer(cfg, fleet) if cfg else fleet  # a row has the fleet's name of today
             return [(it.get('id'), it.get('from_lane'), it.get('ts') or 0, it.get('sentAt'), str(it.get('text')))
-                    for _, it in fleet_relay.read_items() if isinstance(it, dict) and it.get('to_lane') == lane]
+                    for _, it in fleet_relay.read_items() if isinstance(it, dict) and (it.get('to_lane'), it.get('to')) == (lane, now)]
     path = fleet_mesh._inbox_path(fleet_mesh.live_name(to, sure=True))
     out = []
     for r in fleet_relay.state_rows(path) if os.path.lexists(path) else ():
@@ -774,21 +820,41 @@ def reports_sent(to):
     return out
 
 
-def report_row(d, path, sender, to, key):
+def names_goal(text, path):
+    """How TEXT names this goal file: 'path' (its full path), 'name' (only the file name, which other goals may have
+    too), None (no goal file at all), or False when it names another one, also next to this one."""
+    names = [n.rstrip('.,;:)`"\'') for n in re.findall(r'[^\s`"\'(]+\.goal\.json|(?<=goal file: )[^\s`"\'(]+', text, re.I)]
+    if not names:
+        return None
+    full = [n for n in names if '/' in n]
+    if not all(os.path.realpath(os.path.expanduser(n)) == os.path.realpath(path) if n in full
+               else n == os.path.basename(path) for n in names):
+        return False
+    return 'path' if full else 'name'
+
+
+def report_row(d, path, sender, to, key, dropped):
     """(row, by whom) of the final report when it was sent: by an earlier close, or by the lane itself after its last
-    goal-file edit, with every gate line and the openCalls list (the ending from before `close`)."""
+    goal-file edit, with every gate line and the openCalls list (the ending from before `close`). One by hand must be
+    about this goal alone: it names the file by its path, or this is the only goal its lane has. With no gate line to
+    look for, a status can't be told from the final report, so none counts. A report sent again does no harm."""
+    import fleet_goal_owner
     import fleet_mesh
     ids = (key, fleet_mesh.relay_message_id(key, to))
     rows = [r for r in reports_sent(to) if r[1] == sender]
     for r in rows:
         if r[0] in ids:
             return r, 'close'
-    gates = [str(g) for g in gate_ids(d)]
-    tail = 'openCalls: none\ngoal file: %s' % os.path.abspath(path)  # an earlier close's own report, on less work
+    gates = [str(g) for g in gate_ids(d) if ('gate', str(g)) not in dropped]
+    me = fleet_goal_owner.read_roster(state_root()).get(sender)
+    only = not d.get('prLoop') and isinstance(me, dict) and fleet_goal_owner.same_file(me.get('goalFile'), path)
     for r in reversed(rows):
-        if (gates and not r[4].endswith(tail) and r[2] >= int(os.path.getmtime(path)) and re.search(r'open ?calls', r[4], re.I)
+        if (gates and r[2] >= int(os.path.getmtime(path)) and not re.search(r'^openCalls: none\ngoal file: .*\Z', r[4], re.M)
+                and re.search(r'open ?calls', r[4], re.I)
                 and all(re.search(r'GATE %s PASS(?![\w-])' % re.escape(g), r[4]) for g in gates)):
-            return r, 'lane'
+            named = names_goal(r[4], path)
+            if named == 'path' or (named is not False and only):
+                return r, 'lane'
     return None, None
 
 
@@ -842,11 +908,13 @@ def cmd_close(args):
     text = text.strip()
     if to and not missing:
         try:
-            row, by = report_row(d, path, sender, to, key)
+            row, by = report_row(d, path, sender, to, key, dropped)
         except (OSError, ValueError) as e:
             refuse(['the report to %s was not sent (its messages cannot be read: %s)' % (to, e)])
     if to and not text and not row:
         missing.append('no final report; add --report "<deliverable paths, what is proven and what is not>"')
+    if text and not to:
+        missing.append('the report has nowhere to go: the goal names no reportTo; add --report-to NAME, or leave out --report when nobody should get one')
     if missing:
         refuse(missing)
     states = ['GATE %s PASS' % esc(g) for g in gate_ids(d) if ('gate', str(g)) not in dropped]
@@ -861,7 +929,7 @@ def cmd_close(args):
         except Exception as e:  # the row decides: once it is written the desk gets it, however the wake went
             why = str(e) or type(e).__name__
         try:
-            row = report_row(d, path, sender, to, key)[0]
+            row = report_row(d, path, sender, to, key, dropped)[0]
         except (OSError, ValueError) as e:
             why = why or str(e)
         if not row:
@@ -943,12 +1011,15 @@ def cmd_condition(args):
                    % ', '.join('GATE %s PASS' % g for g in gates))
     if report:
         old.append('a message to %s has the deliverable paths, the gate lines and the openCalls list' % report)
-    parts.append('The older Done ending counts too: ' + '; '.join(old) + '.')
+    older = 'The older Done ending counts too: ' + '; '.join(old) + '.'
+    parts.append(older)
     # Issue #368: a ROUTE hold (`fleet-goal wait <goal> --on ROUTE --reason R`) is worded in the worker role and the
     # fleet rules, not here: the condition stays at its old length (4000-char cap) and the wait still starts with the path.
     parts.append('When only openCalls items remain, run that wait command as the last command of the turn and end the '
                  'turn. Or stop after %d turns.' % turns)
     text = ' '.join(parts)
+    if len(text) > 4000:  # many gates: the ending from before `close` goes first, since it repeats every gate id
+        text = ' '.join(p for p in parts if p is not older)
     if len(text) > 4000:
         die('condition is %d chars, max 4000 (shorten the goal path or gate ids)' % len(text), 1)
     print(text)
