@@ -340,6 +340,28 @@ class ResolveThread(Box, unittest.TestCase):
         self.assertEqual(self.resolve()["outcome"], "succeeded")
         self.assertEqual((len(self.mutations()), [r[1] for r in self.log()]), (1, ["succeeded"]))
 
+    def test_a_lost_answer_is_settled_on_a_pr_that_is_closed_on_record(self):
+        self.grant()
+        self.unclear()
+        self.edit_row(PR, state="done")
+        self.thread(isResolved=True, resolvedBy={"databaseId": OURS})
+        self.resolve(NEVER, error="belongs to")
+        self.assertEqual(self.resolve()["outcome"], "succeeded")
+        self.thread()
+        self.resolve(error="is closed on record")
+        self.assertEqual((len(self.mutations()), [r[1] for r in self.log()]), (1, ["succeeded"]))
+
+    def test_a_late_look_does_not_change_a_receipt_that_was_settled_meanwhile(self):
+        self.grant()
+        self.unclear()
+        self.thread(isResolved=True, resolvedBy={"databaseId": OURS})
+
+        def settled():
+            with closing(sqlite3.connect(str(self.state / "pr-grants.sqlite3"))) as db, db:
+                db.execute("UPDATE actions SET outcome = 'not-posted'")
+        self.held("thread", settled, "settled meanwhile")
+        self.assertEqual([r[1] for r in self.log()], ["not-posted"])
+
     def test_a_thread_that_stayed_open_is_settled_after_a_stop_too(self):
         self.grant()
         self.unclear()
@@ -403,9 +425,17 @@ class ResolveThread(Box, unittest.TestCase):
         self.lose_another()
         other = self.root / "kit2"
         shutil.copytree(ROOT / "lib", other / "lib", ignore=shutil.ignore_patterns("__pycache__"))
-        self.env["PATH"] = "%s:%s" % (other / "lib" / "pr-shim", self.env["PATH"])
+        path = self.env["PATH"]
+        self.env["PATH"] = "%s:%s" % (other / "lib" / "pr-shim", path)
         self.assertEqual(self.resolve()["outcome"], "succeeded")
         self.assertEqual(len(self.mutations()), 1)
+        wrap = self.root / "wrap"  # and a wrapper between them that runs gh as its child
+        wrap.mkdir()
+        (wrap / "gh").write_text('#!/bin/bash\nPATH=%s\ngh "$@"\nexit $?\n' % path)
+        (wrap / "gh").chmod(0o755)
+        self.env["PATH"] = "%s:%s:%s" % (other / "lib" / "pr-shim", wrap, path)
+        self.assertEqual(self.resolve()["outcome"], "succeeded")
+        self.assertEqual(len(self.mutations()), 2)
 
     def test_a_send_that_did_not_count_can_be_sent_again(self):
         self.grant()
@@ -544,7 +574,7 @@ class ResolveThread(Box, unittest.TestCase):
                 "another PR": {"pr": OTHER}, "another account": {"author_id": THEIRS},
                 "another grant": {"call": "Q2"}, "a dead or strange run": {"pid": 2 ** 22 + 1},
                 "too old": {"at": "2026-01-01T00:00:00+00:00"}, "from later": {"at": "2099-01-01T00:00:00+00:00"},
-                "used": {"used_by": os.getpid()}, "settled": {"outcome": "succeeded"},
+                "used": {"used_by": 2 ** 22 + 1}, "settled": {"outcome": "succeeded"},
                 "another action": {"action": "comment"}}.items():
             with self.subTest(name):
                 record(**changes)

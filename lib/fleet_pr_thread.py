@@ -127,16 +127,20 @@ def settle(db, host, key, thread, previous):
         if not isinstance(by, dict) or not whole(by.get("databaseId")):
             raise G.HostError("GitHub doesn't say who resolved thread %s, so action %s stays unclear" % (
                 thread, previous["id"]))
-        if by["databaseId"] == previous["author_id"]:
-            return G.finish(db, previous["id"], thread, ACTION)
-    why = "somebody else resolved the thread" if node["isResolved"] else "GitHub showed the thread open afterwards"
+    ours = node["isResolved"] and by["databaseId"] == previous["author_id"]
+    why = None if ours else ("somebody else resolved the thread" if node["isResolved"]
+                             else "GitHub showed the thread open afterwards")
     with G.write(db, busy_message=G.RECEIPTS_BUSY):
-        db.execute("""UPDATE actions SET outcome = 'not-posted', finished_at = ?, detail = ? WHERE id = ?
-                      AND outcome IN ('started', 'unknown')""", (G.now(), why, previous["id"]))
-    return None
+        if db.execute("""UPDATE actions SET outcome = ?, finished_at = ?, host_id = ?, detail = ? WHERE id = ?
+                         AND outcome IN ('started', 'unknown')""",
+                      ("succeeded" if ours else "not-posted", G.now(), thread if ours else None, why,
+                       previous["id"])).rowcount != 1:
+            raise G.Refused("action %s was settled meanwhile; run it again" % previous["id"])
+        row = db.execute("SELECT * FROM actions WHERE id = ?", (previous["id"],)).fetchone()
+    return G.receipt_result(row) if ours else None
 
 
-def owned(key):
+def owned(key, closed_too=False):
     """The calling lane, when pr-loops.json says this open PR is its own. No row and no lane are refused too."""
     import fleet_pr_grant as G
     import fleet_pr_lanes as lanes
@@ -151,7 +155,7 @@ def owned(key):
         raise G.Refused("%s has no owner on record" % key)
     if row["lane"] != name:
         raise G.Refused("%s belongs to %s, not %s" % (key, row["lane"], name))
-    if row.get("state") == "done":
+    if row.get("state") == "done" and not closed_too:
         raise G.Refused("%s is closed on record" % key)
     return name
 
@@ -162,7 +166,7 @@ def run(db, authority, key, thread):
     if not THREAD.fullmatch(thread):
         raise G.Refused("expected a thread id as GitHub's GraphQL gives it (PRRT_...)")
     host, request = G.GitHub(), request_key(thread)
-    owned(key)
+    owned(key, closed_too=True)  # settling sends nothing; a send needs an open PR
     on_its_way = "thread %s is being sent by another run; try again in a minute" % thread
     previous = G.latest_request(db, key, request)
     if previous and G.still_sending(previous):
@@ -171,6 +175,7 @@ def run(db, authority, key, thread):
         done = settle(db, host, key, thread, previous)
         if done:
             return done
+    owned(key)
 
     original = G.active(db, authority, key)
     try:
@@ -241,13 +246,14 @@ def standing(db, args, name):
     if row is None or row["lane"] != name or args != resolve_args(row["pr"], thread) \
             or row["request_key"] != request_key(thread):
         raise G.Refused("no checked send of this thread by %s is under way" % name)
-    # A second kit's shim on PATH checks again before gh starts. It is the same process (exec), so still the one send.
-    if row["used_by"] not in (None, os.getppid()):
+    # A second kit's shim on PATH checks again before gh starts. It runs in or under the process that used it: one send.
+    parents = procs.ppid_table(timeout=5, require_success=True)
+    if row["used_by"] is not None and not procs.under(os.getpid(), row["used_by"], parents):
         raise G.Refused("this check was used already")
     age = datetime.now(timezone.utc) - datetime.fromisoformat(row["at"])
     if not timedelta(0) <= age <= WINDOW:
         raise G.Refused("this check is too old; run it again")
-    if not procs.under(os.getpid(), row["pid"], procs.ppid_table(timeout=5, require_success=True)):
+    if not procs.under(os.getpid(), row["pid"], parents):
         raise G.Refused("the run that made this check isn't the one that sends")
     owned(row["pr"])
     with G.connect_authority() as authority:
@@ -271,8 +277,8 @@ def guard(args, name):
             with G.write(db, busy_message=G.RECEIPTS_BUSY):
                 if standing(db, args, name)["id"] != row["id"]:
                     raise G.Refused("another run took over")
-                if db.execute("UPDATE thread_sends SET used_by = ? WHERE action = ? AND (used_by IS NULL OR used_by = ?)",
-                              (os.getppid(), row["id"], os.getppid())).rowcount != 1:
+                if db.execute("UPDATE thread_sends SET used_by = ifnull(used_by, ?) WHERE action = ? AND used_by IS ?",
+                              (os.getppid(), row["id"], row["used_by"])).rowcount != 1:
                     raise G.Refused("this check was used already")
     except (ValueError, TypeError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         return "%s. Resolve a thread with `fleet pr-grant resolve-thread OWNER/REPO#NUMBER THREAD_ID`" % exc
