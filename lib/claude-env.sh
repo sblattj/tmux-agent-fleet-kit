@@ -13,5 +13,8 @@ fi
 unset FLEET_KIT_BG_MS FLEET_KIT_BG_TASKS FLEET_USER_BG_MS FLEET_USER_BG_TASKS
 # the person's own CLAUDE_ENV_FILE, kept by the lane's script; never a kit copy, which would run itself forever (#687)
 if [ -n "${FLEET_USER_CLAUDE_ENV_FILE:-}" ] && [ -r "$FLEET_USER_CLAUDE_ENV_FILE" ]; then
+  # issue #1209: a file that loads the keys this lane is not given has them taken out again
+  if [ -n "${FLEET_SECRET_DROP:-}" ] && [ -r "${FLEET_SECRET_DROP_SH:-}" ]; then . "$FLEET_SECRET_DROP_SH"; _fleet_secret_mark; fi
   case $FLEET_USER_CLAUDE_ENV_FILE in */lib/claude-env.sh) ;; *) . "$FLEET_USER_CLAUDE_ENV_FILE" ;; esac
+  if [ -n "${FLEET_SECRET_DROP:-}" ] && [ -r "${FLEET_SECRET_DROP_SH:-}" ]; then _fleet_secret_drop; fi
 fi

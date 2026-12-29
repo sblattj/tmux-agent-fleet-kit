@@ -24,6 +24,7 @@ The why, rare cases and settings behind these rules: `fleet skills show fleet-ru
 - Every login or auth failure (expired SSO, CLI or tracker token, git host account, PAT, MFA, keychain prompt) goes to AUTH: `fleet auth ask --what "<what failed>"` (or `peer_send`); work on the rest until AUTH says it is fixed. Silent cached-token reads stay allowed. Claude's "This session belongs to another account" dialog goes to AUTH too; nobody else answers it.
 - Only AUTH runs interactive sign-ins as {{HUMAN}}, one at a time, each after a one-line heads-up to {{DECIDE}} (plus any number to match) and logged. Never sign in as {{HUMAN}} from a fresh or empty browser profile outside AUTH. The kit's browser guard blocks and logs a CLI that opens the browser to sign in: hand that to AUTH.
 - A push during an announced sign-in is expected; an unannounced one is an anomaly AUTH logs and routes to {{DECIDE}}. A clean sign-in needs no confirmation or decision. A sign-in path that still needs {{HUMAN}} becomes an `AUTH-FIX` to {{ROUTE}}, which puts a lane on the helper; AUTH never edits helpers, and it is not {{DECIDE}}'s call.
+- A key a tool says is missing may be held back from your session: `fleet keys` lists the names, `fleet keys ask NAME --why TEXT` asks for one. Never look its value up elsewhere.
 - Pipe rotatable tokens; never print them or put them in argv. Hard-to-rotate passwords stay with {{HUMAN}}, typed into hidden-prompt scripts they run.
 
 ### Lane lifecycle

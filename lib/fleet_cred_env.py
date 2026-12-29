@@ -9,16 +9,23 @@ Python 3.9+ stdlib only.
 SERVER_CRED_VARS = ("CLAUDE_CODE_OAUTH_TOKEN",)  # same names as bin/fleet SERVER_CRED_STRIP
 
 
+def _all():
+    """SERVER_CRED_VARS, and the person's secret names when roles.toml holds them back (issue #1209)."""
+    import fleet_secret_env
+    return list(dict.fromkeys([*SERVER_CRED_VARS, *fleet_secret_env.every_secret()]))
+
+
 def unset_args():
-    """`env` flags that drop every SERVER_CRED_VARS name: ["-u", NAME, ...]."""
-    return [a for k in SERVER_CRED_VARS for a in ("-u", k)]
+    """`env` flags that drop each of those names: ["-u", NAME, ...]."""
+    return [a for k in _all() for a in ("-u", k)]
 
 
 def clean(env):
-    """ENV without the SERVER_CRED_VARS names."""
-    return {k: v for k, v in env.items() if k not in SERVER_CRED_VARS}
+    """ENV without those names."""
+    drop = set(_all())
+    return {k: v for k, v in env.items() if k not in drop}
 
 
 def carried(names):
-    """The SERVER_CRED_VARS among NAMES (env var names only, never values)."""
-    return [k for k in SERVER_CRED_VARS if k in names]
+    """Those of them among NAMES (env var names only, never values)."""
+    return [k for k in _all() if k in names]

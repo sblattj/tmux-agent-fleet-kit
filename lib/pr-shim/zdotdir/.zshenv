@@ -7,6 +7,8 @@ typeset -g _fleet_user_zd=${_fleet_user_zd:-${FLEET_USER_ZDOTDIR:-$HOME}}
 # issue #673: PATH as this shell got it, before any startup file runs; after.zsh keeps the dirs that were ahead of the
 # shim (a test's tmux or fleet stub) ahead of whatever the profile prepends.
 typeset -g _fleet_entry_path=${_fleet_entry_path-$PATH}
+# issue #1209: which keys this shell was given on purpose, before a startup file can load them
+if [[ -n ${FLEET_SECRET_DROP-} ]]; then builtin source ${_fleet_zd:h}/secret-drop.sh; _fleet_secret_mark; fi
 builtin source $_fleet_zd/before.zsh
 ZDOTDIR=$_fleet_user_zd
 [[ -r $ZDOTDIR/.zshenv ]] && builtin source $ZDOTDIR/.zshenv

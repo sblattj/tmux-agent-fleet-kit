@@ -16,6 +16,11 @@
 if [[ -n ${FLEET_LANE_TMUX_TMPDIR-} && ${TMUX_TMPDIR-} == $FLEET_LANE_TMUX_TMPDIR && ! -d $TMUX_TMPDIR ]]; then
   (umask 077; mkdir -p -- "$TMUX_TMPDIR") 2>/dev/null
 fi
+# issue #1209: the user's file may have loaded the keys this lane is not given; take them out again
+if [[ -n ${FLEET_SECRET_DROP-} ]]; then
+  (( ${+functions[_fleet_secret_drop]} )) || builtin source ${_fleet_zd:h}/secret-drop.sh
+  _fleet_secret_drop
+fi
 [[ $ZDOTDIR == $_fleet_zd ]] || _fleet_user_zd=$ZDOTDIR
 ZDOTDIR=$_fleet_zd
 if [[ ${FLEET_PR_SHIM:-1} != 0 || ${FLEET_TMUX_GUARD:-1} != 0 ]]; then  # string edit, not path=(...): under a user's `typeset -U path` an array

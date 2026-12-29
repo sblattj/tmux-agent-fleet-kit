@@ -76,7 +76,7 @@ if [ -n "$terms" ]; then
   done
   IFS=$old
 else
-  echo "PASS privacy: FLEET_PRIVACY_TERMS empty, name-list scan skipped"
+  echo "SKIPPED privacy: FLEET_PRIVACY_TERMS is not set, so NO NAME WAS LOOKED FOR (issue #1209)"
 fi
 
 list=${FLEET_PRIVACY_LIST:-${SCRUB_BLOCKLIST:-}}
@@ -84,7 +84,7 @@ if [ -z "$list" ] && [ -f "${HOME:-/nonexistent}/.config/scrub/blocklist.txt" ];
   list=$HOME/.config/scrub/blocklist.txt
 fi
 if [ -z "$list" ]; then
-  echo "PASS privacy: no local term list, list scan skipped"
+  echo "SKIPPED privacy: no local term list, so NO LIST ENTRY WAS LOOKED FOR (issue #1209)"
 elif [ ! -r "$list" ]; then
   printf 'FAIL privacy: local term list %s is not readable\n' "$list"; fails=$((fails + 1))
 else

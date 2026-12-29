@@ -13,10 +13,21 @@
 # FLEET_PR_SHIM=0 and FLEET_TMUX_GUARD=0 together leave PATH alone. This file prints nothing and sets no options.
 # Never a fleet shim (issue #687): another kit's copy (a lane started by an older launcher from that kit's lane) would
 # source itself forever and crash every bash.
+# issue #1209: the keys this lane is not given. A login shell's profile has run by now and may have loaded them, so all
+# go; any other shell keeps one it was given on purpose, whatever the user's own BASH_ENV sets.
+if [ -n "${FLEET_SECRET_DROP:-}" ]; then
+  _fleet_s=${BASH_SOURCE[0]:-${BASH_ENV:-}}
+  if [ -r "${_fleet_s%/*}/secret-drop.sh" ]; then
+    . "${_fleet_s%/*}/secret-drop.sh"
+    if ! shopt -q login_shell 2>/dev/null; then _fleet_secret_mark; fi
+  fi
+  unset _fleet_s
+fi
 if [ -n "${FLEET_USER_BASH_ENV:-}" ] && [ "$FLEET_USER_BASH_ENV" != "${BASH_ENV:-}" ] && [ -r "$FLEET_USER_BASH_ENV" ] &&
    case $FLEET_USER_BASH_ENV in */lib/pr-shim/bash-env.sh) false ;; *) true ;; esac; then
   . "$FLEET_USER_BASH_ENV"
 fi
+if [ -n "${FLEET_SECRET_DROP:-}" ] && declare -F _fleet_secret_drop >/dev/null; then _fleet_secret_drop; fi
 # issue #680: tmux uses /tmp when TMUX_TMPDIR is not a directory; a lane's private one may be gone since lane start
 if [ -n "${FLEET_LANE_TMUX_TMPDIR:-}" ] && [ "${TMUX_TMPDIR:-}" = "$FLEET_LANE_TMUX_TMPDIR" ] && [ ! -d "$TMUX_TMPDIR" ]; then
   (umask 077; mkdir -p "$TMUX_TMPDIR") 2>/dev/null

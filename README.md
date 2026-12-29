@@ -789,6 +789,8 @@ worker = "5m"
 | `idle_compact_min_context` | `100000` tokens | `[idle_compact_min_context]` with a role key or `default`: a session with a smaller context is left alone. At least 10000 |
 | `keep_warm` | none: no cache is kept warm | `[keep_warm]` with a role key (a desk, or `worker` for every lane): a duration from `5m` to `55m`, or `"off"`. `50m` is a good one. A Claude session of that role idle that long gets its prompt cache read once, by a throwaway copy ([Keep warm](#keep-warm), #1076). There is no `default` key: each role is named |
 | `keep_warm_turns` | `6` for a desk, `3` for lanes | `[keep_warm_turns]` with a role key or `default`: how many of those in a row, 1 to 24, until the session works again. A bad number switches the role's keep-warm off |
+| `secret_env` | none: a session gets every variable your shell exports | `[secret_env]` with `files`, `names`, `keep` and `mode`: the variables a session starts without ([Sessions without your secret keys](#sessions-without-your-secret-keys), #1209). Read at each start | `lib/fleet_secret_env.py` |
+| `secret_env_give` | none | `[secret_env_give]` with a role key, `default` or a folder in quotes: a list of names those sessions get all the same (#1209) | `lib/fleet_secret_env.py` |
 | `mcp_deny` | none: every MCP server the box configures | `[mcp_deny]` with a role key or `default`: a list of MCP server names (as Claude Code names them, such as `"oss-search"`) left out of that role's lanes. On Claude they go in the lane's `--settings` as `deniedMcpServers` (#920); a Codex or OpenCode worker starts with them switched off (#1135), and there `plugin:NAME:SERVER` also means `SERVER`. Kiro and agy lanes and the desks on the other CLIs don't read it. `fleet roles mcp-deny ROLE` prints the list. The fleet's own server (`fleet`, `plugin:fleet:fleet`) can't be listed: `fleet roles check` names the line and the launch ignores it | `lib/fleet_roles.py`, `bin/fleet` |
 | `keep_tools` | none: the kit's own trim of each Claude desk | `[keep_tools]` with a desk key (`route`, `decide`, `auth`, `outbox`, `inbox`) or `default`: a list of what to leave on for that desk, from `Workflow`, `ScheduleWakeup`, `ListAgents`, `Agent`, `advisor` and `skills` (the full skills listing), such as `outbox = ["Agent"]` (#920). Read at each start: run `fleet desks restart <DESK>` after a change. `fleet roles keep-tools ROLE` prints the list. A launch with `--env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0` or `--env SLASH_COMMAND_TOOL_CHAR_BUDGET=<chars>` wins too, and lasts across a reopen. A worker uses `keepTools` in its goal file instead | `lib/fleet_roles.py`, `bin/fleet` |
 
@@ -807,6 +809,31 @@ When a desk's `cron:` wake has not fired for 4 intervals (counted from its last 
 LAST-ACTIVE in `fleet tick`, which `wake`, `idle_park`, `fleet cleanup` and `fleet night` all read, is the lane's own (#401): now while a turn runs, else the newest of its launch and its CLI's session record (Claude's session status and subagent transcripts, the Codex rollout, the OpenCode server, the Kiro session, the agy transcript, an ACP lane's host status). tmux has one activity time for all panes of a window, so it is used only when those records can't say whether a turn runs; the lane then looks active rather than idle.
 
 `fleet roles show [--json]` prints the resolved settings per role and model and effort defaults per CLI. It flags a desk 1.0 retired that the `desks` line still names; `fleet update` takes those out once, and INBOX goes in for WATCH or LISTEN so the same desks start (#620). `fleet roles check` warns for a retired desk in the `desks` or `night_desks` line, naming who does its work now, and the file stays valid; the update takes them out of `night_desks` too, with no INBOX put in (#587). `fleet roles get SETTING [ROLE] [--cli C] [--source] [--why]` reads one setting, with its source and reason on request, and `fleet roles check` (or `fleet doctor roles`, which also prints the table) validates the file and fails (exit 1) with one `roles.toml:LINE: key KEY: why` line per bad key on a typo, an unknown key, a bad duration, `idle_park` for ROUTE, DECIDE or a worker, `expiry` for a desk other than AUTH, a `desks` list without ROUTE and DECIDE, or a `[compact]` threshold that is not an integer of at least 10000 (Claude: 67000, so its exported window reaches Claude's own 100000 minimum). `fleet doctor install` lists it as one item (`invalid` is a finding). A launch, `fleet desks up` or tick that finds a bad key ignores that key alone and warns once on stderr, naming each bad key with its line; every valid setting in the file still applies (#676). A bad or unknown table header drops the keys under it, `[register_renew]` without both `every` and `run` drops the table, and a file that can't be read (not UTF-8) gives the kit defaults. `fleet update` still refuses to run until the file is clean. The parser is a small TOML subset (tables, strings, integers, booleans, one-line string lists, comments) that runs on python 3.9+ without `tomllib`.
+
+### Sessions without your secret keys
+
+If your shell files export API keys, every session you start holds all of them, and so does every shell it opens. With this in roles.toml a session starts without them, and a job gets only the ones it names (#1209):
+
+```toml
+[secret_env]
+files = ["~/.config/acme/keys.sh"]     # every variable this file exports counts, one you add later too
+names = ["ACME_API_KEY"]               # more names
+keep = ["ACME_WORD_LIST"]              # exported there, but not secret
+
+[secret_env_give]
+auth = ["ACME_LOGIN_SEED"]             # a role, or default
+"~/work/shop" = ["ACME_API_KEY"]       # every session started in or under this folder
+```
+
+- **What it covers:** lanes, desks and probes on all five CLIs, in tmux and over ACP, and the shells they open later: `zsh -c`, `zsh -lc`, `bash -lc`, an interactive zsh, Claude's and Codex's shell snapshot, a tmux server of the lane's own. Your startup files still run there; the held-back names are taken out again after them. The kit's own background watchers start without them too.
+- **Give a job a key:** `fleet launch --key ACME_API_KEY ...` (repeatable). It adds to what the role and the folder give. Only the name is stored, so a reopen, a resume, a desk restart and a move to another CLI give the same one again; `--key none` forgets the stored names. `fleet reopen NAME --key ACME_API_KEY` adds one to a stopped or parked lane.
+- **Where the value comes from:** the lane asks your own login shell for it when it starts, so your shell files must set it. It goes over a pipe and is in no launch file, log, roster row or command line. `--env` refuses one of these names, because `--env` values are stored. Codex keeps its shell's variables in a file (`shell_snapshots`), so that is off for a Codex lane that was given a key.
+- **See it:** `fleet ls` and the launch line show `keys=NAME,...` for a lane that got some. `fleet keys` lists the names a session has and the ones held back. A misspelled name, or one your shell does not set, is said in one line at launch.
+- **When a tool misses one:** `fleet keys need NAME...` prints one line per missing key and exits 1, for a script to call first. A Claude lane also gets that line when a command's output names a held-back key. `fleet keys ask NAME --why TEXT` asks ROUTE.
+- **Turn it off:** `mode = "off"` under `[secret_env]`, or no table. A mistake in either table stops a start with the line to fix, so a typo never hands every key out. A file that can't be read (locked, say) counts with the names it had last time.
+- **Your own terminal keeps every key,** and so does a pane you open on the fleet's tmux server.
+
+This makes a leak less likely. It is not a wall: a session runs as you, so it can still read the file the keys come from. Not covered either: `bash -i`, `/bin/sh -l`, `env -i`, a command that sources your keys file itself, and a pane a lane opens on the fleet's own tmux server by naming its socket. For an interactive bash, end your `~/.bashrc` with `for k in $FLEET_SECRET_DROP; do unset "$k"; done`. An MCP server or CLI setup of yours that reads a key from the environment needs it named too.
 
 ### Claude account dialog
 
@@ -2922,6 +2949,8 @@ bash test/test_lifecycle_sides.sh           # side runs follow the parent: kille
 bash test/test_fleet.sh       # fleet launch (dry run + stub CLIs on a private tmux socket); run with FLEET_* unset
 bash test/test_roles.sh       # role files and launch wiring; run with FLEET_* unset
 bash test/test_launch_env.sh  # fleet launch --env, FLEET_STRIP_EXTRA, FLEET_PRELAUNCH_HOOK, env proof (issue #4); on macOS a bash-script stub is a SKIP with the reason, a hidden env on any other process FAILs env-unreadable
+bash test/test_secret_env.sh  # secret keys held back from a lane and every shell it opens, on each CLI; --key, by role, by folder, after a reopen; no value on disk or a command line (issue #1209)
+python3 test/test_secret_env.py  # the names a keys file exports, the [secret_env] settings and their mistakes (issue #1209)
 bash test/test_privacy.sh     # no personal data in the repo (FLEET_PRIVACY_TERMS=a|b adds names; a local list file, FLEET_PRIVACY_LIST or ~/.config/scrub/blocklist.txt, adds re:, literal and allow: lines and prints file:line, never the term; #769; an entry that can match fewer than 3 chars fails as SHORT list line N, #829; in a git checkout it scans tracked and untracked-not-ignored files only, #795)
 python3 -m unittest test/test_ci_concurrency.py   # CI concurrency (#341): a push to main never cancels or replaces another push's run; only a PR's newer run cancels its older one
 python3 -m unittest test/test_contracts.py   # four-desks contracts (WATCH, probe) and the watch|learn|probe dispatch

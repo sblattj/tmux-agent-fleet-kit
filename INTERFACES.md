@@ -6396,3 +6396,12 @@ Parts 4 to 6 below are how a launch uses the first two.
   and `tell` (`lane`, `route`) until each has heard it once. The probe is told to finish without the tool and to say in its report
   what it could not check. DECIDE gets no line about a probe's ask. The close and a yes take the same roster lock: the
   one that comes second is refused with the reason, also when it says `all` or a name that `all` covers.
+
+## Secret keys held back (lib/fleet_secret_env.py, issue #1209)
+
+- **Settings:** roles.toml `[secret_env]` (`files`, `names`, `keep`: lists; `mode`: `on` or `off`) and `[secret_env_give]` (key: a role, `default`, or a folder starting with `~` or `/`, in quotes; value: a list of names). A finding in either table, or a table name that looks like one, makes a launch exit 1 before anything starts.
+- **`plan --role R --dir D [--dry] [--key NAME]...`** prints `{"on", "drop", "given", "warn"}`: names only. `drop` goes on the lane script's `unset` line and in `FLEET_SECRET_DROP`; `given` in `FLEET_SECRET_GIVEN` (both split on blanks). `FLEET_SECRET_DROP_SH` is `lib/pr-shim/secret-drop.sh`.
+- **`fetch NAME...`** runs inside the lane script (`eval "$(...)"`) and prints `export NAME='value'` lines read from the person's login shell in a clean environment, 15 s at most (`FLEET_SECRET_ENV_TIMEOUT`). With no answer the lane keeps a value it already has.
+- **`lib/pr-shim/secret-drop.sh`** (bash and zsh): `_fleet_secret_mark` notes the held-back names a shell already has before its startup files run (`KEY=x zsh -lc ...`, a value given to that command); `_fleet_secret_drop` unsets the rest after them. The ZDOTDIR and BASH_ENV shims call both, also with `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0`. A bash login shell has no hook before its profile, so there all of them go.
+- **Records:** the roster row and `launch/<name>.launch.json` hold `keysAsked` (names from `--key`, read back at a resume, a reopen, a desk that starts over and a move) and `keys` (what the lane got). `$FLEET_STATE/secret-env-names.json` holds the names each file had at its last good read. None holds a value.
+- **`fleet keys`** (list), **`fleet keys need NAME...`** (exit 0, or 1 with one line per missing name), **`fleet keys ask NAME... --why TEXT`** (a `fleet send` to ROUTE). `hook` is Claude's PostToolUse and PostToolUseFailure hook for Bash.

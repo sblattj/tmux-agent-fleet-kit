@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- New sessions can start without your secret keys, and a job gets only the ones it names (fixes #1209). Name your keys file under `[secret_env]` in roles.toml. Lanes and desks on all five CLIs, and the shells they open, then start without what it exports.
+  - `fleet launch --key NAME` gives a lane one key, and `[secret_env_give]` gives them by role or by folder. A reopen or a move to another CLI gives the same ones again. Only names are stored, never a value.
+  - `fleet ls` shows which keys a lane got. `fleet keys` lists the names, `fleet keys need NAME` tells a script's user in one line which key is missing, and `fleet keys ask NAME --why TEXT` asks for one.
+  - Without the table, or with `mode = "off"`, nothing changes. A session can still read the keys file itself, so this makes a leak less likely and is not a wall.
+
+### Changed
+
+- `test/test_privacy.sh` says `SKIPPED` when `FLEET_PRIVACY_TERMS` is not set or there is no local term list, where it said `PASS` (refs #1209).
+- The stub CLIs of the tests write down only the variables a test asks for, not the whole environment (refs #1209).
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed
