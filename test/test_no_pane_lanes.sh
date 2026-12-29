@@ -103,11 +103,14 @@ run "$FLEET" send mv "run it with --dry-run first"; ok "saved wrong, send first:
 tt "saved wrong, send first: the wake went to the pane" bash -c 'printf "%s" "$1" | grep -q "tmux send-keys"' _ "$out"
 patch_row mv '{"transport":"acp"}'
 LC="$(dirname "$FLEET")/fleet-lifecycle"
-run env FLEET_TICK_READONLY=1 "$LC" tick --json --no-hooks; tt "a read-only tick repairs nothing" test "$(row mv transport)" = acp
-run "$LC" cleanup; tt "a cleanup dry run repairs nothing" test "$(row mv transport)" = acp
+run env FLEET_TICK_READONLY=1 "$LC" tick --json --no-hooks; ok "read-only tick"; tt "a read-only tick repairs nothing" test "$(row mv transport)" = acp
+run "$LC" cleanup; ok "cleanup dry run"; tt "a cleanup dry run repairs nothing" test "$(row mv transport)" = acp
 : > "$FLEET_STATE/pause.json"
-run "$LC" tick --json --no-hooks; tt "a paused tick repairs nothing" test "$(row mv transport)" = acp
-run "$FLEET" ls; tt "ls on a paused fleet repairs nothing" test "$(row mv transport)" = acp
+run "$LC" tick --json --no-hooks; ok "paused tick"; tt "a paused tick repairs nothing" test "$(row mv transport)" = acp
+run "$LC" handoff mv --check; tt "handoff --check repairs nothing" test "$(row mv transport)" = acp
+run "$LC" restore --help; tt "restore --help repairs nothing" test "$(row mv transport)" = acp
+run "$FLEET" ls; tt "a paused fleet's records are repaired, so stop works there" test "$(row mv transport)" = tmux
+patch_row mv '{"transport":"acp"}'
 rm -f "${FLEET_STATE:?}/pause.json"
 run "$FLEET" park --force --no-compact mv; ok "saved wrong, park first: park"
 tt "saved wrong, park first: the record is repaired" test "$(row mv transport)" = tmux

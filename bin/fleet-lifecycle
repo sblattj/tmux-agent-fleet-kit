@@ -3973,7 +3973,8 @@ cmd_cleanup() {
 sub=$1; shift
 # issue #1196: only before a command that writes anyway; tick repairs in cmd_tick, past its own read-only checks
 case $sub in
-  park|reopen|handoff|forget|retire|restore) case " $* " in *" --dry-run "*|*" --native-script "*) ;; *) roster_heal ;; esac ;;
+  park|reopen|handoff|forget|retire|restore)
+    case " $* " in *" --dry-run "*|*" --native-script "*|*" --check "*|*" --help "*|*" -h "*) ;; *) roster_heal ;; esac ;;
   cleanup) case " $* " in *" --apply "*) roster_heal ;; esac ;;
 esac
 case $sub in
