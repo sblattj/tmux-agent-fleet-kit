@@ -15,6 +15,7 @@ ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetshowhold.XXXXXX")
 S=showhold-$$
+export FLEET_STATE=$T/state FLEET_TMUX_SOCKET=$S  # on a Mac with the kit installed, a copy without its own is refused (#1140)
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap what outlives the tmux server
 cleanup() {
   local rc=$?

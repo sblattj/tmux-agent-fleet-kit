@@ -19,6 +19,7 @@ T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fleetshowhtml.XXXXXX")" && pwd -P)  # resol
 LOG=$T/log
 mkdir -p "$LOG" "$T/tmp" "$T/home" "$T/apps" "$T/bin"
 export FAKE_BROWSER_LOG=$LOG HOME=$T/home TMPDIR=$T/tmp FLEET_BROWSER_APP_DIRS=$T/apps
+export FLEET_STATE=$T/state FLEET_TMUX_SOCKET=showhtml-$$  # on a Mac with the kit installed, a copy without its own is refused (#1140)
 
 alive_pids() { [ -f "$LOG/pids" ] || return 0; while read -r p; do [ -n "$p" ] && kill -0 "$p" 2>/dev/null && printf '%s ' "$p"; done < "$LOG/pids"; return 0; }
 cleanup() {

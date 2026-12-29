@@ -16,6 +16,7 @@ FLEET=$ROOT/bin/fleet
 SHIM=$ROOT/lib/fleet-show-shim/tmux
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetshow.XXXXXX")
 S=show-$$ D1=showdesk1-$$ D2=showdesk2-$$ D3=showlaunch3-$$ D4=showlaunch4-$$
+export FLEET_STATE=$T/state FLEET_TMUX_SOCKET=$S  # on a Mac with the kit installed, a copy without its own is refused (#1140)
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {
   local rc=$?
@@ -114,7 +115,7 @@ printf 'REAL %s\n' "\$*" >> "$REALLOG"
 EOF
 chmod +x "$T/bin/realtmux"
 SLOG=$T/shim.log
-sh_run() { : > "$REALLOG"; : > "$SLOG"; FLEET_SHOW_REAL_TMUX=$T/bin/realtmux FLEET_SHOW_SHIM_LOG=$SLOG "$SHIM" "$@"; }
+sh_run() { : > "$REALLOG"; : > "$SLOG"; env -u FLEET_TMUX_SOCKET FLEET_SHOW_REAL_TMUX="$T/bin/realtmux" FLEET_SHOW_SHIM_LOG="$SLOG" "$SHIM" "$@"; }
 sh_run show -pv allow-passthrough
 t "shim control: a read (show -pv) reaches the real tmux" has "$(cat "$REALLOG")" "REAL show -pv allow-passthrough"
 for c in "set-option allow-passthrough on" "set -u allow-passthrough" "setw allow-passthrough on" "set-window-option allow-passthrough on" "-L x set-option -p allow-passthrough on" "-S /tmp/s set -g allow-passthrough all" "display -p hi ; set-option allow-passthrough on"; do
