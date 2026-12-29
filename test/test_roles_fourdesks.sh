@@ -47,7 +47,7 @@ t "control: resume mode takes --role route" bash -c 'test "$1" = 0 && printf "%s
 out=$(dry --cli claude --role probe --dir "$T" "$PROBE_ID" prompt hi); rc=$?
 t "--role probe on claude: read tools only, strict MCP with fleet-probe, its own lane settings (#704)" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -qF -- "--tools Read,Grep,Glob,WebFetch --strict-mcp-config" && printf "%s" "$2" | grep -qF fleet_probe.py && printf "%s" "$2" | grep -q "^## settings .*/launch/.*\.settings\.json" && printf "%s" "$2" | grep -q "FLEET_ROLE=probe "' _ "$rc" "$out"
 DONE_ID=$(FLEET_ROLE=decide "$ROOT/bin/fleet-probe" start acme/gadget --what "roles test" 2>/dev/null | awk '/^PROBE-REQUEST/{print $2}')
-FLEET_ROLE=decide "$ROOT/bin/fleet-probe" report --id "$DONE_ID" --nothing >/dev/null 2>&1
+FLEET_ROLE=decide "$ROOT/bin/fleet-probe" report --id "$DONE_ID" --nothing --summary "nothing to do" >/dev/null 2>&1
 out=$(dry --cli claude --role probe --dir "$T" "$DONE_ID" prompt hi); rc=$?
 t "#86: a probe that already reported ($DONE_ID, done) is refused at launch (exit 1)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL role probe needs a registered probe: probe $3 is done"' _ "$rc" "$out" "$DONE_ID"
 out=$(dry --cli claude --role worker --dir "$T" N1 prompt hi)

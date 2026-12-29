@@ -11,13 +11,15 @@
 #   fleet probe stalled [--apply]              probes with no progress for 10 min; --apply (ROUTE) parks them
 #   fleet probe stats [--json] | status        running now, today, per hour/day/target, with token counts
 #   fleet probe fyi <text> [--target T]        pass an fyi to ROUTE alone (logged decidedBy decide:probe)
-#   fleet probe report --id ID --found|--nothing [--summary S] [--quote Q]... [--answer TEXT]   close a probe
+#   fleet probe report --id ID --found|--nothing --summary S [--quote Q]... [--answer TEXT]   close a probe; a
+#                                              missing or malformed field is refused and changes nothing (#1190)
 #   fleet probe git-log|git-show|git-diff|git-blame|git-grep|git-fetch|gh-get|ci-status|read --id ID ...   the read verbs
 #   whosaid live follow --agent | fleet probe hear [--config F] [--plain]   WATCH: a call line naming a PR, ticket,
 #                                              build or repo sends DECIDE one PROBE-ASK (per target per call, capped);
 #                                              a problem line with no target sends ROUTE one problem PROBE-REQUEST (#144)
 #   fleet probe start <repo>... --problem TEXT [--heard L --speaker S --clock C]   WATCH/DECIDE: queue a problem probe
 #   fleet probe report ... --solutions JSON    up to 3 {fix, quotes, cost}: DECIDE's call shows fix 1..N, no, nuke
+#                                              (a problem probe with --found needs it; '[]' = no fix)
 #   fleet probe call tick | status [CALL_ID] [--json] | findings [CALL_ID] [--unopened] [--json]   probes INBOX starts
 #                                              from a live call (live-nudge.json "inboxProbes": true; #493)
 #   fleet probe call open FINDING_ID | start ITEM_ID   DECIDE: open a finding / start an item its call left unstarted

@@ -1186,6 +1186,167 @@ class TestMcp(Base):
         self.assertEqual(P.row("probe-1")["status"], "done")
 
 
+class TestReportFields(Base):
+    """A probe's report with a missing or malformed field is sent back with the reason and changes nothing."""
+
+    FIX = {"fix": "raise the job timeout", "quotes": ["timeout-minutes: 45"], "cost": "small"}
+
+    def lane(self, problem=False, reply_to=None):
+        self.as_role("decide")
+        if problem:
+            pid, line = P.start_problem(["acme/platform"], "timeout: nightly", "nightly timed out")
+        elif reply_to:
+            self.lanes()
+            self.as_role("route")
+            pid, line = P.start("acme/widget", what="which commit?", reply_to=reply_to)
+        else:
+            pid, line = P.start("acme/t%d" % (len(P.rows()) + 1))
+        self.assertIn("PROBE-REQUEST", line)
+        self.as_role("probe", pid)
+        return pid
+
+    def mcp(self, **args):
+        out = P.mcp_call("probe_report", args)
+        return out["isError"], out["content"][0]["text"]
+
+    def cli(self, *args):
+        err, out = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stderr", err), mock.patch("sys.stdout", out):
+            rc = P.main(["report"] + list(args))
+        return rc, out.getvalue() + err.getvalue()
+
+    def untouched(self, pid):
+        self.assertEqual(P.row(pid)["status"], "queued", pid)
+        self.assertEqual(mesh.decisions(), [])
+        self.assertFalse([t for who in ("ROUTE", "DECIDE", "worker-7") for t in inbox(who)
+                          if t.startswith(("PROBE-DONE", "PROBE-ANSWER"))])
+        self.assertFalse([r for r in logrows() if r.get("action") in ("probe-found", "probe-nothing")])
+        self.assertTrue(os.path.isdir(P.scratch(pid)))
+
+    def test_found_takes_yes_or_no_in_every_spelling(self):
+        for val, want in ((True, True), ("true", True), ("True", True), (" YES ", True), ("yes", True), (1, True),
+                          ("1", True), (False, False), ("false", False), ("False", False), ("no", False),
+                          ("NO", False), (0, False), ("0", False)):
+            pid = self.lane()
+            err, text = self.mcp(found=val, summary="s")
+            self.assertFalse(err, (val, text))
+            self.assertIs(P.row(pid)["found"], want, val)
+            self.assertEqual(bool(P.row(pid)["callId"]), want, val)
+
+    def test_found_that_is_not_yes_or_no_is_sent_back(self):
+        pid = self.lane()
+        for val in (None, "", "maybe", "nothing", "false.", 2, [], ["true"], {}, 1.5):
+            err, text = self.mcp(found=val, summary="s")
+            self.assertTrue(err, val)
+            self.assertIn("found", text)
+            self.untouched(pid)
+        err, text = self.mcp(summary="s")
+        self.assertTrue(err)
+        self.assertIn("found", text)
+        self.untouched(pid)
+        self.assertFalse(self.mcp(found=False, summary="s")[0])  # the same probe may send it again
+
+    def test_an_empty_or_non_text_summary_is_sent_back(self):
+        pid = self.lane()
+        for found in (True, False):
+            for val in (None, "", " \n ", 5, ["a"], {"a": 1}):
+                err, text = self.mcp(found=found, summary=val)
+                self.assertTrue(err, (found, val))
+                self.assertIn("summary", text)
+                self.untouched(pid)
+        rc, text = self.cli("--id", pid, "--nothing")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("summary", text)
+        self.untouched(pid)
+        self.assertEqual(self.cli("--id", pid, "--nothing", "--summary", "quiet")[0], 0)
+
+    def test_a_summary_over_lines_is_joined(self):
+        pid = self.lane()
+        self.assertFalse(self.mcp(found=False, summary="one\ntwo  three")[0])
+        self.assertEqual(P.row(pid)["summary"], "one two three")
+
+    def test_a_waiting_lane_gets_a_real_answer(self):
+        pid = self.lane(reply_to="worker-7")
+        for val in (None, "", "  \n", ["x"], {"a": 1}, 0):
+            err, text = self.mcp(found=False, summary="s", answer=val)
+            self.assertTrue(err, val)
+            self.assertIn("answer", text)
+            self.untouched(pid)
+        rc, text = self.cli("--id", pid, "--nothing", "--summary", "s")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("answer", text)
+        self.untouched(pid)
+        self.assertFalse(self.mcp(found=False, summary="s", answer="searched app.py for retry: nothing")[0])
+        self.assertEqual(len([t for t in inbox("worker-7") if t.startswith("PROBE-ANSWER")]), 1)
+
+    def test_each_fix_needs_a_fix_line_a_quote_and_a_cost(self):
+        pid = self.lane(problem=True)
+        bad = [("fix", [dict(self.FIX, fix=" ")]), ("quote", [dict(self.FIX, quotes=[])]),
+               ("quote", [dict(self.FIX, quotes=["  "])]), ("quote", [{"fix": "f", "cost": "c"}]),
+               ("quote", [dict(self.FIX, quotes=5)]), ("cost", [dict(self.FIX, cost="")]),
+               ("cost", [{"fix": "f", "quotes": ["q"]}]), ("fix", [self.FIX, "x"]), ("solutions", "raise it"),
+               ("solutions", {"fix": "f"}), ("solutions", 3)]
+        for word, sols in bad:
+            err, text = self.mcp(found=True, summary="s", solutions=sols)
+            self.assertTrue(err, sols)
+            self.assertIn(word, text, sols)
+            self.untouched(pid)
+        rc, text = self.cli("--id", pid, "--found", "--summary", "s", "--solutions", json.dumps([{"fix": "f"}]))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("quote", text)
+        self.untouched(pid)
+        err, text = self.mcp(found=True, summary="s", solutions=[self.FIX])
+        self.assertFalse(err, text)
+
+    def test_a_problem_probe_that_found_something_gives_fixes_or_says_no_fix(self):
+        pid = self.lane(problem=True)
+        for val in (None, ""):
+            err, text = self.mcp(found=True, summary="s", solutions=val)
+            self.assertTrue(err, val)
+            self.assertIn("no fix", text)
+            self.untouched(pid)
+        for val in ([], "no fix", "None", "[]"):
+            pid = self.lane(problem=True) if P.row(pid)["status"] == "done" else pid
+            err, text = self.mcp(found=True, summary="s", solutions=val)
+            self.assertFalse(err, (val, text))
+            dec = [d for d in mesh.decisions() if d["id"] == P.row(pid)["callId"]][0]
+            self.assertEqual([o["text"] for o in dec["options"]], ["yes", "no", "nuke"])
+
+    def test_the_cli_takes_no_fix(self):
+        pid = self.lane(problem=True)
+        rc, text = self.cli("--id", pid, "--found", "--summary", "s", "--solutions", "[]")
+        self.assertEqual(rc, 0, text)
+
+    def test_nothing_found_needs_no_quotes_or_fixes(self):
+        """An honest nothing-found report is never refused, whatever a CLI puts in the fields it has nothing for."""
+        for extra in ({}, {"quotes": []}, {"solutions": []}, {"solutions": None}, {"solutions": ""},
+                      {"solutions": "none"}, {"solutions": [{"fix": ""}]}, {"quotes": None, "url": ""},
+                      {"quotes": "", "answer": ""}):
+            for problem in (False, True):
+                pid = self.lane(problem=problem)
+                err, text = self.mcp(found=False, summary="searched the repo for the timeout: nothing", **extra)
+                self.assertFalse(err, (extra, problem, text))
+                self.assertIs(P.row(pid)["found"], False)
+
+    def test_one_quote_as_text_stays_one_quote(self):
+        pid = self.lane()
+        self.assertFalse(self.mcp(found=True, summary="s", quotes="timeout-minutes: 45")[0])
+        dec = [d for d in mesh.decisions() if d["id"] == P.row(pid)["callId"]][0]
+        self.assertIn('Quotes: "timeout-minutes: 45"', dec["question"])
+        self.assertNotIn('"t" / "i"', dec["question"])
+
+    def test_the_tool_and_the_briefs_let_a_refused_report_be_sent_again(self):
+        spec = [t for t in P.MCP_TOOLS if t[0] == "probe_report"][0]
+        self.assertEqual(spec[2]["required"], ["found", "summary"])
+        self.assertIn("sent back", spec[1])
+        for problem in (False, True):
+            pid = self.lane(problem=problem)
+            with open(P.brief_path(pid)) as f:
+                brief = f.read()
+            self.assertNotIn("exactly once", brief)
+            self.assertIn("sent back", brief)
+
+
 class TestCli(Base):
     def run_cli(self, *a, **extra):
         env = {k: v for k, v in os.environ.items() if k != "FLEET_PROBE_ALLOW_UNVERIFIED"}

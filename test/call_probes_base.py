@@ -176,11 +176,12 @@ class Base(live.TestLiveIntake):
         return {k: v["state"] for k, v in self.items(fleet).items()}
 
     def report(self, pid, *args, fleet=None, want=0, crash=0):
-        return self.fleet_cmd("probe", "report", "--id", pid, *(args or ("--nothing",)), fleet=fleet, role="probe",
+        return self.fleet_cmd("probe", "report", "--id", pid, *(args or ("--nothing", "--summary", "Nothing found")),
+                              fleet=fleet, role="probe",
                               name=pid, want=want, crash=crash)
 
     def found(self, pid, summary="The cache is never emptied", **kw):
-        return self.report(pid, "--found", "--summary", summary, "--quote", "cache = {}", **kw)
+        return self.report(pid, "--found", "--summary", summary, "--quote", "cache = {}", "--solutions", "[]", **kw)
 
     def tokens(self, **by_owner):
         """The probe credentials: {owner: reference}."""

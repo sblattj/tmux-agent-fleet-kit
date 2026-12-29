@@ -210,6 +210,10 @@ Note (2026-12-01, issue #230): LISTEN now owns the call source (`lib/listen_sour
 is used, what a branch holds. The row stores `replyTo` and `queuedBy`. The probe passes `answer` to `probe_report`, and
 the engine (never the probe, which still has no mesh write tools) sends `PROBE-ANSWER <id> <target> ...` to that lane,
 then `PROBE-DONE ... answered=<lane>` to ROUTE. Found work still opens the yes/no/nuke call; the answer is not a TASK.
+A report is checked as it comes in (#1190): `found` is yes or no, the summary is not empty, a probe with a reply-to
+gives an answer, and each solution has a fix line, a quote and a cost (a problem probe that found something gives
+solutions or `[]` for no fix). A refused report says why, changes nothing and may be sent again. A probe that
+found nothing needs no quotes and no fixes.
 `--reply-to` is ROUTE or a worker lane on the roster, never a desk, a probe or `NAME@FLEET`, so an answer never
 goes over the relay. ROUTE probes only an `owner/repo` the human accepted (a lane's question can't pick another repo
 or borrow its owner's probe token). Only a probe with a reply-to sends `PROBE-ANSWER`.

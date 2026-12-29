@@ -61,6 +61,29 @@ class Starting(Base):
         self.assertEqual(len(self.got("ROUTE", "PROBE-REQUEST")), 12)
         self.assertEqual(len({r["id"] for r in self.rows()}), 12)
 
+    def test_a_bad_report_of_a_call_probe_is_sent_back(self):
+        """By command line and by tool: nothing changes, the text "false" is a no, and it may be sent again."""
+        self.call("Look at acme/widget#1")
+        self.tick()
+        pid = self.rows()[0]["id"]
+
+        def tool(**args):
+            msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "probe_report", "arguments": args}}
+            out = self.fleet_cmd("probe", "serve", role="probe", name=pid, text=json.dumps(msg) + "\n").stdout
+            return json.loads(out)["result"]
+        r = self.report(pid, "--nothing", want=None)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("summary", r.stdout + r.stderr)
+        for args in ({"found": "maybe", "summary": "s"}, {"found": True, "summary": " "}):
+            self.assertTrue(tool(**args)["isError"], args)
+        self.assertEqual(self.rows()[0]["status"], "queued")
+        self.assertFalse(self.got("DECIDE", "CALL-FINDING") + self.got("ROUTE", "PROBE-DONE"))
+        self.assertFalse(tool(found="false", summary="nothing wrong with it")["isError"])
+        self.assertIs(self.rows()[0]["found"], False)
+        self.assertFalse(self.got("DECIDE", "CALL-FINDING"))
+        self.assertEqual(self.got("ROUTE", "PROBE-DONE"), ["PROBE-DONE %s found=no call=-" % pid])
+
     def test_parallel_setting(self):
         self.call("Look at acme/widget#1", "Look at acme/widget#2", "Look at acme/widget#3")
         self.tick(inboxProbesParallel=2)

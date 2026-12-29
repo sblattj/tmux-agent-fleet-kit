@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A probe's report is checked when it comes in (fixes #1190). The text "false" is now a no, where it counted as found and opened a call.
+  - A report is sent back with the reason when `found` is not yes or no, the summary is empty, a lane is waiting and there is no answer, or a fix lacks its line, a quote or a cost. A problem probe that found something gives fixes, or `[]` for no fix.
+  - A refused report changes nothing and may be sent again. A probe that found nothing needs no quotes and no fixes.
+  - `fleet probe report` now needs `--summary`.
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed
