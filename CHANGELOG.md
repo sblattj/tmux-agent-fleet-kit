@@ -5,9 +5,9 @@
 ### Fixed
 
 - Four older faults in the code that keeps your calls (fixes #1191).
-  - An empty answer or an empty "answered elsewhere" report no longer closes a call. `fleet decisions doctor --apply` opens a call again that the desk had closed with no answer.
-  - `fleet decisions doctor --apply` no longer crashes when a desk item and its call have different ids and only the item knows both. It joins them when the same lane asked, and otherwise only reports the item.
-  - After the doctor gave a call a new id, an answer that DECIDE logged under the old id still counts as yours. It has to be the newest line about that call, with the same words and time, and the old id must belong to no other call.
+  - An empty answer or an empty "answered elsewhere" report no longer closes a call. `fleet decisions doctor --apply` opens a call again that was closed with no answer.
+  - `fleet decisions doctor --apply` no longer crashes when a desk item and its call have different ids and only the item knows both. It joins them when the same lane asked the same question, and otherwise only reports the item.
+  - After the doctor gave a call a new id, an answer that DECIDE logged under the old id still counts as yours. Both ids must have asked the same question for the same lane, the call must not have changed since, and the line must be the newest one about that call.
   - `fleet decisions recent` and the page's list of answered calls no longer crash on a damaged saved answer. They list the call as damaged and say what can't be read.
 
 ## v1.0.52 (2026-12-29)

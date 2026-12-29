@@ -498,6 +498,8 @@ failure or a timeout is `503 source_failed`, and then the draft may be snoozed a
 
 `{"decisions": [{"id", "at", "date", "pick", "kind", "question", "answer", "asker", "summary", "options"}]}`, newest first, 20
 by default. `summary` and `options` (#996) are as on a call, the options as they were when it was answered.
+An answer that is saved damaged has `pick` and `kind` `"damaged"`, an empty `answer`, and `damaged`: what can't be read. One
+with no readable date comes last, also past the limit.
 Feature: `decisions-recent`.
 
 ### `GET /api/v1/relay/messages?limit=<n>`

@@ -27,6 +27,7 @@ import fleet_watch_repos as watch_repos  # noqa: E402
 
 mesh, DESK = TD.mesh, TD.DESK
 SAID, AT = "a: alone", "2026-12-20T10:00:00Z"
+OTHER = "Delete the old staging database now?"
 
 
 class Base(TD.Base):
@@ -68,7 +69,7 @@ class Empty(Base):
             if only_desk:
                 self.desk_only()
             for verb in ("elsewhere", "answer"):
-                for words in ("", "   ", "\t\n"):
+                for words in ("", "   ", "\t\n", "\u200b"):
                     with self.subTest(verb=verb, words=words, only_desk=only_desk):
                         p = self.sh([DESK, verb, "Q2", words])
                         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -104,13 +105,39 @@ class Empty(Base):
         self.assertTrue(any("ghost Q2 left for repair" in a for a in doctor.apply()[1]))
         self.assertEqual(self.rows()["Q2"]["status"], "open")
         self.desk_only()
-        for answer in ("", None, 5):
-            with self.subTest(answer=answer):
-                self.edit_desk("Q2", answer=answer)
-                _, actions, find, _ = doctor.apply()
-                self.assertTrue(any("unrowed Q2 left for repair" in a for a in actions), actions)
-                self.assertNotIn("Q2", self.rows())
-                self.assertEqual([u["id"] for u in find["unrowed"]], ["Q2"])
+        _, actions, find, _ = doctor.apply()
+        self.assertTrue(any("unrowed Q2 left for repair" in a for a in actions), actions)
+        self.assertNotIn("Q2", self.rows())
+        self.assertEqual([u["id"] for u in find["unrowed"]], ["Q2"])
+
+    def test_the_doctor_opens_what_an_empty_report_closed_before(self):
+        for only_desk in (False, True):
+            for answer in ("", None):
+                with self.subTest(only_desk=only_desk, answer=answer):
+                    self.tearDown()
+                    self.setUp()
+                    if only_desk:
+                        self.desk_only()
+                    else:
+                        self.edit_row("Q2", status=mesh.ELSEWHERE, answer=answer, answeredAt=AT)
+                        self.assertEqual([b["id"] for b in doctor.scan()["blank"]], ["Q2"])
+                    self.edit_desk("Q2", status=mesh.ELSEWHERE, answer=answer, answeredAt=AT)
+                    self.log({"id": "Q2", "at": AT, "asker": "lane-a", "verbatim": "", "kind": mesh.ELSEWHERE,
+                              "by": mesh.ELSEWHERE})
+                    _, actions, find, _ = doctor.apply()
+                    self.assertTrue(any("Q2 open again" in a for a in actions), actions)
+                    self.assertTrue(doctor.clean(find), find)
+                    self.assertEqual((self.item()["status"], self.rows()["Q2"]["status"]), ("open", "open"))
+                    self.assertIn("Q2", self.open_ids())
+
+    def test_the_doctor_never_opens_a_blank_copy_whose_words_are_saved(self):
+        self.edit_desk("Q2", status="answered", answeredAt=AT)
+        self.log({"id": "Q2", "at": AT, "asker": "lane-a", "verbatim": SAID, "by": mesh.desk_name(), "caller": "decide"})
+        self.assertTrue(any("ghost Q2 left for repair" in a for a in doctor.apply()[1]))
+        self.assertEqual(self.item()["status"], "answered")
+        self.edit_row("Q2", status="answered", answer="", answeredAt=AT)
+        self.assertTrue(any("blank Q2 left for repair" in a for a in doctor.apply()[1]))
+        self.assertEqual(self.rows()["Q2"]["status"], "answered")
 
 
 class TwoIds(Base):
@@ -132,7 +159,11 @@ class TwoIds(Base):
                 self.assertEqual(self.item()["status"], self.rows()["Q2"]["status"])
 
     def test_an_item_that_names_another_lanes_call_or_a_taken_one_is_only_reported(self):
-        cases = {"another asker": lambda: self.edit_desk("Q2", id="Q900", aliases=["Q2"], **{"from": "lane-z"}),
+        def claim(**fields):
+            return lambda: self.edit_desk("Q2", id="Q900", aliases=["Q2"], **fields)
+
+        cases = {"another asker": claim(**{"from": "lane-z"}), "a prefix of the asker": claim(**{"from": "lane"}),
+                 "another question": claim(question=OTHER), "other options": claim(options=["x", "y"]),
                  "taken": self.add_second_item}
         for name, prepare in cases.items():
             with self.subTest(name):
@@ -155,13 +186,16 @@ class TwoIds(Base):
 
 
 class OldId(Base):
+    desk = {}
+
     def line(self, **more):
         return dict({"id": "Q900", "at": AT, "asker": "lane-a", "verbatim": SAID, "relayedTo": [],
                      "by": mesh.desk_name(), "caller": "decide"}, **more)
 
     def renamed(self, *lines):
         """The desk recorded the answer under Q900, then the doctor joined it with the store's Q2."""
-        self.edit_desk("Q2", id="Q900", short="docs (mesh Q2)", status="answered", answer=SAID, answeredAt=AT)
+        self.edit_desk("Q2", **dict({"id": "Q900", "short": "docs (mesh Q2)", "status": "answered", "answer": SAID,
+                                     "answeredAt": AT}, **self.desk))
         self.log(*(lines or [self.line()]))
         self.assertTrue(any("twin Q900 -> Q2" in a for a in doctor.apply()[1]))
         row = self.rows()["Q2"]
@@ -174,11 +208,46 @@ class OldId(Base):
     def fresh(self):
         self.tearDown()
         self.setUp()
+        self.desk = {}
 
     def test_the_answer_counts_under_the_new_id(self):
         row = self.renamed()
         self.assertEqual(watch_repos._authentic(row), (True, mesh.desk_name()))
         self.assertEqual(mesh.old_id_answer_line(row)["id"], "Q900")
+
+    def test_an_answer_to_another_question_never_counts(self):
+        """The doctor joins these on the label alone, as before; the answer isn't one to the question the call holds."""
+        for name, desk, line in (("another question", {"question": "May I fix the typo, once mesh Q2 is settled?"}, {}),
+                                 ("other options", {"options": ["yes", "no"]}, {}),
+                                 ("an asker with a longer name", {"from": "lane-ab"}, {}),
+                                 ("a line of another asker", {}, {"asker": "lane-b"}),
+                                 ("a line with no asker", {}, {"asker": None})):
+            with self.subTest(name):
+                self.fresh()
+                self.desk = desk
+                self.renamed(self.line(**line))
+                self.assertFalse(self.yes())
+                decisions.register_call("Q2", "task-candidate", task={"eid": "probe:p1", "ref": "o/r#1"})
+                out = [r for r in decisions.forward_answered() if r["id"] == "Q2"]
+                self.assertEqual([(r.get("unverified"), r["forwarded"]) for r in out], [(True, False)])
+
+    def test_a_call_revised_or_reopened_after_the_answer_never_counts(self):
+        mesh.call_tool("decision_revise", {"from": "lane-a", "id": "Q2", "why": "new facts", "options": [
+            "alone, and drop the old docs (rec) (downside: gone)", "bundle (downside: later)"]})
+        self.renamed()
+        self.assertFalse(self.yes())
+        self.fresh()
+        self.renamed()
+        self.assertTrue(self.yes())
+        mesh.update_decision("Q2", lambda row: mesh.reopen_decision(row, why="taken back", by="x"))
+        doctor.apply()
+        self.assertFalse(self.yes())
+
+    def test_a_lane_cannot_claim_an_old_id_for_its_own_call(self):
+        self.log(self.line(id="Q800"))
+        cid = mesh.append_decision({"from": "lane-a", "question": OTHER, "status": "answered", "answer": SAID,
+                                    "answeredAt": AT, "aliases": ["Q800"], "sameCallIds": ["Q800"]})["id"]
+        self.assertFalse(watch_repos._authentic(mesh.get_decision(cid))[0])
 
     def test_a_task_call_answered_under_the_old_id_is_taken_as_the_desks(self):
         self.renamed()
@@ -289,14 +358,47 @@ class Damaged(Base):
 
     def test_damaged_delivery_does_not_take_the_page_down(self):
         lines = self.answer_both()
-        for value in (5, ["x"], {"lane-a": 1}):
-            with self.subTest(value=value):
+        for key, value in (("delivery", 5), ("delivery", ["x"]), ("delivery", {"lane-a": 1}), ("relayedTo", 5),
+                           ("relayedTo", [5]), ("copiedTo", "lane-a")):
+            with self.subTest(key=key, value=value):
                 with open(mesh.decisions_log_path(), "w") as f:
-                    f.write("".join(json.dumps(dict(r, delivery=value) if r["id"] == "Q2" else r) + "\n" for r in lines))
+                    f.write("".join(json.dumps(dict(r, **{key: value}) if r["id"] == "Q2" else r) + "\n" for r in lines))
                 words = {r["id"]: r for r in decisions.called_list()}["Q2"]["verbatim"]
-                self.assertIn("damaged: delivery", words)
+                self.assertIn("damaged: " + key, words)
                 self.assertTrue(words.startswith(lines[-1]["verbatim"]), words)
                 self.assertEqual({r["id"]: r["pick"] for r in decisions.recent()}, {"Q1": "b", "Q2": "a"})
+
+    def test_a_damaged_call_row_is_still_named(self):
+        self.answer_both()
+        self.edit_goal_items(lambda items: [i for i in items if i["id"] != "Q2"])
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path) as f:
+            rows = [json.loads(line) for line in f]
+        with open(path, "w") as f:
+            f.write("".join(json.dumps(dict(r, answer=5) if r["id"] == "Q2" else r) + "\n" for r in rows))
+        rows = {r["id"]: r for r in decisions.recent()}
+        self.assertEqual((rows["Q2"]["pick"], rows["Q1"]["pick"]), ("damaged", "b"))
+
+    def test_damaged_desk_items_and_reports_do_not_take_the_page_down(self):
+        self.answer_both()
+        with open(mesh.reports_path(), "w") as f:
+            f.write('{"id": ["Q2"], "ok": true}\n')
+        for bad in ({"id": ["Q3"]}, {"id": {"a": 1}, "status": "open"}, {"id": "Q3", "question": 5}, {"id": "Q3", "relayTo": 5}):
+            with self.subTest(bad):
+                self.edit_goal_items(lambda items: [i for i in items if i["id"] in ("Q1", "Q2")]
+                                     + [dict({"status": "answered", "answer": "a"}, **bad)])
+                self.assertEqual({r["id"] for r in decisions.called_list()}, {"Q1", "Q2"})
+                self.assertLessEqual({"Q1", "Q2"}, {r["id"] for r in decisions.recent()})
+                json.dumps(decisions.snapshot())
+                decisions.find(OTHER)
+
+    def edit_goal_items(self, change):
+        with open(self.goal) as f:
+            goal = json.load(f)
+        key = "openCalls" if "openCalls" in goal else "openForHuman"
+        goal[key] = change(goal[key])
+        with open(self.goal, "w") as f:
+            json.dump(goal, f)
 
     def test_a_torn_line_is_named_even_past_the_limit(self):
         self.answer_both()

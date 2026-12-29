@@ -248,7 +248,7 @@ def latest_log():
 def latest_reports():
     out = {}
     for rec in mesh._parse_lines(mesh.reports_path()):
-        if rec.get("id"):
+        if rec.get("id") and isinstance(rec["id"], str):
             out[rec["id"]] = rec
     return out
 
@@ -308,8 +308,11 @@ def all_calls():
     alias = {a: d["id"] for d in rows for a in (d.get("aliases") or [])}  # issue #58: old desk ids
     for g in goal_items():
         gid = g.get("id")
-        if not gid:
+        if not gid or not isinstance(gid, str):
             continue
+        if not isinstance(g.get("question") or "", str) or not isinstance(g.get("relayTo") or [], list):
+            g = dict(g, question=str(g.get("question") or ""),  # damaged: one item never takes the lists down
+                     relayTo=g["relayTo"] if isinstance(g.get("relayTo"), list) else [])
         gid = alias.get(gid, gid)
         c = calls.get(gid)
         if c is None:
@@ -409,7 +412,7 @@ def _rev_rows():
     """Issue #60: id -> the row that carries rev/revisions (decisions.jsonl first, then the desk's copy)."""
     rows = {}
     for g in goal_items():
-        if g.get("id"):
+        if g.get("id") and isinstance(g["id"], str):
             rows[g["id"]] = g
     for d in mesh.decisions():
         rows[d["id"]] = d
@@ -791,7 +794,7 @@ def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_m
     if forwarded:
         rec_extra["forwarded"] = orch
     rec_extra.update(extra or {})
-    goal_open = {g.get("id") for g in goal_items() if g.get("status") == "open"}
+    goal_open = {g.get("id") for g in goal_items() if g.get("status") == "open" and isinstance(g.get("id"), str)}
     for i in ids:
         if marked is not None and marked.get("answerDelivery"):
             mesh.record_answer_delivery_log(marked, delivery, rec_extra, locked=True)
@@ -1365,9 +1368,10 @@ def find(text):
     logs = latest_log()
     entries = mesh.answer_log()
     for g in goal_items():
-        if g.get("id") in seen or g.get("status") not in ("answered", "answered-elsewhere"):
+        if not isinstance(g.get("id"), str) or g["id"] in seen or g.get("status") not in (
+                "answered", "answered-elsewhere"):
             continue
-        q = mesh._norm(g.get("question"))
+        q = mesh._norm(str(g.get("question") or ""))
         if want and (q == want or want in q or q in want):
             try:
                 if mesh.decision_write_target(g["id"], g) is not None:
@@ -1406,7 +1410,8 @@ def _damaged_line(line):
     if delivery is not None and not (isinstance(delivery, dict) and all(
             isinstance(v, str) or v is None for v in delivery.values())):
         bad.append("delivery")
-    return bad
+    return bad + [key for key in ("relayedTo", "copiedTo") if line.get(key) is not None and not (
+        isinstance(line[key], list) and all(isinstance(v, str) for v in line[key]))]
 
 
 def recent(limit=20):
@@ -1431,7 +1436,7 @@ def recent(limit=20):
         seen.add(row.get("id"))
 
     def add(row, lg):
-        bad = [key for key in _damaged_line(lg) if key != "delivery"]
+        bad = [key for key in _damaged_line(lg) if key in ("at", "verbatim", "kind")]
         bad += [key for key in ("answer", "answeredAt", "answerKind", "question", "from")
                 if row.get(key) is not None and not isinstance(row[key], str)]
         if bad:
@@ -1481,6 +1486,9 @@ def recent(limit=20):
             add_damaged(g, str(exc))
             continue
         add(g, logs.get(g["id"]) or {})
+    for cid in mesh._with_decisions(lambda _rows, bad: mesh.damaged_decision_ids(bad), write=False, with_damage=True):
+        if cid in logs and cid not in seen:
+            add_damaged({"id": cid, "answeredAt": logs[cid].get("at")}, "the call's own line can't be read")
 
     def num(cid):
         m = re.match(r"^[A-Za-z]*(\d+)$", str(cid or ""))

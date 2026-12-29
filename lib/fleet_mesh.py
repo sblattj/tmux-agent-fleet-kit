@@ -207,8 +207,8 @@ def answer_signed(line, row=None):
 
 
 def blank_answer(answer):
-    """True for an answer with no words in it: empty, only spaces, missing or not text."""
-    return not isinstance(answer, str) or not answer.strip()
+    """True for an answer with no words in it: empty, only spaces or characters nobody sees, missing or not text."""
+    return not isinstance(answer, str) or not any(c.isprintable() and not c.isspace() for c in answer)
 
 
 def check_answer_words(did, answer):
@@ -218,18 +218,22 @@ def check_answer_words(did, answer):
 
 def old_id_answer_line(row):
     """The signed log line of the answer `row` holds when it was logged under the call's old id, before `fleet
-    decisions doctor` gave it the id it has now. None unless all of it fits: the id belongs to no other call, the line is
-    the newest one about this call under any of its ids, and its words and time are those of the answer."""
+    decisions doctor` gave it the id it has now. None unless all of it fits: the doctor saw that both ids asked the same
+    thing (`sameCallIds`), the call was never revised or reopened, the id belongs to no other call, the line is the
+    newest one about this call under any of its ids, and its asker, words and time are those of the answer."""
     answer, times = row.get("answer"), (row.get("answeredAt"), row.get("givenAt"))
     ids = _decision_identities(row)
     log = answer_log()
     if (row.get("status") != "answered" or blank_answer(answer) or row.get("answerAmendment")
+            or _revisions().current_rev(row) != 1 or row.get("revisions") or row.get("earlierAnswers")
             or log.unresolved_damage(row)):  # a torn later line may be a change to it
         return None
     line = next((rec for rec in reversed(log.rows)
                  if rec.get("id") in ids and not rec.get("action") and not rec.get("retry")), None)
-    if (line is None or line["id"] == row["id"] or "amend" in line or line.get("verbatim") != answer
-            or not isinstance(line.get("at"), str) or line["at"] not in times or not answer_signed(line, row)):
+    known = row.get("sameCallIds")
+    if (line is None or line["id"] == row["id"] or not isinstance(known, list) or line["id"] not in known
+            or not line.get("asker") or line["asker"] != row.get("from") or "amend" in line
+            or line.get("verbatim") != answer or not isinstance(line.get("at"), str) or line["at"] not in times or not answer_signed(line, row)):
         return None
     old = line["id"]
 
@@ -7330,6 +7334,7 @@ def _answered_parent(rows, did):
 
 def append_decision(rec, *, desk_item=None, join=False, notice=False):
     """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
+    rec.pop("sameCallIds", None)  # only the doctor writes it (issue #1191)
     identified = join and not rec.get("id") and _decision_identified(rec)
     checked_at = None
     checked = []
