@@ -396,7 +396,7 @@ To tune a skill on one host without forking it, write `${FLEET_CONFIG_DIR:-~/.co
 
 ## Regrounding on every source before recommending
 
-The kit skill `regrounding-on-every-source-before-recommending` (`fleet:regrounding-on-every-source-before-recommending` in Claude Code) is for the moment before a recommendation: a call's rec, a plan, a draft. Its helper, `fleet reground`, is read-only and prints to stdout only:
+The kit skill `regrounding-on-every-source-before-recommending` (`fleet:regrounding-on-every-source-before-recommending` in Claude Code) is for the moment before a recommendation: a call's rec, a plan, a draft. Its helper, `fleet reground`, reads and prints a report (in a lane it also notes that it ran, see below):
 
 - **Sources:** every source the box has set up, each with its freshness (newest item, age, `STALE` past its rule), and `UNREADABLE <name>: <reason>` for any it could not read. No source is skipped silently.
 - **Open calls:** each one, flagged `ANSWERED-ELSEWHERE` when the decisions log, a source item or an earlier answered call with the same question already answers it, or `CITES-CLOSED` when it mentions a call that is no longer open. A store it could not read shows `NOT READ`, never an empty list.
@@ -415,7 +415,13 @@ Sources and people live only in the skill's local add-on (`fleet skills path reg
 - **People:** a name or `{name, spellings, lookup, timeout}`; the lookup runs with `{query}` set to the area and its match words when no read item quotes them.
 - `fleet reground sources --check` lists every source, on or off, and reads each one now.
 
-It never answers a call, approves or sends a draft, posts, or writes a file.
+It never answers a call, approves or sends a draft, or posts. The one file it writes is a note that the whole report ran in a lane.
+
+**A recommendation from INBOX, AUTH or OUTBOX needs it** (#1195). These three desks can open a call with a recommended option only when `fleet reground` ran in that desk's own lane in the last 60 minutes. Otherwise `decision_open` and `fleet decisions ask` refuse, write nothing, and say what to do: run it, or ask without a recommendation. A call without one always goes through, and so do other lanes' calls, a revised call and the calls the kit opens itself. `reground_check = "off"` in `roles.toml` turns the check off.
+
+- The check knows that the report ran, not that the desk read it or that the recommendation follows from it. A recommendation written only in the question's words isn't seen.
+- The note is `$FLEET_STATE/reground/<lane>.json` with the time and the `--topic` words. `sources`, `check-quote` and `--help` don't count, nor does a report that failed.
+- OUTBOX on Codex runs its shell in a sandbox that can't write the note, so there it asks without a recommendation.
 
 ## Browser and Monitor requirements
 
@@ -774,6 +780,7 @@ worker = "5m"
 | `artifact_tool` | `off` | `on`: Claude lanes and desks load the Artifact tool; `off` starts them without it, about 8k tokens less per session ([Artifact tool](#artifact-tool-fleet-artifact-tool), #976). Read at each launch, reopen, move and desk start | `lib/fleet_artifact_tool.py`, `bin/fleet` |
 | `decide_was_this_you` | `on` | DECIDE asks once, "was this you?", in one more doubtful case; `off`: not in that one (#1093). Read at each answer | `lib/fleet_mesh.py` |
 | `pr_merge_check` | `off` | `on`: a PR lane needs your grant for a PR before it merges it or pushes to the branch it merges into ([Holding PR lanes to your grant](#holding-pr-lanes-to-your-grant), #1110). Read at each command, so a change counts at once | `lib/fleet_pr_merge_check.py`, `lib/fleet_role_guard.py` |
+| `reground_check` | `on` | INBOX, AUTH and OUTBOX can open a call with a recommended option only when `fleet reground` ran in their lane in the last 60 minutes; `off`: no check ([Regrounding](#regrounding-on-every-source-before-recommending), #1195). Read at each call | `lib/fleet_reground_record.py`, `lib/fleet_mesh.py` |
 | `tmux_rgb` | `off` | `on`: 24-bit color for xterm-256color viewers (mosh, Blink) on tmux older than 3.6 or attaches that don't use `fleet remote`'s line: `fleet desks up` appends `xterm-256color:RGB` to the fleet server's `terminal-features` once and marks it `@fleet-rgb`. A fleet tmux server of its own (`FLEET_TMUX_SOCKET`) only. An entry you set stays yours; `off` takes out only the kit's, and with the key unset there is no `terminal-features` call (#855) | `lib/fleet_tmux_rgb.py`, `bin/fleet-desks` |
 | `claude_fullscreen` | `on` | every Claude lane and desk starts in Claude Code's fullscreen mode, over your own Claude settings; `off` leaves it to them ([Claude in fullscreen, and tmux's mouse](#claude-in-fullscreen-and-tmuxs-mouse), #1071). Read at each launch, reopen, move and desk start | `bin/fleet` |
 | `claude_background_ms` | `2000` | a Claude lane or desk moves a shell command that runs longer than this many milliseconds to the background and hears when it ends; at least 2000, or `"off"` ([Slow commands in the background](#slow-commands-in-the-background), #1099) | `lib/fleet_claude_defaults.py` |
@@ -2889,6 +2896,7 @@ bash test/test_installs.sh    # installers against a throwaway HOME with stubbed
 bash test/test_rules_scope.sh # rules scope lanes: no home config loads the rules; Claude worker and desk launches, Codex profiles, OpenCode, Kiro and agy agents carry them; refresh back and forth; doctor; uninstall
 bash test/test_link.sh        # install --link (Antigravity), the git-tracked skills-dir guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
 bash test/test_plugin.sh      # the fleet plugin files, install/claude.sh's plugin step (managed settings.json, old skill copies, no or hung claude), the cdp pin step, skill names (FLEET_LIVE_PLUGIN=1: claude plugin validate and a live init)
+python3 test/test_reground_before_rec.py # INBOX, AUTH and OUTBOX need a fleet reground of the last hour to open a call with a rec: every way in, what is never refused, the lane's note, the switch (#1195)
 python3 -m unittest test.test_reground # fleet reground: unreadable sources named, calls answered elsewhere, no invented views, hands-off drafts, no writes, sources by config alone, works/fails/hangs, lookups, check-quote (#818); NEWEST vs --topic views (#838), clipped quotes (#839), unknown-key warnings (#840)
 bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)
 python3 test/test_route_trim_moved.py # ROUTE's role trim: every sentence of the longer text is where test/fixtures/route_trim/moved-rules.tsv says, the guards stay in the role, and each heading of the detail file has a role line that names it

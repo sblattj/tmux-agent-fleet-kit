@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- INBOX, AUTH and OUTBOX can open a call with a recommended option only when `fleet reground` ran in their own lane in the last 60 minutes (fixes #1195). Otherwise the call is refused, nothing is written, and the refusal says what to do: run it, or ask without a recommendation.
+  - A call without a recommendation always goes through. Other lanes, a revised call and the calls the kit opens itself are not checked.
+  - `fleet reground` now leaves one small file per lane, `$FLEET_STATE/reground/<lane>.json`, with the time and the topic.
+  - `reground_check = "off"` in `roles.toml` turns it off.
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """fleet reground: read every source before recommending (issue #818). Read-only, stdout only.
+After a whole report in a lane, bin/fleet notes that it ran (lib/fleet_reground_record.py, issue #1195).
 
 The helper of the regrounding-on-every-source-before-recommending skill. It reads every source the box has set up,
 each with its freshness, and names every source it could not read. It rechecks every open call (answered in the

@@ -1537,7 +1537,7 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
         args["summary"] = summary
     if follow_up_to:
         args["followUpTo"] = follow_up_to
-    res = mesh.t_decision_open(args)
+    res = mesh.lane_decision_open(args)
     out.write(res + "\n")
     out.flush()
     did = re.match(r"opened (Q\d+)", res).group(1)
