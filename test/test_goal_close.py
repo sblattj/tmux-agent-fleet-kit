@@ -225,7 +225,8 @@ class Closes(Base):
                 self.assertNotIn("already", self.closed(self.close()))
                 self.assertIn(SAID, self.inbox()[-1]["text"])
 
-    def test_a_relayed_report_counts_only_for_its_own_fleet(self):
+    def test_a_report_to_another_fleet_is_found_by_its_id(self):
+        """The outbox has only the fleet's name of that day, so a report sent there by hand is sent again."""
         pub = lambda c: base64.b64encode(c * 32).decode()
         with open(os.path.join(self.state, "relay.json"), "w") as f:
             json.dump({"self": {"name": "home", "key_file": os.path.join(self.T, "none")},
@@ -256,6 +257,12 @@ class Closes(Base):
             cfg = json.load(f)
         cfg["renamed_peers"]["alpha"] = {"new": "gamma"}
         cfg["peers"]["gamma"] = cfg["peers"].pop("alpha")
+        with open(relay, "w") as f:
+            json.dump(cfg, f)
+        self.assertIn("already", self.closed(self.close()))
+        # Another fleet takes the name the row has.
+        cfg["peers"]["alpha"] = cfg["peers"].pop("beta")
+        del cfg["renamed_peers"]["alpha"]
         with open(relay, "w") as f:
             json.dump(cfg, f)
         self.assertIn("already", self.closed(self.close()))
@@ -398,7 +405,11 @@ class ClosesNothing(Base):
                   {"evidence": "2 failed"}, {"evidence": "2 failed, 7 passed"}, {"evidence": "7 passed, 2 failed"},
                   {"evidence": "FAILED tests/test_x.py::test_a"}, {"evidence": "FAIL check_a: KeyError"},
                   {"evidence": "FAIL - 3 of 9"}, {"evidence": "ran it", "result": "FAIL check_a"},
-                  {"evidence": "ran it", "status": "waiting"}):
+                  {"evidence": "ran it", "status": "waiting"}, {"evidence": "ran it", "result": "1 failed in 0.52s"},
+                  {"evidence": "ran it", "result": "8 passed, 2 failed in 3.1s"}, {"evidence": "1 failed in 0.52s"},
+                  {"evidence": "ran it", "result": "2 failed tests"}, {"evidence": "ran it", "result": "3 errors found"},
+                  {"evidence": "FAILED tests/test_x.py::test_a - KeyError\n1 failed, 8 passed in 2.10s"},
+                  {"evidence": "FAILED 3 of 9, 6 passed"}):
             with self.subTest(e):
                 d = self.complete()
                 d["done"][2] = dict({"gate": "G1-tests"}, **e)
@@ -412,7 +423,8 @@ class ClosesNothing(Base):
                   {"evidence": {"cmd": "pytest", "status": 0}}, {"status": 0}, {"result": "3 failures fixed, 30 passed"},
                   {"result": "fixed 2 failing tests, all 30 pass"}, {"result": "2 failed at base, 0 now"},
                   {"evidence": "failed (as expected) at base, passes now"}, {"result": "not a single failure"},
-                  {"evidence": "FAIL before the fix, PASS after"}, {"evidence": "2 failed before, 0 after"}, {"evidence": "Waiting.tsx at 9eab79c6, pushed"},
+                  {"evidence": "FAIL before the fix, PASS after"}, {"evidence": "2 failed before, 0 after"},
+                  {"evidence": "Waiting.tsx at 9eab79c6, pushed"},
                   {"evidence": {"log": "a.txt", "failed": 0}}, {"evidence": 30, "result": "10 failed before, 0 failed now"}):
             with self.subTest(e):
                 d = self.complete()
