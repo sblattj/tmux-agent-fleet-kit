@@ -186,8 +186,17 @@ class DeadDesk(Jobs):
         print("verdict the session recorded in its own config dir: rc=%d %r" % (rc, out))
         self.assertEqual((rc, self.row()), (1, self.dead_row))
         self.assertIn("its session %s runs in pid %d" % (SID, other), out)
-        record.write_text(record.read_text()[:20])
-        rc, out = self.adopt("--pid", str(self.job))
+        self.end(other)
+        record.unlink()
+
+        # Every adopt on this machine reads the folder a running process names, and one record that can't be read refuses
+        # them all: the other parts of this file run at the same time. So only this adopt sees the damaged one, as its ~/.claude.
+        home = self.root / "cut" / ".claude"
+        (home / "sessions").mkdir(parents=True)
+        _, other = self.job_with("cut")
+        record = home / "sessions" / ("%d.json" % other)
+        record.write_text('{"pid": %d, "sessi' % other)
+        rc, out = self.adopt("--pid", str(self.job), HOME=str(home.parent))
         print("verdict a record that can't be read: rc=%d %r" % (rc, out))
         self.assertEqual((rc, self.row()), (1, self.dead_row))
         self.assertIn("the session record of pid %d can't be read" % other, out)

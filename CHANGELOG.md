@@ -19,11 +19,6 @@
   - One copy is made before each change. A burst of quick writes never pushes out what stood before it.
   - `fleet outbox backups` lists them. `fleet outbox restore COPY` shows what one would bring back; `--apply` does it.
   - A restore joins a copy into the live list, and the live row wins. Nothing it brings back can be sent without a new card and a new typed send.
-- The kit can send an email through your own Gmail account, on your own `send NUMBER` for its card (refs #1003). Off by default, and nothing changes until you turn it on in outbox.json.
-  - The card shows the account, every To and Cc address, the subject, the text and whether it is a reply. A change of any of them needs a new card and a new `send NUMBER`.
-  - One approval makes one request. It counts as sent only when that same email is found in Sent; anything unsure is unclear, asks you, and is never tried again by itself.
-  - When Gmail refuses the email, nothing went out and the draft needs a new card and a new `send NUMBER`.
-  - Bcc and attachments are refused when the draft is added. docs/design/outbox-desk.md, "Email through Gmail", says how to turn it on.
 - README, "Two fleets on one machine": the four settings that keep a second fleet of the same user apart, with an example to copy, and what both share (fixes #1137).
 - An agy lane or desk in tmux now asks the same role guard as Claude before each tool call (refs #436). A command its role denies is refused on its own, inside a compound command and in `sh -c`, and so are a desk's file writes and edits.
   - Lanes that already run get it at their next start. `fleet doctor` names the ones without it.
@@ -87,6 +82,11 @@
   - Measured on one box: a probe's first request, its question included, is about 12,300 tokens on Claude instead of 33,000, and about 3,800 on OpenCode instead of 13,000. Yours depend on how long your home files are.
 - A probe's brief asks it to say, next to every "not found", what it searched, where and with which pattern (#1130).
 - An opt-in live test for asked-for tools, to run before a release (fixes #1170): `FLEET_TOOLS_LIVE=1 test/test_tools_live.sh --cli claude`, `codex` or `opencode`. Real lanes that lack a tool ask for it, get it and go on, and a lane that gets no yes stays without it. It says for each step how many tries passed.
+- The kit can send an email through your own Gmail account, on your own `send NUMBER` for its card (refs #1003). Off by default, and nothing changes until you turn it on in outbox.json.
+  - The card shows the account, every To and Cc address, the subject, the text and whether it is a reply. A change of any of them needs a new card and a new `send NUMBER`.
+  - One approval makes one request. It counts as sent only when that same email is found in Sent; anything unsure is unclear, asks you, and is never tried again by itself.
+  - When Gmail refuses the email, nothing went out and the draft needs a new card and a new `send NUMBER`.
+  - Bcc and attachments are refused when the draft is added. docs/design/outbox-desk.md, "Email through Gmail", says how to turn it on.
 
 ### Changed
 
