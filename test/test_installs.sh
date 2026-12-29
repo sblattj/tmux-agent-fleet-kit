@@ -720,7 +720,7 @@ eq "kiro roles (fixture dir) exits 0" "$rc" 0
 check "kiro roles: fixture prompt is exactly the role and fleet_call text" jq -e \
   --rawfile p "$fx/gamma.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" \
   '.name == "fleet-gamma" and .prompt == ($p + $s)' "$h/.kiro/agents/fleet-gamma.json"
-check "kiro roles: restricted role cannot list, describe or call the shared wrapper" python3 - "$h/.kiro" <<'PY'
+check "kiro roles: restricted role cannot list, describe or call the shared wrapper" env HOME="$h" FLEET_STATE="$h/state" FLEET_TMUX_SOCKET=insttest-$$ python3 - "$h/.kiro" <<'PY'
 import json
 from pathlib import Path
 import subprocess
