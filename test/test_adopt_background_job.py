@@ -80,6 +80,9 @@ class AdoptBackgroundJob(LivingBase):
         # that no server runs at the test's socket; no server is started here
         self.env["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="abj.", dir="/tmp")
         self.addCleanup(shutil.rmtree, self.env["TMUX_TMPDIR"], True)
+        # adopt looks at the Claude folder of every running process, also of one that has it in the fleet's real records:
+        # a work copy may only look there
+        self.env["FLEET_REAL_RECORDS"] = "read"
         (self.root / "bin").mkdir()
         self.cli = str(self.root / "bin" / "claude")
         os.symlink(stub_python(), self.cli)

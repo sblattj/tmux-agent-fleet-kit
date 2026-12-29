@@ -211,7 +211,7 @@ class DeadDesk(Jobs):
                 self.assertEqual(rc, 1, out)
                 command = NAMED.search(out).group(1)
                 print("verdict desk %s: the refusal names %r" % (name, command))
-                self.assertTrue(command.startswith("FLEET_DECIDE=%s fleet " % name), command)
+                self.assertTrue(command.startswith("FLEET_DECIDE=%s fleet " % name), out)
                 rc, out = self.as_who("human", *named(out), FLEET_DECIDE=name)
                 self.assertEqual(rc, 0, out)
                 rc, out = self.in_job([FLEET, "outbox", "preview", "d1"], FLEET_DECIDE=name)

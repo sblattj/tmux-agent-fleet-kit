@@ -102,10 +102,23 @@ if part:
 HANG = 'sleep 300 &\necho $! >> "$FIXTURE/pids"\necho $$ >> "$FIXTURE/pids"\nwait\n'
 
 
+def removed(folder, wait=20):
+    """Remove a test's folder. A send leaves a detached helper of the mesh (an unread watch) that can still write its log
+    or lock there while the folder goes, so try again until it is empty."""
+    due = time.monotonic() + wait
+    while True:
+        try:
+            return folder.cleanup()
+        except OSError:
+            if time.monotonic() > due:
+                raise
+            time.sleep(.1)
+
+
 class LivingBase(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="outbox-living-")
-        self.addCleanup(folder.cleanup)
+        self.addCleanup(removed, folder)
         self.root = Path(folder.name)
         self.state = self.root / "state"
         self.state.mkdir()
