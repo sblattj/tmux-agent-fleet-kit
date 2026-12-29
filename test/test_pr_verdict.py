@@ -384,12 +384,12 @@ class Verdict(unittest.TestCase):
             "    gq: api graphql --input -\n    any: '!gh pr review \"$@\"'\n    cm: '!gh pr review \"$1\" --comment -b \"$2\"'\n"
             "    mine: '!gh pr list --search \"review-requested:@me\" --json url | jq -r \".[].url\"'\n    last: \'pr review -a\'\n"
             "    sub: '!bash -c \"gh pr review $1 --approve\"'\n    out: '!echo \"$(gh pr review $1 --approve)\"'\n"
-            "    tick: '!echo \"`gh pr review $1 --approve`\"'\n    say2: '!bash -c \"gh pr comment $1 -b ok\"'\n# a comment\nbrowser:\n")
+            "    quoted: '!echo \"`gh pr review $1 --approve`\"'\n    say2: '!bash -c \"gh pr comment $1 -b ok\"'\n# a comment\nbrowser:\n")
         for args in (("ok", "1"), ("rv", "1", "-a"), ("multi", "1"), ("q", "1"), ("two", "1"), ("last", "1"),
                      ("post", "event=APPROVE"), (*R, "last", "1")):
             with self.subTest(args=args):
                 self.refused(args, "no recorded yes")
-        for args in (("sh1", "1"), ("any", "1", "-a"), ("sub", "1"), ("out", "1"), ("tick", "1")):
+        for args in (("sh1", "1"), ("any", "1", "-a"), ("sub", "1"), ("out", "1"), ("quoted", "1")):
             with self.subTest(args=args):
                 self.refused(args, "an alias for a shell command", "Run that `gh` command itself")
         self.refused(("in",), "no recorded yes", text='{"event":"APPROVE"}')
