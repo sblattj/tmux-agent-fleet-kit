@@ -3970,6 +3970,7 @@ cmd_cleanup() {
 
 [ $# -ge 1 ] || usage
 sub=$1; shift
+case " $* " in *" --dry-run "*) ;; *) roster_heal ;; esac
 case $sub in
   tick) cmd_tick "$@" ;;
   park) cmd_park "$@" ;;

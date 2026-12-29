@@ -301,6 +301,7 @@ test_migration_v1.py	119.1
 test_move_cli.sh	52.4
 test_night_mode.sh	29.2
 test_no_host_tick.py	10.2
+test_no_pane_lanes.sh	60.0
 test_opencode_fresh.sh	54.3
 test_opencode_idle.py	14.3
 test_opencode_late_session.sh	77.7

@@ -79,6 +79,15 @@ roster_merge() { # name json-patch: shallow-merge the patch into the row (a null
   roster_update --arg n "$1" --argjson p "$2" '.[$n] = ((.[$n] // {}) + $p)'
 }
 
+# A lane an older kit moved out of tmux and back kept transport "acp" beside its new pane: it listed as dead, and stop
+# and wakes went to an ACP host that isn't there. A row with no pane is the only kind a no-pane launch writes, so a
+# row with both is a tmux lane. Nothing is written when no row is wrong, and a failed write never fails the command.
+roster_heal() {
+  local bad='(.value | type) == "object" and .value.transport == "acp" and .value.pane != null'
+  [ -s "$ROSTER" ] && jq -e "any(to_entries[]; $bad)" "$ROSTER" >/dev/null 2>&1 || return 0
+  (roster_update "with_entries(if $bad then .value.transport = \"tmux\" else . end)") >/dev/null 2>&1 || true
+}
+
 roster_del() { # name: drop the row
   roster_update --arg n "$1" 'del(.[$n])'
 }
