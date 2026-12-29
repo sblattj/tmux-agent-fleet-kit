@@ -268,8 +268,7 @@ def status(r, m, journal):
     # An adapter receipt settles its own send, not a separate press reported during it.
     if r.get("duringSend") and not r.get("answer") and m.get("sentBy") in ("outbox", "reconciled"):
         return HELD
-    if (m.get("state") == "sent" and r.get("attempt") and m.get("approval") not in (None, r["attempt"])
-            and r["attempt"] in [x["approval"] for x in ob.living.unsettled(journal, r["id"])]):
+    if sent_by_other(r, m) and r["attempt"] in [x["approval"] for x in ob.living.unsettled(journal, r["id"])]:
         return HELD if r.get("answer") != NOT_SENT else WATCH  # another try of it went out; nobody has settled this one
     if m.get("state") == "sent" and (current(r, m) or r.get("attempt") and m.get("approval") == r["attempt"]):
         return WATCH if older_sent(r, m) else ENDED
@@ -444,11 +443,15 @@ def everything(d, journal=None):
     return rows + derived(d, rows, journal), journal
 
 
+def sent_by_other(r, m):
+    """The draft is sent by another try than the one this hold is about."""
+    return bool(m and m.get("state") == "sent" and r.get("attempt") and m.get("approval") not in (None, r["attempt"]))
+
+
 def labels(r, m):
     """The card labels that answer this hold; the first is the one to type. A draft shown again keeps the older ones. Once
     the draft is sent by another try, only the hold's own card answers it."""
-    apart = m and m.get("state") == "sent" and r.get("attempt") and m.get("approval") not in (None, r["attempt"])
-    now = ob.desk.label(card_of(m)) if m and current(r, m) and not (apart and ob.desk.label(r["card"])) else None
+    now = ob.desk.label(card_of(m)) if m and current(r, m) and not (sent_by_other(r, m) and ob.desk.label(r["card"])) else None
     return list(dict.fromkeys(x for x in (now, ob.desk.label(r["card"])) if x))
 
 
@@ -866,7 +869,8 @@ def cmd_hold_answer(a):
 
         def takes(x):  # his last word counts, so `sent N` also answers a hold he ended, and `not sent N` one he called sent
             return status(x, m, journal) in ((HELD, WATCH) if a.answer == SENT else (HELD,)) or (
-                a.answer == NOT_SENT and called_sent(x) and not ((m or {}).get("state") == "sent" and current(x, m)))
+                a.answer == NOT_SENT and called_sent(x)
+                and (sent_by_other(x, m) or not ((m or {}).get("state") == "sent" and current(x, m))))
         if not r or not takes(r):
             raise ob.Fail("hold-answer: that hold of %s is over; nothing changed" % a.id)
         same = bool(m) and current(r, m)
@@ -1159,7 +1163,7 @@ def answered_labels(d, journal):
         sent = m.get("state") == "sent"
         if not ob.desk.label(r["card"]) or at is None or ob.now() - at > KEEP:
             continue
-        recorded = called_sent(r) and sent and current(r, m)
+        recorded = called_sent(r) and sent and current(r, m) and not sent_by_other(r, m)
         if (r.get("answer") == NOT_SENT and status(r, m, journal) == WATCH and not sent
                 or called_sent(r) and (not recorded or m.get("sentBy") in ob.BY_WORD)):
             out.append({"hold": r["key"], "id": r["id"], "label": ob.desk.label(r["card"]), "number": r["card"].get("number"),

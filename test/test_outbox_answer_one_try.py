@@ -149,6 +149,18 @@ class OneTry(LivingBase):
         self.other_is_open(this)
         self.same_text_waits()
 
+    def test_a_number_takes_back_only_its_own_sent(self):
+        this = self.two()
+        self.hold_other()
+        self.answer(this, "sent")
+        number = self.first["number"] + 50
+        self.typed("sent %d" % number)
+        self.typed("not sent %d" % number)
+        self.assertEqual((self.row("a")["state"], self.row("a")["approval"]), ("sent", this))
+        self.assertIsNone(self.ends()[this])
+        rows = {r["key"]: r for r in json.loads((self.odir / "holds.json").read_text())}
+        self.assertEqual(rows["k-other"].get("answer"), "not-sent")
+
     def test_taking_back_sent_undoes_the_try_that_was_answered(self):
         this = self.two()
         self.hold_other()
