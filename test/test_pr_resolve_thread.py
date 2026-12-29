@@ -2,9 +2,11 @@
 """`fleet pr-grant resolve-thread` (issue #1193): the real command and the real gh shim, with a stand-in for GitHub."""
 from contextlib import closing
 import copy
+import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -24,13 +26,20 @@ NEVER = "a-lane-with-no-pr"
 # shim's own read right before the send ("again", the same answer unless the test sets another) and the send ("resolve").
 # Each of them can wait (hold).
 GRAPHQL = r'''
+def under_way():
+    """A send has its receipt: the read comes from the gh shim's check."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    db = sqlite3.connect(os.path.join(os.environ["FLEET_STATE"], "pr-grants.sqlite3"), timeout=10)
+    since = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    return db.execute("SELECT count(*) FROM actions WHERE outcome = 'started' AND at > ?", (since,)).fetchone()[0]
+
+
 if sys.argv[1:3] == ["api", "graphql"] and not any("mergeQueue" in a for a in sys.argv):
     fields = dict(a.split("=", 1) for a in sys.argv if "=" in a)
     assert fields["owner"] == "example-lab" and os.environ["GH_OWNER"] == "example-lab"
     writes = "mutation" in fields["query"]
-    log = Path(os.environ["REQUESTS"])
-    read = '["GET", "graphql"'
-    stage = "resolve" if writes else "again" if log.exists() and log.read_text().count(read) % 2 else "thread"
+    stage = "resolve" if writes else "again" if under_way() else "thread"
     with Path(os.environ["REQUESTS"]).open("a") as f:
         print(json.dumps(["RESOLVE" if writes else "GET", "graphql", fields["thread"]]), file=f)
     if cfg.get("hold") == stage:
@@ -57,8 +66,9 @@ def comment(author=OURS, state="SUBMITTED"):
 
 def node(comments=None, **changes):
     rows = [comment()] if comments is None else comments
-    return dict({"__typename": "PullRequestReviewThread", "id": THREAD, "isResolved": False, "viewerCanResolve": True,
-                 "pullRequest": {"number": 12, "state": "OPEN", "fullDatabaseId": "34", "repository": {"nameWithOwner": "Example-Lab/fixture"}},
+    return dict({"__typename": "PullRequestReviewThread", "id": THREAD, "isResolved": False, "viewerCanResolve": True, "resolvedBy": None,
+                 "pullRequest": {"number": 12, "state": "OPEN", "fullDatabaseId": "34",
+                                 "repository": {"nameWithOwner": "Example-Lab/fixture"}},
                  "comments": {"totalCount": len(rows), "pageInfo": {"hasNextPage": False}, "nodes": rows}}, **changes)
 
 
@@ -189,6 +199,7 @@ class ResolveThread(Box, unittest.TestCase):
         self.grant()
         self.set_pr(state="closed")
         self.refused("PR has closed")
+        self.assertNotIn("active", self.run_fleet("pr-grant", "status", PR).stdout, "as with `pr-grant run`, the grant ends")
 
     # ---- a change between the look and the act
     def test_a_handover_between_the_look_and_the_act_is_refused(self):
@@ -248,7 +259,8 @@ class ResolveThread(Box, unittest.TestCase):
             "another viewer": bad(("data", "viewer", "databaseId"), THEIRS),
             "viewer true": bad(("data", "viewer", "databaseId"), True),
             "no PR": bad(n + ("pullRequest",), None),
-            "PR closed": bad(n + ("pullRequest", "state"), "CLOSED"), "PR state unknown": bad(n + ("pullRequest", "state"), KeyError), "resolved unknown": bad(n + ("isResolved",), None),
+            "PR number no number": bad(n + ("pullRequest", "number"), float("inf")), "PR closed": bad(n + ("pullRequest", "state"), "CLOSED"), "PR state unknown": bad(n + ("pullRequest", "state"), KeyError),
+            "resolved unknown": bad(n + ("isResolved",), None),
             "may resolve unknown": bad(n + ("viewerCanResolve",), KeyError),
             "may not resolve": bad(n + ("viewerCanResolve",), False),
             "no comments": bad(c, None), "no comment": bad(c + ("nodes",), []), "null comment": bad(c + ("nodes",), [None]),
@@ -305,13 +317,95 @@ class ResolveThread(Box, unittest.TestCase):
         self.resolve(error="unknown")
         self.assertEqual([r[1] for r in self.log()], ["unknown"])
         self.assertIn("fleet pr-grant resolve-thread %s %s" % (PR, THREAD), self.lanes("brief", lane=AUTHORED).stdout)
-        self.thread(isResolved=True, viewerCanResolve=False)
+        self.thread(isResolved=True, viewerCanResolve=False, resolvedBy={"databaseId": OURS})
         self.assertEqual(self.resolve()["outcome"], "succeeded")
         self.assertEqual((len(self.mutations()), [r[1] for r in self.log()]), (1, ["succeeded"]))
         self.thread()  # somebody opened it again: a new send, with a receipt of its own
         self.responses["resolve"] = good
         self.resolve()
         self.assertEqual((len(self.mutations()), [r[1] for r in self.log()]), (2, ["succeeded"] * 2))
+
+    def unclear(self):
+        good = self.responses["resolve"]
+        self.responses["resolve"] = ""
+        self.resolve(error="unknown")
+        self.responses["resolve"] = good
+
+    def test_a_lost_answer_is_settled_after_a_stop_or_a_reply_too(self):
+        """Settling sends nothing, so what stops a send does not stop it."""
+        self.grant()
+        self.unclear()
+        self.run_fleet("pr-grant", "stop", PR)
+        self.thread([comment(), comment(THEIRS)], isResolved=True, resolvedBy={"databaseId": OURS})
+        self.assertEqual(self.resolve()["outcome"], "succeeded")
+        self.assertEqual((len(self.mutations()), [r[1] for r in self.log()]), (1, ["succeeded"]))
+
+    def test_a_thread_that_stayed_open_is_settled_after_a_stop_too(self):
+        self.grant()
+        self.unclear()
+        self.run_fleet("pr-grant", "stop", PR)
+        self.resolve(error="no active PR grant")
+        self.assertEqual((len(self.mutations()), [r[1] for r in self.log()]), (1, ["not-posted"]))
+
+    def test_a_lost_answer_is_not_settled_as_ours_when_somebody_else_resolved_it(self):
+        self.grant()
+        self.unclear()
+        self.thread(isResolved=True, resolvedBy=None)
+        self.resolve(error="doesn't say who")
+        self.assertEqual([r[1] for r in self.log()], ["unknown"])
+        self.thread(isResolved=True, resolvedBy={"databaseId": THEIRS})
+        self.assertEqual(self.resolve()["outcome"], "already-resolved")
+        self.assertEqual((len(self.mutations()), [r[1] for r in self.log()]), (1, ["not-posted"]))
+
+    def test_another_actions_receipt_is_left_alone(self):
+        self.grant()
+        with closing(sqlite3.connect(str(self.state / "pr-grants.sqlite3"))) as db, db:
+            db.execute("INSERT INTO actions (pr, call, action, head, rulesets, at, outcome, request_key) VALUES "
+                       "(?, 'Q1', 'comment', ?, 'null', ?, 'unknown', ?)",
+                       (PR, grants.HEAD, "2026-01-01T00:00:00+00:00", "thread:" + THREAD))
+        self.thread(isResolved=True, resolvedBy={"databaseId": OURS})
+        self.assertEqual(self.resolve()["outcome"], "already-resolved")
+        self.thread()
+        self.resolve()
+        self.assertEqual(sorted(r[:2] for r in self.log()), [("comment", "unknown"), ("resolve-thread", "succeeded")])
+        import fleet_pr_thread
+        self.assertNotRegex(fleet_pr_thread.request_key(THREAD), r"\A[A-Za-z0-9_.:-]{1,128}\Z", "no request id can be this")
+
+    def test_a_run_with_an_old_look_does_not_send_after_another_run(self):
+        self.grant()
+
+        def first():
+            self.configure()
+            self.resolve()
+        self.held("thread", first, "another run sent")
+        self.assertEqual((len(self.mutations()), [r[1] for r in self.log()]), (1, ["succeeded"]))
+
+    def test_another_grant_between_the_look_and_the_act_is_refused(self):
+        self.grant()
+
+        def swap():
+            self.run_fleet("pr-grant", "stop", PR)
+            self.answer("Q2", at=grants.pr_grant.now())
+            self.cli("grant", PR, "--call", "Q2")
+        self.held("thread", swap, "grant changed")
+        self.assertEqual((self.mutations(), self.log()), ([], []))
+
+    def test_a_registry_that_is_being_written_is_refused(self):
+        self.grant()
+        with (self.state / "pr-loops.json.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.refused("registry is busy")
+        self.assertEqual(self.resolve()["outcome"], "succeeded")
+
+    def test_two_kits_on_path_send_once(self):
+        """A lane started from another checkout's lane has both shims on PATH."""
+        self.grant()
+        self.lose_another()
+        other = self.root / "kit2"
+        shutil.copytree(ROOT / "lib", other / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+        self.env["PATH"] = "%s:%s" % (other / "lib" / "pr-shim", self.env["PATH"])
+        self.assertEqual(self.resolve()["outcome"], "succeeded")
+        self.assertEqual(len(self.mutations()), 1)
 
     def test_a_send_that_did_not_count_can_be_sent_again(self):
         self.grant()
@@ -432,9 +526,9 @@ class ResolveThread(Box, unittest.TestCase):
 
         def record(at=None, **changes):
             row = dict({"pr": PR, "call": "Q1", "action": "resolve-thread", "head": grants.HEAD, "outcome": "started",
-                        "request_key": "thread:" + THREAD, "author_id": OURS,
+                        "request_key": fleet_pr_thread.request_key(THREAD), "author_id": OURS,
                         "at": at or grants.pr_grant.now()}, **{k: v for k, v in changes.items() if k not in SEND})
-            send = dict({"thread": THREAD, "lane": AUTHORED, "pid": os.getpid(), "used_at": None},
+            send = dict({"thread": THREAD, "lane": AUTHORED, "pid": os.getpid(), "used_by": None},
                         **{k: v for k, v in changes.items() if k in SEND})
             with closing(sqlite3.connect(str(self.state / "pr-grants.sqlite3"))) as db, db:
                 db.execute(fleet_pr_thread.SENDS)
@@ -443,18 +537,22 @@ class ResolveThread(Box, unittest.TestCase):
                 n = db.execute("INSERT INTO actions (%s) VALUES (%s)" % (", ".join(row), ", ".join("?" * len(row))),
                                list(row.values())).lastrowid
                 db.execute("INSERT INTO thread_sends VALUES (?, ?, ?, ?, ?)", (n, *send.values()))
-        SEND = ("thread", "lane", "pid", "used_at")
+        SEND = ("thread", "lane", "pid", "used_by")
         for name, changes in {
                 "another lane": {"lane": NEVER}, "another thread": {"thread": "PRRT_else"},
-                "another thread in the request": {"request_key": "thread:PRRT_else"},
-                "a PR of another lane": {"pr": OTHER}, "another account": {"author_id": THEIRS},
+                "another thread in the request": {"request_key": fleet_pr_thread.request_key("PRRT_else")},
+                "another PR": {"pr": OTHER}, "another account": {"author_id": THEIRS},
                 "another grant": {"call": "Q2"}, "a dead or strange run": {"pid": 2 ** 22 + 1},
                 "too old": {"at": "2026-01-01T00:00:00+00:00"}, "from later": {"at": "2099-01-01T00:00:00+00:00"},
-                "used": {"used_at": grants.pr_grant.now()}, "settled": {"outcome": "succeeded"},
+                "used": {"used_by": os.getpid()}, "settled": {"outcome": "succeeded"},
                 "another action": {"action": "comment"}}.items():
             with self.subTest(name):
                 record(**changes)
                 self.assertEqual((self.plain(self.line()).returncode, self.mutations()), (3, []))
+        record(pr=OTHER)
+        p = self.plain(self.line(key=OTHER))
+        self.assertEqual((p.returncode, self.mutations()), (3, []))
+        self.assertIn("%s belongs to" % OTHER, p.stderr)
         record()
         for args in (self.line() + ["-f", "x=y"], self.line()[:4] + ["-i"] + self.line()[4:],
                      ["-R", "example-lab/fixture"] + self.line(), self.line(key="other-lab/fixture#12")):

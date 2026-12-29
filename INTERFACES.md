@@ -4592,7 +4592,9 @@ fleet pr-grant resolve-thread KEY THREAD_ID       resolve one review thread, che
   anything GitHub or the records don't show in full are refused, and nothing is sent. "Our own" means the account: a thread the
   human started by hand with the same account counts.
 - `resolve-thread` prints the receipt, with the thread id as `host_id`; `outcome` is `already-resolved`, with no receipt, when
-  there was nothing to do. It needs no request id: run it again after an unclear outcome, and it looks at GitHub before it sends.
+  there was nothing to do. It needs no request id: run it again after an unclear outcome. It first settles that receipt by what
+  GitHub shows: `succeeded` when the same account resolved the thread, else `not-posted`. That sends nothing and works after a
+  stop, a close or a reply too, for the lane that owns the PR; a new send needs everything above.
   With PR lanes on, everything is looked at once more right before the send. A run that takes over 15 seconds from its receipt
   to the send is refused; run it again. A reply that lands in the last moment before the send is not seen.
 - Known limits: a post that GitHub stored but did not list yet can be sent twice on a same-id retry after a 4xx; a merge by a

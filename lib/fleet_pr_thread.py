@@ -4,8 +4,8 @@ GitHub's call names only the thread, so the thread is looked up first. It is res
 - the calling lane owns the PR in pr-loops.json, whether PR lanes are on or off, and the thread is on that PR;
 - the account that sends it started the thread, and every other comment in it is that account's too;
 - the PR has an active standing grant.
-What can't be read, comes back in part or has more than one page is refused, and nothing is sent. The gh shim's check
-(`guard`) looks at all of it again right before the send, and a receipt is good for one send.
+What can't be read, comes back in part or has more than one page is refused, and nothing is sent. With PR lanes on, the
+gh shim's check (`guard`) looks at all of it again right before the send, and a receipt is good for one send.
 """
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -21,17 +21,22 @@ THREAD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_=-]{0,199}")
 WINDOW = timedelta(seconds=15)  # from the receipt to the send; past it, run the command again
 COMMENTS = 100  # GitHub's largest page; a longer thread is refused
 READ = """query($thread: ID!) { viewer { databaseId } node(id: $thread) { __typename ... on PullRequestReviewThread {
-  id isResolved viewerCanResolve pullRequest { number state fullDatabaseId repository { nameWithOwner } }
+  id isResolved viewerCanResolve resolvedBy { databaseId } pullRequest {
+    number state fullDatabaseId repository { nameWithOwner } }
   comments(first: %d) { totalCount pageInfo { hasNextPage } nodes { state author { ... on User { databaseId } } } } } } }""" % COMMENTS
 WRITE = "mutation($thread: ID!) { resolveReviewThread(input: {threadId: $thread}) { thread { id isResolved } } }"
 SENDS = """CREATE TABLE IF NOT EXISTS thread_sends (
-    action INTEGER PRIMARY KEY, thread TEXT NOT NULL, lane TEXT NOT NULL, pid INTEGER NOT NULL, used_at TEXT)"""
+    action INTEGER PRIMARY KEY, thread TEXT NOT NULL, lane TEXT NOT NULL, pid INTEGER NOT NULL, used_by INTEGER)"""
 
 
 def graphql(key, thread, query):
     # the owner is there for an owner-aware gh wrapper: the read and the send then use one account
     return ["api", "graphql", "--hostname", "github.com", "-f", "owner=" + key.split("/")[0], "-f", "thread=" + thread,
             "-f", "query=" + query]
+
+
+def request_key(thread):
+    return "resolve thread:" + thread  # the space: no `run --request-id` can be the same
 
 
 def resolve_args(key, thread):
@@ -58,31 +63,47 @@ def whole(value):
     return type(value) is int and value > 0
 
 
-def look(host, key, thread, pr_id, account):
-    """Is the thread resolved already? Raises unless it is on this PR and every comment in it is by ACCOUNT."""
+def unread(thread):
+    import fleet_pr_grant as G
+    return G.HostError("GitHub did not show thread %s in full, so it was left alone" % thread)
+
+
+def fetch(host, key, thread, pr_id):
+    """(viewer id, the thread) from GitHub. Raises unless it is a review thread on this PR."""
     import fleet_pr_grant as G
     data = ask(host, graphql(key, thread, READ), key.split("/")[0])
-    unread = G.HostError("GitHub did not show thread %s in full, so it was left alone" % thread)
     try:
-        node = data["node"]
+        node, viewer = data["node"], data["viewer"]["databaseId"]
         if node is None:
             raise G.Refused("GitHub shows no review thread %s" % thread)
         if node["__typename"] != "PullRequestReviewThread" or node["id"] != thread:
             raise G.Refused("%s is not the id of a review thread" % thread)
-        if not whole(account) or not whole(data["viewer"]["databaseId"]) or data["viewer"]["databaseId"] != account:
-            raise G.Refused("GitHub answered for another account than the posting account")
         pr = node["pullRequest"]
+        if type(node["isResolved"]) is not bool or not whole(pr["number"]) or not whole(viewer):
+            raise unread(thread)
         where = "%s#%d" % (pr["repository"]["nameWithOwner"].lower(), pr["number"])
         if where != key or str(pr["fullDatabaseId"]) != str(pr_id):
             raise G.Refused("thread %s is not on %s" % (thread, key))
-        if pr["state"] != "OPEN":
+        return viewer, node
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise unread(thread) from exc
+
+
+def look(host, key, thread, pr_id, account):
+    """Is the thread resolved already? Raises unless it is on this PR and every comment in it is by ACCOUNT."""
+    import fleet_pr_grant as G
+    viewer, node = fetch(host, key, thread, pr_id)
+    try:
+        if not whole(account) or viewer != account:
+            raise G.Refused("GitHub answered for another account than the posting account")
+        if node["pullRequest"]["state"] != "OPEN":
             raise G.Refused("PR has closed")
         comments = node["comments"]
         rows = comments["nodes"]
         if comments["pageInfo"]["hasNextPage"] is not False:
             raise G.Refused("thread %s has more than %d comments; not all of them were read" % (thread, COMMENTS))
         if not rows or type(comments["totalCount"]) is not int or comments["totalCount"] != len(rows):
-            raise unread
+            raise unread(thread)
         if any(row["state"] != "SUBMITTED" for row in rows):
             raise G.Refused("thread %s has a comment that is not posted yet" % thread)
         ours = [(row["author"] or {}).get("databaseId") == account for row in rows]
@@ -90,13 +111,29 @@ def look(host, key, thread, pr_id, account):
             raise G.Refused("somebody else started thread %s, or its author can't be told" % thread)
         if not all(ours):
             raise G.Refused("somebody else replied in thread %s, or a reply's author can't be told" % thread)
-        if type(node["isResolved"]) is not bool:
-            raise unread
         if not node["isResolved"] and node["viewerCanResolve"] is not True:
             raise G.Refused("GitHub doesn't let this account resolve thread %s" % thread)
         return node["isResolved"]
-    except (KeyError, TypeError, AttributeError, IndexError) as exc:
-        raise unread from exc
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise unread(thread) from exc
+
+
+def settle(db, host, key, thread, previous):
+    """Close an unclear receipt by what GitHub shows, and return it when the send counted. Sends nothing: no grant needed."""
+    import fleet_pr_grant as G
+    node = fetch(host, key, thread, previous["pr_id"])[1]
+    if node["isResolved"]:
+        by = node.get("resolvedBy")
+        if not isinstance(by, dict) or not whole(by.get("databaseId")):
+            raise G.HostError("GitHub doesn't say who resolved thread %s, so action %s stays unclear" % (
+                thread, previous["id"]))
+        if by["databaseId"] == previous["author_id"]:
+            return G.finish(db, previous["id"], thread, ACTION)
+    why = "somebody else resolved the thread" if node["isResolved"] else "GitHub showed the thread open afterwards"
+    with G.write(db, busy_message=G.RECEIPTS_BUSY):
+        db.execute("""UPDATE actions SET outcome = 'not-posted', finished_at = ?, detail = ? WHERE id = ?
+                      AND outcome IN ('started', 'unknown')""", (G.now(), why, previous["id"]))
+    return None
 
 
 def owned(key):
@@ -124,22 +161,29 @@ def run(db, authority, key, thread):
     import fleet_pr_lanes as lanes
     if not THREAD.fullmatch(thread):
         raise G.Refused("expected a thread id as GitHub's GraphQL gives it (PRRT_...)")
-    host, request = G.GitHub(), "thread:" + thread
+    host, request = G.GitHub(), request_key(thread)
     owned(key)
-    original = G.active(db, authority, key)
-    head, base, pr_id = host.open_pr(key, G.timestamp(original["answered_at"]))
-    if pr_id != original["pr_id"]:
-        raise G.Refused("GitHub reports a different PR at this address")
-    account = host.posting_account(key)
-    resolved = look(host, key, thread, pr_id, account)
     on_its_way = "thread %s is being sent by another run; try again in a minute" % thread
-
     previous = G.latest_request(db, key, request)
     if previous and G.still_sending(previous):
         raise G.Refused(on_its_way)
-    if resolved:
-        if previous and previous["outcome"] in ("started", "unknown"):
-            return G.finish(db, previous["id"], thread, ACTION)
+    if previous and previous["outcome"] in ("started", "unknown"):
+        done = settle(db, host, key, thread, previous)
+        if done:
+            return done
+
+    original = G.active(db, authority, key)
+    try:
+        head, base, pr_id = host.open_pr(key, G.timestamp(original["answered_at"]))
+        if pr_id != original["pr_id"]:
+            raise G.Closed("GitHub reports a different PR at this address")
+    except G.Closed:
+        with G.write(db, busy_message=G.RECEIPTS_BUSY):
+            db.execute("UPDATE grants SET state = 'closed', ended_at = ? WHERE call = ? AND state = 'active'",
+                       (G.now(), original["call"]))
+        raise
+    account = host.posting_account(key)
+    if look(host, key, thread, pr_id, account):
         return {"id": None, "pr": key, "action": ACTION, "head": head, "host_id": thread, "outcome": "already-resolved"}
 
     with G.write(db, busy_message=G.RECEIPTS_BUSY), G.connect_authority() as current, \
@@ -152,9 +196,8 @@ def run(db, authority, key, thread):
                 latest = G.latest_request(db, key, request)
                 if latest and G.still_sending(latest):
                     raise G.Refused(on_its_way)
-                # GitHub just showed the thread open, so an earlier send that was never confirmed did not count
-                db.execute("""UPDATE actions SET outcome = 'not-posted', finished_at = ? WHERE pr = ? AND request_key = ?
-                              AND outcome IN ('started', 'unknown')""", (G.now(), key, request))
+                if (latest and latest["id"]) != (previous and previous["id"]):
+                    raise G.Refused("another run sent thread %s meanwhile; run it again" % thread)
                 receipt = db.execute(
                     """INSERT INTO actions (pr, call, action, head, base, rulesets, classic_protection, at, outcome,
                                             request_key, intent_hash, author_id)
@@ -192,13 +235,14 @@ def standing(db, args, name):
     import fleet_name_holder as procs
     import fleet_pr_grant as G
     thread = args[-3].partition("=")[2] if len(args) > 3 else ""
-    row = db.execute("""SELECT actions.*, s.lane, s.pid, s.used_at FROM actions JOIN thread_sends s ON s.action = actions.id
+    row = db.execute("""SELECT actions.*, s.lane, s.pid, s.used_by FROM actions JOIN thread_sends s ON s.action = actions.id
                         WHERE actions.action = ? AND outcome = 'started' AND s.thread = ? ORDER BY actions.id DESC LIMIT 1""",
                      (ACTION, thread)).fetchone()
     if row is None or row["lane"] != name or args != resolve_args(row["pr"], thread) \
-            or row["request_key"] != "thread:" + thread:
+            or row["request_key"] != request_key(thread):
         raise G.Refused("no checked send of this thread by %s is under way" % name)
-    if row["used_at"] is not None:
+    # A second kit's shim on PATH checks again before gh starts. It is the same process (exec), so still the one send.
+    if row["used_by"] not in (None, os.getppid()):
         raise G.Refused("this check was used already")
     age = datetime.now(timezone.utc) - datetime.fromisoformat(row["at"])
     if not timedelta(0) <= age <= WINDOW:
@@ -227,8 +271,8 @@ def guard(args, name):
             with G.write(db, busy_message=G.RECEIPTS_BUSY):
                 if standing(db, args, name)["id"] != row["id"]:
                     raise G.Refused("another run took over")
-                if db.execute("UPDATE thread_sends SET used_at = ? WHERE action = ? AND used_at IS NULL",
-                              (G.now(), row["id"])).rowcount != 1:
+                if db.execute("UPDATE thread_sends SET used_by = ? WHERE action = ? AND (used_by IS NULL OR used_by = ?)",
+                              (os.getppid(), row["id"], os.getppid())).rowcount != 1:
                     raise G.Refused("this check was used already")
     except (ValueError, TypeError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         return "%s. Resolve a thread with `fleet pr-grant resolve-thread OWNER/REPO#NUMBER THREAD_ID`" % exc
