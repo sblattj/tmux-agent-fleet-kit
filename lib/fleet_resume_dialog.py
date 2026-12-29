@@ -173,11 +173,11 @@ def tick_lines():
 def step(name):
     """The watcher's step for one lane: "none" when its pane shows no dialog, else what happened."""
     import fleet_account_dialog as ad  # lazy: it imports this module
-    got = ad.entry_of(name)
-    if not got or not ad._pane_there(got[2]):
+    got = ad.first_look(name)
+    if not got or not ad._seen(got[2]):
         return "none"
     pane = got[2]
-    if not shows(pane):
+    if not shows(pane) or not ad.still_so(name, got):
         return "none"
     res = pick(pane)
     if res == "none" or res.startswith("busy"):

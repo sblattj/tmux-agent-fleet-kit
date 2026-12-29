@@ -174,7 +174,7 @@ def quota_back(stop, at, secs):
 
 def entry_of(name):
     """(entry, sid, pane) of a live codex tmux lane in its own pane, or None."""
-    e = mesh.load_roster().get(name)
+    e = mesh.roster_row(name)
     if (not isinstance(e, dict) or e.get("cli") != "codex" or e.get("transport") == "acp"
             or e.get("status", "live") != "live" or not e.get("pane") or not e.get("session_id")
             or mesh.not_own_pane(name, e)):

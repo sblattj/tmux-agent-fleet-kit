@@ -31,7 +31,7 @@ def step(a, name):
     """The watcher's step for one lane of adapter `a`: "none" when there is nothing to do now, else what happened."""
     import fleet_account_dialog as ad  # lazy: it imports the adapters
     import fleet_limit_resume as limit
-    got = a.entry_of(name)
+    got = ad.first_look(name, a.entry_of)
     if not got:
         return "none"
     entry, sid, pane = got
@@ -40,28 +40,32 @@ def step(a, name):
     lanes = d.setdefault(a.KEY + "Lanes", {})
     st = lanes.get(name)
     if not stop:
-        if st and a.outcome(sid, st["row"]) == "ok":
+        if st and a.outcome(sid, st["row"]) == "ok" and ad.still_so(name, got, a.entry_of):
             del lanes[name]
             limit.save(d)
         return "none"
-    if not ad._pane_there(pane) or mesh.lane_parking(name):
+    if not ad._seen(pane) or mesh.lane_parking(name):
         return "none"
     before = json.dumps(d, sort_keys=True)
     if not st or st.get("sid") != sid or st.get("row") != stop["row"]:
+        if not ad.still_so(name, got, a.entry_of):
+            return "none"
         again = bool(st) and st.get("sid") == sid and st.get("tries") and a.outcome(sid, st["row"]) == "again"
         st = {"sid": sid, "row": stop["row"], "tries": 0, "hits": (st.get("hits", 0) + 1) if again else 0}
     lanes[name] = st
-    res = _step(a, name, entry, sid, pane, stop, d, st, time.time(), limit)
+    res = _step(a, name, entry, sid, pane, stop, d, st, time.time(), limit, ad)
     if json.dumps(d, sort_keys=True) != before:
         limit.save(d)
     return res
 
 
-def _step(a, name, entry, sid, pane, stop, d, st, at, limit):
+def _step(a, name, entry, sid, pane, stop, d, st, at, limit, ad):
     if st.get("gaveUp"):
         return "none"
     if st["hits"] >= limit.MAX_TRIES or st["tries"] >= limit.MAX_TRIES:
         if at - st.get("at", 0) < limit.secs("REPLY"):
+            return "none"
+        if not ad.still_so(name, (entry, sid, pane), a.entry_of):
             return "none"
         st["gaveUp"] = True
         limit._tell(name, st, st.get("last") or "%s stopped on its usage limit again after %d wakes"
@@ -77,8 +81,10 @@ def _step(a, name, entry, sid, pane, stop, d, st, at, limit):
     if w and at - w["at"] < limit.secs("GAP"):
         return "none"
     back, why = a.quota_back(stop, at, limit.secs)
-    if not back:
+    got = ad.still_so(name, (entry, sid, pane), a.entry_of) if back else None
+    if not got:
         return "none"
+    entry = got[0]
     ok, how = a.wake(name, entry, sid, pane, stop, limit.message(name))
     if ok is None:
         st.setdefault("busySince", at)

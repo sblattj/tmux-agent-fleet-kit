@@ -6,6 +6,11 @@
 
 - An answer about an unclear outbox send, `sent` or `not sent`, settles the one try it names (refs #1140). Other tries of the same draft stay open. After `not sent` the draft stays held and DECIDE asks about each on its own; after `sent` the draft is closed and the text of another open try stays held until you answer for it. The question says whether it is about one try or the whole draft.
 - A look at the chat for an unclear send uses the text and the chat recorded for that try (refs #1140). When those aren't on record, or the draft's text is another one now, the draft stays unclear and you are asked.
+- The kit reads its calls file and its roster once per change instead of once per lookup (fixes #1184). A calls file with a damaged line or an unfinished write is still read, under its lock, at every lookup. What the page, `peer_list` and the watcher do and show stays the same.
+  - On made-up data (1,600 lanes, 30 of them live, 1,600 calls) one rebuild of the decisions page reads the calls file once instead of 140 times, and takes 0.3 s of CPU instead of 2.3 s. `peer_list` reads the roster once instead of 1,601 times: 0.3 s instead of 8.3 s.
+  - A write by another process counts from the next lookup on. A file written less than 12 ms before it is read (50 ms on Linux) is read again, since two writes that close can carry the same time.
+  - Otherwise a lookup in an unchanged calls file no longer takes the file's lock. While another process is still preparing a write, it gets the calls as they are on disk at once instead of waiting for that write.
+  - One pass of the account dialog watcher asks tmux for its panes once instead of about seven times per live lane. Right before it presses a key it still checks that lane again. A lane whose pane appears during a pass is looked at in the next one.
 
 ## v1.0.51 (2026-12-29)
 

@@ -264,7 +264,7 @@ class Parked(unittest.TestCase):
         self.mesh.refused_answer(self.mesh.get_decision(cid), "a: yes", "out of date", False)
         refused = card(cid)["refusedAnswer"]
         self.assertEqual((refused["answer"], set(refused)), ("a: yes", {"answer", "at"}))
-        with mock.patch.object(self.mesh, "load_roster", side_effect=ValueError("torn")):
+        with mock.patch.object(self.mesh, "roster_row", side_effect=ValueError("torn")):
             self.assertEqual((card(cid)["id"], card(cid)["notRechecked"]), (cid, []))
 
     def test_a_letter_on_facts_that_changed_after_display_is_kept(self):

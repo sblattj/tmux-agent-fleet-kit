@@ -18,6 +18,7 @@ import hashlib
 import http.client
 import io
 import json
+import marshal
 import math
 import os
 import re
@@ -421,13 +422,77 @@ def _parse_lines_locked(path):
     return _parse_lines(path)
 
 
+class _Kept:
+    """The rows of one file, kept until the file changes. Each row is stored as bytes, so every caller gets a copy of
+    its own and nothing it does to that copy reaches the next caller.
+
+    A file whose stat (file, size, both times) is the same is taken as unchanged. That holds only when the file was
+    already older than one clock step when it was read: two writes inside one step can leave the same stat."""
+    # Linux stamps files with the time of its last timer tick: 10 ms ago at most, later on a machine that is overloaded
+    STEP_NS = (12 if sys.platform == "darwin" else 50) * 10 ** 6
+    COARSE_NS = 2 * 10 ** 9 + STEP_NS  # a disk that keeps whole seconds (or every other one) only
+
+    def __init__(self):
+        self._now = None  # (path, stat key, rows, extra), replaced as a whole: threads share it
+
+    @staticmethod
+    def key(st):
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def put(self, path, before, after, began, rows, extra=None):
+        """Keep `rows` ([(name, row)]) read from `path`: fstat `before` and `after` the read, which began at `began`."""
+        step = self.STEP_NS if before.st_mtime_ns % 10 ** 9 else self.COARSE_NS
+        if self.key(before) != self.key(after) or began - max(before.st_mtime_ns, before.st_ctime_ns) <= step:
+            return
+        try:
+            self._now = path, self.key(before), [(n, marshal.dumps(row)) for n, row in rows], extra
+        except ValueError:  # nested too deeply for marshal: read the file each time
+            pass
+
+    def get(self, path):
+        """(rows as [(name, bytes)], extra), or None when the file must be read."""
+        now = self._now
+        if now is None or now[0] != path:
+            return None
+        try:
+            same = self.key(os.stat(path)) == now[1]
+        except OSError:  # the read says what is wrong
+            return None
+        return now[2:] if same else None
+
+
+_kept_roster, _kept_calls = _Kept(), _Kept()
+
+
+def _roster_path():
+    return os.path.join(state_dir(), "roster.json")
+
+
 def load_roster():
+    path = _roster_path()
+    kept = _kept_roster.get(path)
+    if kept:
+        return {name: marshal.loads(row) for name, row in kept[0]}
     try:
-        with open(os.path.join(state_dir(), "roster.json")) as f:
+        with open(path) as f:
+            before, began = os.fstat(f.fileno()), time.time_ns()
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
+            after = os.fstat(f.fileno())
     except (FileNotFoundError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    _kept_roster.put(path, before, after, began, data.items(), {name: i for i, name in enumerate(data)})
+    return data
+
+
+def roster_row(name):
+    """load_roster().get(name), without a copy of every other row."""
+    kept = _kept_roster.get(_roster_path())
+    if not kept:
+        return load_roster().get(name)
+    at = kept[1].get(name)
+    return None if at is None else marshal.loads(kept[0][at][1])
 
 
 def _inbox_path(name):
@@ -813,7 +878,7 @@ def opencode_confirm(name):
 
 
 def _opencode_confirm(name):
-    entry = load_roster().get(name) or {}
+    entry = roster_row(name) or {}
     if (entry.get("cli") != "opencode" or entry.get("transport") == "acp" or not entry.get("port")
             or not entry.get("session_id")):
         return set()
@@ -6525,7 +6590,27 @@ def _decisions_path():
 
 def decisions(*, path=None, repair=True, strict=True):
     """The calls. strict=False also returns rows with a missing id or a field of the wrong type, for callers that check."""
-    return _with_decisions(lambda rows: rows, write=False, path=path, repair=repair, strict=strict)
+    if path is not None or not strict:
+        return _with_decisions(lambda rows: rows, write=False, path=path, repair=repair, strict=strict)
+    kept = _calls_kept()
+    if kept:
+        return [marshal.loads(row) for _, row in kept[0]]
+    return _with_decisions(lambda rows: rows, write=False, repair=repair, keep=True)
+
+
+def _calls_kept():
+    """The calls as last read, or None when the file must be read under its lock: it changed, or a write is unfinished."""
+    path = _decisions_path()
+    kept = _kept_calls.get(path)
+    return kept if kept and not os.path.lexists(path + ".pending") else None
+
+
+def _keep_calls(path, before, after, began, rows):
+    ids, aliases = {}, {}  # as _find_row looks: the last row with that id, else the last one that lists it
+    for i, row in enumerate(rows):
+        ids[row["id"]] = i
+        aliases.update(dict.fromkeys(_decision_identities(row), i))
+    _kept_calls.put(path, before, after, began, [(row["id"], row) for row in rows], {**aliases, **ids})
 
 
 def _idnum(did):
@@ -6819,20 +6904,20 @@ def _notify_decision_damage(damaged):
                 pass
 
 
-def _with_decisions(fn, write=True, *, with_damage=False, path=None, repair=True, strict=True):
+def _with_decisions(fn, write=True, *, with_damage=False, path=None, repair=True, strict=True, keep=False):
     """Take the stable lock first, then the inode lock used by older servers.
 
     Issue #925: a write to the decision store also settles desk joins (an open call joined to a call answered in this
     transaction takes the same answer); their deliveries run once the lock is released."""
     settled = []
     out = _with_decisions_txn(fn, write, with_damage=with_damage, path=path, repair=repair, strict=strict,
-                              settled=settled if write and path is None else None)
+                              settled=settled if write and path is None else None, keep=keep)
     for did in settled:
         _deliver_joined_answer(did)
     return out
 
 
-def _with_decisions_txn(fn, write, *, with_damage, path, repair, strict, settled):
+def _with_decisions_txn(fn, write, *, with_damage, path, repair, strict, settled, keep=False):
     path = os.fspath(_decisions_path() if path is None else path)
     if not write and not os.path.exists(path):
         return fn([], []) if with_damage else fn([])
@@ -6864,8 +6949,12 @@ def _with_decisions_txn(fn, write, *, with_damage, path, repair, strict, settled
                     stream = open(path, "rb", buffering=0)
             with stream:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+                before, began = os.fstat(stream.fileno()), time.time_ns()
                 original = decision_store.recover(stream, path, repair=stream.writable(), report=log, required=write)
                 rows, damaged = _read_decision_rows(io.BytesIO(original), require_id=strict, path=path)
+                # a damaged line is reported on every read, and an unfinished write is looked at again
+                if keep and not damaged and not os.path.lexists(path + ".pending"):
+                    _keep_calls(path, before, os.fstat(stream.fileno()), began, rows)
                 out = fn(rows, damaged) if with_damage else fn(rows)
                 if settled is not None:
                     settled.extend(_settle_joins(rows))
@@ -6913,12 +7002,16 @@ def _find_row(rows, did):
 
 def canonical_id(did, rows=None):
     """The row id for `did`, resolving an alias (an old desk-only id of the same call). Unknown ids come back as is."""
-    r = _find_row(decisions() if rows is None else rows, did)
+    r = get_decision(did) if rows is None else _find_row(rows, did)
     return r.get("id") if r else did
 
 
 def get_decision(did):
-    return _find_row(decisions(), did)
+    kept = _calls_kept() if isinstance(did, str) else None
+    if not kept:
+        return _find_row(decisions(), did)
+    at = kept[1].get(did)
+    return None if at is None else marshal.loads(kept[0][at][1])
 
 
 def update_decision(did, fn, *, desk_item=None):
@@ -7329,13 +7422,13 @@ def t_peer_list(args):
     if here not in sys.path:
         sys.path.insert(0, here)
     import fleet_side_roster as sides  # issue #17: running side runs under their parent; lazy (it imports us)
-    rows = []
+    rows, under = [], sides.side_rows(roster)
     for name in sorted(roster):
         e = roster[name]
         rows.append("%s cli=%s mode=%s pane=%s session=%s port=%s unread=%d" % (
             name, e.get("cli"), e.get("mode"), e.get("pane"), e.get("session_id"),
             e.get("port"), unread_count(name)))
-        rows.extend(sides.child_lines(name, roster))
+        rows.extend(r["line"] for r in under.get(name, []))
     rows.extend(sides.gone_lines(roster))
     return "\n".join(rows)
 
@@ -8168,7 +8261,7 @@ def pick_check(row, answer, kind="pick", read=None):
 def lane_parked(name):
     """Issue #1073: True when a message to NAME would have to reopen it: parked, done or stopped, and not live."""
     lane = live_name(name)
-    entry = load_roster().get(lane)
+    entry = roster_row(lane)
     if not entry or not (entry.get("status") in ("parked", "done") or stopped(entry, lane)):
         return False
     return not live_despite_status(lane, entry)

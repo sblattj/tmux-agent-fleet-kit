@@ -31,11 +31,13 @@ CLI (the shell callers, through lib/fleet_pane_owner.sh):
 
 Env: FLEET_STATE, FLEET_TMUX_SOCKET. Python 3.9+, stdlib only."""
 import collections
+import contextlib
 import json
 import os
 import shlex
 import subprocess
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet_rows  # noqa: E402
@@ -109,9 +111,38 @@ def no_session():
     return r is not None and r[0] == 0 and not r[1].strip()
 
 
+_SHARED = threading.local()
+
+
+class Look:
+    """One pass's list of panes (see sharing)."""
+    snap = None
+
+
+@contextlib.contextmanager
+def sharing(look):
+    """Inside, this thread's snapshot() lists the panes once and keeps the answer in `look`. Only for deciding which
+    lanes need a closer look: whatever acts on a pane asks again outside of it. No answer, or no pane, is not kept."""
+    was = getattr(_SHARED, "look", None)
+    _SHARED.look = look
+    try:
+        yield
+    finally:
+        _SHARED.look = was
+
+
 def snapshot():
     """Every pane of the fleet's tmux server in one call: {} when there is no server or it has no session, None when
     tmux can't answer."""
+    look = getattr(_SHARED, "look", None)
+    if look is None:
+        return _snapshot()
+    if not look.snap:
+        look.snap = _snapshot()
+    return look.snap
+
+
+def _snapshot():
     WHY[0] = ""
     r = _tmux("list-panes", "-a", "-F", FORMAT)
     if r is None:
