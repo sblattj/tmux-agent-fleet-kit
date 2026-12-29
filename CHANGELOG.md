@@ -164,6 +164,10 @@
 - The lane checks for a recursive delete on an unchecked variable and for a tmux kill that names no server now also cover a Claude session that a lane or its helper starts, through the plugin's own hook, and they read commands inside loops and conditions and more kinds of delete (refs #1127). The refusal names the variables to check. The role rules (lane verbs, commits, sign-ins) read loops and conditions too. A `codex exec` or OpenCode v1 `opencode run` that a lane or its helper starts gets the same two checks, and so does every OpenCode v1 lane, built-in helpers included; one that can't be given them isn't started and says so. `FLEET_RM_DIALOG_GATE=off` turns them off there too. Your own Codex and OpenCode config files aren't touched. Literal paths, checked variables (`"${VAR:?}"`) and your own server with `-L` or `-S` work as before. So does a loop over literal paths, unless something in it could change its variable or it is in a heredoc: write `"${VAR:?}"` there. Outside a lane nothing changes.
 - The role check on Claude and Codex lanes, and the lane checks above, normalize control characters before matching.
 
+### Added
+
+- The first piece of our own Mac app, Fleet Hands (refs #935). It is meant to be the one program that sees the screen and clicks for a desktop lane, after asking you. This part only shows its two permissions and has one test button for TextEdit; no lane can use it yet, and the kit neither builds nor installs it for you. `hands/build.sh` builds and signs it with Apple's Command Line Tools.
+
 ## v1.0.49 (2026-12-26)
 
 ### Added

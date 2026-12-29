@@ -11,6 +11,7 @@ test_contracts.py
 test_decide_queue.py
 test_desks_restart.sh
 test_fleet_accounts.py
+test_hands_app.py
 test_http_origin.py
 test_inbox_poll.sh
 test_inbox_sources.py
