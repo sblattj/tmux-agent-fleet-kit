@@ -267,6 +267,9 @@ pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (P
                        {"at", "host", "repo", "number", "url", "lane", "cli", "session_id", "transcript",
                        "source": "hook"|"shim"|"manual"|"backfill"}.
                        Private and local: never pushed, never in a repo. `fleet who-opened` reads it
+pr-verdicts.jsonl      (0600, issue #1192, lib/fleet_pr_verdict.py) which recorded yes a lane's review has used: one row per
+                       step {"call", "state": "started"|"posted"|"failed", "at", "pr"?, "act"?, "head"?, "lane"?}. The last row
+                       of a call counts; `failed` gives the yes back
 pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino", "wait"?}}, "at": last complete scan};
                        `wait` (#1094) holds the background creates that have not ended: {TOOL_USE_ID: {"at", "sid", "how", "out"?, "said"?}}
 pr-ledger.lock         flock for ledger writes and backfill runs
@@ -3682,7 +3685,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     its own dir from PATH, runs the next `gh` with the same args, stdin, cwd and env, and execs it untouched for every
     command but `pr create`, outside a lane (no `FLEET_NAME` or `FLEET_STATE`), or with `FLEET_PR_SHIM=0`, except that
     while `prSweep.lanes` is set a `gh` command that is not a read first goes to `fleet_pr_lanes.py gate-gh` (exit 3 when
-    refused, whatever `FLEET_PR_SHIM` says; see "fleet pr-lanes"). For
+    refused, whatever `FLEET_PR_SHIM` says; see "fleet pr-lanes"), and that a `gh` command that can post a PR review
+    first goes to `fleet_pr_verdict.py gate` (exit 3 when refused; see "An approval needs the recorded yes"). For
     `pr create` in a lane: stdout through `tee` to a 0600 temp file, stderr untouched, exit with gh's code, then
     `shim FILE` on exit 0, with HUP, INT and TERM ignored from there. From a terminal (stdin, stdout and stderr all a
     tty; issue #238) gh runs as
@@ -4670,6 +4674,25 @@ fleet pr-lanes sync                   finish interrupted moves; no model calls
   every lane but its last owner.
 - A hand-edited `gh-resolved` git config key with no value after a real one is misread: `gh` keeps the earlier value and the
   check falls back to the remote.
+
+### An approval needs the recorded yes (lib/fleet_pr_verdict.py, issue #1192)
+
+In a lane, `lib/pr-shim/gh` lets an approval or a request for changes on a GitHub PR through only on the human's recorded yes,
+with PR lanes on or off and whatever `FLEET_PR_SHIM` says. A refusal exits 3 and posts nothing; its text gives the reason and
+the call to open.
+
+- Checked: `gh pr review` with `--approve` or `--request-changes`, and `gh api` with `event` APPROVE or REQUEST_CHANGES on
+  `pulls/N/reviews` or `reviews/ID/events`, from fields, files, stdin or the query string. `gh pr review` with no act is refused
+  too. The two GraphQL mutations are refused with either act, since they name no PR number, and so is a `gh` alias (read from
+  gh's own `config.yml`) that stands for one of the two acts.
+- A yes is a call that is `answered` with a picked option, by a signed line in the answer log, and not changed or amended since.
+  The option's `action` is `approve` or `request-changes`, `subject.ref` is the PR, and `subject.headSha` is its head now, read
+  with `gh pr view` (20 s limit). A `commit_id` in the review has to be that head too.
+- One yes covers one post (`pr-verdicts.jsonl`). When `gh` fails, the yes can be used again. When its end was not seen, it can't.
+- A calls file, answer log or `pr-verdicts.jsonl` that can't be read refuses the review and says so.
+- `fleet pr-grant run` posts under its own standing grant: its review passes while its receipt is `started`.
+- Not checked: comments, replies, comment-only and pending reviews, every other `gh` command, and a shell with no `FLEET_NAME`.
+  This is a check on the normal way of posting, not a wall.
 
 ## fleet feed (lib/fleet_feed.py)
 

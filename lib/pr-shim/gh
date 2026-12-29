@@ -17,6 +17,9 @@
 # - A lane's write to a PR another lane owns is refused with exit 3 while prSweep.lanes is on (issue #496). A lane that
 #   lost an open PR may run only what is known to read or clearly goes somewhere else. Off, two greps find neither
 #   setting nor mark and nothing else runs. FLEET_PR_SHIM=0 does not turn it off.
+# - A lane's approval or request for changes on a GitHub PR needs the human's recorded yes for it (issue #1192), whatever
+#   the PR lanes setting says; without one, exit 3. Only a command that can post a review starts that check. What gh
+#   would read from stdin is saved first when the review can be in it, and gh then reads the same bytes.
 # - On exit 0 the PR URL gh printed is recorded by `fleet_pr_ledger.py shim`, silently; a recording failure never
 #   changes the output or the exit code.
 # - Nothing here prints or logs an argument, a token or the environment; the ledger row holds the PR URL, lane,
@@ -58,6 +61,34 @@ if [ "$name" = gh ] && [ -n "${FLEET_NAME:-}" ] && [ -n "${FLEET_STATE:-}" ] && 
         rc=$?
         [ "$rc" = 0 ] || [ "$rc" = 3 ] || printf 'gh: refused by fleet pr-lanes: its check did not run\n' >&2
         [ "$rc" = 0 ] || exit 3
+      fi
+      review=0 body=0 yes= in=
+      case " $* " in
+        *" pr"*" review "*|*" api "*[Rr][Ee][Vv][Ii][Ee][Ww]*|*" api "*%*) review=1 ;;
+        *" api "*[Gg][Rr][Aa][Pp][Hh][Qq][Ll]*) case " $* " in *" --input"*|*"=@"*) review=1 ;; esac ;;
+      esac
+      case $sub1 in  # an alias can hold a review: a first word that is no gh command is looked up in gh's own config
+        ""|agent-task|api|attestation|auth|browse|cache|codespace|gist|issue|label|org|pr|project|release|repo|run|search|secret|variable|workflow) ;;
+        *) grep -qsF -e "$sub1" "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/config.yml" && review=1 ;;
+      esac
+      if [ "$review" = 1 ] && [ -f "$here/../fleet_pr_verdict.py" ]; then
+        case " $* " in *" api "*) for a in "$@"; do case $a in -|--input=-|*@-|*/dev/stdin|*/dev/fd/0) body=1 ;; esac; done ;; esac
+        if [ "$body" = 1 ]; then
+          in=$(umask 077; mktemp "${TMPDIR:-/tmp}/fleet-pr-shim.XXXXXX" 2>/dev/null) && trap 'rm -f "$in"' EXIT && cat > "$in" \
+            || { printf 'gh: refused by fleet: the input could not be saved for the check of this review\n' >&2; exit 3; }
+        fi
+        yes=$(python3 "$here/../fleet_pr_verdict.py" gate "$in" "$@" </dev/null)
+        rc=$?
+        [ "$rc" = 0 ] || [ "$rc" = 3 ] || printf 'gh: refused by fleet: the check for the recorded yes did not run\n' >&2
+        [ "$rc" = 0 ] || exit 3
+        if [ "$body" = 1 ]; then exec < "$in"; rm -f "$in"; trap - EXIT; fi
+        if [ -n "$yes" ]; then
+          "$real" "$@"
+          rc=$?
+          trap '' HUP INT TERM  # the review is posted: its yes must not be left open
+          python3 "$here/../fleet_pr_verdict.py" end "$yes" "$rc" </dev/null
+          exit "$rc"
+        fi
       fi ;;
   esac
 fi

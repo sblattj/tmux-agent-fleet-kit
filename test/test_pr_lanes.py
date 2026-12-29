@@ -891,8 +891,15 @@ class Owners(Box, unittest.TestCase):
         for args in writes:
             with self.subTest(args=args):
                 self.assertEqual(self.gh(*args, lane=AUTHORED), (3, 0))
-                self.assertEqual(self.gh(*args, lane=self.own), (0, 1))
+                self.owner_may(args)
                 self.assertEqual(self.gh(*args, env=self.env), (0, 1), "the human's own shell")
+
+    def owner_may(self, args, cwd=None):
+        """The PR's own lane posts it, except an approval or a request for changes: that needs a recorded yes (#1192)."""
+        verdict = args[:2] == ("pr", "review") or "event=APPROVE" in args
+        self.assertEqual(self.gh(*args, lane=self.own, cwd=cwd), (3, 0) if verdict else (0, 1), "the owner")
+        if verdict:
+            self.assertIn("recorded yes", self.said)
 
     def test_reads_and_other_prs_pass(self):
         for args in (("pr", "view", "1", "-R", "example/one"), ("api", "repos/example/one/pulls/1"),
@@ -930,7 +937,7 @@ class Owners(Box, unittest.TestCase):
                 self.assertEqual(self.gh(*args, lane=AUTHORED, cwd=cwd), (3, 0))
                 self.assertEqual(self.gh(*args, env=self.env, cwd=cwd), (0, 1), "a person")
                 if "2" not in args:
-                    self.assertEqual(self.gh(*args, lane=self.own, cwd=cwd), (0, 1), "the owner")
+                    self.owner_may(args, cwd)
 
     def test_no_spelling_of_a_write_gets_past_the_lane_that_lost_the_pr_from_a_clone(self):
         self.write_spellings(SPELLINGS[0:9])
