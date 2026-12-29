@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Issue #1210: a watcher pass that finds nothing to do starts a fixed number of programs and reads no transcript's
+account rows, however many Claude lanes there are; a change is seen on the next pass, and a key or a roster write still
+follows a fresh read, also when a lane is parked, moved or renamed in the middle of a pass.
+Real panes on the test's own tmux server; Claude's home, the vault and the state are made up in the test's own dir."""
+import collections
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+T = tempfile.mkdtemp(prefix="fleet-idle-", dir="/tmp")  # short: a tmux socket path has a length limit
+SOCK = "idle-%d" % os.getpid()
+for k in ("TMUX", "TMUX_PANE", "FLEET_ROLE", "FLEET_NAME", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "XDG_STATE_HOME",
+          "XDG_CONFIG_HOME", "MACSUB_HOME", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON", "CLAUDE_CONFIG_DIR"):
+    os.environ.pop(k, None)
+os.environ.update(FLEET_STATE=T + "/state", FLEET_CONFIG_DIR=T + "/config", HOME=T + "/home", CODEX_HOME=T + "/codex",
+                  FLEET_TMUX_SOCKET=SOCK, TMUX_TMPDIR=T)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import fleet_account_dialog as ad  # noqa: E402
+import fleet_mesh as mesh  # noqa: E402
+import fleet_roster  # noqa: E402
+
+IDS = {"accountUuid": "aaaa-1", "organizationUuid": "oooo-1"}
+DIALOG = ("\n " + "▔" * 60 + "\n This session belongs to another account\n\n Started as    old@example.com\n"
+          " Logged in as  new@example.com\n\n ❯ Exit Claude Code\n   Change login\n\n Enter to confirm · Esc to exit\n")
+
+
+def put(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", "-L", SOCK, "-f", "/dev/null"] + list(args), check=True, stdout=subprocess.PIPE,
+                          universal_newlines=True, stdin=subprocess.DEVNULL).stdout.strip()
+
+
+def until(what, ok, secs=20):
+    end = time.time() + secs
+    while not ok():
+        if time.time() > end:
+            raise AssertionError("waited %ss for %s" % (secs, what))
+        time.sleep(0.05)
+
+
+def lane(name, sid):
+    """A live Claude lane in a real pane: its launch script waits for a flag file, then shows the dialog."""
+    script = "%s/state/launch/%s.sh" % (T, name)
+    flag = "%s/%s.dialog" % (T, name)
+    put(T + "/dialog.txt", DIALOG)
+    put(script, "clear; printf 'ready\\n> '; while [ ! -e %s ]; do sleep 0.05; done; clear; cat %s; exec sleep 600\n"
+        % (shlex.quote(flag), shlex.quote(T + "/dialog.txt")))
+    pane = tmux("new-window", "-d", "-t", "fake:", "-P", "-F", "#{pane_id}", "bash " + shlex.quote(script))
+    until("the pane of " + name, lambda: "ready" in tmux("capture-pane", "-p", "-t", pane))
+    pid = int(tmux("display-message", "-p", "-t", pane, "#{pane_pid}"))
+    put("%s/home/.claude/sessions/%d.json" % (T, pid), json.dumps({"pid": pid, "sessionId": sid, "status": "idle"}))
+    put("%s/home/.claude/projects/p/%s.jsonl" % (T, sid),
+        json.dumps(dict(IDS, type="session-owner")) + "\n"
+        + json.dumps({"type": "assistant", "message": {"model": "m", "content": []}}) + "\n")
+    fleet_roster.merge(name, {"name": name, "cli": "claude", "status": "live", "pane": pane, "session_id": sid,
+                              "pid": pid, "role": "worker"})
+    return pane
+
+
+class Base(unittest.TestCase):
+    mode = "copy"
+
+    def setUp(self):
+        shutil.rmtree(T + "/state", ignore_errors=True)
+        shutil.rmtree(T + "/home", ignore_errors=True)
+        for f in os.listdir(T):
+            if f.endswith(".dialog"):
+                os.remove(os.path.join(T, f))
+        put(T + "/home/.macsub/accounts/1.json", json.dumps({"oauthAccount": IDS}))
+        put(T + "/home/.claude.json", json.dumps({"oauthAccount": IDS}))
+        put(T + "/config/roles.toml", 'account_dialog = "%s"\nlimit_resume = "on"\n' % self.mode)
+        tmux("new-session", "-d", "-x", "200", "-y", "50", "-s", "fake", "sleep 600")
+
+    def tearDown(self):
+        subprocess.run(["tmux", "-L", SOCK, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def counted(self):
+        """One pass: what it did and every program it started."""
+        started = []
+        real = subprocess.Popen
+
+        class Counting(real):
+            def __init__(self, args, *a, **kw):
+                started.append(args[0])
+                super().__init__(args, *a, **kw)
+        with mock.patch.object(subprocess, "Popen", Counting):
+            out = ad.scan(ad.watches_on())
+        return out, collections.Counter(started)
+
+
+class Idle(Base):
+    def test_programs_do_not_grow_with_the_lanes(self):
+        for i in range(3):
+            lane("a%d" % i, "sid-a%d" % i)
+        out, few = self.counted()
+        self.assertEqual(out, [])
+        for i in range(6):
+            lane("b%d" % i, "sid-b%d" % i)
+        out, many = self.counted()
+        self.assertEqual(out, [])
+        self.assertEqual(many, few)
+        self.assertLessEqual(sum(many.values()), 3, many)  # the panes, their screens, the processes
+
+    def test_other_kinds_of_lane_do_not_add_programs(self):
+        def mixed(group):
+            lane(group + "c", "sid-%sc" % group)
+            for cli in ("agy", "codex"):
+                fleet_roster.merge(group + cli, {"cli": cli, "name": group + cli, "session_id": "sid-" + group + cli,
+                                                 "pane": lane(group + cli, "sid-" + group + cli)})
+            lane(group + "l", "sid-%sl" % group)  # stopped at a usage limit whose reset is far off
+            with open("%s/home/.claude/projects/p/sid-%sl.jsonl" % (T, group), "a") as f:
+                f.write(json.dumps({"type": "assistant", "uuid": "E" + group, "isApiErrorMessage": True,
+                                    "apiError": ad.stopped.LIMIT, "quotaLimits": {"resetsAt": 4000000000},
+                                    "message": {"model": "<synthetic>"}}) + "\n")
+        mixed("a")
+        ad.scan(ad.watches_on())
+        _, few = self.counted()
+        mixed("b")
+        mixed("d")
+        ad.scan(ad.watches_on())
+        _, many = self.counted()
+        self.assertEqual(many, few)
+
+    def test_an_idle_pass_reads_no_account_rows(self):
+        for i in range(3):
+            lane("a%d" % i, "sid-a%d" % i)
+        with mock.patch.object(ad.owner, "session_owner_ids", wraps=ad.owner.session_owner_ids) as read, \
+                mock.patch.object(ad, "_vaulted", wraps=ad._vaulted) as vaulted:
+            self.assertEqual(ad.scan(ad.watches_on()), [])
+        self.assertEqual((read.call_count, vaulted.call_count), (0, 0))
+
+
+    def parses(self):
+        """One idle pass: how many times it parsed the roster file."""
+        real, count = json.load, []
+
+        def load(f, *a, **kw):
+            count.extend([1] if str(getattr(f, "name", "")).endswith("/roster.json") else [])
+            return real(f, *a, **kw)
+        with mock.patch.object(json, "load", load):
+            self.assertEqual(ad.scan(ad.watches_on()), [])
+        return len(count)
+
+    def settled(self):
+        """Past mesh._Kept's guard: a file written this instant is read again."""
+        path = mesh._roster_path()
+        until("the roster to settle", lambda: time.time_ns() - os.stat(path).st_ctime_ns > 4 * mesh._Kept.STEP_NS)
+
+    def test_roster_parses_do_not_grow_with_the_lanes(self):
+        seen = []
+        for group, n in (("a", 3), ("b", 6)):
+            for i in range(n):
+                lane(group + str(i), "sid-%s%d" % (group, i))
+            self.settled()
+            ad.scan(ad.watches_on())
+            unchanged = self.parses()
+            fleet_roster.merge("a0", {"note": group})
+            self.settled()
+            seen.append((unchanged, self.parses()))
+        self.assertEqual(seen, [(0, 1), (0, 1)])  # none while the file is unchanged, one after it was written
+
+
+class Changes(Base):
+    mode = "continue"
+
+    def setUp(self):
+        super().setUp()
+        self.panes = {n: lane(n, "sid-" + n) for n in ("a", "b", "c")}
+        self.pressed = []
+        p = mock.patch.object(ad, "press", lambda pane, sid, want: self.pressed.append((pane, sid)) or "continued")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def show_dialog(self, name):
+        put("%s/%s.dialog" % (T, name), "")
+        until("the dialog of " + name, lambda: "another account" in tmux("capture-pane", "-p", "-t", self.panes[name]))
+
+    def test_a_dialog_is_answered_on_the_next_pass(self):
+        self.assertEqual(ad.scan(ad.watches_on()), [])
+        self.show_dialog("b")
+        self.assertEqual(ad.scan(ad.watches_on()), [("b", "account-dialog: continued")])
+        self.assertEqual(self.pressed, [(self.panes["b"], "sid-b")])
+
+    def middle(self, change):
+        """A pass in which lane c changes after the screens were read and before c's turn."""
+        self.show_dialog("c")
+        real = ad._watch_lane
+
+        def watch(name):
+            res = real(name)
+            if name == "a":
+                change()
+            return res
+        with mock.patch.object(ad, "WATCHES", [(ad.FROM, lambda: True, watch)] + ad.WATCHES[1:]):
+            return ad.scan(ad.watches_on())
+
+    def test_parked_in_the_middle_of_a_pass(self):
+        self.assertEqual(self.middle(lambda: fleet_roster.merge("c", {"status": "parked"})), [])
+        self.assertEqual(self.pressed, [])
+
+    def test_renamed_in_the_middle_of_a_pass(self):
+        def rename():
+            def apply(r):
+                r["z"] = dict(r.pop("c"), name="z")
+                return r
+            fleet_roster.update(apply)
+        self.assertEqual(self.middle(rename), [])
+        self.assertEqual(self.pressed, [])
+
+    def test_moved_in_the_middle_of_a_pass(self):
+        def move():
+            fleet_roster.merge("c", {"pane": self.panes["a"]})
+        self.assertEqual(self.middle(move), [])
+        self.assertEqual(self.pressed, [])
+
+    def test_a_pane_gone_in_the_middle_does_not_blind_the_others(self):
+        self.show_dialog("b")
+        tmux("kill-pane", "-t", self.panes["a"])
+        self.assertEqual(ad.scan(ad.watches_on()), [("b", "account-dialog: continued")])
+
+
+class Transcripts(unittest.TestCase):
+    """A stop is read from the transcript's end, kept while the file is unchanged and seen once it changes."""
+
+    def setUp(self):
+        self.sid = "sid-t-" + self._testMethodName
+        self.path = "%s/home/.claude/projects/p/%s.jsonl" % (T, self.sid)
+        self.stop = json.dumps({"type": "assistant", "uuid": "E1", "isApiErrorMessage": True,
+                                "apiError": ad.stopped.LOGIN, "message": {"model": "<synthetic>"}}) + "\n"
+        self.reply = json.dumps({"type": "assistant", "uuid": "R1", "message": {"model": "m"}}) + "\n"
+        self.noise = json.dumps({"type": "system", "text": "x" * 1000}) + "\n"
+
+    def write(self, text, age=60):
+        put(self.path, text)
+        then = time.time() - age
+        os.utime(self.path, (then, then))
+
+    def found(self):
+        return (ad.stopped.stop(self.sid, ad.stopped.LOGIN) or {}).get("uuid")
+
+    def test_the_same_answer_as_reading_every_row(self):
+        for text in (self.reply + self.stop, self.stop + self.reply, self.stop + self.noise * 200, self.noise,
+                     self.stop + "cut off {", self.stop + self.noise * 2000):  # the last: further back than TAIL
+            self.write(text)
+            ad.stopped._LAST.clear()
+            all_rows = ad.stopped.stop(self.sid, ad.stopped.LOGIN, ad.stopped.rows(self.sid))
+            self.assertEqual(ad.stopped.stop(self.sid, ad.stopped.LOGIN), all_rows, len(text))
+
+    def test_a_change_is_seen_at_once(self):
+        self.write(self.reply)
+        self.assertIsNone(self.found())
+        self.write(self.reply + self.stop, age=30)
+        self.assertEqual(self.found(), "E1")
+        self.write(self.reply + self.stop + self.reply, age=10)
+        self.assertIsNone(self.found())
+
+    def test_owner_row_near_the_end_and_far_from_it(self):
+        own = json.dumps(dict(IDS, type="session-owner")) + "\n"
+        for text in (own + self.noise, own + self.noise * 400, self.noise * 400):  # 400 rows: past the near part
+            self.write(text, age=60 + len(text) % 50)
+            ad.owner._OWNERS.clear()
+            self.assertEqual(ad.owner.session_owner_ids(self.sid), ad.owner.ids_of(ad.owner._owner_row(self.sid)))
+
+    def test_the_latest_of_two_owner_rows_wins(self):
+        old = json.dumps(dict(IDS, type="session-owner")) + "\n"
+        new = json.dumps(dict(IDS, type="session-owner", accountUuid="bbbb-2")) + "\n"
+        for age, text in enumerate((old + self.noise * 400 + new, old + new, old + new + self.noise * 400)):
+            self.write(text, age=60 + age)
+            ad.owner._OWNERS.clear()
+            self.assertEqual(ad.owner.session_owner_ids(self.sid), ad.owner.ids_of(json.loads(new)), age)
+
+
+class Fork(Base):
+    """Claude's Copy gave the lane's process a new session: the roster follows, after a fresh process list."""
+
+    def test_a_fork_is_adopted(self):
+        pane = lane("a", "sid-a")
+        pid = mesh.load_roster()["a"]["pid"]
+        put("%s/home/.claude/sessions/%d.json" % (T, pid), json.dumps({"pid": pid, "sessionId": "sid-new"}))
+        put(T + "/home/.claude/projects/p/sid-new.jsonl", json.dumps(dict(IDS, type="session-owner")) + "\n")
+        out, started = self.counted()
+        self.assertEqual(out, [("a", "account-dialog: copied (sid-a -> sid-new)")])
+        self.assertEqual(mesh.load_roster()["a"]["session_id"], "sid-new")
+        self.assertEqual(mesh.load_roster()["a"]["pane"], pane)
+        self.assertGreaterEqual(started["ps"], 2)  # the pass's list found it; a second one, read just before the write
+
+
+def tearDownModule():
+    shutil.rmtree(T, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

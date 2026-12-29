@@ -68,6 +68,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_goal_owner  # noqa: E402
+import fleet_rows  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_roles  # noqa: E402
 import fleet_roster  # noqa: E402
@@ -347,15 +348,32 @@ def _answer(pane, want, gate):
 
 # ---------------------------------------------------------------- Copy, then follow the new session id
 
-def _pane_claude_session(entry, pane):
+def _processes():
+    """`ps` output, one "pid ppid" row per process; "" when it can't be run."""
+    try:
+        ps = subprocess.run(["ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, timeout=15, universal_newlines=True)
+        return ps.stdout if ps.returncode == 0 else ""
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+
+
+def _pane_claude_session(entry, pane, shared=False):
     """(claude_pid, session_id) of the live Claude process running inside `pane` (including under a --no-proof wrapper
     shell), or (None, None). Only the pane's own Claude counts: a Claude with another Claude above it in the pane's tree
     is one the lane started (a headless `claude -p` from its Bash tool registers sessions/<pid>.json too, with a newer
-    updatedAt, no transcript and an sdk-* entrypoint), and so is any sdk-* entrypoint (issue #877)."""
+    updatedAt, no transcript and an sdk-* entrypoint), and so is any sdk-* entrypoint (issue #877).
+    shared: inside scan(), take the pane's pid from the pass's list of panes and one process list for every lane
+    (issue #1210). Only to see whether there is something to do: what writes the roster asks again without it."""
     roots = set()
-    pout = mesh._tmux_out("display-message", "-p", "-t", pane, "#{pane_pid}") if pane else None
-    if pout and pout.strip().isdigit():
-        roots.add(int(pout.strip()))
+    look = getattr(_PASS, "look", None) if shared else None
+    listed = look.snap.get(pane) if look is not None and look.snap else None
+    if listed is not None and listed.pid:
+        roots.add(listed.pid)
+    else:
+        pout = mesh._tmux_out("display-message", "-p", "-t", pane, "#{pane_pid}") if pane else None
+        if pout and pout.strip().isdigit():
+            roots.add(int(pout.strip()))
     if entry.get("pid"):
         try:
             roots.add(int(entry["pid"]))
@@ -364,12 +382,12 @@ def _pane_claude_session(entry, pane):
     if not roots:
         return None, None
     tree = set(roots)
-    try:
-        ps = subprocess.run(["ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            stdin=subprocess.DEVNULL, timeout=15, universal_newlines=True)
-        out = ps.stdout if ps.returncode == 0 else ""
-    except (subprocess.TimeoutExpired, OSError):
-        out = ""
+    if look is None:
+        out = _processes()
+    else:
+        if look.procs is None:
+            look.procs = _processes()
+        out = look.procs
     parent = {}
     if out:
         children = {}
@@ -756,6 +774,51 @@ def first_look(name, find=None):
         return (find or entry_of)(name)
 
 
+BATCH = 64  # panes per tmux call: a command line much longer than this is one tmux refuses
+
+
+def _screens(panes):
+    """{pane: its screen} of those one tmux call per BATCH panes could read (issue #1210). A pane that is gone ends the
+    chain of commands there: it and the ones after it are left out, and are read one by one."""
+    out = {}
+    mark = "fleet-screen-%s" % os.urandom(8).hex()  # nothing on a screen can spell it
+    for first in range(0, len(panes), BATCH):
+        part, argv = panes[first:first + BATCH], []
+        for i, pane in enumerate(part):
+            argv += [";", "display-message", "-p", "%s-%d-from" % (mark, i), ";", "capture-pane", "-p", "-e", "-t",
+                     pane, ";", "display-message", "-p", "%s-%d-to" % (mark, i)]
+        try:
+            text = fleet_rows.run(mesh._tmux_argv(*argv[1:]), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=15).stdout or ""
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        for i, pane in enumerate(part):
+            _, started, rest = text.partition("%s-%d-from\n" % (mark, i))
+            screen, ended, _ = rest.partition("%s-%d-to\n" % (mark, i))
+            if started and ended:
+                out[pane] = screen
+    return out
+
+
+def _glimpse(pane):
+    """The pane's screen as the running pass read it, every lane's in one call, or None: read it alone."""
+    look = getattr(_PASS, "look", None)
+    if look is None:
+        return None
+    if look.screens is None:
+        look.screens = _screens([p for p in look.panes if look.snap and p in look.snap])
+    return look.screens.get(pane)
+
+
+def shows_now(pane, parse, fresh):
+    """fresh(pane), whether the pane shows a dialog, at a pass's price: its "no" stands until the next pass, and a "yes"
+    of parse() on the pass's screen is read again before anything acts on it."""
+    screen = _glimpse(pane)
+    if screen is not None and not parse(screen):
+        return False
+    return fresh(pane)
+
+
 def _seen(pane):
     """_pane_there(pane), from the pass's list of panes when there is one."""
     look = getattr(_PASS, "look", None)
@@ -854,19 +917,24 @@ def handle(name, how, only_continue=False, explicit=False):
     if not got:
         return "none"
     e, sid, pane = got
-    asked, how = how, pick(how, sid, explicit)
+    asked = how
     stop = None
     already = None
-    if not _shows(pane):
+    if not shows_now(pane, mesh.account_dialog, _shows):
         if _row(name, sid, pane).get("commandSince") and _dialog_gone(pane) and still_so(name, got):
             _command_over(name, sid, pane)
         stop = None if only_continue or not _seen(pane) else _refused_turn(sid)
         if not stop:
-            if "copy" in (asked, how) and _seen(pane):  # adopting a fork that exists presses no Copy
-                cpid, now_sid = _pane_claude_session(e, pane)
-                if now_sid and now_sid != e["session_id"]:
+            if _seen(pane):  # adopting a fork that exists presses no Copy
+                cpid, now_sid = _pane_claude_session(e, pane, shared=True)
+                # pick() reads transcripts and the vault: asked only once there is a fork (issue #1210)
+                if now_sid and now_sid != e["session_id"] and (asked == "copy" or pick(asked, sid, explicit) == "copy"):
                     if not still_so(name, got):
                         return "none"
+                    if getattr(_PASS, "look", None) is not None:  # the roster is written from a list read now
+                        cpid, now_sid = _pane_claude_session(e, pane)
+                        if not now_sid or now_sid == e["session_id"]:
+                            return "none"
                     if not mesh._claude_transcript(now_sid):
                         return "none"  # nothing to adopt yet (or a headless child): the next round looks again (#877)
                     # a roster id with no transcript is no session to keep (a wrong adopt, #877): it moves back to the
@@ -886,6 +954,8 @@ def handle(name, how, only_continue=False, explicit=False):
         e = got[0]
     if mesh.lane_parking(name):
         return "busy: the lane is being parked"
+    if not already:
+        how = pick(asked, sid, explicit)
     if already:
         res = already
     else:
@@ -955,12 +1025,12 @@ def _watch_lane(name):
             and still_so(name, got):
         _save_try(name, None)  # it went on: the next refused turn is a new case
     if gave_up(name, sid, pane):
-        if _shows(pane):
+        if shows_now(pane, mesh.account_dialog, _shows):
             if row["gaveUp"] != "unmoved":
                 return "none"
         else:
             # someone got it past: a later dialog is a new one
-            if not _look(pane)[1] and not stopped.stop(sid, stopped.LOGIN) and still_so(name, got):
+            if not stopped.stop(sid, stopped.LOGIN) and not _look(pane)[1] and still_so(name, got):
                 _save_try(name, None)
             return "none"
     how = mode()  # read again per lane: off by now, or a file read in the middle of a rewrite, presses nothing (issue #403)
@@ -996,11 +1066,16 @@ def scan(on):
         return []
     # Skip inactive rows before each handler reparses the roster (#865).
     # Handlers still check the current entry before acting on a live lane.
-    names = {n for n, e in mesh.load_roster().items()
-             if isinstance(e, dict) and e.get("status", "live") == "live"}
+    live = {n: e for n, e in mesh.load_roster().items()
+            if isinstance(e, dict) and e.get("status", "live") == "live"}
+    names = set(live)
     order = [d for d in DESK_ORDER if d in names] + sorted(n for n in names if n not in DESK_ORDER)
     out = []
     _PASS.look = look = mesh.pane_owner().Look()
+    # what the pass keeps for its looking part (issue #1210): the panes to read, their screens, the process list
+    look.panes = sorted({e["pane"] for e in live.values()
+                         if (e.get("cli") or "claude") == "claude" and re.fullmatch(r"%[0-9]+", str(e.get("pane")))})
+    look.screens = look.procs = None
     try:
         for n in order:
             for label, _, lane in on:
@@ -1011,7 +1086,7 @@ def scan(on):
                     mesh.log("%s %s: %s" % (label, n, res))
                 if res != "none":
                     out.append((n, "%s: %s" % (label, res)))
-                    look.snap = None  # it did something, which can take a while: list the panes again
+                    look.snap = look.screens = look.procs = None  # it did something, which can take a while: read again
                     break
     finally:
         _PASS.look = None

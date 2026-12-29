@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The account dialog watcher uses much less CPU while nothing is happening (fixes #1210). It acts on the same things as before.
+  - One pass asks tmux for the panes once and for their screens once (up to 64 lanes in a call), and lists processes once. Right before it presses a key, sends a message or writes the roster it still reads that lane again.
+  - A lane's transcript is read from its end, and again only after the file changed. Its account rows are read only when something else says there may be something to do.
+  - On made-up data (26 live Claude lanes, 1,650 roster rows, 200 project folders, 4 MB transcripts) an idle pass takes 0.13 s of CPU instead of 2.9 s, counting the programs it starts, and starts 3 programs instead of 131.
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed

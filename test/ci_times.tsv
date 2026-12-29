@@ -6,6 +6,7 @@ test_account_dialog_answer_desks.sh	55.7
 test_account_dialog_answer_rest.sh	88.2
 test_account_dialog_copy.sh	223.5
 test_account_dialog_fresh_handoff.py	1.5
+test_account_dialog_idle_pass.py	6.0
 test_account_dialog_stopped.sh	103.6
 test_account_dialog_watch.py	0.3
 test_account_rollover.py	7.0

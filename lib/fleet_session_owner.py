@@ -12,6 +12,7 @@ Read-only and fail-open: an unreadable config, transcript or sessions file gives
 """
 import json
 import os
+import time
 
 TAIL = 8 * 1024 * 1024  # owner rows recur through a transcript: the last 8 MB always hold the latest one
 
@@ -75,8 +76,40 @@ def session_owner(sid):
     return (_owner_row(sid) or {}).get("accountUuid")
 
 
+NEAR = 256 * 1024  # an owner row this near the end is the last one, and the rest of TAIL is not read
+_OWNERS = {}  # transcript path -> (its stat, ids): an unchanged transcript is not read again (issue #1210)
+
+
 def session_owner_ids(sid):
-    return ids_of(_owner_row(sid))
+    p = _transcript(sid) if sid else None
+    if not p:
+        return None
+    try:
+        st = os.stat(p)
+        key = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        kept = _OWNERS.get(p)
+        if kept and kept[0] == key:
+            return kept[1]
+        with open(p, "rb") as f:
+            f.seek(max(0, st.st_size - NEAR))
+            near = f.read().split(b"\n")
+    except OSError:
+        return None
+    for ln in reversed(near[1:] if st.st_size > NEAR else near):
+        if b'"session-owner"' in ln:
+            try:
+                row = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("type") == "session-owner" and isinstance(row.get("accountUuid"), str):
+                ids = ids_of(row)
+                break
+    else:
+        ids = ids_of(_owner_row(sid))
+    # as fleet_mesh._Kept: two writes inside one clock step can leave the same stat, so a file just written is read again
+    if time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) > 2 * 10 ** 9:
+        _OWNERS[p] = key, ids
+    return ids
 
 
 def _owner_row(sid):
