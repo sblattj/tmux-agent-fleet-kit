@@ -742,3 +742,4 @@ test_decide_after_compact.py	20.8
 test_records_read_once.py	3.0
 test_lighter_server_and_bash_check.py	30.0
 test_outbox_answer_one_try.py	85.6
+test_goal_close.py	12.0

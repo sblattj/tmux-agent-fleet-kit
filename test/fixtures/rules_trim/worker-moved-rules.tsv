@@ -11,14 +11,14 @@ old_line	old_phrase	to_file	phrase	why
 9	ROUTE owns lane lifecycle	roles/worker.md	ROUTE owns lane lifecycle	kept
 10	Need more help or a different scope? Ask ROUTE	roles/worker.md	Need more help or a different scope? Ask ROUTE	joined to the lifecycle line (weak scenario)
 10	do not launch lanes yourself	rules/AGENTS.fleet.md	never launch or park lanes yourself	said twice; the lifecycle line forbids `fleet launch` too
-11	close in this order: last edit to the goal file, one full report to ROUTE	roles/worker.md	close in this order: last edit to the goal file, one full report to ROUTE	kept
-11	deliverable paths, gate lines, the openCalls list	rules/AGENTS.fleet.md	one full report to {{ROUTE}} (deliverable paths, gate lines, openCalls)	said by the shared rules
-11	"none" when empty	roles/worker.md	the openCalls list says "none" when empty	kept: the shared rules do not say it
-11	with one echo per gate, then end the turn with a line saying	rules/AGENTS.fleet.md	`fleet-goal check <goal.json> && echo "GATE <id> PASS"` (one echo per gate) as the last command, then the turn ends with a line saying so	said by the shared rules
+11	close in this order: last edit to the goal file, one full report to ROUTE	roles/worker.md	the last command is `fleet-goal close <goal.json> --report	one command does the check, the report and the gate lines (#395)
+11	deliverable paths, gate lines, the openCalls list	rules/AGENTS.fleet.md	the one full report (with the gate lines and openCalls)	close writes the gate lines and openCalls into the report (#395)
+11	"none" when empty	rules/AGENTS.fleet.md	and that no call is open	close refuses an open call and writes "openCalls: none" (#395)
+11	with one echo per gate, then end the turn with a line saying	rules/AGENTS.fleet.md	prints GOAL CLOSED	close prints every gate line itself (#395)
 11	A finished goal needs no GOAL WAIT or GOAL HALT line	rules/AGENTS.fleet.md	No GOAL WAIT or GOAL HALT line is needed	said by the shared rules
-11	Only print a gate line that is true	roles/worker.md	Only print a gate line that is true	kept
+11	Only print a gate line that is true	roles/worker.md	Only record a gate that is true	close prints a gate line per recorded gate (#395)
 11	ROUTE decides whether to park you	roles/worker.md	ROUTE decides whether to park you	kept
-11	then end the turn with a line saying the report is sent and the check and gate lines printed	roles/worker.md	Then end the turn with a line saying the report is sent and the check and gate lines printed.	kept
+11	then end the turn with a line saying the report is sent and the check and gate lines printed	roles/worker.md	Then end the turn saying so.	close does all three (#395)
 11	Then stop; ROUTE decides whether to park you.	roles/worker.md	Then stop; ROUTE decides whether to park you.	kept
 12	tell ROUTE you are there, then end the turn with `fleet-goal wait <goal.json> --on ROUTE --reason "PUBLISH GO"`	roles/worker.md	tell ROUTE you are there, then end the turn with `fleet-goal wait <goal.json> --on ROUTE --reason "PUBLISH GO"`	kept
 12	only ROUTE's message re-arms your goal, and you mark the hold answered when ROUTE says go	roles/worker.md	only a message from ROUTE re-arms your goal, and mark the hold answered only when ROUTE says go	kept

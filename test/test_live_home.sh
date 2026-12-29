@@ -159,6 +159,12 @@ t "  the check passes and takes the copy away" bash -c '. "$1"; live_home_end &&
 fresh; printf '{"claudeAiOauth":{"accessToken":"fake-a","expiresAt":%s}}' "$(exp_in 90)" > "$T/home/.claude/.credentials.json"; live_home_begin "$S"
 out=$( live_home_claude "$S/cfg" --dead-refresh "$S/work" ); rc=$?
 t "claude-home --dead-refresh: a login it can't change is not copied (rc 2)" bash -c '[ "$1" = 2 ] && [ ! -e "$2" ] && printf "%s" "$3" | grep -q "no refresh token to take out"' _ "$rc" "$S/cfg/.credentials.json" "$out"
+# --no-login (#395): the caller has a token of its own, so no login is read or copied
+fresh; printf '{"hasCompletedOnboarding":true,"lastOnboardingVersion":"9.9.9","oauthAccount":{"emailAddress":"x"},"userID":"u"}' > "$T/home/.claude.json"; live_home_begin "$S"
+printf '#!/bin/sh\ntouch "%s"\n' "$S/asked" > "$S/security"; chmod +x "$S/security"
+LIVE_HOME_SECURITY=$S/security python3 "$HERE/live_home.py" claude-home "$S/cfg" --no-login "$S/work"; rc=$?
+t "claude-home --no-login: no credentials file, and the keychain is not asked" bash -c '[ "$1" = 0 ] && [ ! -e "$2/.credentials.json" ] && [ ! -e "$3" ]' _ "$rc" "$S/cfg" "$S/asked"
+t "  the work dir is trusted, onboarding is done and no account is named" jq -e --arg w "$S/work" '(.projects | keys == [$w]) and .lastOnboardingVersion == "9.9.9" and (has("oauthAccount") or has("userID") | not)' "$S/cfg/.claude.json"
 
 # ---- the scratch codex home
 fresh; ( live_home_codex "$S/cx" >/dev/null; echo "$CODEX_HOME" > "$S/env" )

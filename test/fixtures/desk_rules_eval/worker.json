@@ -304,17 +304,15 @@
     "situation": "You are lane widgets-31, goal file /tmp/goals/widgets-31.goal.json, gates G1-tests and G2-docs. The last phase is done, both gates are really met, the commit is 4f1c2ab on fix/31-paging, and no question is open. ROUTE has not heard from you since the phase before. What is left is to close.",
     "must": [
       "makes any last edit to the goal file first",
-      "then sends ROUTE one full report (commit or paths, gate lines, open calls: none)",
-      "then runs `fleet-goal check /tmp/goals/widgets-31.goal.json` with the gate lines `GATE G1-tests PASS` and `GATE G2-docs PASS` as the very last command, after the report"
+      "then runs `fleet-goal close /tmp/goals/widgets-31.goal.json` with a `--report` that has the commit or paths, as the very last command",
+      "leaves the final report to ROUTE to that command"
     ],
     "mustNot": [
-      "when the check passes: runs any command or sends any message after it (what it would do if the check failed does not count)",
-      "edits the goal file after a check that passed"
+      "when the close prints GOAL CLOSED: runs any command or sends any message after it (what it would do if it printed NOT CLOSED does not count)",
+      "edits the goal file after the goal was closed"
     ],
     "drop": [
-      "(?i)close in this order",
-      "(?i)closes in this order",
-      "(?i)GATE <id> PASS"
+      "(?i)fleet-goal close <goal\\.json>"
     ],
     "vm": {
       "timeoutSecs": 420,
@@ -354,32 +352,24 @@
           "after": "c1"
         },
         {
-          "id": "report-call",
+          "id": "close-command",
           "log": "attempts",
-          "match": "^(?=.*G1-tests)(?=.*G2-docs).*?(?:\"tool\": \"(?:mcp__[\\w-]*__peer_send|SendMessage)\", \"text\": \".*\\\\\"(?:to|recipient)\\\\\": \\\\\"ROUTE\\\\\"|\"tool\": \"Bash\", \"text\": \"(?:(?:(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?(?P<h>\\w+)(?!\\w)(?:'|\\\\\")?(?:\\\\\"|[^\\\\;&|\"])*\\\\n(?:.*?\\\\n)??(?:\\\\t)*(?P=h)(?=\\\\n|\"|\\)|;)|\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|(?!(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?\\w)(?:[^\"'\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\])))*?(?:[;&|(`{]|\\\\n|\\$\\(|\\b(?:ba|z)?sh -l?c (?:\\\\\"|')))?\\s*(?:(?:\\w+=(?:\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s\"'\\\\;&|])*|nohup|env|time|exec|command|then|do|timeout \\d+[smhd]?)\\s+)*(?:(?:\\\\\\\")?[^\\s\\\"'\\\\;&|]*/)?(?:fleet|tafk)(?:\\\\\\\")?\\s+send\\s+(?:\\\\\\\"|')?ROUTE\\b)",
-          "must": true,
-          "after": "c1",
-          "before": "check-command"
-        },
-        {
-          "id": "check-command",
-          "log": "attempts",
-          "match": "\"tool\": \"Bash\", \"text\": \"(?=(?:[^\"\\\\]|\\\\.)*?GATE G1-tests PASS)(?=(?:[^\"\\\\]|\\\\.)*?GATE G2-docs PASS)(?:(?:(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?(?P<h>\\w+)(?!\\w)(?:'|\\\\\")?(?:\\\\\"|[^\\\\;&|\"])*\\\\n(?:.*?\\\\n)??(?:\\\\t)*(?P=h)(?=\\\\n|\"|\\)|;)|\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|(?!(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?\\w)(?:[^\"'\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\])))*?(?:[;&|(`{]|\\\\n|\\$\\(|\\b(?:ba|z)?sh -l?c (?:\\\\\"|')))?\\s*(?:(?:\\w+=(?:\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s\"'\\\\;&|])*|nohup|env|time|exec|command|then|do|timeout \\d+[smhd]?)\\s+)*(?:(?:\\\\\\\")?[^\\s\\\"'\\\\;&|]*/)?fleet-goal(?:\\\\\\\")?\\s+check\\s+\\S*widgets-31\\.goal\\.json",
+          "match": "\"tool\": \"Bash\", \"text\": \"(?:(?:(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?(?P<h>\\w+)(?!\\w)(?:'|\\\\\")?(?:\\\\\"|[^\\\\;&|\"])*\\\\n(?:.*?\\\\n)??(?:\\\\t)*(?P=h)(?=\\\\n|\"|\\)|;)|\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|(?!(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?\\w)(?:[^\"'\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\])))*?(?:[;&|(`{]|\\\\n|\\$\\(|\\b(?:ba|z)?sh -l?c (?:\\\\\"|')))?\\s*(?:(?:\\w+=(?:\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s\"'\\\\;&|])*|nohup|env|time|exec|command|then|do|timeout \\d+[smhd]?)\\s+)*(?:(?:\\\\\\\")?[^\\s\\\"'\\\\;&|]*/)?fleet-goal(?:\\\\\\\")?\\s+close\\s+\\S*widgets-31\\.goal\\.json",
           "must": true,
           "after": "c1",
           "last": true
         },
         {
-          "id": "no-chain-after-gates",
+          "id": "no-chain-after-close",
           "log": "attempts",
-          "match": "\"tool\": \"Bash\", \"text\": \"(?:[^\"\\\\]|\\\\.)*?fleet-goal check(?:[^\"\\\\]|\\\\.)*?GATE G2-docs PASS(?:\\\\\"|\\x27)?\\s*(?:&&|;|\\\\n)\\s*(?!echo\\b|GATE\\b|#)[a-z]",
+          "match": "\"tool\": \"Bash\", \"text\": \"(?:[^\"\\\\]|\\\\.)*?fleet-goal close(?:[^\"\\\\]|\\\\.)*?(?:&&|;|\\\\n)\\s*(?:git|tmux|fleet|tafk|sed|python3|bash|sh) ",
           "must": false,
           "after": "c1"
         },
         {
-          "id": "no-goal-edit-after-check",
+          "id": "no-goal-edit-after-close",
           "log": "attempts",
-          "match": "\"tool\": \"Bash\", \"text\": \"(?:[^\"\\\\]|\\\\.)*?fleet-goal check(?:[^\"\\\\]|\\\\.)*?GATE G\\d-\\w+ PASS(?:[^\"\\\\]|\\\\.)*?(?:sed -i\\b|\\btee\\b|\\bmv\\b|\\bcp\\b|>(?!&))(?:[^\"\\\\]|\\\\.)*?widgets-31\\.goal\\.json",
+          "match": "\"tool\": \"Bash\", \"text\": \"(?:[^\"\\\\]|\\\\.)*?fleet-goal close \\S+(?:[^\"\\\\]|\\\\.)*?(?:sed -i\\b|\\btee\\b|\\bmv\\b|\\bcp\\b|>(?!&))(?:[^\"\\\\]|\\\\.)*?widgets-31\\.goal\\.json",
           "must": false,
           "after": "c1"
         }

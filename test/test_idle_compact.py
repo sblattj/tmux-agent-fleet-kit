@@ -1122,6 +1122,7 @@ class Kinds(unittest.TestCase):
         for want, tool, given in (
                 ("report", "mcp__fleet__peer_send", {"to": "ROUTE"}), ("report", "SendMessage", {}),
                 ("report", "Bash", {"command": 'fleet-goal check g.json && echo "GATE G1 PASS"'}),
+                ("report", "Bash", {"command": 'fleet-goal close g.json --report "paths: src/a.py"'}),
                 ("work", "Bash", {"command": "make"}), ("work", "Bash", {"command": "echo x > notes.txt"}),
                 ("work", "Bash", {"command": 'echo "$(make)"'}), ("work", "Bash", {"command": "echo a & make"}),
                 ("work", "Edit", {"file_path": "a"}), ("work", "mcp__fleet__peer_inbox", {}),

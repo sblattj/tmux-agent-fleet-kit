@@ -55,7 +55,7 @@ TRIES = 30             # runs, an hour of them, that try to send a cut prompt ag
 SETTLE = 20            # seconds for the session to be back at its prompt after the compact
 # calls that only tell someone, or look: what they carry is on disk or in the other session already
 OUTGOING = re.compile(r"(?:^|__|[_.])(?:SendMessage|peer_send|peer_list|ToolSearch)$")
-QUIET = re.compile(r"^\s*(?:fleet-goal\s+(?:check|wait|would-wait|condition)\b|echo\b|true\b|cd\b|$)")
+QUIET = re.compile(r"^\s*(?:fleet-goal\s+(?:check|wait|would-wait|condition|close)\b|echo\b|true\b|cd\b|$)")
 DESK = re.compile(r"^\s*(?:(?:bash\s+)?\S*desk\.sh|\S*fleet\s+decisions(?:\s+desk)?)\s+(.*)$")
 WRITES = re.compile(r"^(?:queue\s+input|take|add|answer|elsewhere|amend|revise|overtaken|join|pick)\b")
 DESK_WRITE_TOOL = re.compile(r"(?:^|__|[_.])decision_(?:answer|open|revise)$")

@@ -22,6 +22,14 @@
 #                                       a wait on someone outside the fleet (a PR push, a person's reply): the same
 #                                       hold with on "outside", which tick lists but never rechecks; a repeat with the
 #                                       reason of an open ROUTE hold moves that hold to outside in place (#962)
+#   fleet-goal close <goal.json> --report "<text>" | --report-file FILE|- [--report-to NAME]
+#                                       the end of a finished goal (#395): every phase and gate has an entry with evidence
+#                                       in done[] and no call is open, so it sends the final report once and prints one
+#                                       "GOAL CLOSED: ..." line, which the goal judge takes. Else one "NOT CLOSED: <why>"
+#                                       line per thing that is missing (exit 1), and nothing is sent. Only the lane that
+#                                       owns the goal; it never edits the goal file
+# done[]: {"phase": "P1", "evidence": "..."} or {"gate": "G1", ...}; one the human dropped names the answered call instead:
+# {"phase": "P2", "dropped": "Q12"} (or "waived").
 # goal: a string, or an object with title/objective. phases[]: each needs an id. openCalls[]: calls waiting on the
 # decisions desk (legacy name openForHuman is still read).
 # Optional keepTools: ["Workflow"|"ScheduleWakeup"|"ReportFindings"|"Artifact"|"all"] keeps those tools in a
@@ -46,7 +54,7 @@
 # Needs python3 (stdlib only). Portable to bash 3.2 and 5.
 set -eu
 
-usage() { sed -n '2,26p' "$0"; }
+usage() { sed -n '2,34p' "$0"; }
 
 [ $# -ge 1 ] || { usage; exit 2; }
 
@@ -57,8 +65,12 @@ done
 FLEET_GOAL_LIB=$(dirname "$SELF")/../lib  # `wait`, a `tools` answer and the check for the real records read it
 export FLEET_GOAL_LIB
 
+# the caller's stdin for `close --report-file -`: python3 reads this program from its own
+if [ "$1" = close ] && { : <&0; } 2>/dev/null; then exec 3<&0; fi
+
 exec python3 - "$@" <<'PY'
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -530,10 +542,10 @@ def write_goal(path, d, what):
     os.rename(tmp, path)
 
 
-def wait_why_not_owner(path):
+def wait_why_not_owner(path, name=None):
     """Issue #386: why the calling session (FLEET_NAME) does not own this goal, or None. No FLEET_NAME: no marker, so
     nothing to guard."""
-    name = os.environ.get('FLEET_NAME', '')
+    name = name or os.environ.get('FLEET_NAME', '')
     if not name:
         return None
     lib = os.path.realpath(os.environ['FLEET_GOAL_LIB'])
@@ -681,6 +693,191 @@ def cmd_wait(args):
             pass  # the wait stands; the goal only isn't stopped
 
 
+def esc(v):
+    """An id as one line of plain text: one with a newline must not put a line of its own in the output."""
+    return json.dumps(str(v))[1:-1]
+
+
+CALL_ANSWERED = ('answered', 'answered-elsewhere')
+
+
+def drop_why_not(d, call):
+    """Issue #395: why CALL is no answered call that can drop a phase or gate, or None. The calls file wins over the
+    goal file, whose copy may be older."""
+    if not isinstance(call, str) or not re.match(r'^Q[0-9]+$', call):
+        return 'it must name the answered call, like "dropped": "Q12"'
+    import fleet_mesh
+    try:
+        rows = fleet_mesh.decisions(path=os.path.join(state_root(), 'decisions.jsonl'), repair=False)
+    except (OSError, ValueError) as e:
+        return 'the calls file cannot be read (%s)' % type(e).__name__
+    st = None
+    for r in rows:
+        if isinstance(r, dict) and (r.get('id') == call or call in (r.get('aliases') or [])):
+            st = str(r.get('status') or 'open').lower()
+    if st is None:
+        for q in d[open_key(d)]:
+            if q['id'] == call:
+                st = str(q['status']).lower()
+    if st is None and any(q['id'] == call for q in d['decisions']):
+        return None
+    if st in CALL_ANSWERED:
+        return None
+    return '%s is %s' % (call, esc(st)) if st else '%s is not a known call; add it with its answer to decisions[]' % call
+
+
+def close_missing(d):
+    """Issue #395: (what keeps the goal from being finished, {(kind, id): call} for what the human dropped)."""
+    missing, dropped = [], {}
+    for kind, ids in (('phase', [str(p['id']) for p in d['phases']]), ('gate', [str(g) for g in gate_ids(d)])):
+        for i in ids:
+            mine = [e for e in d['done'] if isinstance(e, dict)
+                    and any(e.get(k) is not None and str(e[k]) == i for k in ('phase', 'step', 'id', 'gate'))]
+            hint = json.dumps({kind: i, 'evidence': '<what showed it>', 'at': '<UTC>'})
+            if not mine:
+                missing.append('%s %s has no entry in done[]; when it is done add %s' % (kind, esc(i), hint))
+                continue
+            e = mine[-1]  # the newest entry says how it stands
+            key = next((k for k in ('dropped', 'waived') if k in e), None)
+            if key:
+                why = drop_why_not(d, e[key])
+                if why:
+                    missing.append('%s %s is marked %s, but %s' % (kind, esc(i), key, why))
+                else:
+                    dropped[(kind, i)] = e[key]
+            elif not any(v not in (None, '', [], {}, False) and str(v).strip() for k, v in e.items()
+                         if k not in ('phase', 'step', 'id', 'gate') + AT_KEYS):
+                missing.append('%s %s has an entry in done[] without evidence; write it like %s' % (kind, esc(i), hint))
+    for q in d[open_key(d)]:
+        st = str(q['status']).lower()
+        if st in WAIT_OPEN:
+            bl = ', '.join(esc(x) for x in q.get('blocks') or [])
+            missing.append('%s is %s%s; if only open calls are left, end with fleet-goal wait'
+                           % (esc(q['id']), st, ' and blocks ' + bl if bl else ''))
+    return missing, dropped
+
+
+def reports_sent(to):
+    """[(id, sender, epoch, UTC, text)] of the messages to TO: its inbox, or the relay outbox for NAME@FLEET."""
+    import fleet_mesh
+    import fleet_relay
+    if '@' in to:
+        lane, fleet, label = fleet_relay.parse_address(to)
+        with fleet_relay.on_relay(fleet_relay.pick_relay(fleet, label, lane)):
+            return [(it.get('id'), it.get('from_lane'), it.get('ts') or 0, it.get('sentAt'), str(it.get('text')))
+                    for _, it in fleet_relay.read_items() if isinstance(it, dict) and it.get('to_lane') == lane]
+    path = fleet_mesh._inbox_path(fleet_mesh.live_name(to, sure=True))
+    out = []
+    for r in fleet_relay.state_rows(path) if os.path.lexists(path) else ():
+        t = fleet_mesh._parse_ts(r.get('at')) if isinstance(r.get('at'), str) else None
+        out.append((r.get('id'), r.get('from'), t or 0, r.get('at'), str(r.get('text'))))
+    return out
+
+
+def report_row(d, path, sender, to, key):
+    """(row, by whom) of the final report when it was sent: by an earlier close, or by the lane itself after its last
+    goal-file edit, with every gate line and the openCalls list (the ending from before `close`)."""
+    import fleet_mesh
+    ids = (key, fleet_mesh.relay_message_id(key, to))
+    rows = [r for r in reports_sent(to) if r[1] == sender]
+    for r in rows:
+        if r[0] in ids:
+            return r, 'close'
+    gates = [str(g) for g in gate_ids(d)]
+    tail = 'openCalls: none\ngoal file: %s' % os.path.abspath(path)  # an earlier close's own report, on less work
+    for r in reversed(rows):
+        if (gates and not r[4].endswith(tail) and r[2] >= int(os.path.getmtime(path)) and re.search(r'open ?calls', r[4], re.I)
+                and all(re.search(r'GATE %s PASS(?![\w-])' % re.escape(g), r[4]) for g in gates)):
+            return r, 'lane'
+    return None, None
+
+
+def cmd_close(args):
+    """Issue #395: a finished lane was sent back over the order of its report, its check and its gate lines, or since
+    they were spread over several outputs. This is all of it in one command, whose one line says it."""
+    usage = 'usage: fleet-goal close <goal.json> --report "<text>" | --report-file FILE|- [--report-to NAME]'
+    if not args or args[0].startswith('--'):
+        die(usage)
+    path = args[0]
+    fl = parse_flags(args[1:], ('--report', '--report-file', '--report-to'))
+    if '--report' in fl and '--report-file' in fl:
+        die(usage)
+
+    def refuse(whys):
+        for w in whys:
+            print('NOT CLOSED: ' + ' '.join(w.splitlines()))
+        print('Nothing was sent and the goal is still open.')
+        sys.exit(1)
+
+    d = {}
+    why = validate(path, d)
+    if why:
+        refuse(['the goal file fails its check: %s' % why])
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+    try:
+        import fleet_mesh
+    except ImportError as e:
+        refuse(['the kit\'s lib is not at %s (%s)' % (_lib, e)])
+    sender = fleet_mesh.sender_name()
+    why = wait_why_not_owner(path, sender)
+    if why:
+        refuse([why])
+    missing, dropped = close_missing(d)
+    to = (fl.get('--report-to') or str(d.get('reportTo') or '')).strip()
+    abspath = os.path.abspath(path)
+    # The report's id: the same finished work never sends it twice, and more work after a close gets its own.
+    key = 'goal-close-' + hashlib.sha256(json.dumps(
+        [os.path.realpath(path), sender, d['goal'], [p['id'] for p in d['phases']], gate_ids(d), d['done']],
+        sort_keys=True).encode()).hexdigest()[:32]
+    text, row, by = fl.get('--report', ''), None, None
+    if '--report-file' in fl:
+        try:
+            # stdin is this program itself (python3 -), so the shell part hands the caller's stdin on as fd 3
+            src = 3 if fl['--report-file'] == '-' else fl['--report-file']
+            with open(src, encoding='utf-8', errors='replace') as fh:
+                text = fh.read()
+        except OSError as e:
+            missing.append('--report-file cannot be read: %s' % e.strerror)
+    text = text.strip()
+    if to and not missing:
+        try:
+            row, by = report_row(d, path, sender, to, key)
+        except (OSError, ValueError) as e:
+            refuse(['the report to %s was not sent (its messages cannot be read: %s)' % (to, e)])
+    if to and not text and not row:
+        missing.append('no final report; add --report "<deliverable paths, what is proven and what is not>"')
+    if missing:
+        refuse(missing)
+    states = ['GATE %s PASS' % esc(g) for g in gate_ids(d) if ('gate', str(g)) not in dropped]
+    states += ['%s dropped by %s' % (esc(i), call) for (_, i), call in dropped.items()]
+    if to and not row:
+        body = '\n'.join([text, ''] + states + ['openCalls: none', 'goal file: %s' % abspath])
+        try:
+            if '@' in to:
+                fleet_mesh.deliver(sender, to, body, message_key=key, steps={'commit_relay': lambda send: send()})
+            else:
+                fleet_mesh.deliver(sender, to, body, message_id=key, wake_duplicate=False)
+        except Exception as e:  # the row decides: once it is written the desk gets it, however the wake went
+            why = str(e) or type(e).__name__
+        try:
+            row = report_row(d, path, sender, to, key)[0]
+        except (OSError, ValueError) as e:
+            why = why or str(e)
+        if not row:
+            refuse(['the report to %s was not sent (%s); run this again' % (to, why or 'no row in its inbox')])
+    if not to:
+        said = 'no report: the goal names no reportTo'
+    elif by:
+        said = 'final report to %s already sent %s' % (to, row[3])
+    else:
+        said = 'final report to %s sent %s' % (to, row[3])
+    done = [esc(p['id']) for p in d['phases'] if ('phase', str(p['id'])) not in dropped]
+    print('GOAL CLOSED: %s (goal file OK; done: %s; no open calls; %s)' % (abspath, ', '.join(done + states), said))
+    if by and text and text not in row[4]:
+        print('Note: the text in this --report was not sent, since the final report was already there.')
+
+
 def cmd_condition(args):
     if not args:
         die('usage: fleet-goal condition <goal.json> [--report-to NAME] [--turns N]')
@@ -711,16 +908,6 @@ def cmd_condition(args):
     ]
     if report:
         parts.append('Send %s a short status at each phase exit.' % report)
-    met = ['(1) the output of `%s` with its first line OK, run after the last edit to the goal file' % chk]
-    n = 2
-    if gates:
-        met.append('(%d) one line per gates key (%s) after that OK check output, in any of these forms: the '
-                   'session\'s own text, the output of the check command itself, or the output of any later command '
-                   '(an echo counts); a gate line seen only before that check, or only inside this condition, hook '
-                   'feedback or a peer message, does not count' % (n, ', '.join('GATE %s PASS' % g for g in gates)))
-        n += 1
-    if report:
-        met.append('(%d) a message to %s with the deliverable paths, the gate lines and the openCalls list' % (n, report))
     # Issue #289: the judge answers only met or not met. Worded as "the goal is met when ... The goal also ends ...",
     # it took a valid wait for an ending that is not "met" ("parked, not met") and blocked the stop. So each ending
     # satisfies the condition on its own, and the wait and halt say outright that they need no gate line.
@@ -741,7 +928,22 @@ def cmd_condition(args):
                  'its calls after it, does not count.' % (abspath, chk, abspath))
     parts.append('Halt: a line GOAL HALT: <reason> after a hit bound, a failed safety gate, or two identical '
                  'failures with no alternative path, followed by a report. The halt ending needs no gate line.')
-    parts.append('Done: all of ' + '; '.join(met) + '.')
+    # Issue #395: finished lanes were sent back over the order of their report, check and gate lines. `close` does the
+    # three and prints one line, so this ending is judged like the wait: one command, one line it printed. The ending
+    # from before it stays valid: a lane that was started by an older kit has it in its role.
+    parts.append('Done: `fleet-goal close %s%s%s` ran after the last edit to the goal file and its output has a line '
+                 'starting GOAL CLOSED that the command printed. That line alone is enough: the command checked every '
+                 'phase, gate and open call%s. A typed, echoed or quoted GOAL CLOSED, a NOT CLOSED output, or a goal-file '
+                 'edit or new work after the close, does not count.'
+                 % (abspath, ' --report-to %s' % report if report and report != d.get('reportTo') else '',
+                    ' --report "..."' if report else '', ' and sent the final report' if report else ''))
+    old = ['`fleet-goal check` on this file printed OK first, after its last edit']
+    if gates:
+        old.append('then one line per gate (%s) in the session\'s own text or any command\'s output (its own echo counts)'
+                   % ', '.join('GATE %s PASS' % g for g in gates))
+    if report:
+        old.append('a message to %s has the deliverable paths, the gate lines and the openCalls list' % report)
+    parts.append('The older Done ending counts too: ' + '; '.join(old) + '.')
     # Issue #368: a ROUTE hold (`fleet-goal wait <goal> --on ROUTE --reason R`) is worded in the worker role and the
     # fleet rules, not here: the condition stays at its old length (4000-char cap) and the wait still starts with the path.
     parts.append('When only openCalls items remain, run that wait command as the last command of the turn and end the '
@@ -762,12 +964,14 @@ def main(argv):
         cmd_check(args)
     elif cmd == 'wait':
         cmd_wait(args)
+    elif cmd == 'close':
+        cmd_close(args)
     elif cmd == 'would-wait':
         cmd_would_wait(args)
     elif cmd in ('-h', '--help', 'help'):
-        print('usage: fleet-goal new|condition|check|wait|would-wait <goal.json> [flags]')
+        print('usage: fleet-goal new|condition|check|wait|would-wait|close <goal.json> [flags]')
     else:
-        die('unknown command %s (new|condition|check|wait|would-wait)' % cmd)
+        die('unknown command %s (new|condition|check|wait|would-wait|close)' % cmd)
 
 
 main(sys.argv[1:])
