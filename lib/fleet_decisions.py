@@ -16,6 +16,8 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions overtaken <id> --reason "<why>"                 DECIDE: close a call events have overtaken (#384);
                                                                   not an answer: nothing logged or forwarded, no
                                                                   lane woken; works on a stale or moved call
+  fleet decisions overtaken <id> --rule "<rule>" [--option a]     DECIDE: the same close, under a standing rule of the
+                                                                  human's (their answer Q8, or its words)
   fleet decisions join <id> <id>... | join --undo <id>            DECIDE: one answer to any joined call answers them
                                                                   all, each asker under its own id; options must
                                                                   match; kept in the rows, so a compact keeps it (#925)
@@ -1283,11 +1285,40 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
                else {})}
 
 
-def overtaken(cid, reason):
+def _closing_rule(cid, rule, option=None):
+    """What a call closed under a standing rule keeps: the rule, the human's answers it names, the option it went by.
+    Each answer it names has to be on record as the human's."""
+    rule = " ".join(str(rule or "").split())
+    if not rule:
+        raise ValueError("name the rule: fleet decisions overtaken <id> --rule \"<rule>\" [--option a]")
+    names = []
+    for name in dict.fromkeys("Q" + n for n in re.findall(r"(?<![A-Za-z])[Qq][^A-Za-z0-9]{0,3}([0-9]+)", rule)):
+        row = mesh.get_decision(name)
+        if row is None or row["id"] == _row_id(cid):
+            raise ValueError("%s is no earlier call; nothing was closed" % name)
+        check = mesh.check_answer(row)
+        if not check.ok:
+            raise ValueError("%s can't be the rule: %s; nothing was closed" % (name, check.why))
+        names.append(row["id"])
+    out = {"rule": rule}
+    if names:
+        out["answers"] = names
+    if option is not None:
+        letters = [o["letter"] for o in mesh.option_list(mesh.get_decision(cid) or _goal_item(cid) or {})]
+        out["option"] = str(option).strip().lower()
+        if out["option"] not in letters:
+            raise ValueError("%s has no option %s; nothing was closed" % (cid, option))
+    return out
+
+
+def overtaken(cid, reason, rule=None):
     """Issue #384: DECIDE closes a call that events have overtaken. Not an answer: the row and the desk's copy get status
     `overtaken` with the reason, `answer` stays empty, no decisions-log.jsonl row, no pick forwarded. Each asker gets
     one inbox line and is never reopened, typed into or re-armed. No subject read and no TTL gate: a stale or moved call
-    is what this is for. Joined askers on the committed row each receive the close notice."""
+    is what this is for. Joined askers on the committed row each receive the close notice.
+
+    `rule` (from _closing_rule): DECIDE closed it under a standing rule of the human's. The row keeps it as
+    `closedByRule`; it is no more the human's answer to this call than any other close."""
     mesh.overtaken_fence()
     reason = " ".join(str(reason or "").split())
     if not reason:
@@ -1299,6 +1330,8 @@ def overtaken(cid, reason):
         if card.get("conflict"):
             raise ValueError("%s is ambiguous (%s); fix the desk's copy first" % (card["id"], card["conflict"]))
         fields = dict(zip(mesh.OVERTAKEN_FIELDS, (reason, by, mesh.now())), status=mesh.OVERTAKEN)
+        if rule:
+            fields["closedByRule"] = rule
 
         def fn(r):
             if r.get("status") != "open":  # a racing decision_answer won
@@ -4916,9 +4949,15 @@ def main(argv):
         if cmd == "overtaken":  # issue #384; desk.sh overtaken calls this
             need_id(cmd, rest)
             mesh.overtaken_fence()
-            if len(rest) != 3 or rest[1] != "--reason":
-                raise ValueError("a call id and a reason are required: overtaken <id> --reason \"<why>\"")
-            res = overtaken(rest[0], rest[2])
+            flags = dict(zip(rest[1::2], rest[2::2]))
+            if (len(rest) not in (3, 5) or len(flags) != len(rest) // 2
+                    or set(flags) not in ({"--reason"}, {"--rule"}, {"--rule", "--option"})):
+                raise ValueError("a call id and a reason are required: overtaken <id> --reason \"<why>\", or "
+                                 "overtaken <id> --rule \"<rule>\" [--option a]")
+            rule = _closing_rule(rest[0], flags["--rule"], flags.get("--option")) if "--rule" in flags else None
+            reason = flags.get("--reason") if rule is None else "DECIDE went by a standing rule, %s%s" % (
+                rule["rule"], ", option %s" % rule["option"] if "option" in rule else "")
+            res = overtaken(rest[0], reason, rule)
             print("%s closed as overtaken: %s; told: %s" % (" ".join(res["ids"]), res["reason"], json.dumps(res["told"])))
             for n in res["notes"]:
                 sys.stderr.write("WARN %s\n" % n)
