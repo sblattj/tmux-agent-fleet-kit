@@ -301,17 +301,20 @@ def settle(mid, answer, by):
             # Like a `not sent` answer (living.not_sent): the journal first, so a crash before the ledger write is
             # finished by the next load (finish_not_sent); then the draft goes on with a new revision and no card.
             this = m.get("approval") or ob.living.attempt(m, ob.read_send_approvals(mid))
+            left = ob.living.other_tries(m, this)
             for row in ob.living.unsettled(ob.read_send_approvals(mid), mid):
-                ob.record_approval({**row, "outcome": ob.living.NOT_SENT, "outcomeBy": by, "outcomeAt": ob.iso()})
+                if row["approval"] == this:
+                    ob.record_approval({**row, "outcome": ob.living.NOT_SENT, "outcomeBy": by, "outcomeAt": ob.iso()})
             was = {k: m.pop(k) for k in ("sentAt", "sentBy", "sentProof", "messageId", "sentPrior") if k in m}
             at = ob.iso()
             ob.living.reopen(m, this, by, at, ob.uuid.uuid4().hex)
+            ob.living.wait_for(m, left)
             m.setdefault("unsent", []).append({"at": at, "by": by, "reason": "not landed (delivery check)",
                                                "sentBy": was.get("sentBy"), "sentAt": was.get("sentAt")})
             if ob.load_config()["adapter"]["format"] == "whosaid" and m.get("source") == "adapter":
                 m["whosaidClosed"] = True  # whosaid closed its copy at the send; the card says copy (#619)
-            event, msg = "delivery-not-landed", ("%s didn't land: back to %s. Nothing is sent by itself; it needs a "
-                                                 "new card and a new send N" % (mid, m["state"]))
+            event, msg = "delivery-not-landed", "%s didn't land: %s" % (mid, ob.living.OTHER_TRY if left else (
+                "back to %s. Nothing is sent by itself; it needs a new card and a new send N" % m["state"]))
         ob.save_ledger(d)
         ob.log(event, m, by=by)
     return rec, msg

@@ -268,6 +268,9 @@ def status(r, m, journal):
     # An adapter receipt settles its own send, not a separate press reported during it.
     if r.get("duringSend") and not r.get("answer") and m.get("sentBy") in ("outbox", "reconciled"):
         return HELD
+    if (m.get("state") == "sent" and r.get("attempt") and m.get("approval") not in (None, r["attempt"])
+            and r["attempt"] in [x["approval"] for x in ob.living.unsettled(journal, r["id"])]):
+        return HELD if r.get("answer") != NOT_SENT else WATCH  # another try of it went out; nobody has settled this one
     if m.get("state") == "sent" and (current(r, m) or r.get("attempt") and m.get("approval") == r["attempt"]):
         return WATCH if older_sent(r, m) else ENDED
     if r.get("answer") == NOT_SENT:
@@ -396,8 +399,11 @@ def derived(d, rows, journal):
         if m.get("state") == ob.UNCLEAR:
             if any(status(r, m, journal) == HELD for r in own):
                 continue
-            tried = [x for x in journal if x["approval"] == m.get("approval")]
-            reason, since, attempt = "unclear", (tried[0].get("at") if tried else None), m.get("approval")
+            attempt, left = m.get("approval"), [x["approval"] for x in ob.living.unsettled(journal, m["id"])]
+            if attempt and left and attempt not in left:
+                attempt = left[-1]  # the one it names is settled, another one isn't
+            tried = [x for x in journal if x["approval"] == attempt]
+            reason, since = "unclear", (tried[0].get("at") if tried else None)
         elif m.get("state") in ob.OPEN and not m.get("merge") and ob.desk.copied(m):
             if any(r["reason"] == "copied" and r.get("since") == m["copiedAt"] for r in own):
                 continue
@@ -439,8 +445,10 @@ def everything(d, journal=None):
 
 
 def labels(r, m):
-    """The card labels that answer this hold; the first is the one to type. A draft shown again keeps the older ones."""
-    now = ob.desk.label(card_of(m)) if m and current(r, m) else None
+    """The card labels that answer this hold; the first is the one to type. A draft shown again keeps the older ones. Once
+    the draft is sent by another try, only the hold's own card answers it."""
+    apart = m and m.get("state") == "sent" and r.get("attempt") and m.get("approval") not in (None, r["attempt"])
+    now = ob.desk.label(card_of(m)) if m and current(r, m) and not (apart and ob.desk.label(r["card"])) else None
     return list(dict.fromkeys(x for x in (now, ob.desk.label(r["card"])) if x))
 
 
@@ -750,17 +758,17 @@ def cmd_hand_cancel(a):
         if not now or now["key"] != r["key"]:
             raise ob.Fail("hand-cancel: the hand press of %s was closed meanwhile; nothing changed" % a.id)
         if why is None:
-            ob.living.not_sent(d, m, "hand-cancel")
+            ob.living.not_sent(d, m, "hand-cancel", this=ap["approval"])
             ob.save_ledger(d)
         close(d, a.id, r["key"])
+        after = ob.living.OTHER_TRY if m["state"] == ob.UNCLEAR else "it needs a new card and a new send"
         if why is not None:
             ob.log("hand-cancel-unclear", m, approval=ap["approval"], reason="the box no longer holds the whole text")
     label = ob.desk.tag(ap)
     if why is None:
-        ob.desk.tell_decide(ap, "not sent", "OUTBOX didn't press; the compose box still holds the whole text. It needs a new "
-                            "card and a new send")
-        print("OK %s: not pressed, the box still holds the whole text. The approval is spent: it needs a new card and a new "
-              "send" % a.id)
+        ob.desk.tell_decide(ap, "not sent", "OUTBOX didn't press; the compose box still holds the whole text. %s"
+                            % (after[0].upper() + after[1:]))
+        print("OK %s: not pressed, the box still holds the whole text. The approval is spent: %s" % (a.id, after))
         return 0
     ob.desk.tell_decide(ap, "unclear", "OUTBOX took its hand press back, but the compose box can't show that nothing was sent. "
                         "The human checks the chat and types sent %s or not sent %s" % (label, label))
@@ -784,14 +792,20 @@ def answer_check(d, m, verb="answer"):
             raise e
 
 
-def answered(d, m, by, again=True):
+def answered(d, m, by, again=True, this=None):
     """A person typed `not sent N` for what is in m now: its rows take the answer. True when a row changed. again False:
-    he only took back a question, so a row he already called not sent keeps that word."""
+    he only took back a question, so a row he already called not sent keeps that word. this: the try he answered about, by
+    default the one the draft names; a row about another open one keeps its hold."""
     rows, journal = everything(d)
-    hit = False
+    hit, apart = False, []
+    if m["state"] == ob.UNCLEAR:
+        tries = ob.read_send_approvals(m["id"])
+        apart = [x["approval"] for x in ob.living.other_tries(m, this or ob.living.attempt(m, tries))]
     for r in rows:
         if r["id"] != m["id"] or not current(r, m) or not (
                 status(r, m if m["state"] == ob.UNCLEAR else {}, journal) in (HELD, WATCH) or r.get("answer") == SENT):
+            continue
+        if r.get("attempt") in apart:
             continue
         if r.get("open") or differs(r, journal) or not again and status(r, m, journal) == WATCH:
             continue
@@ -1078,6 +1092,9 @@ def listed(d, journal):
                  "number": r["card"].get("number"), "version": r["card"].get("version")}
         if same and m["state"] == ob.UNCLEAR:
             entry["attempt"] = ob.living.attempt(m, journal)
+            if r.get("attempt") != entry["attempt"] and r.get("attempt") in [
+                    x["approval"] for x in ob.living.unsettled(journal, m["id"])]:  # its own card's number names its own try
+                entry.update(attempt=r["attempt"], labels=[x for x in [ob.desk.label(r["card"])] if x])
         out.append(entry)
     return out
 
@@ -1175,7 +1192,7 @@ def watch(mid, cfg):
         return
     since = min(r["since"] for r in rows)
     c = {"id": mid, "thread": thread, "since": since, "whosaid": m.get("source") == "adapter",
-         "mentions": list(binding.get("mentions") or [])}
+         "mentions": list(binding.get("mentions") or []), "textSha": binding["bodyHash"]}
     keys = set(_KEYS.get(binding["bodyHash"], ())) | {k for r in rows for k in r["keys"]}
     try:
         with ob.living.posted_body(c, cfg) as body:
@@ -1271,7 +1288,8 @@ def candidates(d, cfg):
         seen.add(m["id"])
         out.append({"id": m["id"], "state": m["state"], "attempt": None, "thread": thread, "since": r["since"],
                     "sha": m.get("sha"), "copiedAt": m.get("copiedAt"), "approval": None, "held": r["key"],
-                    "whosaid": not local, "mentions": list(m.get("mentions") or []) if local else []})
+                    "whosaid": not local, "mentions": list(m.get("mentions") or []) if local else None,
+                    "textSha": m.get("sha") or "" if local else None})
     return out
 
 

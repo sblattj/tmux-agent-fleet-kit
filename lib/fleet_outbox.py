@@ -1553,7 +1553,8 @@ def cmd_mark_unsent(a):
         save_ledger(d)
         log("unsent", m, reason=reason, by=by, was=was.get("sentBy"))
     print("OK %s %s (the send recorded on %s's word is undone%s)" % (
-        a.id, prior, was.get("sentBy"), "; the earlier approval is void, so it needs a new card and send N" if approved else ""))
+        a.id, prior, was.get("sentBy"), "; " + living.OTHER_TRY if settled and m["state"] == UNCLEAR else
+        "; the earlier approval is void, so it needs a new card and send N" if approved else ""))
     if doubt:
         print("WARN %s: the not sent couldn't be recorded in full, so its text stays held for every draft: %s. %s"
               % (a.id, doubt, "DECIDE asks once more whether it arrived" if pressed else

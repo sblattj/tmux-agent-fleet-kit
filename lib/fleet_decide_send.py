@@ -522,11 +522,12 @@ def describe(mid, m, approvals, blocked, cfg):
     unsettled = later_piece("unsettled") or (lambda rs: [r for r in rs if r["used"] and r.get("version")])
     spent = unsettled(rows)
     if spent or m["state"] == ob.UNCLEAR:
-        if spent:
-            entry.update(number=spent[-1]["number"], label=tag(spent[-1]), version=spent[-1]["version"])
         attempt = later_piece("attempt")
         if attempt:
             entry["attempt"] = attempt({**m, "id": mid}, rows)
+        if spent:  # the number typed is the one of the try it answers
+            row = next((r for r in rows if r["approval"] == entry.get("attempt") and r.get("version")), spent[-1])
+            entry.update(number=row["number"], label=tag(row), version=row["version"])
         return {**entry, "state": "sending" if sending(m) else "unclear"}
     away = ob.snooze.until(m)
     if away:  # issue #1054: out of every list, only counted
