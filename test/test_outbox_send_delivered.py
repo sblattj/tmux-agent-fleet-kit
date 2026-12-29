@@ -318,6 +318,26 @@ class Delivered(LivingBase):
         self.assertEqual(len(self.sent()), 2)
         self.assertIs(self.row("d-lost")["delivery"]["verified"], True)
 
+    def test_the_answers_log_line_decides(self):
+        """An answer waits for its line in the decisions log, and without one the draft stays as it is."""
+        from answer_log_tools import relog, unlog
+        self.check_with(verdict(False, "not_found"))
+        self.sent_draft("d-log")
+        cid = self.calls("d-log")[0]["id"]
+        self.decide(cid, "a")
+        lines = unlog(self.state, cid, late=True)
+        self.assertNotIn("doesn't count", self.tick())
+        self.assertIs(self.row("d-log")["delivery"]["verified"], False)
+        relog(self.state, lines)
+        unlog(self.state, cid)
+        self.assertIn("doesn't count", self.tick())
+        self.assertIs(self.row("d-log")["delivery"]["verified"], False)
+        relog(self.state, lines)
+        self.tick()
+        self.assertIs(self.row("d-log")["delivery"]["verified"], True)
+        self.assertEqual(self.row("d-log")["delivery"]["source"], "human")
+        self.assertEqual(len(self.sent()), 1)
+
     def test_only_decide_or_the_human_answers_and_only_for_an_unverified_send(self):
         self.check_with(verdict(False, "not_found"))
         self.sent_draft("d-who")

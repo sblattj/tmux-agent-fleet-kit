@@ -234,26 +234,15 @@ def _load_ask(state):
 
 
 def _authentic(row):
-    """(ok, by): the human gave this answer: a `fleet decisions pick` or the UI (human_only-gated; its row carries
-    `via` such as "ui"), or the desk's own decision_answer (its log row's `by` is the desk, or `human`
-    with the caller label the call holds). `via: "desk"` alone proves nothing: `fleet mesh mark` stamps it for any
-    caller, so that case needs the log row, which can stand under the call's old id. Only a call that is `answered`
-    counts: `answered-elsewhere` is a report of what the human said, whatever an earlier answer to the same call left
-    in the log."""
+    """(ok, by): the human gave this answer. fleet_mesh.check_answer decides, from the answer's own log line."""
     import fleet_mesh as mesh
-    typed = row.get("status") == "answered"
-    if typed and row.get("via") and row.get("via") != "desk" and row.get("answerKind") in mesh.ANSWER_KINDS:
-        return True, "human via %s" % row["via"]
-    by, signed = None, False
-    for rec in mesh.decision_log_rows():
-        if rec.get("id") == row.get("id") and not rec.get("action"):
-            by, signed = rec.get("by"), mesh.answer_signed(rec, row)
-    if signed and typed:
-        return True, by
-    renamed = mesh.old_id_answer_line(row) if typed else None
-    if renamed:
-        return True, renamed["by"]
-    return False, by
+    check = mesh.check_answer(row)
+    return check.ok, check.by
+
+
+def refused(check):
+    """The one plain line for an answer that doesn't count."""
+    return "its answer doesn't count, %s: nothing written" % check.why
 
 
 def _choice(row):
@@ -272,9 +261,10 @@ def apply_answer(state, pending, row):
     row = mesh.effective_answer_row(row)
     if row.get("answerAmendment"):
         return None, "answer amended: nothing written, asked again", None
-    ok, by = _authentic(row)
-    if not ok:
-        return None, "answered by %s, not the human: nothing written" % (by or "an unrecorded sender"), None
+    check = mesh.check_answer(row)
+    if not check.ok:
+        return None, refused(check), None
+    by = check.by
     choice = _choice(row)
     answer = row.get("answer") or ""
     applied, left = 0, []
@@ -312,6 +302,8 @@ def reconcile(state=None, cfg=None, may_ask=True):
                 said = "call %s is gone; will ask again" % pend.get("callId")
             elif row.get("status") == "open":
                 return None  # one call at a time
+            elif mesh.check_answer(row).wait:
+                return None  # just answered: its log line isn't there yet, so the next pass looks again
             else:
                 by, said, left = apply_answer(state, pend, row)
                 ask.pop("pending")

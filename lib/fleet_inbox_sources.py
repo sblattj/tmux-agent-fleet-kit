@@ -614,6 +614,9 @@ def _settle(cfg):
     row = mesh.effective_answer_row(mesh.get_decision(cid))
     if row is not None and row.get("status") == "open":
         return None
+    check = mesh.check_answer(row)
+    if check.wait:
+        return None  # just answered: its log line isn't there yet, so the next poll looks again
     if row is None:
         said = "is gone; will ask again"
     elif row.get("status") == "overtaken":  # issue #384: DECIDE closed it, nobody answered
@@ -623,9 +626,9 @@ def _settle(cfg):
         ask["chatsAsked"] = ask.get("chatsAsked") or chats
         _mark_settled(ask, [_key(r) for r in pend["rows"]], pend.get("unseen") or {})
     else:
-        ok, by = W._authentic(row)
-        if not ok:
-            said = "answered by %s, not the human: nothing written" % (by or "an unrecorded sender")
+        by = check.by
+        if not check.ok:
+            said = W.refused(check)
         elif chats:
             said = _settle_chats(cfg, W._choice(row), row.get("answer") or "", by, cid,
                                  pend.get("at"), row.get("answeredAt"))

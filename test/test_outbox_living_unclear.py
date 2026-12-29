@@ -196,6 +196,22 @@ class Living(LivingBase):
                 self.assertEqual((self.row(mid)["state"], self.inbox("DECIDE", "settled")), (state, []))
         self.assertEqual((len(self.sent()), len(self.questions())), (2, 2))
 
+    def test_the_answers_log_line_decides(self):
+        """An answer waits for its line in the decisions log, and without one the draft stays unclear."""
+        from answer_log_tools import relog, unlog
+        for mid, late, state in (("d1", True, "sent"), ("d2", False, "delivery-unclear")):
+            with self.subTest(late=late):
+                self.unclear(mid, thread=mid, chat=mid)
+                self.tick()
+                cid = self.questions()[-1]["id"]
+                self.decide(cid, "a")
+                lines = unlog(self.state, cid, late=late)
+                self.assertEqual("doesn't count" in self.tick(), not late)
+                self.assertEqual(self.row(mid)["state"], "delivery-unclear")
+                relog(self.state, lines)
+                self.tick()
+                self.assertEqual(self.row(mid)["state"], state)
+
     def test_an_answer_about_an_older_attempt_changes_nothing(self):
         first = self.unclear("d1")
         self.tick()

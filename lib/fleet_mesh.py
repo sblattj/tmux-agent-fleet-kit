@@ -33,6 +33,7 @@ from functools import lru_cache
 import unicodedata
 import urllib.error
 import urllib.request
+import typing
 import uuid
 
 # issue #673: inside a lane TMUX_TMPDIR is the lane's private dir (set by the lane script); the kit's own tmux calls
@@ -264,6 +265,95 @@ def old_id_answer_line(row, store=None):
                    for item in (store[2] if store else decision_desk_items()))):
         return None
     return line
+
+
+class AnswerCheck(typing.NamedTuple):
+    """What check_answer says. ok: act on the answer. wait: its log line can still come, so keep the call and look again.
+    Neither: it doesn't count, and `why` is the plain reason."""
+    ok: bool
+    wait: bool
+    by: object  # who the log says gave it
+    why: str
+    line: object  # the answer's own log line
+
+
+ANSWER_LINE_WAIT = 86400  # seconds an answer can wait for its log line; upkeep writes a late one within minutes
+
+
+def check_answer(row, log=None, store=None):
+    """Did the human give the answer this call holds? The one check for everything that acts on an answer.
+
+    The call's row only says which log line to look for. The answer's own line in the decisions log decides: it must be
+    there, be signed, and hold the same words. An amended answer needs its change signed too; the reader still decides
+    what a changed answer means to it. The line can stand under the call's old id (old_id_answer_line): a caller that
+    holds the store lock passes `store` for that. A saved call it can't read doesn't count, and stops nobody."""
+    try:
+        return _check_answer(row, log, store)
+    except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
+        what = " ".join(("%s: %s" % (type(exc).__name__, exc)).split())[:120]
+        return AnswerCheck(False, False, None, "its saved call can't be read (%s)" % what, None)
+
+
+def _check_answer(row, log, store):
+    def no(why, by=None, line=None, wait=False):
+        return AnswerCheck(False, wait, by, why, line)
+
+    if not isinstance(row, dict) or row.get("status") != "answered" or not isinstance(row.get("answer"), str):
+        return no("it holds no answer given at the desk")
+    given, now_at = _stale().parse_iso(row.get("answeredAt")), _stale().utcnow()
+    fresh = bool(given) and -300 <= (now_at - given).total_seconds() < ANSWER_LINE_WAIT
+    try:
+        log = answer_log() if log is None else log
+        row = effective_answer_row(row, log)
+        renamed = old_id_answer_line(row, store)
+    except (OSError, ValueError) as exc:
+        return no("the decisions log can't be read for it (%s)" % exc, wait=fresh)
+    if renamed:
+        via = renamed.get("via")
+        return AnswerCheck(True, False, "human via %s" % via if via and via != "desk" else renamed.get("by"), "", renamed)
+    change, caller = row.get("answerAmendment"), first_answer_caller(row)
+    position = answer_position(dict(row, aliases=None), log)  # under its own id: old ids are looked at above
+    if position is None:
+        receipt = _current_delivery(row)
+        late = fresh and bool(receipt) and not receipt.get("logged") and receipt_signed(row, receipt)
+        return no("its line in the decisions log isn't written yet" if late else "the decisions log has no line for it",
+                  wait=late)
+    line = log.rows[position - 1]
+    by, via = line.get("by"), line.get("via")
+    if not answer_signed(line, {"answerCaller": caller}):
+        return no("the decisions log doesn't show it as the human's", by, line)
+    if line.get("verbatim") != (_first_words(row) if change else row["answer"]):
+        return no("the decisions log has other words for it", by, line)
+    if any(line.get(k) and row.get(k) and line[k] != row[k] for k in ("answeredRev",)) or (
+            line.get("kind") and row.get("answerKind") and line["kind"] != row["answerKind"]):
+        return no("the decisions log has it as another kind of answer", by, line)
+    reopened = [old.get("reopenedAt") if isinstance(old, dict) else None for old in row.get("earlierAnswers") or []]
+    if reopened and not line.get("deliveryId"):
+        at, since = _stale().parse_iso(line.get("at")), _stale().parse_iso(reopened[-1])
+        if not at or not since or at < since:
+            return no("its line in the decisions log is from before the call was asked again", by, line)
+    if change and not answer_signed(change, row):
+        return no("the change to it isn't recorded as the human's", change.get("by"), line)
+    return AnswerCheck(True, False, "human via %s" % via if via and via != "desk" else by, "", line)
+
+
+def not_on_record(row, log=None):
+    """A few words for a reader who may act on an old answer, "" when the log shows it as the human's."""
+    if row.get("status") != "answered":
+        return ""  # a reported answer says so itself
+    check = check_answer(row, log)
+    if check.wait:
+        return "not on record yet: look again before acting on it"
+    return "" if check.ok else "not on record as the human's answer: ask again before acting on it"
+
+
+def receipt_signed(row, receipt):
+    """Can this delivery receipt give the answer its log line? Only with the caller label every answer command records,
+    and the sender that goes with it."""
+    import fleet_caller
+    caller = row.get("answerCaller")
+    return (isinstance(caller, str) and caller in fleet_caller.CALLERS
+            and (receipt.get("from") == HUMAN) == (answer_sender(caller) == HUMAN))
 
 
 def refuse_name_claim(by, verb):
@@ -7017,7 +7107,7 @@ def _with_decisions_txn(fn, write, *, with_damage, path, repair, strict, settled
                     _keep_calls(path, before, os.fstat(stream.fileno()), began, rows)
                 out = fn(rows, damaged) if with_damage else fn(rows)
                 if settled is not None:
-                    settled.extend(_settle_joins(rows))
+                    settled.extend(_settle_joins(rows, damaged))
                 if write:
                     try:
                         data = _decision_store_text(rows, damaged)
@@ -7351,9 +7441,27 @@ def _answered_parent(rows, did):
     return parent["id"]
 
 
+# What `decision append` takes. Everything else about a call is written by the command that does it.
+NEW_CALL_FIELDS = ("id", "at", "from", "question", "options", "origin", "status", "answer", "answeredAt", "subject",
+                   "allow", "summary")
+
+
+def check_new_call(rec, fields=None):
+    """A new row is an open call. An answer goes through the answer commands, which record who gave it."""
+    extra = sorted(str(k) for k in rec if fields is not None and k not in fields)
+    if extra:
+        raise Refused("append doesn't take %s; nothing was written. It opens a call: %s" % (
+            ", ".join(extra), ", ".join(fields)))
+    held = [k for k in _ANSWER_FIELDS + ("answer", "answeredAt", "earlierAnswers", "pendingAnswerLog") if rec.get(k)]
+    if rec.get("status", "open") != "open" or held:
+        raise Refused("a new call is open and has no answer yet (%s); nothing was written" % (
+            ", ".join(held) or "status %s" % rec.get("status")))
+
+
 def append_decision(rec, *, desk_item=None, join=False, notice=False):
     """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
     rec.pop("sameCallIds", None)  # only the doctor writes it (issue #1191)
+    check_new_call(rec)
     rec["appendedAt"] = now()  # the real time, whatever the caller says in `at`
     identified = join and not rec.get("id") and _decision_identified(rec)
     checked_at = None
@@ -8512,6 +8620,9 @@ def t_decision_open(args):
     details = (["joined existing call"] if not rec.get("id") else []) + ([sent] if sent else [])
     if note and rec.get("id"):
         details.append(note)
+    parent = get_decision(rec["followUpTo"]) if rec.get("followUpTo") else None
+    if parent and not_on_record(parent):
+        details.append("%s is %s" % (parent["id"], not_on_record(parent)))
     return "opened " + saved["id"] + "".join("; " + part for part in details)
 
 
@@ -9594,6 +9705,9 @@ def _recover_answer_logs(rows, results=None, extra=None):
                     continue
                 rev = _revisions().current_rev(row)
                 existing = legacy.get((row["id"], row["answer"]), ())
+                if delivery["key"] not in keys and not receipt_signed(row, delivery):
+                    log("decision %s: no log line, its receipt doesn't say who answered" % row["id"])
+                    continue
                 if delivery["key"] not in keys and not any(
                         str(line.get("at") or "") >= row["answeredAt"] and line.get("answeredRev", rev) == rev
                         for line in existing):
@@ -9942,7 +10056,7 @@ def unjoin_decision(did):
     return _with_decisions(go)
 
 
-def _settle_joins(rows):
+def _settle_joins(rows, damaged=()):
     """Under the store lock: split joins a revise or close broke, then give each open joined call the answer its
     partner got. Returns the IDs that took an answer; their delivery runs after the lock is released."""
     joined = {row["id"]: row for row in rows if isinstance(row, dict) and row.get("joinedWith")}
@@ -9968,6 +10082,12 @@ def _settle_joins(rows):
                        if p is not None and p.get("joinedWith") and p.get("status") == "answered"
                        and not p.get("joinedAnswerOf") and isinstance(p.get("answer"), str)), None)
         if source is None:
+            continue
+        renamed = source.get("sameCallIds")  # its line can stand under an old id: look with the rows held here
+        check = check_answer(source, store=(rows, damaged, decision_desk_items()) if renamed else None)
+        receipt = _current_delivery(source) if check.wait else None  # its own write settles it, before its log line
+        if not (check.ok or (receipt and receipt_signed(source, receipt))):  # stays open and joined
+            log("decision %s stays open though joined %s was answered: %s" % (row["id"], source["id"], check.why))
             continue
         if not isinstance(source.get("sharedAnswer"), str):  # also for a call that takes this answer only later
             source["sharedAnswer"] = uuid.uuid4().hex
@@ -10339,6 +10459,7 @@ def find_decisions(text):
         return []
     rows = decisions()
     latest = latest_decision_answers(rows)
+    entries = answer_log()
     hits = []
     for d in rows:
         if d.get("status") not in ("answered", "answered-elsewhere"):
@@ -10354,7 +10475,8 @@ def find_decisions(text):
             except UnverifiedDecisionAnswer:
                 continue
         hits.append({"id": d.get("id"), "question": d.get("question"), "verbatim": lg.get("verbatim") or d.get("answer"),
-                     "at": lg.get("at") or d.get("answeredAt"), "asker": d.get("from"), "exact": exact})
+                     "at": lg.get("at") or d.get("answeredAt"), "asker": d.get("from"), "exact": exact,
+                     "note": not_on_record(d, entries)})
     hits.sort(key=lambda h: (not h["exact"], h.get("at") or ""), reverse=False)
     return hits
 
@@ -10366,9 +10488,9 @@ def t_decision_find(args):
     hits = find_decisions(text)
     if not hits:
         return "no past decision matches"
-    return "\n".join('%s%s [%s, %s] %s -> "%s"' % (h["id"], " (exact repeat)" if h["exact"] else "", h.get("at"),
-                                                  "answered " + _ago_iso(h.get("at")), h.get("question"),
-                                                  h.get("verbatim")) for h in hits)
+    return "\n".join('%s%s [%s, %s] %s -> "%s"%s' % (h["id"], " (exact repeat)" if h["exact"] else "", h.get("at"),
+                                                    "answered " + _ago_iso(h.get("at")), h.get("question"),
+                                                    h.get("verbatim"), h["note"] and " (%s)" % h["note"]) for h in hits)
 
 
 def _side_mcp():
@@ -11249,6 +11371,7 @@ def decision_cli(args):
             if not isinstance(rec, dict) or not rec.get("question"):
                 raise ValueError("append needs a JSON object with a question")
             check_question(rec["question"])  # issue #610: desk.sh add takes its question from argv
+            check_new_call(rec, NEW_CALL_FIELDS)
             rec.setdefault("at", now())
             rec.setdefault("status", "open")
             rec.setdefault("answer", None)

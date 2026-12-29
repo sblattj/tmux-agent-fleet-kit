@@ -872,7 +872,8 @@ m.retry_decision_delivery({cid!r})
                 cid = self.ask("Choose for %s?" % case, "lane-b", "left,right")
                 bad = "\ud800" if case == "surrogate" else "lane-a"
                 self.set_row(cid, askers=[bad, "lane-c"])
-                row = mesh.mark_decision(cid, "a: left", answer_delivery=("DECISIONS", "checked after relay"))
+                row = mesh.mark_decision(cid, "a: left", {"answerCaller": "decide"},
+                                         answer_delivery=("DECISIONS", "checked after relay"))
                 key = row["answerDelivery"]["key"]
                 path = mesh._inbox_path("lane-a")
                 busy = None
@@ -1116,7 +1117,8 @@ m.retry_decision_delivery({cid!r})
             cid = mesh.append_decision(dict(at=mesh.now(), question=f"Icon {i}?", status="open",
                                             **{"from": "lane-a"}), join=True)["id"]
             mesh.deliver("DECISIONS", "lane-a", f"[answer {cid}] round", record_only=True)
-            mesh.mark_decision(cid, "round", answer_delivery=("DECISIONS", ""), desk_relay=True)
+            mesh.mark_decision(cid, "round", {"answerCaller": "decide"}, answer_delivery=("DECISIONS", ""),
+                               desk_relay=True)
         with patch.object(mesh, "_with_decisions", wraps=mesh._with_decisions) as writes, \
                 patch.object(mesh, "_read_decision_rows", wraps=mesh._read_decision_rows) as read_rows:
             def log_scans():

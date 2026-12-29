@@ -303,8 +303,10 @@ else:
         result = self.invoke(sys.executable, "-c",
                              "import fleet_pr_lanes as p,sys,json; print(json.dumps(p.pending_calls("
                              "'acme/widget#12', {'lane': 'ASK', 'calls': [sys.argv[1]]}, p.decision_rows())))", self.cid)
-        self.assertEqual(json.loads(result.stdout),
-                         [{"id": self.cid, "status": "amended", "answer": AMENDED}])
+        call, = json.loads(result.stdout)
+        # A changed answer has no receipt key, so without its time it can't be matched to its log line.
+        self.assertIn("not on record as the human's answer", call.pop("doubt"))
+        self.assertEqual(call, {"id": self.cid, "status": "amended", "answer": AMENDED})
 
     def test_repeat_ask_does_not_return_the_original_pick_code(self):
         self.fixture()

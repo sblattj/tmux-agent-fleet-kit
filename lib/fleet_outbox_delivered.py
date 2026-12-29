@@ -397,6 +397,11 @@ def tick_job():
             continue
         if row.get("status") != "answered":
             continue
+        check = mesh().check_answer(row)
+        if not check.ok:
+            if not check.wait:
+                print("WARN %s: its answer doesn't count, %s; %s stays unverified" % (row["id"], check.why, mid))
+            continue
         row = mesh().effective_answer_row(row)
         answer = answer_words(row)
         if not answer:

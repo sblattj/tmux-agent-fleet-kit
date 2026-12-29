@@ -13,7 +13,7 @@ watch.json:
 
 The ask: when the suggestion holds a repo that was not offered before, the sweep opens one DECIDE call "Babysit PRs
 in these repos? +A +B" with (a) accept all, (b) pick (type +owner/repo), (c) keep as is. One call at a time. Only the
-human's own answer (fleet_watch_repos._authentic: a `fleet decisions pick`/UI row, or the desk's own decision_answer)
+human's own answer (fleet_mesh.check_answer: a `fleet decisions pick`/UI row, or the desk's own decision_answer)
 copies repos into prSweep.repos; every change is appended to $FLEET_STATE/pr-sweep/repos-log.jsonl with who decided.
 The human can also run, in their own shell (agent roles but DECIDE are refused):
 
@@ -298,11 +298,6 @@ def _choice(row):
     return D.choice_of(row.get("answer"), opts, row.get("answerKind") or "desk")
 
 
-def _authentic(row):
-    import fleet_watch_repos as W
-    return W._authentic(row)
-
-
 def _named(repo, answer):
     """REPO is typed in ANSWER as a whole repo path (`+repo` or bare). Matching the offered repos one by one keeps an
     ado project name with spaces whole and never fuses two typed repos into one."""
@@ -317,9 +312,11 @@ def apply_answer(state, pending, row):
     row = mesh.effective_answer_row(row)
     if row.get("answerAmendment"):
         return mesh.desk_name(), "answer amended: nothing written"
-    ok, by = _authentic(row)
-    if not ok:
-        return None, "answered by %s, not the human: nothing written" % (by or "an unrecorded sender")
+    check = mesh.check_answer(row)
+    if not check.ok:
+        import fleet_watch_repos as W
+        return None, W.refused(check)
+    by = check.by
     choice = _choice(row)
     answer = row.get("answer") or ""
     offered = pending.get("offered") or []
@@ -363,9 +360,9 @@ def reconcile(state=None, cfg=None, seen=(), may_ask=True, asker=None):
             if row is None:
                 ask.pop("pending")
                 said.append("call %s is gone; will ask again" % pend.get("callId"))
-            elif row.get("status") == "open":
+            elif row.get("status") == "open" or mesh.check_answer(row).wait:
                 _save_ask(state, ask)
-                return "; ".join(said) or None  # one call at a time
+                return "; ".join(said) or None  # one call at a time; a new answer can still wait for its log line
             else:
                 by, out = apply_answer(state, pend, row)
                 ask.pop("pending")

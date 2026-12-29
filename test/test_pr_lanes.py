@@ -1161,6 +1161,14 @@ class Calls(Box, unittest.TestCase):
         self.assertNotIn("Q7", self.lanes("brief", lane=AUTHORED).stdout)
         self.lanes("settle", ONE, "Q7", lane=own, rc=1)  # still open
         self.decision("Q7", AUTHORED, status="answered", answer="yes", answeredAt="2099-01-02T00:00:00Z")
+        out = self.lanes("brief", lane=own).stdout  # the answer has no line in the decisions log
+        self.assertIn("not on record as the human's answer", out)
+        self.assertNotIn("recheck, act, then settle", out)
+        said = self.goal("would-wait", own, rc=None).stdout + self.goal("wait", own, rc=1).stderr
+        self.assertIn("ask again before acting on it, then run fleet pr-lanes settle", said)
+        self.assertNotIn("act on an answer", said)
+        with open(self.state / "decisions-log.jsonl", "a") as f:
+            f.write(json.dumps({"id": "Q7", "at": "2099-01-02T00:00:00Z", "by": "DECIDE", "verbatim": "yes"}) + "\n")
         self.assertIn("recheck, act, then settle", self.lanes("brief", lane=own).stdout)
         self.assertIn("Q7", self.goal("would-wait", own, rc=None).stdout + self.goal("wait", own, rc=1).stderr)
         self.lanes("settle", ONE, "Q7", lane=AUTHORED, rc=3)

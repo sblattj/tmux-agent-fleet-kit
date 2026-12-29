@@ -423,7 +423,8 @@ class Wired(unittest.TestCase):
                          ["a | amended: and tag the release", "a"])
         wr = _load("fleet_watch_repos", os.path.join(LIB, "fleet_watch_repos.py"))
         self.assertEqual(wr._authentic(self.mesh.get_decision("Q1")), (True, "human"), "WATCH still sees the answer")
-        self.assertEqual(wr._authentic({"id": "Q1"}), (False, "human"), "the name alone proves nothing (#1045)")
+        self.assertFalse(wr._authentic({"id": "Q1"})[0], "the name alone proves nothing (#1045)")
+        self.assertEqual(self.mesh.check_answer({"id": "Q1"}).why, "it holds no answer given at the desk")
 
     # ---- UI cards and pick
     def test_card_shows_rev_and_diff(self):

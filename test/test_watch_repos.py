@@ -256,6 +256,26 @@ class AskTest(Base):
         self.loop()
         self.assertEqual(len(self.calls_from_watch()), 2)
 
+    def test_the_answers_log_line_decides(self):
+        """An answer waits for its line in the decisions log, and without one it changes nothing."""
+        import fleet_mesh as mesh
+        from answer_log_tools import relog, unlog
+        A.refresh(self.st, FakeRun(), default_http())
+        self.loop()
+        cid = self.calls_from_watch()[0]["id"]
+        self.answer_as(mesh.desk_name(), cid, "a")
+        lines = unlog(self.st, cid, late=True)
+        self.loop()
+        self.assertEqual((self.accepted(), len(self.calls_from_watch())), ([], 1))
+        relog(self.st, lines)
+        unlog(self.st, cid)
+        for _ in range(3):
+            self.loop()
+        self.assertEqual((self.accepted(), len(self.calls_from_watch())), ([], 2), "asked again once")
+        self.answer_as(mesh.desk_name(), self.calls_from_watch()[-1]["id"], "a")
+        self.loop()
+        self.assertEqual(len(self.accepted()), 3)
+
     def test_a_desk_mark_by_anyone_is_not_the_humans_answer(self):
         A.refresh(self.st, FakeRun(), default_http())
         self.loop()

@@ -1579,6 +1579,17 @@ def parse_duration(s):
     return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
 
 
+def _asked_before(cid, row, line):
+    """For `ask`, about an earlier answer to the same question: (wait, why) when it doesn't count, else None. A call that
+    only the desk's goal file holds has no row, so its log line has to be signed. A reported answer is never a pick."""
+    if row.get("status") == mesh.ELSEWHERE or mesh.is_elsewhere(line):
+        return None
+    if not row:
+        return None if mesh.answer_signed(line) else (False, "the decisions log doesn't show it as the human's")
+    check = mesh.check_answer(row)
+    return None if check.ok else (check.wait, check.why)
+
+
 def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, source=None, send_approval=None,
         summary=None, follow_up_to=None):
     mesh.side_refuse("open")  # a side run asks through its parent lane, never the desk (issue #12)
@@ -1588,6 +1599,15 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
                 if h["exact"]:
                     row = mesh.effective_answer_row(mesh.get_decision(h["id"])) or {}
                     ln = latest_log().get(h["id"]) or {}
+                    doubt = _asked_before(h["id"], row, ln)
+                    if doubt:
+                        waits, why = doubt
+                        if waits and wait:
+                            return _wait_for_answer(row["id"], timeout, out)
+                        out.write("%s has an answer that doesn't count%s: %s\n" % (h["id"], " yet" if waits else "", why))
+                        if waits:
+                            return 2
+                        continue
                     amended = row.get("answerAmendment") or (ln if ln.get("amend") else None)
                     verbatim = amended["verbatim"] if amended else h.get("verbatim")
                     raw = (all_calls().get(h["id"]) or {}).get("rawOptions") or options
@@ -1615,11 +1635,23 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
     out.write(res + "\n")
     out.flush()
     did = re.match(r"opened (Q\d+)", res).group(1)
-    if not wait:
-        return 0
-    deadline = time.time() + timeout
+    return _wait_for_answer(did, timeout, out) if wait else 0
+
+
+def _wait_for_answer(did, timeout, out):
+    """`ask --wait`: the exit code of this call's answer once it counts, or 2 at the deadline."""
+    deadline, late = time.time() + timeout, ""
     while time.time() < deadline:
-        row = next((d for d in mesh.decisions() if d.get("id") == did), None)
+        row, late = next((d for d in mesh.decisions() if d.get("id") == did), None), ""
+        if row and row.get("status") == "answered":
+            check = mesh.check_answer(row)
+            if check.wait:
+                late = check.why
+                time.sleep(0.3)
+                continue
+            if not check.ok:
+                out.write("%s has an answer that doesn't count: %s\n" % (did, check.why))
+                return 2
         if row and row.get("status") == mesh.OVERTAKEN:  # issue #384: closed, but nobody said yes or no
             out.write("%s %s\n" % (did, mesh.overtaken_text(row)))
             return EXIT_ALREADY
@@ -1637,7 +1669,7 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
             out.write("%s answered: %s\n" % (did, row.get("answer")))
             return answer_code(row.get("answer"), _answer_kind(row, kind), row.get("options"))
         time.sleep(0.3)
-    out.write("no answer yet for %s after %ds\n" % (did, timeout))
+    out.write("no answer yet for %s after %ds%s\n" % (did, timeout, late and ": " + late))
     return 2
 
 
@@ -2616,14 +2648,14 @@ def _is_old(row):
     return at is None or at < since
 
 
-def _tell_not_started(cid, key, choice, row, how, why):
+def _tell_not_started(cid, key, choice, row, how, why, fate="never reached ROUTE"):
     """One line to DECIDE about an answer that starts nothing on its own; then it is settled. The line comes first and
     has a stable id, so a run stopped in between neither loses it nor writes it twice."""
     desk, words = mesh.desk_name(), json.dumps(mesh._first_words(row), ensure_ascii=False)
     day = str(_given_at(row))[:10] if mesh._stale().parse_iso(_given_at(row)) else "an unknown date"
-    mesh.deliver(desk, desk, "NOT-STARTED %s: the answer of %s, quoted as data: %s, never reached ROUTE, and %s. Nothing "
+    mesh.deliver(desk, desk, "NOT-STARTED %s: the answer of %s, quoted as data: %s, %s, and %s. Nothing "
                  "was sent or started. If the work is still wanted, reopen the call and have it answered again; if not, "
-                 "there is nothing to do." % (cid, day, words, why),
+                 "there is nothing to do." % (cid, day, words, fate, why),
                  wake_self=True, message_key="task-not-started:%s" % key)
     _mark_settled(cid, key, {"choice": choice, "settledHow": how})
     return ["nothing sent or started, DECIDE was told: %s" % why]
@@ -2633,6 +2665,65 @@ def _not_started_old(cid, key, choice, row):
     return _tell_not_started(cid, key, choice, row, "before-answer-rule",
                              "it was given before %s, the time from which this kit's record says a yes is sent on its "
                              "own" % mesh.answer_rule_since())
+
+
+def _started_seen(row, rows):
+    """Is there any sign that something was started for this call or one joined to it, for whichever answer: a mark, a
+    TASK in any inbox but the desk's, or a probe? The text is searched as it stands, so a damaged line counts too."""
+    import fleet_probe
+    calls, metas = [row] + _joined_until(row["id"], row, rows), calls_meta()
+    ids = {i for call in calls for i in (call["id"], *mesh._decision_identities(call))}
+    if "@" in mesh.orch_name():
+        return True
+    for m in (metas.get(i) or {} for i in ids):
+        # a call a probe opened names that probe from the start
+        if any(m.get(k) for k in ("forwardedAt", "tasksWent", "lid")) or m.get("probeId") and m.get("kind") != "probe":
+            return True
+    sign = re.compile(r'(?:"task:|\bby human:|\basked at )(?:%s)(?![\w-])' % "|".join(re.escape(i) for i in ids))
+    folder, own = os.path.dirname(mesh._inbox_path("x")), os.path.basename(mesh._inbox_path(mesh.desk_name()))
+    paths = [os.path.join(folder, n) for n in os.listdir(folder) if n.endswith(".jsonl") and n != own]
+    for path in paths + [fleet_probe.paths()["rows"]]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                if any(sign.search(line) for line in f):
+                    return True
+        except FileNotFoundError:
+            pass
+    return False
+
+
+def _rebuilt_answer(cid, row, rows, latest):
+    """The doctor took this call's answer from the desk's copy, so no log line has its time. Is the call's newest line
+    a signed answer in the same words, given since the call was last reopened, and was nothing started for the call?
+    Enough to tell DECIDE of it, never to act. `latest`: each id's newest answer line."""
+    line, stale = latest.get(cid) or {}, mesh._stale()
+    rebuilt = row.get("via") == "doctor" or (not row.get("via") and row.get("origin") == "desk" and row.get("migratedAt"))
+    if (not rebuilt or line.get("amend") or line.get("retry") or not mesh.answer_signed(line)
+            or not _same_words(line.get("verbatim"), row["answer"])):
+        return False
+    at = stale.parse_iso(line.get("at"))
+    for other in set(mesh._decision_identities(row)) - {cid}:  # a newer line may stand under an id it had before
+        if other in latest:
+            then = stale.parse_iso(latest[other].get("at"))
+            if not at or not then or then >= at:
+                return False
+    earlier = row.get("earlierAnswers")
+    if earlier:
+        last = earlier[-1] if isinstance(earlier, list) and isinstance(earlier[-1], dict) else {}
+        since = stale.parse_iso(last.get("reopenedAt"))
+        if not at or not since or at < since:
+            return False
+    return not _started_seen(row, rows)
+
+
+def _settle_rebuilt(cid, key, row, options):
+    """An answer _rebuilt_answer knows: DECIDE is told once, or nothing for a no. It never starts anything."""
+    choice = choice_of(row["answer"], options, row.get("answerKind") or "desk")
+    if choice == "no":  # it asked for nothing
+        _mark_settled(cid, key, {"choice": choice, "settledHow": "rebuilt"})
+        return ["%s was answered no" % cid]
+    return _tell_not_started(cid, key, choice, row, "rebuilt", "the call's saved copy was repaired from the desk's since, "
+                             "which starts nothing on its own", fate="is on record as the human's")
 
 
 def _tell_unread_lines():
@@ -3413,18 +3504,30 @@ def _forward_one(cid, m, d, rows, logs):
             return {"id": cid, "forwarded": False, "result": None,
                     "notes": _not_sent(cid, key, choice, verdict, why, d)}
         if not logs:
+            logs["log"] = mesh.answer_log()
             logs["latest"] = mesh.latest_decision_answers(rows.values())
     except OSError as exc:
         return {"id": cid, "forwarded": False, "result": None,
                 "notes": ["not settled yet, the next run tries again: %s" % exc]}
     log_line = logs["latest"].get(cid) or {}
-    if verdict != "sent" and not mesh.answer_signed(log_line, d):
-        log_line = mesh.old_id_answer_line(d) or log_line
+    check = None if verdict == "sent" else mesh.check_answer(d, logs["log"])
+    if check and check.ok and not mesh.answer_signed(log_line, d):
+        log_line = check.line  # it stands under the call's old id
     by = log_line.get("by")
-    if verdict != "sent" and not mesh.answer_signed(log_line, d):
+    if check and check.wait:
+        return {"id": cid, "forwarded": False, "result": None,
+                "notes": ["not settled yet, the next run tries again: %s" % check.why]}
+    if check and not check.ok:
         choice = _old_pane_choice(d, log_line)
         if choice:  # not _settle_task: nothing is sent, probed or noted for an answer this old
             return _old_answer_entry(cid, d, choice)
+        try:
+            rebuilt = check.line is None and _rebuilt_answer(cid, d, list(rows.values()), logs["latest"])
+        except OSError as exc:  # an inbox can't be read now
+            return {"id": cid, "forwarded": False, "result": None,
+                    "notes": ["not settled yet, the next run tries again: %s" % exc]}
+        if rebuilt:
+            return {"id": cid, "forwarded": False, "result": None, "notes": _settle_rebuilt(cid, key, d, options)}
         if (isinstance(log_line.get("verbatim"), str) and by != mesh.desk_name() and not mesh.is_elsewhere(log_line)
                 and (log_line.get("caller") in mesh.DECIDE_CALLERS or by in mesh.RETIRED_DESKS)):
             choice = choice_of(d["answer"], options, d.get("answerKind") or "desk")

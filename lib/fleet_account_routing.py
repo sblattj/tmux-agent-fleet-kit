@@ -487,12 +487,17 @@ def _read_answer(ask):
     call = mesh.effective_answer_row(mesh.get_decision(ask["call"]))
     if call is None or call.get("status") in ("open", "tabled"):
         return False
+    check = mesh.check_answer(call)
+    if check.wait:
+        return False  # just answered: its log line isn't there yet, so the next pass looks again
     ask["state"] = "closed"  # no actionable answer
     ask.pop("choice", None)
     if call.get("status") == "answered" and call.get("answerAmendment"):
         ask["state"] = "new"  # a changed answer decides nothing: the next pass opens a new call
         return True
-    if call.get("status") == "answered" and not call.get("answerAmendment") and W._authentic(call)[0]:
+    if call.get("status") == "answered" and not check.ok:
+        print("WARN %s: %s" % (ask["call"], W.refused(check)))
+    elif check.ok:
         # _choice names an option by its first word: "leave these ..." is a, "another fleet ..." is b.
         ask.update(state="answered", choice={"leave": "a", "another": "b"}.get(W._choice(call)))
     return True
