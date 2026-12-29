@@ -4,8 +4,8 @@
 
 ### Changed
 
-- An answer about an unclear outbox send, `sent` or `not sent`, settles the one try it names (refs #1140). Other tries of the same draft stay open. After `not sent` the draft stays held and DECIDE asks about each on its own; after `sent` the draft is closed and the text of another open try stays held until you answer for it. The question says whether it is about one try or the whole draft.
-- A look at the chat for an unclear send uses the text and the chat recorded for that try (refs #1140). When those aren't on record, or the draft's text is another one now, the draft stays unclear and you are asked.
+- `sent` or `not sent` for an unclear outbox send now settles the one try it names. The question says whether it is about one try or the whole draft (refs #1140).
+- A look at the chat for an unclear send now uses the text and the chat recorded for that try. When those aren't on record, or the draft's text has changed, you are asked (refs #1140).
 - The kit reads its calls file and its roster once per change instead of once per lookup (fixes #1184). A calls file with a damaged line or an unfinished write is still read, under its lock, at every lookup. What the page, `peer_list` and the watcher do and show stays the same.
   - On made-up data (1,600 lanes, 30 of them live, 1,600 calls) one rebuild of the decisions page reads the calls file once instead of 140 times, and takes 0.3 s of CPU instead of 2.3 s. `peer_list` reads the roster once instead of 1,601 times: 0.3 s instead of 8.3 s.
   - A write by another process counts from the next lookup on. A file written less than 12 ms before it is read (50 ms on Linux) is read again, since two writes that close can carry the same time.
@@ -16,7 +16,6 @@
   - A Codex, Kiro, OpenCode or agy config that an installer wrote needs no change. It names the old file, which hands over to the new one: the same memory, but that start takes 0.18 s instead of 0.11 s.
 - A shell command in a Claude lane in tmux starts one check program, not two (refs #1183). The role guard now also runs the plugin's check for commands that would open a dialog. Both refuse and allow the same commands with the same words.
   - When both refuse the same command, you now always see the role guard's reason. Before, it was the one of whichever check ended last.
-  - Very long commands still run both checks, as before.
   - Lanes get it at their next start. A Claude session that a lane starts, a Claude lane over ACP and a session outside the fleet keep the checks they had. So does a lane whose managed settings limit hooks when it starts (`strictPluginOnlyCustomization`, `allowManagedHooksOnly`), or that runs on a Mac with a configuration profile for Claude Code.
 - The cdp-toolkit pin goes from 3.17.0 to 3.18.0 (fixes #1189). Its MCP server keeps one browser socket for its calls instead of opening one per call, a tall screenshot no longer stops it while the picture is put together, and heap snapshots and traces go to disk as they arrive.
 
