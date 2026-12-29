@@ -1414,6 +1414,23 @@ def _damaged_line(line):
         isinstance(line[key], list) and all(isinstance(v, str) for v in line[key]))]
 
 
+def _damaged_row_ids(logs):
+    """Ids of answered calls whose decisions.jsonl line can't be read: closed by that line, or with a saved answer."""
+    rows, damaged = mesh._with_decisions(lambda rows, bad: (list(rows), list(bad)), write=False, with_damage=True)
+    known, out = {i for row in rows for i in mesh._decision_identities(row)}, []
+    for entry in damaged:
+        try:
+            row = json.loads(entry[1])
+        except (ValueError, RecursionError):
+            row = None
+        if isinstance(row, dict) and isinstance(row.get("id"), str):  # its other ids are only mentioned
+            found = [row["id"]] if row["id"] in logs or row.get("status") in ("answered", mesh.ELSEWHERE) else []
+        else:
+            found = sorted(i for i in mesh.damaged_decision_ids([entry]) if i in logs)
+        out += [i for i in found if i not in known and i not in out]
+    return out
+
+
 def recent(limit=20):
     """issue #953: answered calls, newest answer first: [{id, at, date, pick, kind, question, answer, asker,
     summary, options}], the options as they were when answered (issue #996). An answer that is saved damaged is still
@@ -1486,9 +1503,9 @@ def recent(limit=20):
             add_damaged(g, str(exc))
             continue
         add(g, logs.get(g["id"]) or {})
-    for cid in mesh._with_decisions(lambda _rows, bad: mesh.damaged_decision_ids(bad), write=False, with_damage=True):
-        if cid in logs and cid not in seen:
-            add_damaged({"id": cid, "answeredAt": logs[cid].get("at")}, "the call's own line can't be read")
+    for cid in _damaged_row_ids(logs):
+        if cid not in seen:
+            add_damaged({"id": cid, "answeredAt": (logs.get(cid) or {}).get("at")}, "the call's own line can't be read")
 
     def num(cid):
         m = re.match(r"^[A-Za-z]*(\d+)$", str(cid or ""))
@@ -4652,7 +4669,7 @@ def main(argv):
                 res = pick(cid, text=r[1], kind="own", via="ui", frontend=fe, **binding)
             elif r[:1] == ["--edit"] and len(r) >= 2:
                 res = pick(cid, text=r[1], kind="edit", via="ui", frontend=fe, **binding)
-            elif r[:1] == ["--refuse"]:
+            elif r[:1] == ["--refuse"] and len(r) <= 2:
                 res = pick(cid, text=r[1] if len(r) > 1 else None, refuse=True, via="ui", frontend=fe, **binding)
             elif len(r) == 1:
                 res = pick(cid, option=r[0], via="ui", frontend=fe, **binding)

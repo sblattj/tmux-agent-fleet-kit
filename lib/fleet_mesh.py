@@ -206,9 +206,14 @@ def answer_signed(line, row=None):
     return held == caller
 
 
+# Characters that show as nothing though Python calls them printable: fillers, variation selectors, blank braille.
+_UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
+
+
 def blank_answer(answer):
     """True for an answer with no words in it: empty, only spaces or characters nobody sees, missing or not text."""
-    return not isinstance(answer, str) or not any(c.isprintable() and not c.isspace() for c in answer)
+    return not isinstance(answer, str) or not any(
+        c.isprintable() and not c.isspace() for c in _UNSEEN.sub("", answer))
 
 
 def check_answer_words(did, answer):
@@ -219,8 +224,9 @@ def check_answer_words(did, answer):
 def old_id_answer_line(row):
     """The signed log line of the answer `row` holds when it was logged under the call's old id, before `fleet
     decisions doctor` gave it the id it has now. None unless all of it fits: the doctor saw that both ids asked the same
-    thing (`sameCallIds`), the call was never revised or reopened, the id belongs to no other call, the line is the
-    newest one about this call under any of its ids, and its asker, words and time are those of the answer."""
+    thing with the same options (`sameCallIds`), the call was asked before the answer and never revised or reopened, the
+    id belongs to no other call, the line is the newest one about this call under any of its ids, and its asker, words
+    and time are those of the answer."""
     answer, times = row.get("answer"), (row.get("answeredAt"), row.get("givenAt"))
     ids = _decision_identities(row)
     log = answer_log()
@@ -234,6 +240,9 @@ def old_id_answer_line(row):
     if (line is None or line["id"] == row["id"] or not isinstance(known, list) or line["id"] not in known
             or not line.get("asker") or line["asker"] != row.get("from") or "amend" in line
             or line.get("verbatim") != answer or not isinstance(line.get("at"), str) or line["at"] not in times or not answer_signed(line, row)):
+        return None
+    asked, given = _iso_epoch(row.get("at")), _iso_epoch(line["at"])
+    if asked is None or given is None or asked > given:  # nobody answers a question before it is asked
         return None
     old = line["id"]
 
