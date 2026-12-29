@@ -9,6 +9,7 @@ never counts.
   fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
                                     [--app APP] [--thread ID | --member WHO ...] [--attachment FILE ... | --clear-attachments]
                                     [--mention NAME ... | --clear-mentions]
+                                    [--account ADDRESS --to ADDRESS ... [--cc ADDRESS ...] [--reply-thread ID --reply-message ID]]
         record a draft (state drafted). Trailing whitespace and newlines are stripped from the text, inner ones kept
         (#870); --sha may name the file as written or the stripped text. The body is kept locally (mode 600) and only its sha256 goes in
         the ledger and log. Guard: a chat that already holds another open draft (drafted, verified or staged) is
@@ -165,11 +166,13 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
                "reconcile": [argv]},
    "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3],
             "apps": ["teams"], "not_delivered_exit": []},
-   "switches": {"teams": false, "messages": false, "jira": false, "outlook": false}, "copy": {"command": [argv, "{body_file}"]},
-   "outlook": {"host": "https://outlook.office.com"}}
+   "switches": {"teams": false, "messages": false, "jira": false, "outlook": false, "email": false}, "copy": {"command": [argv, "{body_file}"]},
+   "outlook": {"host": "https://outlook.office.com"}, "email": {"account": "", "auth": {"token": "cmd:COMMAND"}}}
   An email (issue #944): "outlook" in send.builtin plus switches.outlook; add with --app outlook --thread ADDRESS[,ADDRESS]
   --topic SUBJECT, stage it (the kit's own Outlook tab, read back), then send N. docs/design/outbox-desk.md, "Email in
   Outlook on the web".
+  An email through Gmail (issue #1003): "email" in send.builtin plus switches.email and the email block; add with --app email
+  --account ADDRESS --to ADDRESS --topic SUBJECT, then send N. Same page, "Email through Gmail".
   A send needs the app's switch, send.enabled and the app in send.apps (the apps the send command can reach).
   not_delivered_exit: exit codes that mean "nothing was sent" when the last output line is JSON with ok false and sent
   false. With no list, that line must also say result "not_sent" and exit with its own code (whosaid does). Such a
@@ -900,6 +903,11 @@ def save_draft(a):
     target = channel.from_add(a)
     if target is not None:
         metadata["channelTarget"] = target
+    mail, why = living.gmail.from_add(a)  # issue #1003
+    if why:
+        raise Fail("%s; nothing was written" % why)
+    if mail:
+        metadata.update(email=mail, threadId=living.gmail.key(mail))
     if a.attachment is not None or a.clear_attachments:
         metadata["attachments"] = [os.path.abspath(path) for path in (a.attachment or [])]
         for path in metadata["attachments"]:
@@ -911,6 +919,11 @@ def save_draft(a):
         d = load_ledger()
         living.refuse_damaged(d, a.id)
         cur = d.get(a.id)
+        words = hand.local_text(cur) if mail and cur and text is None else text
+        why = living.gmail.add_problem(cur, metadata, a, words, d.get(a.join)) or (
+            "an email needs its text with --text-file: the kit has none it can check" if mail and words is None else None)
+        if why:
+            raise Fail("%s; nothing was written" % why)
         if not cur and a.id in whosaid_ids:
             raise Fail("%s is already a draft in whosaid: a local draft and a whosaid draft can't share one id (the send "
                        "card would be refused). Use a new id for this text, or work on the whosaid draft there; nothing "
@@ -2049,7 +2062,7 @@ def read_attachment(path):
         return f.read()
 
 
-def content(app, chat, thread, digest, files, mentions=None, members=None, subject=None, target=None):
+def content(app, chat, thread, digest, files, mentions=None, members=None, subject=None, target=None, mail=None):
     """What the human approves, apart from the draft's id and version. The fingerprint is made of it, and `add`
     compares it to see whether anything changed (living.facts). A new field in here counts in both.
     Issue #731: who gets @mentioned is part of what send N approves, so a draft's mentions are in here, in order, and
@@ -2064,7 +2077,9 @@ def content(app, chat, thread, digest, files, mentions=None, members=None, subje
         out["members"] = list(members)
     if target:  # issue #1047: the team, the channel, and a new post or the one thread; only then, as for members
         out["channelTarget"] = dict(target)
-    if app == "outlook":  # issue #944: an email's subject is part of what send N approves; only there, so others keep theirs
+    if mail:  # issue #1003: the account, To, Cc and the thread an email replies in; only then, as for members
+        out["email"] = dict(mail)
+    if app == "outlook" or mail:  # issue #944: an email's subject is part of what send N approves; only there, so others keep theirs
         out["subject"] = subject
     return out
 
@@ -2126,7 +2141,8 @@ def send_payload(m, cfg, verb):
         "id": m["id"], "revision": m.get("sendRevision"), "hash": extra.get("adapterHash", digest),
         **content(app, chat, thread, digest, files, m.get("mentions") if not extra else None,
                   m.get("members") if not extra else None, subject=m.get("topic"),
-                  target=m.get("channelTarget") if not extra else None), **extra,
+                  target=m.get("channelTarget") if not extra else None,
+                  mail=m.get("email") if not extra else None), **extra,
         **(living.bound_chat(cfg, app, m) if verb != "copy" and not spent_view else {}),
     }
     return binding, text, files, fingerprint_of(binding, cfg, app)
@@ -2366,7 +2382,7 @@ def mask_preview(value):
 # Recheck the ledger version after slow reads. Preview metadata and the latest
 # approval history are read only after reacquiring the lock.
 PAYLOAD_FIELDS = ("state", "source", "whosaidCollision", "orphan", "app", "chat", "threadId",
-                  "sha", "attachments", "mentions", "sendRevision", "topic", "channelTarget")
+                  "sha", "attachments", "mentions", "sendRevision", "topic", "channelTarget", "email")
 
 
 @contextmanager
@@ -2670,6 +2686,8 @@ def preview_card(mid, cfg, card, caller):
         result["members"] = binding["members"]
     if target:
         result["channelTarget"] = target
+    if binding.get("email"):
+        result["email"] = binding["email"]
     if "subject" in binding:
         result["subject"] = binding["subject"]
     result["delivery"] = {"way": way, "reason": reason}
@@ -3868,7 +3886,7 @@ def cmd_send(a):
                 why += " (failed step: %s)" % step["failed"]
             if tab_note(step, refused=True):
                 why += ". " + tab_note(step, refused=True)
-            again = not living.refused_every_time(why) and (not ap.get("channelTarget") or channel.may_retry(out))
+            again = not living.refused_every_time(why) and living.may_go_again(settings["command"], out) and (not ap.get("channelTarget") or channel.may_retry(out))
             kept, notice = living.record_not_delivered(a.id, ap["approval"], noted, reason=why, retry=again)
             living.ask_auth(settings["command"], out)  # issue #709: a Jira token that didn't resolve or was refused
             if notice:
@@ -4250,6 +4268,13 @@ def main(argv=None):
     where = x.add_mutually_exclusive_group()
     where.add_argument("--new-post", action="store_true", help="start a new post in the channel")
     where.add_argument("--reply-to", metavar="ROOT-ID", help="reply in the thread under this post: the root post's message id")
+    x.add_argument("--account", help="an email the kit can send (#1003): the Gmail account it goes out from, with --app email, "
+                                     "--to, --topic SUBJECT and --chat \"TO, TO\"")
+    x.add_argument("--to", action="append", help="one To address of the email; repeat for each")
+    x.add_argument("--cc", action="append", help="one Cc address of the email; repeat for each")
+    x.add_argument("--bcc", action="append", help="refused: everybody an email goes to is on its card")
+    x.add_argument("--reply-thread", metavar="THREAD-ID", help="the Gmail thread the email replies in, with --reply-message")
+    x.add_argument("--reply-message", metavar="MESSAGE-ID", help="the Message-ID of the email it answers, with its < and >")
     attachments = x.add_mutually_exclusive_group()
     attachments.add_argument("--attachment", action="append")
     attachments.add_argument("--clear-attachments", action="store_true")

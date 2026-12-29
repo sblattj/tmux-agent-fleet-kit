@@ -88,6 +88,8 @@ def recipient(x):
     """Who a thread names. One person in Messages has a chat id per service besides the bare number or address, and the
     order and case of mail addresses mean nothing."""
     app, thread = x.get("app"), x["thread"]
+    if app == "email":  # issue #1003: the order and case of its addresses mean nothing either
+        return ob.living.gmail.place(thread) or thread
     if app == "messages":
         got = ob.living.messages.target(thread)
         return (got[0], got[1].casefold() if got[0] == "person" else got[1]) if got else thread
@@ -106,6 +108,10 @@ def same_place(a, b):
             return other["thread"].split(";")[0] == target["channelId"]
         return True
     if a.get("thread") and b.get("thread"):
+        if a.get("app") == b.get("app") == "email":  # issue #1003: another Cc doesn't make it another place
+            shared = ob.living.gmail.share_somebody(a["thread"], b["thread"])
+            if shared is not None:
+                return shared
         return a["thread"] == b["thread"] or a.get("app") == b.get("app") and recipient(a) == recipient(b)
     if a.get("members") and b.get("members"):
         return ob.replies.member_set(a["members"]) == ob.replies.member_set(b["members"])
@@ -117,6 +123,8 @@ def same_place(a, b):
 def same_target(a, b):
     """Settling a hold needs a known match. Incomparable destinations block sends but cannot answer one another."""
     for field in ("channel", "thread", "members"):
+        if field == "thread" and a.get("app") == b.get("app") == "email" and a.get("thread") and b.get("thread"):
+            return recipient(a) == recipient(b)  # and an answer about one email settles only that very one
         if a.get(field) or b.get(field):
             return bool(a.get(field) and b.get(field)) and same_place(a, b)
     return same_place(a, b)
@@ -155,7 +163,7 @@ def as_pressed(r, m):
     except (ob.Fail, OSError):
         return False
     return (files == was.get("attachments") and list(m.get("mentions") or []) == was.get("mentions")
-            and (m.get("app") != "outlook" or m.get("topic") == was.get("subject")))
+            and (m.get("app") != "outlook" and not m.get("email") or m.get("topic") == was.get("subject")))
 
 
 def matches(row, digest, keys, where):

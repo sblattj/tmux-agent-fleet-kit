@@ -207,7 +207,8 @@ loads later doesn't. A chat with no message at all stays refused, and so does a 
 | Messages, built in | the Messages app | yes, from the Mac's own Messages database, every service (iMessage, SMS, RCS) of that address or group |
 | Jira, `jira.sender` `rest` | one POST | yes, the issue's comments through the same API |
 | Jira, `jira.sender` `mcp` or a command | OUTBOX's MCP tool, or your command | only with `replies.jira` (each message's `text` also lets `sent N` and `jira-posted` read the comment, #979, #980); else no, and the card says `Chat not read` and that nothing checks for a new reply |
-| Email, Slack, anything else | the human copies and sends | no: the kit sends nothing, and the human sees the chat when they paste |
+| Email with `--account` and `--to`, email in `send.builtin` (#1003) | OUTBOX, through Gmail, once | the kit doesn't read the mailbox; the card says so |
+| Any other email, Slack, anything else | the human copies and sends | no: the kit sends nothing, and the human sees the chat when they paste |
 
 **The setting.** `replies.APP` in `outbox.json` has `command`, an argv list with `{thread}` and optionally `{since}` (UTC
 ISO time). For Teams through whosaid, add this line at the top level:
@@ -323,6 +324,7 @@ approve, refuses every send (issue #593).
 | `app`, `destination`, `threadId` | where it goes: the app, the chat's name and the exact thread id |
 | `attachments` | `[{name, hash, path}]`: the original file name, the SHA-256 of its bytes and the snapshot copy |
 | `adapterHash`, `mentions` | whosaid drafts only |
+| `email` | an email through Gmail only (#1003): `{account, to, cc, replyThread, replyMessage}`, with the subject in `subject` |
 | `chatId`, `tab`, `subject` | the chat or mailbox the card was bound to; for `outlook` the kit's own staged tab id and the approved subject (the draft's topic), which the sender must find in that tab's compose box |
 | `number`, `label`, `version`, `fingerprint` | the card the human saw: `send N` names its `label` (`3`, `3b`), the number with the version letter (#950) |
 | `words`, `by`, `decision_id`, `at`, `turn` | the human's typed words (`send N`), `human`, the DECIDE call, when, and the typed turn when `send.require_typed_turn` is on |
@@ -811,6 +813,54 @@ the builtin off, `stage` opens nothing and the way out is a copy.
   `outlook.office365.com`, `outlook.cloud.microsoft` or `outlook.live.com`; plain http only on loopback, for tests).
   `outlook.compose_path` (default `/mail/deeplink/compose`) and `outlook.selectors` (`to`, `subject`, `body`, `send`,
   each a CSS selector) override the defaults if Outlook's page changes.
+
+### Email through Gmail (#1003)
+
+The kit can send an email through the human's own Gmail account: at most one request to send per `send N`, and `sent` only once
+that same email is found in Sent. Off by default. A draft for it names everything the email will carry:
+
+    fleet outbox add ID --app email --account me@example.com --to pat@example.com --to lee@example.com \
+      --cc kim@example.com --chat "pat@example.com, lee@example.com" --topic "Subject" --text-file F
+
+A reply also gets `--reply-thread` (the Gmail API's thread id) and `--reply-message` (the Message-ID of the email it
+answers). Its subject must be the thread's own (`Re: ...`), or Gmail puts it in another thread and the send ends unclear.
+
+- **What a draft can hold.** Plain addresses only: no display names, no letters outside ASCII, none twice, at most 50. The
+  subject is one line with no hidden characters. The text is plain text. `--bcc`, attachments, mentions and `--join` are
+  refused by `add`, before there is a card. Giving any address option again replaces the whole address part. `--chat` must
+  be the To addresses. An `--app email` draft without `--account` and `--to` is text to copy, as it always was.
+- **The card.** `From`, `To`, `Cc`, `Reply`, `Subject` and the text, all in full, the same in DECIDE and the info pane.
+  Each is part of what `send N` approves, together with the account in outbox.json, so a change of any needs a new card.
+- **Off.** Unless `email` is in `send.builtin`, `switches.email` is true and `send.enabled` is true, nothing starts, no
+  token is read, and copying works as before. `fleet decisions queue input` refuses `send N` for such a card, says why and
+  names `fleet outbox copy ID`; nothing is recorded. `switches.email` alone, or `email` in `send.apps`, does nothing.
+- **Send.** OUTBOX runs `lib/fleet_gmail_send.py` with the spent approval's snapshot. It checks the approval and
+  outbox.json again, and asks Gmail whose mailbox the token opens: another account than the card's sends nothing. Then it
+  posts the email once. It follows no redirect, uses no proxy from the environment and always checks the certificate.
+- **Proof.** It looks up that one message, by the id Gmail answered with, or by its own Message-ID when the answer was
+  lost. `sent` needs the Sent label and the same account, To, Cc, subject and thread, and no Bcc. It lists and searches no
+  other mail, and never guesses by subject or time.
+- **Not sent or unclear.** "Not sent" only when no byte of the request had left, or Gmail refused it with a complete error
+  answer (400, 401, 403, 404, 429). Everything else that isn't found in Sent is delivery-unclear: a lost or odd answer, a
+  timeout, a redirect, a 5xx. The kit never sends it again by itself; DECIDE asks. An approval asks Gmail to send once:
+  after a refusal the draft needs a new card. The one retry other apps have counts here only when Gmail was never asked,
+  for example because the token didn't resolve.
+- **Expired sign-in.** A token that doesn't resolve or that Gmail refuses sends nothing and asks AUTH.
+- **Privacy.** Addresses, subject, text and token are never in the sender's argv, the outbox log or an error (whoever runs
+  `fleet outbox add` gives it the addresses as options), and no answer of Gmail's is
+  shown. The token is read from its command's stdout and stays in the sender's memory.
+
+To turn it on, in outbox.json:
+
+    "send": {"enabled": true, "builtin": ["email"], ...},
+    "switches": {"email": true, ...},
+    "email": {"account": "me@example.com", "auth": {"token": "cmd:/path/to/print-gmail-access-token"}}
+
+`email.auth.token` is a `cmd:` or `keychain:` reference; the command prints a short-lived OAuth access token on its first
+line. The narrowest scopes are `gmail.send` and `gmail.metadata`. With these the token can send any email as that account
+and read the headers and labels of all its mail, never a text. Google refuses the search by Message-ID to `gmail.metadata`,
+so a send whose answer was lost then stays unclear; `gmail.readonly` in its place settles those
+too, unless Gmail gave the email another Message-ID, but it can read all mail.
 
 `stage ID` on a draft that is already staged runs nothing and exits 1 ("already staged"). `stage ID --replace` runs
 `adapter.replace` to put it back in its chat (whosaid format default: `adapter.stage` plus `--replace`; `replace` needs
