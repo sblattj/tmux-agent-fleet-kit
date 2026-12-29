@@ -859,7 +859,8 @@ class NamedCommand(Jobs):
         self.works(self.refusal(), ["desks", "up", "--only", "DECIDE"])
         self.assertEqual(nh.session_pids(self.env["FLEET_CLAUDE_HOME"], "DECIDE"), [])
         # the launch proof's own name check, which --no-proof skips
-        fn = subprocess.run(["sed", "-n", "/^session_name_pid()/,/^}/p", FLEET], stdout=subprocess.PIPE, text=True).stdout
+        fn = subprocess.run(["sed", "-n", "/^session_name_pid()/,/^}/p", FLEET], env=self.env, stdout=subprocess.PIPE,
+                            text=True).stdout
         for age, want in ((86400, ""), (0, str(self.job))):
             os.utime(record, (time.time() - age,) * 2)
             got = subprocess.run(["bash", "-c", 'claude_home() { echo "$FLEET_CLAUDE_HOME"; }\n%s\nsession_name_pid DECIDE' % fn],

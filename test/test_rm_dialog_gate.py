@@ -1,3 +1,4 @@
+# own-tmux: no server is started here, the tmux commands are only text the guard reads
 """rm-dialog gate (lib/fleet_rm_dialog_gate.py): a PreToolUse(Bash) hook that denies, with a rewrite, the command
 shapes that stop a bypass-mode Claude Code session on its "dangerous removal" approval dialog.
 
