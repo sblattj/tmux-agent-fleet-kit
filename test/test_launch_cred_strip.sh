@@ -25,6 +25,7 @@ FAKEKEY=fake-q875-not-a-key-$$
 # the shell that starts the server exports all three plus a plain control, so the server's global env holds them
 export CLAUDE_CODE_OAUTH_TOKEN=$FAKE ANTHROPIC_API_KEY=$FAKEKEY ANTHROPIC_AUTH_TOKEN=$FAKEKEY HELPER_MARK_CRED=1
 mkdir -p "$FLEET_STATE"
+printf '%s\n' CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN HELPER_MARK_CRED > "$FLEET_STATE/stub-env-names"  # what the stub CLIs write down of their environment (#1209)
 . "$(dirname "$0")/reap_run_procs.sh"
 PYPIDS=
 cleanup() {

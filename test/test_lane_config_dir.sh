@@ -19,6 +19,7 @@ export FLEET_CLAUDE_HOME=$T/claude-home
 export FLEET_STOP_WAIT=0
 export XDG_CONFIG_HOME=$T/xdg  # case 3 resolves the default here, never the host's ~/.config/fleet
 mkdir -p "$FLEET_STATE" "$T/cfgA" "$T/cfg B" "$T/xdg/fleet"
+printf '%s\n' FLEET_CONFIG_DIR > "$FLEET_STATE/stub-env-names"  # what the stub CLIs write down of their environment (#1209)
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110
 cleanup() {
   local rc=$?

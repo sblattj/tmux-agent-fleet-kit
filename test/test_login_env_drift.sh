@@ -20,6 +20,7 @@ export FLEET_CLAUDE_HOME=$T/claude-home
 export FLEET_ROLES_FILE=$T/absent-roles.toml
 export FLEET_STOP_WAIT=1
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$T/home"
+printf '%s\n' TAFK_DRIFT_VAR > "$FLEET_STATE/stub-env-names"  # what the stub CLIs write down of their environment (#1209)
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?

@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# stub CLI: record argv and env for the fleet tests, then stay alive
+# stub CLI: record argv, and the env vars a test asks for, for the fleet tests, then stay alive
 # issue #389: fleet reads --help to tell OpenCode v1 from v2. This is v1 (v2, which refuses these flags: opencode-v2)
 if [ "$*" = --help ]; then printf '  --port\n  -m, --model\n  -s, --session\n  --prompt\n  --agent\n'; exit 0; fi
 printf '%s\n' "$@" > "${FLEET_STATE:?}/stub-opencode.argv"
-# issue #321: the dump is mode 600 before it holds anything, even when an older dump left a 644 file
-( umask 077; f=$FLEET_STATE/stub-opencode.env; : > "$f"; chmod 600 "$f"; env | sort > "$f" )
+# issue #321: the file is mode 600 before it holds anything, even when an older one left a 644 file
+# issue #1209: never the whole environment, which holds the keys of whoever runs the tests: FLEET_NAME, and the names a
+# test lists in $FLEET_STATE/stub-env-names (split on blanks)
+( umask 077; f=$FLEET_STATE/stub-opencode.env; : > "$f"; chmod 600 "$f"
+  for k in FLEET_NAME $(cat "$FLEET_STATE/stub-env-names" 2>/dev/null); do [ -z "${!k+x}" ] || printf '%s=%s\n' "$k" "${!k}"; done > "$f" )
 sleep 300

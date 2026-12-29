@@ -50,11 +50,17 @@ if not state:
     sys.exit("stub agy: FLEET_STATE unset")
 with open(os.path.join(state, "stub-agy.argv"), "w") as fh:
     fh.write("".join(a + "\n" for a in argv))
-# issue #321: the env dump is mode 600 before it holds anything, even when an older dump left a 644 file
+# issue #321: the file is mode 600 before it holds anything, even when an older one left a 644 file
+# issue #1209: FLEET_NAME and the names a test lists in $FLEET_STATE/stub-env-names, never the whole environment
+try:
+    with open(os.path.join(state, "stub-env-names")) as fh:
+        _asked = ["FLEET_NAME"] + fh.read().split()
+except OSError:
+    _asked = ["FLEET_NAME"]
 _fd = os.open(os.path.join(state, "stub-agy.env"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.fchmod(_fd, 0o600)
 with os.fdopen(_fd, "w") as fh:
-    fh.write("".join("%s=%s\n" % kv for kv in sorted(os.environ.items())))
+    fh.write("".join("%s=%s\n" % (k, os.environ[k]) for k in _asked if k in os.environ))
 
 valued = {"--agent", "--model", "--conversation", "--log-file", "--settings", "-i", "--prompt-interactive", "--effort", "--add-dir"}
 opts, i = {}, 0

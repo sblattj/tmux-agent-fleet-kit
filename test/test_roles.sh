@@ -548,6 +548,7 @@ fi
 
 # ---- real launches of stubs
 export CLAUDECODE=1 CLAUDE_CODE_CHILD_SESSION=1
+printf '%s\n' FLEET_ROLE FLEET_MESH > "$FLEET_STATE/stub-env-names"  # what the stub CLIs write down of their environment (#1209)
 rm -f "$FLEET_STATE/stub-claude.env" "$FLEET_STATE/stub-claude.argv"
 out=$(FLEET_ROLE=route "$FLEET" launch --no-proof --role route --dir "$T" ORCH prompt "$T/prompt.txt" 2>&1); rc=$?
 t "control: FLEET_ROLE=route launch succeeds" test $rc -eq 0
