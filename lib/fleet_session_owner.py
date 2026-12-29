@@ -81,8 +81,11 @@ def session_owner_ids(sid):
 
 def _owner_row(sid):
     p = _transcript(sid) if sid else None
-    if not p:
-        return None
+    return owner_row_in(p) if p else None
+
+
+def owner_row_in(p):
+    """The last session-owner row of the transcript P, or None."""
     try:
         with open(p, "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -106,12 +109,13 @@ def _owner_row(sid):
 SHOW = 5  # names shown on the summary line
 
 
-def tick_lines(roster, swapped=None, pending=None, handled=None):
+def tick_lines(roster, swapped=None, pending=None, handled=None, owner_row=None):
     """WARN lines for fleet tick. swapped: fleet_mesh.swapped_session (entry -> new sid or None) for live lanes.
     pending: name -> True when the lane is likely to be reopened on its own soon (a goal-wait marker or unread mail);
     those get a line each, the other parked lanes under another account share one summary line (after a login change
     that is most of the roster, and one line each would bury the rest of tick).
-    handled: session id -> True when the kit gets that session past the dialog itself (issue #374): no line."""
+    handled: session id -> True when the kit gets that session past the dialog itself (issue #374): no line.
+    owner_row: (name, session id) -> the transcript's last session-owner row, from a caller that kept it (#1204)."""
     out, quiet = [], []
     acct = None
     for name in sorted(roster):
@@ -130,7 +134,7 @@ def tick_lines(roster, swapped=None, pending=None, handled=None):
             acct = signed_in_account() or ""
         if not acct:
             continue
-        owner = session_owner(e["session_id"])
+        owner = (owner_row(name, e["session_id"]) or {}).get("accountUuid") if owner_row else session_owner(e["session_id"])
         if not owner or owner.lower() == acct.lower():
             continue
         if handled and handled(e["session_id"]):

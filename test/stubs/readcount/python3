@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Runs READCOUNT_PY (the real Python) with a hook that logs each file opened and each folder listed to READCOUNT_LOG
+# (test/test_tick_reads.py). The file READCOUNT_DENY names does not open. -c, - and a file are all run as they would be, behind the hook.
+here=$(cd "$(dirname "$0")" && pwd)
+export READCOUNT_SHIM=$here/python3
+pre=$(cat "$here/hook.py"); fl=()
+while [ $# -gt 0 ]; do case $1 in
+  -c) code=$2; shift 2; exec "$READCOUNT_PY" ${fl[@]+"${fl[@]}"} -c "$pre
+$code" "$@" ;;
+  -) shift; exec "$READCOUNT_PY" ${fl[@]+"${fl[@]}"} -c "$pre
+exec(compile(__import__('sys').stdin.read(), '<stdin>', 'exec'))" "$@" ;;
+  -m) exec "$READCOUNT_PY" ${fl[@]+"${fl[@]}"} "$@" ;;
+  -*) fl+=("$1"); shift ;;
+  *) f=$1; shift; exec "$READCOUNT_PY" ${fl[@]+"${fl[@]}"} -c "$pre
+import os, runpy, sys
+sys.argv = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[0])))
+runpy.run_path(sys.argv[0], run_name='__main__')" "$f" "$@" ;;
+esac; done
+exec "$READCOUNT_PY" ${fl[@]+"${fl[@]}"}

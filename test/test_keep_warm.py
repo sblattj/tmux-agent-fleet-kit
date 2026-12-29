@@ -905,7 +905,7 @@ class WithCompact(Case):
         self.ready(ago=2800)
         entry, got = self.box.roster()[self.name], {"called": kw.read(self.sid)["called"], "context": CONTEXT}
         seen = ic.facts()
-        with mock.patch.object(ic, "facts", lambda: {self.name: dict(seen[self.name], goalState="achieved")}):
+        with mock.patch.object(ic, "facts", lambda *a, **k: {self.name: dict(seen[self.name], goalState="achieved")}):
             kw.tick()  # turned away before its transcript is read, so its record names no call
         self.assertEqual(self.rec(), {"session_id": self.sid, "skip": "its goal is achieved"})
         self.assertEqual(kw.for_compact(self.name, entry, got), (0, False))

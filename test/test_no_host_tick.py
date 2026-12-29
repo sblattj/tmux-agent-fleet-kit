@@ -185,6 +185,7 @@ EXEMPT = {
     "test_call_probes.py": "runs `fleet probe call tick`, and call_probes_base.py calls the helper for every command",
     "test_idle_compact.py": "runs `fleet idle-compact tick`, and compact_loop_box.py calls the helper for every command",
     "test_keep_warm.py": "runs `fleet keep-warm tick`, and compact_loop_box.py calls the helper for every command",
+    "test_tick_reads.py": "its fleet is a compact_loop_box.py Box, which calls the helper for every command",
     "test_outbox_channel_send.py": LIVING,
     "test_outbox_living.py": LIVING,
     "test_unregistered_desk.py": LIVING,

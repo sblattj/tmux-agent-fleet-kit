@@ -9976,9 +9976,10 @@ def inbox_note(frm, to, text):
     return "inbox written, not woken"
 
 
-def overtaken_wait_line(name, marker):
-    """The `fleet tick` line for a lane whose `fleet-goal wait` marker names a call closed as overtaken, else None."""
-    rows = decisions()
+def overtaken_wait_line(name, marker, rows=None):
+    """The `fleet tick` line for a lane whose `fleet-goal wait` marker names a call closed as overtaken, else None.
+    rows: decisions(), from a caller that asks for many lanes."""
+    rows = decisions() if rows is None else rows
     hit, dropped, rest = [], [], []
     for c in (marker or {}).get("calls") or []:
         r = _find_row(rows, c)

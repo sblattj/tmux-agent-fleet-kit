@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet tick`, its hooks job and the keep-warm job no longer read the files of every lane ever launched (fixes #1204). They read the live lanes each time, and a parked or closed lane's files only when one of them changed. What they print and send stays the same.
+  - On a made-up fleet of 1,646 lanes, 24 of them live, with 1,500 project folders, a repeat run takes this much CPU: hooks job 1.2 s instead of 21.3, keep-warm 0.8 s instead of 30.1, the full table 3.0 s instead of 60.8. The first full table after the update takes longer, since it reads each file once.
+  - With 1,507 parked lanes a repeat run opens as many files as with 20. It still asks for the size and time of each parked lane's files.
+  - What was read is kept in `$FLEET_STATE/tick-cache/`, which is safe to delete. It never decides a park or a goal re-arm: the goal and activity of a lane that is live, or has a live pane, are read each time.
+  - Keep-warm and idle-compact now look only at the lanes they serve, so another lane whose pane can't be checked no longer stops them.
+  - The hooks job no longer asks a parked OpenCode worker's own log whether a message was read. The full table still does, for each one it shows.
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed

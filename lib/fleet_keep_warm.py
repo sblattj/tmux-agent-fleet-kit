@@ -583,7 +583,7 @@ def for_compact(name, entry, got):
 def ping(name, limits):
     """One ping if every rule still holds now. (sent, line)."""
     entry = mesh.load_roster().get(name) or {}
-    why, got = why_not(name, entry, ic.facts().get(name) or {}, limits)
+    why, got = why_not(name, entry, ic.facts([name]).get(name) or {}, limits)
     why = why or mesh.paused() or ic.fleet_wide()  # last, right before it goes out
     if why:
         return False, why
@@ -675,7 +675,7 @@ def tick():
     if not rows or mesh.paused() or ic.fleet_wide():
         return 0
     account_seen()
-    end, seen = time.time() + BUDGET, ic.facts()
+    end, seen = time.time() + BUDGET, ic.facts([r[0] for r in rows], keep=True)
     for name, entry, limits in rows:
         alone(came_back, name, entry)
         got = alone(why_not, name, entry, seen.get(name) or {}, limits)
@@ -699,7 +699,7 @@ def tick():
 def dry_run(as_json=False):
     rows, seen, wide, out = sessions(), {}, None, []
     if any(r[2] for r in rows):
-        wide, seen = mesh.paused() or ic.fleet_wide(), ic.facts()
+        wide, seen = mesh.paused() or ic.fleet_wide(), ic.facts([r[0] for r in rows])
     for name, entry, limits in rows:
         role, got = entry.get("role") or "worker", {}
         if limits:

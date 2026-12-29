@@ -319,7 +319,73 @@ def strings(o):
                 yield s
 
 
+TICK = None  # lib/fleet_tick_cache.py for the runs that come round by themselves; None = every file is read
+
+
+class TickReads:
+    """Issue #1204: what the tick, its hooks job and keep-warm need not read again (lib/fleet_tick_cache.py)."""
+
+    def __init__(self):
+        lib = os.environ["FLEET_KIT_LIB"]
+        if lib not in sys.path:
+            sys.path.insert(0, lib)
+        import fleet_tick_cache
+        self.kept = fleet_tick_cache.Kept(STATE, "lanes")
+        self.finder = fleet_tick_cache.Finder(STATE, "folders")
+        self.settled = lambda f: (lambda s: s if s and fleet_tick_cache.settled(s, time.time()) else None)(fleet_tick_cache.sig(f))
+        r = load_roster()
+        rows = [e for e in r.values() if isinstance(e, dict) and e.get("session_id")]
+        self.names = set(r)
+        self.ids = {c: {e["session_id"] for e in rows if (e.get("cli") or "claude") == c} for c in ("claude", "kiro")}
+        self.live = {e["session_id"] for e in rows if (e.get("status") or "live") == "live"}
+        self.sessions, self.by_sid, self.rollouts, self.threads = {}, None, None, None
+
+    def find(self, root, sid, suffix, cli):
+        got = self.finder.find(root, sid, suffix, self.ids[cli])
+        if got is None and sid in self.live:  # a live lane's file can be newer than the look at the folders
+            got = next(iter(glob.glob(os.path.join(root, "*", sid + suffix))), None)
+        return got
+
+    def save(self):
+        if os.environ.get("FLEET_TICK_READONLY") != "1":
+            self.kept.save(self.names)
+            self.finder.save()
+
+
+def tick_reads(args=()):
+    global TICK
+    try:
+        TICK = TickReads()
+    except Exception:  # without it every file is read, as before
+        TICK = None
+
+
+def tick_reads_save():
+    try:
+        if TICK:
+            TICK.save()
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN tick cache: %s" % e, file=sys.stderr)
+
+
+def kept(quiet, kind, name, paths, read):
+    """read(), or for a QUIET lane (not live, no live pane) what it gave before, while none of PATHS changed."""
+    return TICK.kept.get(kind, name, paths, read) if quiet and TICK else read()
+
+
+def kept_json(quiet, kind, name, path):
+    def read():
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+    return kept(quiet, kind, name, [path], read)
+
+
 def claude_file(sid):
+    if sid and TICK:
+        return TICK.find(os.path.join(CLAUDE_HOME, "projects"), sid, ".jsonl", "claude")
     fs = glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", sid + ".jsonl")) if sid else []
     return fs[0] if fs else None
 
@@ -331,8 +397,10 @@ def codex_file(sid):
 
 def claude_goal(sid, *, preserve_resume_state=False):
     f = claude_file(sid)
-    if not f:
-        return None
+    return claude_goal_in(f, preserve_resume_state) if f else None
+
+
+def claude_goal_in(f, preserve_resume_state=False):
     try:
         fh = open(f, errors="replace")
     except OSError:  # one transcript nobody can open must not stop a tick or a forced park
@@ -383,17 +451,28 @@ def claude_marker(r):
     return None
 
 
-def codex_goal(sid, *, preserve_resume_state=False):
+def codex_threads(db, sid=None):
+    """{thread id: (status, updated)} of its newest goal: every thread's, or only SID's."""
+    c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+    cols = [r[1] for r in c.execute("pragma table_info(thread_goals)")]
+    updated = next((column for column in ("updated_at_ms", "updated_at") if column in cols), "null")
+    rows = c.execute("select thread_id, status, %s from thread_goals %s order by rowid"
+                     % (updated, "where thread_id=?" if sid else ""), (sid,) if sid else ()).fetchall()
+    c.close()
+    return {r[0]: r[1:] for r in rows}
+
+
+def codex_goal(sid, *, preserve_resume_state=False, quiet=False):
     db = os.path.join(CODEX_HOME, "goals_1.sqlite")
     if not sid or not os.path.exists(db):
         return None
     try:
-        c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
-        cols = [r[1] for r in c.execute("pragma table_info(thread_goals)")]
-        updated = next((column for column in ("updated_at_ms", "updated_at") if column in cols), "null")
-        row = c.execute("select status, %s from thread_goals where thread_id=? order by rowid desc limit 1"
-                        % updated, (sid,)).fetchone()
-        c.close()
+        if quiet and TICK:  # one look at the store for all of them
+            if TICK.threads is None:
+                TICK.threads = codex_threads(db)
+            row = TICK.threads.get(sid)
+        else:
+            row = codex_threads(db, sid).get(sid)
     except sqlite3.Error:
         return None
     if not row:
@@ -514,9 +593,12 @@ def kiro_dir(sid):
     if not sid:
         return None
     for h in kiro_homes():
-        fs = glob.glob(os.path.join(h, "sessions", "*", sid))
-        if fs:
-            return fs[0]
+        if TICK:
+            d = TICK.find(os.path.join(h, "sessions"), sid, "", "kiro")
+        else:
+            d = next(iter(glob.glob(os.path.join(h, "sessions", "*", sid))), None)
+        if d:
+            return d
     return None
 
 
@@ -558,8 +640,10 @@ def kiro_workflow(p):
 
 def kiro_goal(sid):
     f = kiro_msgs(sid)
-    if not f:
-        return None
+    return kiro_goal_in(f) if f else None
+
+
+def kiro_goal_in(f):
     state, since, mt = "none", 0, os.path.getmtime(f)
     wid = None
     for p, ts in kiro_events(f):
@@ -634,8 +718,10 @@ def agy_request(r):
 
 def agy_goal(sid):
     f = agy_file(sid)
-    if not f:
-        return None
+    return agy_goal_in(f) if f else None
+
+
+def agy_goal_in(f):
     state, since, mt = "none", 0, os.path.getmtime(f)
     for r in agy_rows(f):
         c = r.get("content") or ""
@@ -658,13 +744,25 @@ def agy_activity(sid):
 GOAL_UNREAD = set()  # sessions whose goal could not be read in this run
 
 
-def goal_state(e, *, preserve_resume_state=False):
+def quiet_goal(name, cli, sid):
+    """The goal in a quiet lane's own transcript: that file is read again only when it changed."""
+    find, read = {"claude": (claude_file, claude_goal_in), "kiro": (kiro_msgs, kiro_goal_in),
+                  "agy": (agy_file, agy_goal_in)}[cli]
+    f = find(sid)
+    r = kept(True, "goal", name, [f], lambda: read(f)) if f else None
+    return tuple(r) if r else None
+
+
+def goal_state(e, *, preserve_resume_state=False, quiet=None):
+    """quiet: the lane's name, when it is not live and has no live pane."""
     cli, sid = e.get("cli"), e.get("session_id")
     r = None
-    if cli == "claude":
+    if quiet and TICK and cli in ("claude", "kiro", "agy"):
+        r = quiet_goal(quiet, cli, sid)
+    elif cli == "claude":
         r = claude_goal(sid, preserve_resume_state=preserve_resume_state)
     elif cli == "codex":
-        r = codex_goal(sid, preserve_resume_state=preserve_resume_state)
+        r = codex_goal(sid, preserve_resume_state=preserve_resume_state, quiet=bool(quiet))
     elif cli == "opencode":
         r = opencode_goal(e)
     elif cli == "kiro":
@@ -720,23 +818,54 @@ def mtime(f):
         return 0
 
 
-def claude_activity(sid):
+def claude_sessions():
+    """Each sessions/*.json that can be read. One tick asks for them once per live lane, and each time a file counts as
+    read only while it has not changed; from an earlier run only a file whose process is gone counts, as nothing writes
+    that one any more."""
+    for f in glob.glob(os.path.join(CLAUDE_HOME, "sessions", "*.json")):
+        s = TICK.settled(f) if TICK else None
+        if s and TICK.sessions.get(f, (None,))[0] == s:
+            x = TICK.sessions[f][1]
+        else:
+            x = kept_json(True, "session", os.path.basename(f), f) if s else None
+            if not (isinstance(x, dict) and x.get("pid") and not pid_alive(x["pid"])):
+                x = kept_json(False, "", "", f)
+            if s and x is not None:
+                TICK.sessions[f] = s, x
+        if isinstance(x, dict):
+            yield x
+
+
+def quiet_sessions(sid):
+    """claude_sessions() of one session, for a lane that is not live: one look at the folder serves all of those."""
+    if TICK.by_sid is None:
+        TICK.by_sid = {}
+        for x in claude_sessions():
+            if isinstance(x.get("sessionId"), str):
+                TICK.by_sid.setdefault(x["sessionId"], []).append(x)
+    return TICK.by_sid.get(sid, ())
+
+
+def subagent_files(sid, quiet):
+    if quiet:
+        root = os.path.join(CLAUDE_HOME, "projects")
+        return [f for d in TICK.finder.every(root, sid, "", TICK.ids["claude"])
+                for f in glob.glob(os.path.join(glob.escape(d), "subagents", "**", "*.jsonl"), recursive=True)]
+    return glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", sid, "subagents", "**", "*.jsonl"), recursive=True)
+
+
+def claude_activity(sid, quiet=False):
     """(last, turn) of a Claude session. statusUpdatedAt moves only when the status changes, so `busy` since an hour is
     a turn that still runs. `idle` and `shell` (a background command runs) are the prompt; any other status (a dialog)
     is an open turn, but not one that is doing something now."""
     best, d = -1, None
-    for f in glob.glob(os.path.join(CLAUDE_HOME, "sessions", "*.json")):
-        try:
-            with open(f) as fh:
-                x = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if isinstance(x, dict) and sid and x.get("sessionId") == sid and to_epoch(x.get("statusUpdatedAt")) >= best:
+    for x in quiet_sessions(sid) if quiet else claude_sessions():
+        if sid and x.get("sessionId") == sid and to_epoch(x.get("statusUpdatedAt")) >= best:
             best, d = to_epoch(x.get("statusUpdatedAt")), x
     if d is None:
         return 0, None
     # a background subagent writes its own transcript while the session sits at its prompt
-    for f in glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", sid, "subagents", "**", "*.jsonl"), recursive=True):
+    for f in subagent_files(sid, quiet):
         best = max(best, mtime(f))
     st = d.get("status")
     if not st or (d.get("pid") and not pid_alive(d["pid"])):
@@ -765,6 +894,39 @@ def last_turn_row(f, start, end):
     except OSError:
         pass
     return None, 0
+
+
+def codex_quiet_last(sid):
+    """When a quiet Codex lane last wrote. The folder tree is walked once for all of them, and no file is opened."""
+    if len(sid or "") != 36:  # not an id Codex gives
+        return codex_activity(sid, 0)[0]
+    if TICK.rollouts is None:
+        TICK.rollouts = {}
+        for f in glob.glob(os.path.join(CODEX_HOME, "sessions", "**", "rollout-*.jsonl"), recursive=True):
+            TICK.rollouts.setdefault(f[:-6][-36:], []).append(f)
+    return max((mtime(f) for f in TICK.rollouts.get(sid, ())), default=0)
+
+
+def quiet_last(name, e):
+    """own_activity's `last` for a quiet lane. Its turn is not asked for: with no pane it has none."""
+    cli, sid, last = e.get("cli"), e.get("session_id"), 0
+    if cli == "claude":
+        last = claude_activity(sid, True)[0]
+    elif cli == "codex":
+        last = codex_quiet_last(sid)
+    elif cli == "opencode" and opencode_key(e):
+        v2 = opencode_v2(e)
+        last = opencode_updated(v2_session(v2, e) if v2 else opencode_session(*opencode_key(e)))
+    elif cli == "kiro":
+        d = kiro_dir(sid)
+        if d:
+            last = kept(True, "active", name, [os.path.join(d, "session.json"), os.path.join(d, "messages.jsonl")],
+                        lambda: kiro_activity(sid))
+    elif cli == "agy":
+        last = agy_activity(sid)
+    if e.get("transport") == "acp":
+        last = max(last, acp_activity(name, True)[0])
+    return last
 
 
 def codex_activity(sid, launched):
@@ -813,16 +975,24 @@ def opencode_activity_v2(v2, e):
     """Issue #389: a v2 lane's server answers for its own session, behind its password: GET /api/session/active lists the
     sessions with a turn running. Anything it can't read is an open turn, as on v1."""
     name, port, sid = e.get("name"), e.get("port"), e.get("session_id")
-    try:
-        s = v2.get_session(name, port, sid, 3) or {}
-    except Exception:
-        s = {}
+    s = v2_session(v2, e)
     try:
         running = sid in ((v2.api(name, port, "GET", "/session/active", timeout=3) or {}).get("data") or {})
     except Exception:
         running = True
-    t = s.get("time")
-    return to_epoch(t.get("updated") if isinstance(t, dict) else None), running
+    return opencode_updated(s), running
+
+
+def v2_session(v2, e):
+    try:
+        return v2.get_session(e.get("name"), e.get("port"), e.get("session_id"), 3) or {}
+    except Exception:
+        return {}
+
+
+def opencode_updated(s):
+    t = (s or {}).get("time")
+    return to_epoch(t.get("updated") if isinstance(t, dict) else None)
 
 
 def opencode_activity(e):
@@ -836,8 +1006,7 @@ def opencode_activity(e):
         return 0, True  # a damaged row: nothing can be read, and a guess of idle could park a working lane
     if key not in OPENCODE_TURNS:
         OPENCODE_TURNS[key] = opencode_turn(key)
-    t = (opencode_session(*key) or {}).get("time")
-    return to_epoch(t.get("updated") if isinstance(t, dict) else None), OPENCODE_TURNS[key]
+    return opencode_updated(opencode_session(*key)), OPENCODE_TURNS[key]
 
 
 def kiro_turn(sid, launched):
@@ -856,15 +1025,11 @@ def agy_turn(sid):
     return False if done else None
 
 
-def acp_activity(name):
+def acp_activity(name, quiet=False):
     """(last, turn) from an ACP lane's host ($FLEET_STATE/acp/NAME.status.json, written at each turn's start and end);
     turn is None when no host runs (the lane is handed off to its TUI)."""
     f = os.path.join(STATE, "acp", name + ".status.json")
-    try:
-        with open(f) as fh:
-            d = json.load(fh)
-    except (OSError, ValueError):
-        return 0, None
+    d = kept_json(quiet, "acp", name, f)
     if not isinstance(d, dict) or not pid_alive(d.get("hostPid")):
         return 0, None
     return mtime(f), d.get("turn") == "busy"
@@ -925,13 +1090,8 @@ def claude_bg_shell(sid):
     """issue #390: True when the session's newest status is `shell`: idle with a background command (or a Monitor)
     running, which ends with the session."""
     best, st = -1, None
-    for f in glob.glob(os.path.join(CLAUDE_HOME, "sessions", "*.json")):
-        try:
-            with open(f) as fh:
-                d = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if isinstance(d, dict) and sid and d.get("sessionId") == sid:
+    for d in claude_sessions():
+        if sid and d.get("sessionId") == sid:
             t = to_epoch(d.get("statusUpdatedAt"))
             if t >= best and not (d.get("pid") and not pid_alive(d["pid"])):  # a crashed Claude's file stays behind
                 best, st = t, d.get("status")
@@ -954,21 +1114,40 @@ def opencode_read(name, e):
         return set()
 
 
-def inbox(name, e):
-    read = opencode_read(name, e)
+def inbox(name, e, quiet=False):
+    if quiet and TICK:
+        native = os.path.join(STATE, "inbox", name + ".native")
+        ats = kept(True, "inbox", name, [native[:-7] + x for x in (".jsonl", ".cursor", ".native")],
+                   lambda: unread_ats(name, native_read(native) if e.get("cli") == "opencode" else ()))
+        if not ats or e.get("cli") != "opencode":  # an OpenCode lane's own log can still show that a line was read
+            return len(ats), sum(1 for at in ats if not at or NOW - at < YOUNG)
+    ats = unread_ats(name, opencode_read(name, e))
+    return len(ats), sum(1 for at in ats if not at or NOW - at < YOUNG)
+
+
+def native_read(path):
+    try:
+        with open(path) as f:
+            return set(ln.strip() for ln in f if ln.strip())
+    except (OSError, ValueError):
+        return set()
+
+
+def unread_ats(name, read):
+    """The time of each unread line (0 when it has none), without those whose `read:<id>` is in READ."""
     p = os.path.join(STATE, "inbox", name + ".jsonl")
     cp = os.path.join(STATE, "inbox", name + ".cursor")
     try:
         with open(p) as f:
             lines = [l for l in f.read().splitlines() if l.strip()]
     except OSError:
-        return 0, 0
+        return []
     try:
         with open(cp) as f:
             cur = int(f.read().strip() or 0)
     except (OSError, ValueError):
         cur = 0
-    unread = young = 0
+    ats = []
     for l in lines[cur:]:
         try:
             rec = json.loads(l)
@@ -977,10 +1156,8 @@ def inbox(name, e):
             at = to_epoch(rec.get("at"))
         except ValueError:
             at = 0
-        unread += 1
-        if not at or NOW - at < YOUNG:
-            young += 1
-    return unread, young
+        ats.append(at)
+    return ats
 
 
 def side_roster():
@@ -1048,18 +1225,16 @@ def sides_by_parent():
     return _SIDES
 
 
-def goal_wait(name):
+def goal_wait(name, quiet=False):
     """Issue #273: the lane's `fleet-goal wait` marker ($FLEET_STATE/goal-wait/<name>.json) while it still holds: its
     goal file is not edited since the wait, and a pr-loop it names still waits (on us or on them). Else None."""
     try:
-        with open(os.path.join(STATE, "goal-wait", name + ".json")) as fh:
-            d = json.load(fh)
+        d = kept_json(quiet, "wait", name, os.path.join(STATE, "goal-wait", name + ".json"))
         g = d.get("goal") or ""
         if not g or d.get("goalMtime") is None or os.path.getmtime(g) > float(d["goalMtime"]) + 1:
             return None
         if d.get("prLoop"):
-            with open(os.path.join(STATE, "pr-loops.json")) as fh:
-                e = (json.load(fh).get("loops") or {}).get(d["prLoop"]) or {}
+            e = (kept_json(quiet, "file", "pr-loops", os.path.join(STATE, "pr-loops.json")).get("loops") or {}).get(d["prLoop"]) or {}
             if e.get("state") not in ("waiting-on-us", "waiting-on-them"):
                 return None
         if d.get("prLanes"):  # issue #496: a shared PR lane waits while each of its PRs does
@@ -1278,11 +1453,10 @@ def probe_turn_last(e, own, launched):
     return NOW if NOW - out <= probe_limits()[1] else out
 
 
-def before_idle_compact(name, e, last):
+def before_idle_compact(name, e, last, quiet=False):
     """Issue #1062: LAST, or, when nothing but the kit's own idle compact moved it, what it was before that."""
     try:
-        with open(os.path.join(STATE, "idle-compact", name + ".json")) as f:
-            d = json.load(f)
+        d = kept_json(quiet, "compact", name, os.path.join(STATE, "idle-compact", name + ".json"))
         if d["session_id"] == e.get("session_id") and d["lastActive"] < last <= d["quiet"]:
             return d["lastActive"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -1325,12 +1499,13 @@ def facts(name, e, act):
     alive = acp_alive(name) if e.get("transport") == "acp" else pane_is_live(name, e, act)
     status = e.get("status") or "live"
     role = e.get("role") or "worker"
-    gs, since = goal_state(e)
+    quiet = not alive and status != "live"  # nothing below can park it, so its files count while they are the same (#1204)
+    gs, since = goal_state(e, quiet=name if quiet else None)
     completed = since if gs == "achieved" and e.get("cli") in ("claude", "codex", "opencode", "kiro", "agy") else 0
     launched = max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt")))
-    un, young = inbox(name, e)  # before the turn: a line read by now has its turn open, or done, by the next line
-    own, turn = own_activity(name, e, launched)
-    last = max(to_epoch(e.get("lastActive")), before_idle_compact(name, e, own), tools_answered(e))
+    un, young = inbox(name, e, True) if quiet else inbox(name, e)  # before the turn: a line read by now has its turn open, or done, by the next line
+    own, turn = (quiet_last(name, e), None) if quiet and TICK else own_activity(name, e, launched)
+    last = max(to_epoch(e.get("lastActive")), before_idle_compact(name, e, own, quiet), tools_answered(e))
     midturn = turn if alive or e.get("cli") == "opencode" else False  # an OpenCode server answers for itself just now
     if not alive:
         turn = False
@@ -1393,17 +1568,38 @@ def age(last):
     return "%dd" % (s // 86400)
 
 
-def all_facts():
-    r = load_roster()
+def row_live(e):
+    return (e.get("status") or "live") == "live"
+
+
+def is_retired(e):
+    return e.get("status") == "done" and bool(e.get("retiredAt"))
+
+
+def all_facts(wanted=lambda e: True):
+    """facts() of every lane whose row is WANTED."""
+    r = {n: e for n, e in load_roster().items() if isinstance(e, dict) and wanted(e)}
     act = pane_activity()
-    read_opencode_turns(r)
-    return [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
+    read_opencode_turns({n: e for n, e in r.items() if not TICK or row_live(e) or pane_is_live(n, e, act)})
+    return [facts(n, r[n], act) for n in sorted(r)]
+
+
+def hook_facts():
+    """The lanes a tick hook looks at (lib/fleet_tick_hooks.py run): the live ones, and a parked desk, which its cron
+    wake or an auth token near its end reopens. No hook acts on another parked or closed lane (issue #1204)."""
+    import fleet_tick_hooks
+    return all_facts(lambda e: row_live(e) or e.get("role") in fleet_tick_hooks.DESK_ROLES)
 
 
 def cmd_all_facts(args):
     """Issue #1053: every lane's facts() as JSON for fleet pause, writing nothing. `shell` counts a desk's too: a Monitor
-    or a background command that ends with its session. --names A B ... (issue #1063): only these lanes."""
+    or a background command that ends with its session. --names A B ... (issue #1063): only these lanes. files: with each
+    lane's transcript. files keep: the next run may use what this one read (issue #1204), the one thing it writes."""
+    files, args = args[:1] == ["files"], args[args[:1] == ["files"]:]
+    keep, args = files and args[:1] == ["keep"], args[files and args[:1] == ["keep"]:]
     roster, act, po = load_roster(strict=True), pane_activity(), pane_owner()
+    if files:
+        tick_reads()
     if args[:1] == ["--names"]:
         roster = {n: e for n, e in roster.items() if n in args[1:]}
     read_opencode_turns(roster)
@@ -1418,9 +1614,11 @@ def cmd_all_facts(args):
         fs.append(f)
         f["shell"] = bool(f["paneAlive"] and f["cli"] == "claude" and claude_bg_shell(f.get("session_id")))
         f["goalWait"] = bool(goal_wait(name))  # issue #1161
-        if args == ["files"]:  # issue #1062: for fleet idle-compact only, which reads the transcripts
+        if files:  # issue #1062: for fleet idle-compact only, which reads the transcripts
             find = {"claude": claude_file, "codex": codex_file, "kiro": kiro_msgs, "agy": agy_file}.get(f["cli"])
             f["file"] = find(f["session_id"]) if find and f.get("session_id") else None
+    if keep:
+        tick_reads_save()
     print(json.dumps(fs))
 
 
@@ -1564,7 +1762,7 @@ def tick_hooks(args, tell_route=False):
     try:
         import fleet_tick_hooks
         err = "--json" in args
-        fleet_tick_hooks.run(all_facts, lambda ln: print(ln, file=sys.stderr if err else sys.stdout), tell_route=tell_route,
+        fleet_tick_hooks.run(hook_facts, lambda ln: print(ln, file=sys.stderr if err else sys.stdout), tell_route=tell_route,
                              one=lambda n: (lane_facts([n]) or [None])[0])
     except Exception as e:  # bookkeeping: never breaks the tick
         print("WARN tick hooks: %s" % e, file=sys.stderr)
@@ -1626,9 +1824,26 @@ def session_owner_lines():
         import fleet_session_owner
         import fleet_mesh
         import fleet_account_dialog
-        return fleet_session_owner.tick_lines(load_roster(), fleet_mesh.swapped_session,
-                                              lambda n: fleet_mesh.read_goal_wait(n) or fleet_mesh.unread_count(n),
-                                              handled=fleet_account_dialog.handles)
+        accounts, answers = {}, {}
+
+        def owner_row(name, sid):
+            f = claude_file(sid)
+            row = kept(True, "owner", name, [f], lambda: fleet_session_owner.owner_row_in(f)) if f else None
+            accounts[sid] = fleet_session_owner.ids_of(row)
+            return row
+
+        def pending(name):
+            box = os.path.join(STATE, "inbox", name)
+            return kept(True, "pending", name, [fleet_mesh.goal_wait_path(name)] + [box + x for x in (".jsonl", ".cursor", ".native")],
+                        lambda: bool(fleet_mesh.read_goal_wait(name) or fleet_mesh.unread_count(name)))
+
+        def handled(sid):  # the answer hangs on the account alone: one look at the vault for each
+            ids = accounts.get(sid)
+            if ids not in answers:
+                answers[ids] = fleet_account_dialog.handles(sid, started=ids)
+            return answers[ids]
+        return fleet_session_owner.tick_lines(load_roster(), fleet_mesh.swapped_session, pending, handled=handled,
+                                              owner_row=owner_row)
     except Exception as e:  # bookkeeping: never breaks the tick
         return ["WARN account check: %s" % e]
 
@@ -1660,8 +1875,11 @@ def overtaken_lines():
     try:
         import fleet_mesh
         r = load_roster()  # issue #710: a retired lane's wait is closed, so it has no overtaken line
-        got = [fleet_mesh.overtaken_wait_line(n, goal_wait(n)) for n in sorted(r)
-               if not (isinstance(r[n], dict) and r[n].get("status") == "done" and r[n].get("retiredAt"))]
+        waits = [(n, goal_wait(n, isinstance(r[n], dict) and not row_live(r[n]))) for n in sorted(r)
+                 if not (isinstance(r[n], dict) and is_retired(r[n]))]
+        waits = [(n, w) for n, w in waits if w]
+        calls = fleet_mesh.decisions() if waits else []
+        got = [fleet_mesh.overtaken_wait_line(n, w, calls) for n, w in waits]
         return [ln for ln in got if ln]
     except Exception as e:  # bookkeeping: never breaks the tick
         return ["WARN overtaken check: %s" % e]
@@ -1877,6 +2095,14 @@ def compact_loop_tick(args):
 
 
 def cmd_tick(args):
+    tick_reads()
+    try:
+        tick_steps(args)
+    finally:
+        tick_reads_save()
+
+
+def tick_steps(args):
     cmd_tick_table(args)
     if is_paused():  # issue #1053: it shows, and acts on nothing
         return
@@ -1896,7 +2122,9 @@ def cmd_tick_hooks(args):
     """Issue #787: `fleet tick --hooks-only`, the schedule's tick-hooks job: the roles.toml hooks with the overdue WARN
     told to ROUTE (nobody reads the job's output), the approval-dialog check (#370), the relay restart, then the wait
     for INBOX's open turn. No table and no other tick step."""
+    tick_reads()
     tick_hooks(args, tell_route=True)
+    tick_reads_save()  # before the wait for INBOX's turn below
     for ln in approval_lines():  # issue #370: the APPROVAL-DIALOG alert to ROUTE must not wait on a ROUTE tick
         print(ln)
     compact_loop_tick(args)  # issue #975: a compaction loop ran 2 hours while ROUTE did not tick
@@ -1917,7 +2145,10 @@ def after_turn(args):
 
 
 def cmd_tick_table(args):
-    fs = all_facts()
+    # issue #710: a lane fleet retire closed (status done, retiredAt) leaves the text table; --json keeps every row
+    ros = {} if "--json" in args else load_roster()
+    retired = [n for n in sorted(ros) if isinstance(ros[n], dict) and is_retired(ros[n])]
+    fs = all_facts(lambda e: "--json" in args or not is_retired(e))
     if "--json" in args:
         print(json.dumps(fs, indent=1))
         return
@@ -1925,7 +2156,7 @@ def cmd_tick_table(args):
         print(ln)
     sr = side_roster()
     gone = sr.gone_lines(load_roster(), NOW) if sr else []
-    if not fs:
+    if not fs and not retired:
         print("(no lanes)")
         for ln in gone:
             print(ln)
@@ -1943,10 +2174,6 @@ def cmd_tick_table(args):
         browse_sweep()
         print_chrome_tabs()
         return
-    # issue #710: a lane fleet retire closed (status done, retiredAt) leaves the text table; --json keeps every row
-    ros = load_roster()
-    retired = [f["name"] for f in fs if f["status"] == "done" and (ros.get(f["name"]) or {}).get("retiredAt")]
-    fs = [f for f in fs if f["name"] not in retired]
     rows = [("NAME", "CLI", "ROLE", "TIER", "LAST-ACTIVE", "GOAL", "UNREAD", "ACTION")]
     for f in fs:
         rows.append((f["name"], f["cli"] or "-", f["role"], f["tier"], age(f["lastActive"]), f["goalState"],

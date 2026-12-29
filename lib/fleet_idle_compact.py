@@ -718,8 +718,11 @@ def lifecycle(*args):
     return json.loads(p.stdout)
 
 
-def facts():
-    return {f["name"]: f for f in lifecycle("all-facts", "files")}
+def facts(names=None, keep=False):
+    """{name: its lane facts}. NAMES: only these; the timer jobs give theirs, so that no other lane is read (#1204).
+    keep: the next run may use what this one read ($FLEET_STATE/tick-cache/). Without it nothing is written."""
+    how = (["keep"] if keep else []) + ([] if names is None else ["--names"] + list(names))
+    return {f["name"]: f for f in lifecycle("all-facts", "files", *how)}
 
 
 def ask_opencode(entry, still, got):
@@ -909,7 +912,7 @@ def _compact(name, limits, told=None):
 
     def rules(typed=False):
         entry = mesh.load_roster().get(name) or {}
-        f = facts().get(name) or {}
+        f = facts([name]).get(name) or {}
         if told is not None:
             return why_not_asleep(name, entry, f, limits[1], held=True, typed=typed) + (entry,)
         why, info = why_not(name, entry, f, limits, held=True, typed=typed, mine=began)
@@ -983,14 +986,14 @@ def _compact(name, limits, told=None):
         rec["left"] = entry.get("cli") != "opencode"  # the next run looks whether our text still sits in the box
     end = time.time() + SETTLE
     try:
-        while time.time() < end and (facts().get(name) or {}).get("turn") == "open":
+        while time.time() < end and (facts([name]).get(name) or {}).get("turn") == "open":
             time.sleep(poll)
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # the compact is over; its result still has to be written down
     # quiet: up to here the session's own clock moved because of us, not because it worked
     rec.update(quiet=time.time() + 2, compacts=ran + [[began, time.time() + 2]])
     try:
-        got = read_session(entry, facts().get(name) or {})
+        got = read_session(entry, facts([name]).get(name) or {})
     except (OSError, ValueError, subprocess.SubprocessError):
         got = None
     if got and got["work"] > began:  # real work came while we watched
@@ -1034,7 +1037,7 @@ def tick():
         return 0
     for name, entry, _ in rows:
         alone(tidy, name, entry)
-    seen = facts()
+    seen = facts([r[0] for r in rows], keep=True)
     for name, entry, _ in rows:
         alone(came_back, name, entry, seen.get(name) or {})
     for name, entry, limits in rows:
@@ -1052,7 +1055,7 @@ def tick():
 def dry_run(as_json=False):
     rows, wide, seen, out = sessions(), None, {}, []
     if any(r[2] for r in rows):
-        wide, seen = fleet_wide(), facts()
+        wide, seen = fleet_wide(), facts([r[0] for r in rows])
     for name, entry, limits in rows:
         role, info = entry.get("role") or "worker", {}
         if limits:

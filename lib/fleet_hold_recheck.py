@@ -31,6 +31,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import fleet_mesh as mesh  # noqa: E402
+import fleet_tick_cache  # noqa: E402
 from fleet_probe import to_epoch  # noqa: E402
 
 RECHECK_AFTER = 2 * 3600  # a hold this old is rechecked, and again at most every RECHECK_AFTER
@@ -64,31 +65,44 @@ def holds(now=None, roster=None, state=None):
     now = time.time() if now is None else now
     state = state or mesh.state_dir()
     roster = mesh.load_roster() if roster is None else roster
-    loops = _loops(state)
-    out = []
+    loops, kept, out = _loops(state), fleet_tick_cache.Kept(state, "holds"), []
     for name, entry in sorted(roster.items()):
         if not isinstance(entry, dict) or entry.get("role") in DESK_ROLES:
             continue
         retired = entry.get("status") in RETIRED
         path = entry.get("goalFile")
         if not path:
-            m = _json(os.path.join(state, "goal-wait", name + ".json"))
+            m = _read(kept, entry, "wait", name, os.path.join(state, "goal-wait", name + ".json"), _json)
             path = m.get("goal") if isinstance(m, dict) and m.get("lane") == name else None
-        g = _json(path) if isinstance(path, str) and path else None
+        g = _read(kept, entry, "goal", name, path, _hold_parts) if isinstance(path, str) and path else None
         if not isinstance(g, dict):
             continue
-        items = g.get("openCalls", g.get("openForHuman"))
-        for q in items if isinstance(items, list) else []:
-            if not (isinstance(q, dict) and str(q.get("on", "")) in HOLD_ON
-                    and str(q.get("status", "")).lower() in OPEN and q.get("id")):
-                continue
+        for q in g["openCalls"]:
             dead = "lane retired (status %s)" % entry.get("status") if retired else dead_wait(g, q, loops)
             at = to_epoch(q.get("at")) if isinstance(q.get("at"), str) else None
             out.append({"lane": name, "id": str(q["id"]), "on": str(q["on"]), "reason": str(q.get("question") or "").strip(),
                         "resource": str(q.get("resource") or "").strip() or None, "at": at,
                         "age": max(0, round(now - at)) if at is not None else None,
                         "status": entry.get("status"), "dead": dead})
+    if os.environ.get("FLEET_TICK_READONLY") != "1":
+        kept.save(roster)
     return out
+
+
+def _read(kept, entry, kind, name, path, read):
+    """read(path). For a lane that isn't live, what it gave before while the file is the same (issue #1204)."""
+    if (entry.get("status") or "live") == "live":
+        return read(path)
+    return kept.get(kind, name, [path], lambda: read(path))
+
+
+def _hold_parts(path):
+    """The parts of a goal file that holds() looks at, None when it has no open hold."""
+    g = _json(path)
+    items = g.get("openCalls", g.get("openForHuman")) if isinstance(g, dict) else None
+    items = [q for q in items if isinstance(q, dict) and str(q.get("on", "")) in HOLD_ON
+             and str(q.get("status", "")).lower() in OPEN and q.get("id")] if isinstance(items, list) else []
+    return {"openCalls": items, "prLoop": g.get("prLoop"), "done": g.get("done")} if items else None
 
 
 def _loops(state):
