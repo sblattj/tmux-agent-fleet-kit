@@ -27,6 +27,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loopback_httpd  # noqa: E402
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin", "fleet-auth-githost")
@@ -485,7 +486,8 @@ class StepCase(unittest.TestCase):
         threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         base = "http://127.0.0.1:%d" % self.srv.server_address[1]
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "GH_", "GITHUB_"))}
-        env.update(FLEET_AUTH_GH=os.path.join(FIX, "fake_gh"), FAKE_GH_DIR=self.gh, GH_CONFIG_DIR=self.cfg,
+        env.update(FLEET_STATE=os.environ["FLEET_STATE"],
+                   FLEET_AUTH_GH=os.path.join(FIX, "fake_gh"), FAKE_GH_DIR=self.gh, GH_CONFIG_DIR=self.cfg,
                    FLEET_AUTH_GIT_API=base, FLEET_AUTH_GIT_WEB=base, FLEET_AUTH_GITHOST_WAIT="3",
                    FLEET_AUTH_SECURITY=os.path.join(FIX, "fake_security"), **NO_SCREEN)
         self.env = env

@@ -14,6 +14,8 @@ import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 DECISIONS = os.path.join(ROOT, "lib", "fleet_decisions.py")
 

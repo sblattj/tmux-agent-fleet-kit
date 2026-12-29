@@ -100,6 +100,7 @@ class Record(unittest.TestCase):
     def env(self, now=NOW, kiro_bin=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "KIRO_", "XDG_", "TMUX"))}
         env.update(HOME=self.dir, FLEET_STATE=self.state, FLEET_KIRO_BIN=kiro_bin or self.bin,
+                   FLEET_TMUX_SOCKET="kiro-usage-%d" % os.getpid(),  # never the live server's name (#1140)
                    FLEET_BURN_NOW=tbp.iso(now), FLEET_AUTO_NOW=tbp.iso(now), KIRO_API_KEY="made-up-key",
                    FLEET_ROLES_FILE=os.path.join(self.dir, "roles.toml"), FLEET_CONFIG_DIR=os.path.join(self.dir, "c"),
                    PYTHONDONTWRITEBYTECODE="1")

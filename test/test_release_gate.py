@@ -205,6 +205,7 @@ class ReleaseGate(unittest.TestCase):
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "STUB_", "TAFK_GATE_"))}  # no caller gate knobs (#828)
         env.update(FLEET_STATE=self.state, STUB_OUT=self.out,
+                   FLEET_TMUX_SOCKET="release-gate-%d" % os.getpid(),  # never the live server's name (#1140)
                    FLEET_RELEASE_GATE_MAC_LEG=self.stubs["mac"], FLEET_RELEASE_GATE_LINUX_LEG=self.stubs["linux"])
         env.update(extra)
         return env
