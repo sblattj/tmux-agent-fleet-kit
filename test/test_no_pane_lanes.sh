@@ -7,10 +7,12 @@ set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 unset TMUX TMUX_PANE
 . "$(dirname "$0")/no_host_roles.sh"
+. "$(dirname "$0")/no_host_tick.sh"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetnp.XXXXXX"); T=$(cd "$T" && pwd -P)
+no_host_tick "$T"
 export HOME=$T/home CODEX_HOME=$T/codex-home FLEET_CONFIG_DIR=$T/cfg
 export FLEET_TMUX_SOCKET=fleetnp-$$
 export FLEET_TMUX_SESSION=npsess
@@ -109,6 +111,8 @@ run "$LC" cleanup; ok "cleanup dry run"; tt "a cleanup dry run repairs nothing" 
 run "$LC" tick --json --no-hooks; ok "paused tick"; tt "a paused tick repairs nothing" test "$(row mv transport)" = acp
 run "$LC" handoff mv --check; tt "handoff --check repairs nothing" test "$(row mv transport)" = acp
 run "$LC" restore --help; tt "restore --help repairs nothing" test "$(row mv transport)" = acp
+run "$FLEET" prepare-restart --wait 1m --dry-run; tt "a prepare-restart dry run repairs nothing" test "$(row mv transport)" = acp
+run "$FLEET" sleep --status; tt "sleep --status repairs nothing" test "$(row mv transport)" = acp
 run "$FLEET" ls; tt "a paused fleet's records are repaired, so stop works there" test "$(row mv transport)" = tmux
 patch_row mv '{"transport":"acp"}'
 rm -f "${FLEET_STATE:?}/pause.json"

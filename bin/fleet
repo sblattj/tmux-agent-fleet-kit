@@ -4635,8 +4635,8 @@ case $STATE_OK:$sub in
   1:send) roster_heal ;;
   1:launch|1:ls|1:stop) case " $* " in *" --dry-run "*|*" --help "*|*" -h "*) ;; *) roster_heal ;; esac ;;
   # before they look for live lanes: a wrong record reads as dead there
-  1:pause) case ${1:-} in status|-h|--help|help) ;; *) roster_heal ;; esac ;;
-  1:prepare-restart) case ${1:-} in -h|--help|help) ;; *) only_reads "$@" || roster_heal ;; esac ;;
+  1:pause|1:prepare-restart|1:sleep)
+    case "${1:-}: $* " in status:*|help:*|*" --dry-run "*|*" --status "*|*" --help "*|*" -h "*) ;; *) roster_heal ;; esac ;;
 esac
 case $sub in
   launch) cmd_launch "$@" ;;
