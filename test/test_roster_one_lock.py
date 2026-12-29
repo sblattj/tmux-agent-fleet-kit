@@ -52,6 +52,11 @@ def wait_for(what, secs=20):
 class Case(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # a script's background job (`run_all.py ... &`) ignores INT and QUIT, and so would every command started here
+        for sig, normal in ((signal.SIGINT, signal.default_int_handler), (signal.SIGQUIT, signal.SIG_DFL)):
+            if signal.getsignal(sig) == signal.SIG_IGN:
+                signal.signal(sig, normal)
+                cls.addClassCleanup(signal.signal, sig, signal.SIG_IGN)
         cls.kits = pathlib.Path(tempfile.mkdtemp(prefix="fleet-test-one-lock-kits."))
         cls.addClassCleanup(shutil.rmtree, cls.kits, True)
         cls.libs = {"new": ROOT / "lib"}
