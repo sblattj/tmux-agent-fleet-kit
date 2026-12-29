@@ -21,6 +21,8 @@ LIB = os.path.join(ROOT, "lib")
 READER = os.path.join(LIB, "fleet_tmux_keys.py")
 SHIM = os.path.join(HERE, "stubs", "tmux-listkeys-37c")
 REAL_TMUX = shutil.which("tmux") or "tmux"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 sys.path.insert(0, HERE)
 sys.path.insert(0, LIB)
 from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402

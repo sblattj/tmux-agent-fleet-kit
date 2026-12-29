@@ -464,7 +464,8 @@ def case_outside(binary, tag):
     if not v1:
         return
 
-    # agents the kit can't move (a name over two lines inside the file, or a .MD file) fail; they don't go to the cloud
+    # an agent the kit can't move (a name over two lines inside the file) fails; it doesn't go to the cloud. One from a
+    # .MD file the kit does move
     pinned = "---\n%sdescription: made up\nmode: subagent\nmodel: " + PIN + "\n---\nMade up.\n"
     for ruled in (True, False):
         with Box(binary, KIT, {"xdg/opencode/opencode.json": {"provider": CLOUD},
@@ -481,7 +482,12 @@ def case_outside(binary, tag):
                 box.prompt(box.session(), "CALL task " + json.dumps({"subagent_type": n, "description": "p", "prompt": "say hello"}))
                 local, cloud = len(box.stub.requests("/local")), len(box.stub.requests("/cloud"))
                 if ruled:
-                    check("%sagent %s, which the kit can't move, stays off the cloud" % (tag, n), local and not cloud, (local, cloud))  # red
+                    check("%sagent %s stays off the cloud" % (tag, n), local and not cloud, (local, cloud))  # red
+                elif n == "upper":  # the kit reads .MD too (#1135) and gives that agent the lane's model itself
+                    own = [r for r in box.stub.requests("/local")
+                           if text_of(((r["body"].get("messages") or [{}])[-1]).get("content")).strip() == "say hello"]
+                    check("%swithout enabled_providers agent upper runs on the local model, not the cloud" % tag,
+                          len(own) == 1 and not cloud, (len(own), cloud))
                 else:
                     check("%scontrol: without enabled_providers agent %s reaches the cloud" % (tag, n), cloud, (local, cloud))
 

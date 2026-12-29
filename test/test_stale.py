@@ -13,6 +13,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 from lane_env import run_as_person  # noqa: E402
 
 run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them

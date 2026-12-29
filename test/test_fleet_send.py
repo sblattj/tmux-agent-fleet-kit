@@ -10,6 +10,8 @@ from unittest import mock
 
 FLEET = Path(__file__).resolve().parents[1] / "bin" / "fleet"
 LIB = FLEET.parents[1] / "lib"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 sys.path.insert(0, str(LIB))
 
 import fleet_mesh  # noqa: E402

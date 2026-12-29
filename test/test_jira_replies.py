@@ -19,6 +19,7 @@ import urllib.parse
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "lib")]
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 import fleet_jira_send as jira  # noqa: E402
 import fleet_outbox_replies as replies  # noqa: E402
 import http.server  # noqa: E402

@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, HERE)
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 
 import fleet_relay as relay  # noqa: E402
 import fleet_relay_agent as agent  # noqa: E402

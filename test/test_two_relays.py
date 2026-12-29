@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -113,13 +114,19 @@ def digest(path):
 
 
 def tree(path):
-    """Every file under `path` as (relative name, bytes)."""
+    """Every file under `path` as (relative name, bytes). A running relay deletes what it has sent, a receipt for one:
+    a file gone since the folder was listed still counts by its name, with no bytes."""
     for d, _, names in os.walk(path):
         for n in names:
-            p = os.path.join(d, n)
-            if os.path.isfile(p) and not os.path.islink(p):
+            p, data = os.path.join(d, n), b""
+            try:
+                if not stat.S_ISREG(os.lstat(p).st_mode):
+                    continue
                 with open(p, "rb") as f:
-                    yield os.path.relpath(p, path), f.read()
+                    data = f.read()
+            except FileNotFoundError:
+                pass
+            yield os.path.relpath(p, path), data
 
 
 def _json_values(data):

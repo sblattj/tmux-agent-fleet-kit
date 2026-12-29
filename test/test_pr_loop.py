@@ -20,6 +20,8 @@ FLEET = os.path.join(ROOT, "bin", "fleet")
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 import fleet_pr_loop as P  # noqa: E402
 
 ME = "me-example"

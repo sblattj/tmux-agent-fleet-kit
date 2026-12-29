@@ -14,6 +14,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_answer_caller as base  # noqa: E402
 sys.path.insert(0, base.LIB)
 import fleet_mesh as mesh  # noqa: E402

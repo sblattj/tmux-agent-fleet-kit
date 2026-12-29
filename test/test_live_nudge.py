@@ -14,6 +14,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NUDGE = os.path.join(ROOT, "lib", "fleet_live_nudge.py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 from test_mesh import FAKE_TMUX, FLEET_FAKE, calls, keys  # noqa: E402
 from no_host_tick import no_host_tick  # noqa: E402
 

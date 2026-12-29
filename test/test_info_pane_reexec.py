@@ -41,6 +41,7 @@ from unittest import mock
 KIT = Path(os.environ.get("INFO_PANE_TEST_KIT") or Path(__file__).resolve().parent.parent).resolve()
 sys.path.insert(0, str(KIT / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 try:
     import fleet_info_pane_reexec as reexec  # noqa: E402

@@ -503,8 +503,8 @@ class RoundTrip(Case):
             path = new.state / "handoff/peers" / (name + ".goal.json")
             self.assertEqual(json.loads(path.read_text()), goal(new.home))
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            self.assertTrue(subprocess.run([GOAL_TOOL, "check", path], capture_output=True, text=True).stdout.startswith("OK"))
-            line = subprocess.run([GOAL_TOOL, "condition", path], capture_output=True, text=True).stdout
+            self.assertTrue(subprocess.run([GOAL_TOOL, "check", path], env=new.env, capture_output=True, text=True).stdout.startswith("OK"))
+            line = subprocess.run([GOAL_TOOL, "condition", path], env=new.env, capture_output=True, text=True).stdout
             self.assertIn(str(path), line)
             self.assertNotIn(str(old.home), line)
             row, was = new.read("roster.json")[name], old.read("roster.json")[name]

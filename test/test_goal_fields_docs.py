@@ -26,6 +26,8 @@ import types
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 FLEET_GOAL = os.path.join(ROOT, "bin", "fleet-goal")
 EXAMPLE = os.path.join(ROOT, "docs", "goal.example.json")
 DOCS = ("README.md", "INTERFACES.md")

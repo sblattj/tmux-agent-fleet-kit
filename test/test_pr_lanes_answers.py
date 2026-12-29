@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 import test_pr_lanes_grant as grant  # noqa: E402
 import fleet_pr_lanes as lanes  # noqa: E402
 from pr_lanes_box import AUTHORED, Box, GOAL, ONE, ROOT, TWO, snapshot  # noqa: E402

@@ -29,6 +29,8 @@ import unittest
 from pathlib import Path
 
 KIT = Path(os.environ.get("NOTE_TEST_KIT") or Path(__file__).resolve().parent.parent)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 sys.path.insert(0, str(KIT / "lib"))
 import fleet_update_migration as hook  # noqa: E402
 

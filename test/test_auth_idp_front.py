@@ -32,6 +32,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import own_state  # noqa: E402,F401  this test and what it starts get a state folder of their own (#1140)
 import loopback_httpd  # noqa: E402
 import test_auth_claude as TAC  # noqa: E402  (as a module: a name bound here would run its whole suite again)
 

@@ -13,6 +13,7 @@ Red on v1.0.27: status says `waiting` and no reason, neither refusal names a rep
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,9 @@ from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E4
 
 MESH = str(HERE.parent / "lib" / "fleet_mesh.py")
 ADOPT = "fleet desks adopt DECIDE"
+# what a work copy says when it reads the real records (#1140); status() takes only this exact line off its JSON
+NOTICE = ("fleet: FLEET_REAL_RECORDS=read: this copy of the kit (%s) reads the fleet's real records (%s) and writes nothing there.\n"
+          % (HERE.parent, os.path.realpath(os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local/state/fleet"))))
 SID = "5f0c1d2e-aaaa-bbbb-cccc-0123456789ab"
 
 # The stub CLI: runs req-N.json ({argv, env, input}) as its own child, writes out-N, then rc-N.
@@ -85,6 +89,9 @@ class UnregisteredDesk(LivingBase):
         self.addCleanup(shutil.rmtree, self.env["TMUX_TMPDIR"], True)
         guard_own_tmux(self.sock, self.env["TMUX_TMPDIR"], [self.env["TMUX_TMPDIR"]])  # #913
         self.addCleanup(self.kill_tmux)
+        # adopt and the hint in a refusal look at the Claude folder of every running process, also of one that has it in
+        # the fleet's real records: a work copy may only look there (#1140)
+        self.env["FLEET_REAL_RECORDS"] = "read"
         (self.root / "bin").mkdir()
         os.symlink(stub_python(), self.root / "bin" / "claude")
         (self.root / "runner.py").write_text(RUNNER)
@@ -159,7 +166,8 @@ class UnregisteredDesk(LivingBase):
         return p.returncode, p.stdout
 
     def status(self):
-        return json.loads(self.fleet("status", "--json"))
+        out = self.fleet("status", "--json")
+        return json.loads(out[len(NOTICE):] if out.startswith(NOTICE) else out)
 
     def peer_send(self, pane):
         reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
