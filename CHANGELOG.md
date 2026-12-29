@@ -4,8 +4,10 @@
 
 ### Changed
 
-- A lane can approve a GitHub PR, or request changes on it, only on your recorded yes (fixes #1192). The yes is an answered call for that PR and that act, at the PR's current commit, and it covers one review. Otherwise the lane's `gh` refuses and says why and how to ask.
+- A lane can approve a GitHub PR, or request changes on it, only on your recorded yes (fixes #1192). The yes is an answered call for that PR and that act, at the PR's current commit, and it covers one review. Of several answers on that PR at that commit, your newest counts. Otherwise the lane's `gh` refuses and says why and how to ask.
   - It also refuses when the record of your answers can't be read, and says so.
+  - A yes stays used when `gh` ends with an error, since the review can be on the PR all the same. The refusal then says to look there first.
+  - A `gh` alias is checked as the command it stands for.
   - Comments, replies, comment-only reviews, other `gh` commands, reviews under a standing grant (`fleet pr-grant`) and your own shell work as before.
 
 ## v1.0.52 (2026-12-29)

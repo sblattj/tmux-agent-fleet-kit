@@ -5,10 +5,12 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,13 +35,26 @@ s, a = Path(os.environ["BOX"]), sys.argv[1:]
 if a[:2] == ["pr", "view"]:
     with (s / "views").open("a") as f:
         f.write(json.dumps(a) + "\n")
+    if os.environ.get("CLICOLOR_FORCE"):
+        print("\033[1m{\033[m")
+        sys.exit(0)
     if not (s / "pr.json").exists():
         sys.exit("no pull requests found")
     print((s / "pr.json").read_text())
     sys.exit(0)
 stdin = sys.stdin.read() if "-" in a or "--input=-" in a or any(x.endswith("@-") for x in a) else None
+for x in a:  # an input the wrapper copied: gh gets it as an open file
+    if "/dev/fd/" in x:
+        stdin = Path(x[x.index("/dev/fd/"):]).read_text()
 with (s / "posts").open("a") as f:
     f.write(json.dumps([a, stdin]) + "\n")
+if (s / "wait").exists():
+    import time
+    (s / "posted").touch()
+    for _ in range(1500):
+        if not (s / "wait").exists():
+            break
+        time.sleep(.02)
 print("out")
 print("err", file=sys.stderr)
 sys.exit(int((s / "gh-rc").read_text()) if (s / "gh-rc").exists() else 0)
@@ -78,7 +93,7 @@ class Verdict(unittest.TestCase):
         self.said, self.out = p.stderr, p.stdout
         return p.returncode, len(self.lines("posts")) - before
 
-    def call(self, did="Q1", act="approve", ref=PR, head=HEAD, by="DECIDE", log=True, **changes):
+    def call(self, did="Q1", act="approve", ref=PR, head=HEAD, by="DECIDE", log=True, line_changes=None, **changes):
         row = {"id": did, "status": "answered", "question": "Post it?", "answer": "a", "answeredAt": THEN, "rev": 1,
                "answeredRev": 1, "answerKind": "pick", "via": "ui", "answerFrontend": "cli",
                "subject": {"ref": ref, "headSha": head},
@@ -88,6 +103,7 @@ class Verdict(unittest.TestCase):
         row["answerDelivery"] = {"key": "delivery-" + did, "from": by, "text": row["answer"], "pending": []}
         line = {"id": did, "at": THEN, "verbatim": row["answer"], "by": by, "via": "ui", "frontend": "cli", "kind": "pick",
                 "shownVersion": row["shownVersion"], "answeredRev": 1, "deliveryId": "delivery-" + did}
+        line.update(line_changes or {})
         for name, item in (("decisions.jsonl", row), ("decisions-log.jsonl", line if log else None)):
             if item:
                 with (self.state / name).open("a") as f:
@@ -109,22 +125,94 @@ class Verdict(unittest.TestCase):
                 self.assertEqual(self.lines("posts")[-1][0], list(args))
                 self.refused(args, did + " was already used for one review", "To ask:")
 
-    def test_a_failed_post_gives_the_yes_back(self):
+    def test_a_failed_gh_keeps_the_yes_used(self):
         self.call()
-        (self.root / "gh-rc").write_text("4")
+        (self.root / "gh-rc").write_text("4")  # the review can be posted all the same
         self.assertEqual(self.gh(*APPROVE), (4, 1))
         (self.root / "gh-rc").unlink()
+        self.refused(APPROVE, "ended with an error", "ask again only if the review isn't there")
+
+    def test_runs_at_the_same_time_post_once(self):
+        self.call()
+        runs = [subprocess.Popen(["gh", *APPROVE], env=self.env, cwd=str(self.root), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(6)]
+        self.assertEqual(sorted(p.wait(LIMIT) for p in runs), [0, 3, 3, 3, 3, 3])
+        self.assertEqual(len(self.lines("posts")), 1)
+
+    def test_the_check_waits_for_the_lock_on_what_was_used(self):
+        import fcntl
+        self.call()
+        with (self.state / "pr-verdicts.jsonl").open("a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            p = subprocess.Popen(["gh", *APPROVE], env=self.env, cwd=str(self.root), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(p.stderr.close)
+            self.until(lambda: self.lines("views"))
+            f.write(json.dumps({"answer": "delivery-Q1", "state": "posted"}) + "\n")  # another lane was first
+        self.assertEqual(p.wait(LIMIT), 3)
+        self.assertEqual(self.lines("posts"), [])
+
+    def until(self, seen):
+        end = time.monotonic() + LIMIT
+        while not seen():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.02)
+
+    def test_a_signal_to_the_lane_after_the_post_leaves_the_yes_used(self):
+        self.call()
+        (self.root / "wait").touch()
+        p = subprocess.Popen(["gh", *APPROVE], env=self.env, cwd=str(self.root), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.until((self.root / "posted").exists)
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(LIMIT)
+        (self.root / "wait").unlink()
+        self.refused(APPROVE, "look at the PR on GitHub")
+
+    def test_a_call_answered_again_has_a_new_yes(self):
+        self.call()
+        self.assertEqual(self.gh(*APPROVE), (0, 1))
+        rows = [json.loads(x) for x in (self.state / "decisions.jsonl").read_text().splitlines()]
+        rows[0]["answerDelivery"]["key"] = "delivery-again"
+        (self.state / "decisions.jsonl").write_text(json.dumps(rows[0]) + "\n")
+        line = json.loads((self.state / "decisions-log.jsonl").read_text())
+        with (self.state / "decisions-log.jsonl").open("a") as f:
+            f.write(json.dumps(dict(line, deliveryId="delivery-again")) + "\n")
         self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)
+
+    def test_the_newest_answer_on_the_pr_counts(self):
+        later = "2026-01-02T00:00:00Z"
+        for name, newer in (("leave it", dict(answer="b")), ("the other act", dict(act="request-changes"))):
+            with self.subTest(name):
+                self.clear()
+                self.call("Q1")
+                self.call("Q2", answeredAt=later, line_changes={"at": later}, **newer)
+                self.refused(APPROVE, "Q1 is older than the human's answer to Q2")
+        self.clear()
+        self.call("Q1")
+        self.call("Q2", answer="b", ref="example/one#2", answeredAt=later)  # another PR says nothing about this one
+        self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)
+
+    def test_a_short_commit_and_a_renamed_repo_are_the_same_pr(self):
+        self.call(head=HEAD[:7])
+        self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)
+        self.call("Q2")
+        self.pr(HEAD, "example/new-name#1")
+        self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)
+
+    def test_colours_forced_on_do_not_hide_the_pr(self):
+        self.call()
+        self.assertEqual(self.gh(*APPROVE, env=dict(self.env, CLICOLOR_FORCE="1")), (0, 1), self.said)
 
     def test_a_post_whose_end_was_not_seen_is_not_sent_again(self):
         self.call()
-        (self.state / "pr-verdicts.jsonl").write_text(json.dumps({"call": "Q1", "state": "started"}) + "\n")
+        (self.state / "pr-verdicts.jsonl").write_text(json.dumps({"answer": "delivery-Q1", "state": "started"}) + "\n")
         self.refused(APPROVE, "look at the PR on GitHub")
 
     def test_a_second_yes_covers_a_second_review(self):
         self.call("Q1")
         self.assertEqual(self.gh(*APPROVE), (0, 1))
-        self.call("Q2")
+        self.call("Q2", answeredAt="2026-01-02T00:00:00Z", line_changes={"at": "2026-01-02T00:00:00Z"})
         self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)
 
     # ---- a yes that isn't one
@@ -141,7 +229,9 @@ class Verdict(unittest.TestCase):
                  "a merge": (dict(act="merge"), "no recorded yes"),
                  "an older commit": (dict(head=OLD), "is about commit " + OLD[:12]),
                  "no commit": (dict(head=None), "is about commit unknown"),
-                 "another host": (dict(subject={"ref": PR, "headSha": HEAD, "host": "bitbucket"}), "")}
+                 "another host": (dict(subject={"ref": PR, "headSha": HEAD, "host": "bitbucket"}), "is about a PR on bitbucket")}
+        (self.state / "watch.json").write_text(json.dumps(
+            {"prSweep": {"hosts": [{"kind": "bitbucket", "name": "bb", "repos": ["example/other"]}]}}))
         for name, (changes, why) in cases.items():
             with self.subTest(name):
                 self.clear()
@@ -156,7 +246,10 @@ class Verdict(unittest.TestCase):
                  "changed later": (dict(rev=2), "changed after it was answered"),
                  "no answered revision": (dict(answeredRev=None), "changed after it was answered"),
                  "answered by a lane": (dict(by="lane-one"), "no line in the answer log"),
-                 "no log line": (dict(log=False), "")}
+                 "no log line": (dict(log=False), "no line in the answer log")}
+        for field, value in (("human", False), ("deliveryId", "other"), ("verbatim", "b"), ("by", "lane-one")):
+            cases["log line with another " + field] = (dict(line_changes={field: value}), "no line in the answer log")
+        cases["a letter that was no pick"] = (dict(answerKind="typed"), "in words")
         for name, (changes, why) in cases.items():
             with self.subTest(name):
                 self.clear()
@@ -175,6 +268,19 @@ class Verdict(unittest.TestCase):
         self.pr(OLD)
         self.refused(APPROVE, "the PR is now at " + OLD[:12])
         self.refused(("api", REVIEWS, "-f", "event=APPROVE", "-f", "commit_id=" + HEAD), "is now at")
+
+    def test_a_pr_on_another_host_is_refused(self):
+        self.call()
+        (self.root / "pr.json").write_text(json.dumps({"headRefOid": HEAD, "url": "https://git.example.com/example/one/pull/1"}))
+        self.refused(APPROVE, "only name a PR on github.com")
+
+    def test_a_review_of_another_commit_than_the_head_is_refused(self):
+        self.call()
+        self.refused(("api", REVIEWS, "-f", "event=APPROVE", "-f", "commit_id=" + OLD), "it reviews commit " + OLD[:12])
+
+    def test_both_acts_at_once_are_refused(self):
+        self.call()
+        self.refused(("pr", "review", "1", *R, "-a", "-r"), "at once")
 
     def test_a_pr_that_cannot_be_read_is_refused(self):
         self.call()
@@ -233,29 +339,68 @@ class Verdict(unittest.TestCase):
                 (("api", "graphql", "-f", mutation % "submitPullRequestReview"), None),
                 (("api", "graphql", "-f", by_variable, "-f", "e=APPROVE"), None),
                 (("api", "graphql", "-f", by_variable), None),
+                (("api", "--method", "GET", REVIEWS, "-f", "event=APPROVE", "-X", "POST"), None),
+                (("api", "-X", "PUT", "-H", "X-HTTP-Method-Override: POST", REVIEWS, "-f", "event=APPROVE"), None),
+                (("-X", "POST", "api", REVIEWS, "-f", "event=APPROVE"), None),
+                (("--approve=true", "pr", "review", "1", *R), None),
+                (("--body=x", "pr", "review", "1", *R, "--approve"), None),
                 (("api", "graphql", "--input", "-"), json.dumps(
                     {"query": whole[6:], "variables": {"i": {"event": "REQUEST_CHANGES"}}}))]:
             with self.subTest(args=args, text=text):
                 self.refused(args, "yes", text=text)
 
-    def test_a_gh_alias_for_one_of_the_two_acts_is_refused(self):
+    def test_a_gh_alias_is_checked_as_what_it_stands_for(self):
         conf = self.root / "home" / ".config" / "gh"
         conf.mkdir(parents=True)
         (conf / "config.yml").write_text(  # written by gh 2.92's `gh alias set`
             "version: 1\naliases:\n    co: pr checkout\n    ok: pr review $1 --approve\n"
             "    sh1: '!gh pr review \"$1\" -a | cat'\n    rv: pr review\n    multi: |-\n        pr review\n        -a\n"
             "    q: 'pr review -b \"it\'\'s: ok\" -a'\n    two: ok\n    say: pr review --comment\n    ls: '!gh pr list | cat'\n"
-            "    post: api repos/example/one/pulls/1/reviews -f\n    last: \'pr review -a\'\n# a comment\nbrowser:\n")
+            "    post: api repos/example/one/pulls/1/reviews -f\n    in: api repos/example/one/pulls/1/reviews --input -\n"
+            "    gq: api graphql --input -\n    any: '!gh pr review \"$@\"'\n    cm: '!gh pr review \"$1\" --comment -b \"$2\"'\n"
+            "    mine: '!gh pr list --search \"review-requested:@me\" --json url | jq -r \".[].url\"'\n    last: \'pr review -a\'\n# a comment\nbrowser:\n")
+        for args in (("ok", "1"), ("rv", "1", "-a"), ("multi", "1"), ("q", "1"), ("two", "1"), ("last", "1"),
+                     ("post", "event=APPROVE"), (*R, "last", "1")):
+            with self.subTest(args=args):
+                self.refused(args, "no recorded yes")
+        for args in (("sh1", "1"), ("any", "1", "-a")):
+            with self.subTest(args=args):
+                self.refused(args, "an alias for a shell command", "Run that `gh` command itself")
+        self.refused(("in",), "no recorded yes", text='{"event":"APPROVE"}')
+        for args, text in ((("co", "1"), None), (("say", "1", "-b", "approve"), None), (("rv", "1", "-cb", "x"), None),
+                           (("ls",), None), (("not-one", "1"), None), (("post", "event=COMMENT"), None),
+                           (("mine",), None), (("cm", "1", "use -a here"), None), (("in",), '{"event":"COMMENT"}'),
+                           (("gq",), '{"query":"query{viewer{login}}"}'), (("any", "1", "-cb", "x"), None)):
+            with self.subTest(args=args):
+                self.assertEqual(self.gh(*args, text=text), (0, 1), self.said)
         self.call()
-        for args in (("ok", "1"), ("sh1", "1"), ("rv", "1", "-a"), ("multi", "1"), ("q", "1"), ("two", "1"), ("last", "1"),
-                     ("post", "event=APPROVE")):
-            with self.subTest(args=args):
-                self.refused(args, "`gh %s` is an alias" % args[0], "Run the command it stands for")
-        for args in (("co", "1"), ("say", "1", "-b", "approve"), ("rv", "1", "-cb", "x"), ("ls",), ("not-one", "1"),
-                     ("post", "event=COMMENT")):
-            with self.subTest(args=args):
-                self.assertEqual(self.gh(*args), (0, 1), self.said)
-        self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)  # the yes was still there
+        self.assertEqual(self.gh("ok", "1"), (0, 1), self.said)  # with the yes an alias posts too
+        self.assertEqual(self.lines("posts")[-1][0], ["ok", "1"])
+
+    def test_an_input_that_can_be_read_once_reaches_gh(self):
+        def run(line):
+            p = subprocess.run(["bash", "-c", line], env=dict(self.env, BASH_ENV=""), cwd=str(self.root), text=True,
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+            self.said = p.stderr
+            return p.returncode
+        comment, query = '{"event":"COMMENT"}', "query{viewer{login}}"
+        for line, sent in (("gh api %s --input <(printf %%s '%s')" % (REVIEWS, comment), comment),
+                           ("gh api %s --input=<(printf %%s '%s')" % (REVIEWS, comment), comment),
+                           ("gh api graphql -F query=@<(printf %%s '%s')" % query, query)):
+            with self.subTest(line):
+                self.assertEqual(run(line), 0, self.said)
+                self.assertEqual(self.lines("posts")[-1][1], sent)
+        self.assertEqual(run("gh api %s --input <(printf %%s '{\"event\":\"APPROVE\"}')" % REVIEWS), 3)
+        self.assertIn("no recorded yes", self.said)
+        self.assertEqual(list((self.root / "tmp").iterdir()), [])
+
+    def test_a_comment_that_only_looks_like_stdin_does_not_wait_for_it(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        p = subprocess.Popen(["gh", "api", REVIEWS, "-f", "event=COMMENT", "-f", "body=@me"], env=self.env, stdin=r,
+                             cwd=str(self.root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(r)
+        self.assertEqual(p.wait(LIMIT), 0)
 
     def test_a_yes_lets_the_api_post_with_the_same_input(self):
         text = json.dumps({"event": "APPROVE", "body": "caf\u00e9\n", "commit_id": HEAD}) + "\n"
@@ -267,6 +412,7 @@ class Verdict(unittest.TestCase):
     # ---- what stays the same
     def test_everything_else_goes_through_as_before(self):
         (self.state / "decisions.jsonl").mkdir()  # nothing below may need the record
+        pending = "query=mutation($e:PullRequestReviewEvent){addPullRequestReview(input:{event:$e}){clientMutationId}}"
         question = "query=mutation{addPullRequestReview(input:{pullRequestId:\"x\",body:\"event: APPROVE\"}){clientMutationId}}"
         for args, text in [
                 (("pr", "review", "1", *R, "--comment", "-b", "approve"), None), (("pr", "review", "1", *R, "-cb", "x"), None),
@@ -279,6 +425,7 @@ class Verdict(unittest.TestCase):
                 (("api", "repos/example/one/pulls/1/comments/5/replies", "-f", "body=APPROVE this review"), None),
                 (("api", "repos/example/one/pulls/1/requested_reviewers", "-f", "reviewers[]=x"), None),
                 (("api", "graphql", "-f", "query=query{viewer{login}}"), None), (("api", "graphql", "-f", question), None),
+                (("api", "graphql", "-f", pending), None),
                 (("api", "graphql", "-f", "query=mutation{resolveReviewThread(input:{threadId:\"T\"}){clientMutationId}}"), None),
                 (("issue", "comment", "1", *R, "-b", "x"), None), (("--version",), None)]:
             with self.subTest(args=args):

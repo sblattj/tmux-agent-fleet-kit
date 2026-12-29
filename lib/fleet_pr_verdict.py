@@ -4,9 +4,10 @@
 lib/pr-shim/gh runs this before a lane's `gh pr review` or a `gh api` call that can post a review:
 
   gate STDIN-FILE GH-ARGS...   exit 0 with nothing printed: not one of the two acts, or a standing grant is posting it
-                               exit 0 with a call id printed: that call's yes covers it, and it is now marked as used
-                               exit 3: refused, the reason on stderr. STDIN-FILE is what gh will read, or "" for none
-  end CALL EXIT-CODE           what gh said; a post that failed gives the yes back
+                               exit 0 with an answer's key printed: that yes covers it, and it is now marked as used
+                               exit 3: refused, the reason on stderr
+                               exit 4: the review is in gh's stdin; save that and ask again with it as STDIN-FILE (else "")
+  end ANSWER EXIT-CODE         what gh said. A yes stays used when gh failed: the review can be posted all the same
 
 The yes is an answered call whose subject is this PR at its current commit and whose picked option has the act as its
 `action`. One yes covers one post: $FLEET_STATE/pr-verdicts.jsonl holds what was used. Comments, replies, comment-only
@@ -56,6 +57,10 @@ class Gone(Exception):
 
 # ---------------------------------------------------------------- what the command posts
 
+class NeedStdin(Exception):
+    """The review is in gh's stdin, which nobody saved yet."""
+
+
 class Input:
     """What gh reads from its stdin (saved by the shim) and from files."""
 
@@ -65,7 +70,7 @@ class Input:
     def read(self, name):
         if name in ("-", "/dev/stdin", "/dev/fd/0"):
             if not self.saved:
-                raise CantTell("its input can't be read")
+                raise NeedStdin
             name = self.saved
         if not os.path.lexists(name):
             raise Gone
@@ -144,8 +149,8 @@ def api_command(rest, source):
     if len(words) != 1:
         return None  # gh refuses it
     fields = flags["-f"] + flags["--raw-field"] + flags["-F"] + flags["--field"]
-    method = ((flags["-X"] + flags["--method"])[-1:] or ["POST" if fields or flags["--input"] else "GET"])[0].upper()
-    if method != "POST" and not any("override" in h.lower() for h in flags["-H"] + flags["--header"]):
+    methods = {m.upper() for m in flags["-X"] + flags["--method"]} or {"POST" if fields or flags["--input"] else "GET"}
+    if "POST" not in methods and not any("override" in h.lower() for h in flags["-H"] + flags["--header"]):
         return None
     address = re.match(r"https?://([^/]+)/", words[0], re.I)
     path, _, query = words[0].partition("#")[0].partition("?")
@@ -192,14 +197,17 @@ def graphql(flags, source):
         return None
 
     def variable(name):
+        """Its value; None when it is left out and may be; "unknown" when it can't be told."""
         if name in values:
             return values[name]
-        default = re.search(r"\$%s\s*:\s*[\w!\[\]]+[\s,]*=[\s,]*(\w+)" % re.escape(name), query)
-        return default[1] if default else "unknown"
+        m = re.search(r"\$%s\s*:\s*([\w!\[\]]+)(?:[\s,]*=[\s,]*(\w+))?" % re.escape(name), query)
+        return (m[2] or ("unknown" if m[1].endswith("!") else None)) if m else "unknown"
     events = [variable(v[1:]) if v[0] == "$" else v for v in re.findall(r"(?<![$\w])event[\s,]*:[\s,]*(\$?\w+)", query)]
     for name in re.findall(r"(?<![$\w])input[\s,]*:[\s,]*\$(\w+)", query):
         whole = variable(name)
-        events.append(whole.get("event") if isinstance(whole, dict) else values.get("%s[event]" % name, "unknown"))
+        if any(k.startswith(name + "[") for k in values):
+            whole = {"event": values.get(name + "[event]")}
+        events.append(whole.get("event") if isinstance(whole, dict) else whole)
     if all(e in (None, "COMMENT", "DISMISS") for e in events):
         return None
     raise CantTell("it names no PR that a call can be checked against; use `gh pr review NUMBER -R OWNER/REPO`, or "
@@ -209,6 +217,13 @@ def graphql(flags, source):
 def read(args, source):
     """The Post that these gh arguments make, or None when it is neither of the two acts."""
     words, rest = gh.command(args)
+    if len(words) < 2 and args[:1] and args[0].startswith("-"):  # gh takes a command's flags in front of it as well
+        for names in (["api"], ["pr", "review"]):
+            if all(n in args for n in names) and words != ["api"]:
+                rest = list(args)
+                for n in names:
+                    rest.remove(n)
+                words = names
     try:
         if words[:2] == ["pr", "review"]:
             return review_command(rest)
@@ -258,34 +273,65 @@ def plain(value):
     return value
 
 
-def alias_posts(args):
-    """The name of the gh alias in ARGS that stands for one of the two acts, or None."""
-    first = next((a for a in args if not a.startswith("-")), None)
-    known, name = aliases(), first
+def fill(words, rest):
+    """The alias's words with $1, $2, $@ and $* filled in from what follows its name, and which numbers it used."""
+    out, seen = [], set()
+    for w in words:
+        if w in ("$@", "$*"):
+            out += rest
+            seen.update(range(1, len(rest) + 1))
+            continue
+        seen.update(int(n) for n in re.findall(r"\$([1-9])", w))
+        out.append(re.sub(r"\$([1-9])", lambda m: rest[int(m[1]) - 1] if int(m[1]) <= len(rest) else "", w))
+    return out, seen
+
+
+def shell_alias(text, rest):
+    """Raises CantTell when a `gh` command in this shell alias makes one of the two acts, or can't be read."""
+    reader = shlex.shlex(text.replace("\n", ";"), posix=True, punctuation_chars=";|&()")
+    reader.whitespace_split, reader.commenters = True, ""
+    try:
+        words = list(reader)
+    except ValueError:
+        words = text.split()
+    part = []
+    for w in words + [";"]:
+        if w and not set(w) <= set(";|&()"):
+            part.append(w)
+            continue
+        at = next((i for i, p in enumerate(part) if os.path.basename(p) == "gh"), None)
+        if at is not None:
+            try:
+                if read(fill(part[at + 1:], rest)[0], Input("")) is not None:
+                    raise CantTell("it is an alias for a shell command that approves a PR or requests changes on it. Run "
+                                   "that `gh` command itself")
+            except NeedStdin:
+                if HINT.search(text):
+                    raise CantTell("it is an alias for a shell command that can approve a PR. Run its `gh` command "
+                                   "itself") from None
+        part = []
+
+
+def expand(args):
+    """ARGS with a gh alias replaced by what it stands for. A shell alias stays, once it is seen to be neither act."""
+    known, args = aliases(), list(args)
     for _ in range(5):  # an alias can stand for another one
-        if name not in known:
-            return None
-        text, rest = known[name], args[args.index(name) + 1:]
-        if text.startswith("!"):
-            whole = " ".join([text] + rest)
-            review = re.search(r"\bpr\b.*\breview\b", whole, re.S) and re.search(
-                r"--approve|--request-changes|(?<!\S)-[bc]*[ar]", whole)
-            event = re.search(r"event\W+(?:APPROVE|REQUEST_CHANGES)\b", whole, re.I)
-            return first if review or event else None
+        names = [a for a in args if not a.startswith("-")] if args[:1] and args[0].startswith("-") else args[:1]
+        name = next((a for a in names if a in known), None)
+        if name is None or gh.command(args)[0][:1] in (["pr"], ["api"]):
+            break
+        at = args.index(name)
+        rest = args[:at] + args[at + 1:]
+        if known[name].startswith("!"):
+            shell_alias(known[name][1:], rest)
+            return []
         try:
-            words = shlex.split(text)
+            words = shlex.split(known[name])
         except ValueError:
-            words = text.split()
-        used = {int(n) for w in words for n in re.findall(r"\$([1-9])", w)}
-        args = [re.sub(r"\$([1-9])", lambda m: rest[int(m[1]) - 1] if int(m[1]) <= len(rest) else "", w) for w in words]
-        args += [a for i, a in enumerate(rest, 1) if i not in used]
-        try:
-            if read(args, Input("")) is not None:
-                return first
-        except CantTell:
-            return first
-        name = next((a for a in args if not a.startswith("-")), None)
-    return None
+            words = known[name].split()
+        words, seen = fill(words, rest)
+        args = words + [a for i, a in enumerate(rest, 1) if i not in seen]
+    return args
 
 
 # ---------------------------------------------------------------- the PR as it is now
@@ -293,9 +339,10 @@ def alias_posts(args):
 def pull_request(post):
     """(key, head) from the real gh, which finds the PR as the review itself would."""
     argv = ["gh", "pr", "view"] + post.view + ["--json", "headRefOid,url"]
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_FORCE_TTY", "CLICOLOR_FORCE")}  # colours in the JSON
     try:
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
-                           timeout=VIEW_SECONDS)
+                           timeout=VIEW_SECONDS, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         raise CantTell("the PR can't be read from GitHub (%s)" % type(e).__name__) from e
     if r.returncode:
@@ -361,6 +408,7 @@ def answer_fault(row, act):
 
 
 def subject_fault(row, head):
+    import fleet_stale
     import fleet_subject_host
     subject = row["subject"]
     try:
@@ -370,7 +418,7 @@ def subject_fault(row, head):
     if kind != "github":
         return "is about a PR on %s, not GitHub" % kind
     pinned = subject.get("headSha")
-    if pinned != head:
+    if not fleet_stale._same("headSha", pinned, head):  # the kit takes a short sha for the same commit
         return "is about commit %s, and the PR is now at %s" % (str(pinned or "unknown")[:12], head[:12])
     return None
 
@@ -383,7 +431,8 @@ def used_path():
 
 @contextlib.contextmanager
 def used():
-    """The open file and {call: its last state}, under the file's lock."""
+    """The open file and {answer: its last state}, under the file's lock. An answer goes by its delivery key, so a call
+    that is opened again and answered again has a new yes."""
     fd = os.open(used_path(), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "r+", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -391,21 +440,21 @@ def used():
         states = {}
         for line in f:
             row = json.loads(line)
-            states[row["call"]] = row["state"]
+            states[row["answer"]] = row["state"]
         yield f, states
 
 
-def note(f, call, state, **more):
-    row = dict(more, call=call, state=state, at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+def note(f, answer, state, **more):
+    row = dict(more, answer=answer, state=state, at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     f.write(json.dumps(row) + "\n")
     f.flush()
     os.fsync(f.fileno())
 
 
-def end(call, code):
+def end(answer, code):
     with used() as (f, states):
-        if states.get(call) == "started":
-            note(f, call, "posted" if code == "0" else "failed")
+        if states.get(answer) == "started":
+            note(f, answer, "posted" if code == "0" else "failed")
 
 
 # ---------------------------------------------------------------- the decision
@@ -428,13 +477,9 @@ def ask(act, key, head):
 
 
 def gate(args, saved):
-    """(call id or None, why it is refused or None)."""
-    alias = alias_posts(args)
-    if alias:
-        return None, "`gh %s` is an alias that approves a PR or requests changes on it. Run the command it stands for, so " \
-            "that the human's recorded yes can be checked" % alias
+    """(the answer's key or None, why it is refused or None)."""
     try:
-        post = read(args, Input(saved))
+        post = read(expand(args), Input(saved))
     except CantTell as e:
         return None, "a lane approves a PR or requests changes only on the human's recorded yes, and this command can't be " \
             "checked: %s" % e
@@ -452,6 +497,7 @@ def gate(args, saved):
             "was posted. Tell ROUTE; it has to be repaired first" % (e, SAYS[act])
     lost = ". %d line%s of the record can't be read; the yes may be there. Tell ROUTE" % (
         damaged, "" if damaged == 1 else "s") if damaged else ""
+    every = rows
     rows = [r for r in rows if offers(r, act) and ref_of(r) and (not post.key or ref_of(r) == post.key.casefold())]
     key, head = post.key, None
     if rows:
@@ -459,23 +505,31 @@ def gate(args, saved):
             key, head = pull_request(post)
         except CantTell as e:
             return None, "%s, so the human's yes can't be matched to it. Nothing was posted; try again" % e
-        rows = [r for r in rows if ref_of(r) == key.casefold()]
+        names = {key.casefold(), (post.key or key).casefold()}  # GitHub gives a renamed repo's new name
+        rows = [r for r in rows if ref_of(r) in names]
     no = "no recorded yes from the human to %s %s%s" % (SAYS[act], key or "this PR", " at commit %s" % head[:12] if head else "")
     if post.commit and head and post.commit != head:
         return None, "it reviews commit %s, and %s is now at %s. Review that one. %s" % (
             post.commit[:12], key, head[:12], ask(act, key, head))
     whys = []
     try:
+        # the human's newest answer on this PR at this commit is the one that counts
+        newest = max(((str(r.get("answeredAt") or ""), i, r["id"]) for i, r in enumerate(every) if rows
+                      and r.get("status") == "answered" and ref_of(r) in names and any(offers(r, a) for a in SAYS)
+                      and not subject_fault(r, head)), default=(None, None, None))[2]
         with used() as (f, states):
             for row in reversed(rows):
-                state = states.get(row["id"])
+                answer = (row.get("answerDelivery") or {}).get("key")
+                state = states.get(answer)
                 why = answer_fault(row, act) or subject_fault(row, head) or {
                     "posted": "was already used for one review",
                     "started": "was used for a review whose end was not seen; look at the PR on GitHub before you ask again",
-                }.get(state)
+                    "failed": "was used for a review that gh ended with an error; look at the PR on GitHub, and ask again only "
+                              "if the review isn't there",
+                }.get(state) or (None if row["id"] == newest else "is older than the human's answer to %s" % newest)
                 if why is None:
-                    note(f, row["id"], "started", pr=key, act=act, head=head, lane=os.environ.get("FLEET_NAME") or "")
-                    return row["id"], None
+                    note(f, answer, "started", call=row["id"], pr=key, act=act, head=head, lane=os.environ.get("FLEET_NAME") or "")
+                    return answer, None
                 whys.append("%s %s" % (row["id"], why))
     except (OSError, ValueError, KeyError, TypeError) as e:
         return None, "the record of the human's answers can't be read (%s), so nothing shows a yes to %s %s. Nothing was " \
@@ -495,6 +549,8 @@ def main(argv):
         return 2
     try:
         call, why = gate(argv[2:], argv[1])
+    except NeedStdin:
+        return 4
     except Exception as e:  # noqa: BLE001  a crash here must not read as a yes
         call, why = None, "the human's yes can't be checked (%s: %s)" % (type(e).__name__, e)
     if why:

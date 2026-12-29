@@ -62,26 +62,71 @@ if [ "$name" = gh ] && [ -n "${FLEET_NAME:-}" ] && [ -n "${FLEET_STATE:-}" ] && 
         [ "$rc" = 0 ] || [ "$rc" = 3 ] || printf 'gh: refused by fleet pr-lanes: its check did not run\n' >&2
         [ "$rc" = 0 ] || exit 3
       fi
-      review=0 body=0 yes= in=
-      case " $* " in
-        *" pr"*" review "*|*" api "*[Rr][Ee][Vv][Ii][Ee][Ww]*|*" api "*%*) review=1 ;;
-        *" api "*[Gg][Rr][Aa][Pp][Hh][Qq][Ll]*) case " $* " in *" --input"*|*"=@"*) review=1 ;; esac ;;
+      # one look at each argument, so a long comment costs nothing
+      review=0 w_api=0 w_pr=0 w_review=0 says=0 graph=0 input=0
+      for a in "$@"; do
+        case $a in api) w_api=1 ;; pr) w_pr=1 ;; review) w_review=1 ;; esac
+        case $a in *[Rr][Ee][Vv][Ii][Ee][Ww]*|*%*) says=1 ;; *[Gg][Rr][Aa][Pp][Hh][Qq][Ll]*) graph=1 ;; esac
+        case $a in --input*|*=@*) input=1 ;; esac
+      done
+      case ${1:-}:$sub1 in
+        -*|*:api|*:pr)
+          [ "$w_pr$w_review" != 11 ] || review=1
+          [ "$w_api$says" != 11 ] || review=1
+          [ "$w_api$graph$input" != 111 ] || review=1 ;;
       esac
-      case $sub1 in  # an alias can hold a review: a first word that is no gh command is looked up in gh's own config
-        ""|agent-task|api|attestation|auth|browse|cache|codespace|gist|issue|label|org|pr|project|release|repo|run|search|secret|variable|workflow) ;;
-        *) grep -qsF -e "$sub1" "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/config.yml" && review=1 ;;
+      case ${1:-}:$sub1 in  # an alias can hold a review: a first word that is no gh command is looked up in gh's own config
+        *:|[!-]*:agent-task|[!-]*:alias|[!-]*:api|[!-]*:attestation|[!-]*:auth|[!-]*:browse|[!-]*:cache|[!-]*:codespace) ;;
+        [!-]*:completion|[!-]*:config|[!-]*:extension|[!-]*:gist|[!-]*:gpg-key|[!-]*:issue|[!-]*:label|[!-]*:org|[!-]*:pr) ;;
+        [!-]*:project|[!-]*:release|[!-]*:repo|[!-]*:ruleset|[!-]*:run|[!-]*:search|[!-]*:secret|[!-]*:ssh-key) ;;
+        [!-]*:status|[!-]*:variable|[!-]*:workflow) ;;
+        *)
+          conf=${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/config.yml
+          if [ "$says$graph" != 00 ] && [ -f "$conf" ]; then review=1
+          else grep -qsiE '^[[:space:]].*(review|graphql)' "$conf" && review=1; fi ;;
       esac
       if [ "$review" = 1 ] && [ -f "$here/../fleet_pr_verdict.py" ]; then
-        case " $* " in *" api "*) for a in "$@"; do case $a in -|--input=-|*@-|*/dev/stdin|*/dev/fd/0) body=1 ;; esac; done ;; esac
-        if [ "$body" = 1 ]; then
-          in=$(umask 077; mktemp "${TMPDIR:-/tmp}/fleet-pr-shim.XXXXXX" 2>/dev/null) && trap 'rm -f "$in"' EXIT && cat > "$in" \
-            || { printf 'gh: refused by fleet: the input could not be saved for the check of this review\n' >&2; exit 3; }
-        fi
-        yes=$(python3 "$here/../fleet_pr_verdict.py" gate "$in" "$@" </dev/null)
+        verdict() { yes=$(python3 "$here/../fleet_pr_verdict.py" gate "$in" "${look[@]}" </dev/null); }
+        save() { # -> $saved, a private copy of stdin
+          saved=$(umask 077; mktemp "${TMPDIR:-/tmp}/fleet-pr-shim.XXXXXX" 2>/dev/null || mktemp /tmp/fleet-pr-shim.XXXXXX 2>/dev/null) \
+            && tmps[${#tmps[@]}]=$saved && cat > "$saved" && return 0
+          printf 'gh: refused by fleet: the input could not be saved for the check of this review\n' >&2
+          exit 3
+        }
+        yes= in= prev= fd=20 look=() send=() tmps=()
+        trap 'rm -f ${tmps[@]+"${tmps[@]}"}' EXIT
+        for a in "$@"; do  # an input that can be read only once, <(...), is copied: the check and gh both read it
+          file= name=
+          case $prev:$a in
+            --input:*) file=$a ;;
+            *:--input=*) name=--input= file=${a#--input=} ;;
+            -f:*|--raw-field:*|*:-f*|*:--raw-field=*) ;;
+            *=@*) name=${a%%=@*}=@ file=${a#*=@} ;;
+          esac
+          prev=$a
+          case $file in ""|-|/dev/stdin|/dev/fd/0) ;; *)
+            if [ -e "$file" ] && [ ! -f "$file" ] && [ ! -d "$file" ]; then
+              save < "$file"
+              eval "exec $fd< \"\$saved\""
+              look[${#look[@]}]=$name$saved send[${#send[@]}]=$name/dev/fd/$fd fd=$((fd+1))
+              continue
+            fi ;;
+          esac
+          look[${#look[@]}]=$a send[${#send[@]}]=$a
+        done
+        verdict
         rc=$?
+        if [ "$rc" = 4 ]; then  # the review is in what gh would read from stdin
+          save; in=$saved
+          verdict
+          rc=$?
+          exec < "$in"
+        fi
         [ "$rc" = 0 ] || [ "$rc" = 3 ] || printf 'gh: refused by fleet: the check for the recorded yes did not run\n' >&2
         [ "$rc" = 0 ] || exit 3
-        if [ "$body" = 1 ]; then exec < "$in"; rm -f "$in"; trap - EXIT; fi
+        rm -f ${tmps[@]+"${tmps[@]}"}  # what gh reads is open already
+        trap - EXIT
+        set -- "${send[@]}"
         if [ -n "$yes" ]; then
           "$real" "$@"
           rc=$?

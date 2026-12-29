@@ -268,8 +268,8 @@ pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (P
                        "source": "hook"|"shim"|"manual"|"backfill"}.
                        Private and local: never pushed, never in a repo. `fleet who-opened` reads it
 pr-verdicts.jsonl      (0600, issue #1192, lib/fleet_pr_verdict.py) which recorded yes a lane's review has used: one row per
-                       step {"call", "state": "started"|"posted"|"failed", "at", "pr"?, "act"?, "head"?, "lane"?}. The last row
-                       of a call counts; `failed` gives the yes back
+                       step {"answer": the answer's delivery key, "state": "started"|"posted"|"failed", "at", "call"?, "pr"?,
+                       "act"?, "head"?, "lane"?}. Each of the three states means used
 pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino", "wait"?}}, "at": last complete scan};
                        `wait` (#1094) holds the background creates that have not ended: {TOOL_USE_ID: {"at", "sid", "how", "out"?, "said"?}}
 pr-ledger.lock         flock for ledger writes and backfill runs
@@ -4683,12 +4683,14 @@ the call to open.
 
 - Checked: `gh pr review` with `--approve` or `--request-changes`, and `gh api` with `event` APPROVE or REQUEST_CHANGES on
   `pulls/N/reviews` or `reviews/ID/events`, from fields, files, stdin or the query string. `gh pr review` with no act is refused
-  too. The two GraphQL mutations are refused with either act, since they name no PR number, and so is a `gh` alias (read from
-  gh's own `config.yml`) that stands for one of the two acts.
+  too. The two GraphQL mutations are refused with either act, since they name no PR number. A `gh` alias (read from gh's own
+  `config.yml`) is checked as the command it stands for; one for a shell command is refused when it makes either act.
 - A yes is a call that is `answered` with a picked option, by a signed line in the answer log, and not changed or amended since.
   The option's `action` is `approve` or `request-changes`, `subject.ref` is the PR, and `subject.headSha` is its head now, read
   with `gh pr view` (20 s limit). A `commit_id` in the review has to be that head too.
-- One yes covers one post (`pr-verdicts.jsonl`). When `gh` fails, the yes can be used again. When its end was not seen, it can't.
+- Of several answers on the PR at that commit, only the human's newest counts.
+- One yes covers one post (`pr-verdicts.jsonl`). It stays used when `gh` fails or its end was not seen, since the review can be
+  posted all the same: look at the PR, and ask again if the review isn't there.
 - A calls file, answer log or `pr-verdicts.jsonl` that can't be read refuses the review and says so.
 - `fleet pr-grant run` posts under its own standing grant: its review passes while its receipt is `started`.
 - Not checked: comments, replies, comment-only and pending reviews, every other `gh` command, and a shell with no `FLEET_NAME`.
