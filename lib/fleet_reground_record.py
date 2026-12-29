@@ -14,6 +14,9 @@ import sys
 import tempfile
 from urllib.parse import quote
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
+
 ROLES = ("inbox", "auth", "outbox")
 MAX_AGE = 3600  # seconds
 
