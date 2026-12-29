@@ -205,6 +205,11 @@ class Empty(Base):
 
 
 class TwoIds(Base):
+    def all_items(self):
+        with open(self.goal) as f:
+            goal = json.load(f)
+        return goal.get("openCalls") or goal.get("openForHuman")
+
     def test_a_second_id_only_the_desk_knows_is_repaired(self):
         for desk, row in (("answered", "open"), ("open", "answered"), ("open", "open")):
             with self.subTest(desk=desk, row=row):
@@ -231,7 +236,7 @@ class TwoIds(Base):
         doctor.apply()
         self.assertTrue(watch_repos._authentic(mesh.get_decision("Q2"))[0])
 
-    def test_of_two_items_with_one_id_the_first_is_joined(self):
+    def test_of_two_items_with_one_id_neither_is_joined(self):
         self.edit_row("Q2", at="2026-12-19T10:00:00Z", appendedAt="2026-12-19T10:00:00Z")
         self.edit_desk("Q2", id="Q900", aliases=["Q2"], status="answered", answer=SAID, answeredAt=AT,
                        options=self.rows()["Q2"]["options"])
@@ -242,7 +247,9 @@ class TwoIds(Base):
         with open(self.goal, "w") as f:
             json.dump(goal, f)
         doctor.apply()
-        self.assertEqual((self.rows()["Q2"]["status"], self.item("Q900")["question"]), ("answered", OTHER))
+        self.assertNotIn("Q900", self.rows()["Q2"].get("aliases") or [])
+        self.assertEqual(self.rows()["Q2"]["status"], "open")
+        self.assertEqual([i["question"] for i in self.all_items() if i["id"] == "Q900"][1], OTHER)
 
     def test_an_item_that_names_another_lanes_call_or_a_taken_one_is_only_reported(self):
         def claim(**fields):
@@ -299,8 +306,20 @@ class OldId(Base):
         self.edit_desk("Q2", **dict({"id": "Q900", "options": self.rows()["Q2"].get("options"), "short": "docs (mesh Q2)", "status": "answered", "answer": SAID,
                                      "answeredAt": AT}, **self.desk))
         self.log(*(lines or [self.line()]))
+        same = doctor._same_choice(mesh.get_decision("Q2"), self.item("Q900"))
         self.assertTrue(any("twin Q900 -> Q2" in a for a in doctor.apply()[1]))
         row = self.rows()["Q2"]
+        if row["status"] == "open":  # left open; close it as an older kit did, to keep testing the check
+            self.assertFalse(self.yes())
+
+            def close(target):
+                mesh.set_decision_answer(target, SAID, {"via": "doctor", "givenAt": AT}, recorded=True, elsewhere=False)
+                if same:
+                    target["sameCallIds"] = ["Q900"]
+            mesh.update_decision("Q2", close)
+            row = self.rows()["Q2"]
+        else:
+            self.assertTrue(self.yes())  # the doctor closes a joined call only with an answer that counts
         self.assertEqual((row["status"], row["answer"]), ("answered", SAID))
         return row
 
@@ -373,7 +392,7 @@ class OldId(Base):
                 self.assertEqual(self.rows()["Q2"]["status"], "open")
                 self.edit_desk("Q2", status="answered", answer=SAID, answeredAt=AT)
                 doctor.apply()
-                self.assertEqual(self.rows()["Q2"]["status"], "answered")
+                self.assertEqual(self.rows()["Q2"]["status"], "open")
                 self.assertFalse(self.yes())
 
     def append(self, **rec):
@@ -440,7 +459,7 @@ class OldId(Base):
         mesh.append_decision({"id": "Q50", "from": "lane-a", "question": text, "status": "open",
                               "options": ["yes, delete it all", "no"]})
         doctor.apply()
-        self.assertEqual(self.rows()["Q50"]["status"], "answered")
+        self.assertEqual(self.rows()["Q50"]["status"], "open")
         self.assertFalse(watch_repos._authentic(mesh.get_decision("Q50"))[0])
 
     def test_a_lane_cannot_claim_an_old_id_for_its_own_call(self):

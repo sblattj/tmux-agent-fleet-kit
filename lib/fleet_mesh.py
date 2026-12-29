@@ -231,12 +231,13 @@ def asked_by(row, when):
     return None not in times and max(times[1:]) < times[0]
 
 
-def old_id_answer_line(row):
+def old_id_answer_line(row, store=None):
     """The signed log line of the answer `row` holds when it was logged under the call's old id, before `fleet
     decisions doctor` gave it the id it has now. None unless all of it fits: the doctor saw that both ids asked the same
     thing when it closed the call (`sameCallIds`), the call was asked before the answer and not changed since, the
     id belongs to no other call, the line is the newest one about this call under any of its ids, and its asker, words
-    and time are those of the answer."""
+    and time are those of the answer. `store` is (rows, damaged, desk items) for a
+    caller that already holds the store lock and has desk changes it hasn't written yet."""
     answer, times = row.get("answer"), (row.get("answeredAt"), row.get("givenAt"))
     ids = _decision_identities(row)
     log = answer_log()
@@ -258,9 +259,9 @@ def old_id_answer_line(row):
     def foreign(rows, damaged):
         return (any(old in _decision_identities(other) for other in rows if other["id"] != row["id"])
                 or old in damaged_decision_ids(damaged))
-    if (_with_decisions(foreign, write=False, with_damage=True)
+    if ((foreign(*store[:2]) if store else _with_decisions(foreign, write=False, with_damage=True))
             or any(old in _decision_identities(item) and row["id"] not in _decision_identities(item)
-                   for item in decision_desk_items())):
+                   for item in (store[2] if store else decision_desk_items()))):
         return None
     return line
 

@@ -113,6 +113,7 @@ test_fleet_restart_all_route.sh	260.0
 test_fleet_restart_overnight.sh	150.0
 test_fresh_handoff_account_change.sh	20.0
 test_installs_rerun_newline.sh	3.0
+test_joined_call_stays_open.py	13.0
 test_lane_name_rule.py	1.0
 test_call_summary.py	7.0
 test_call_ttl.py	57.1

@@ -18,10 +18,13 @@ working copy under the same id. The doctor reads both and lists what breaks that
                                      twin -> the desk item takes the row id, its old id goes in `aliases` (both
                                      stores) and its old text in `short`; unrowed -> a row with the item's own id
                                      (origin "desk"); ghost -> the row takes the desk answer (with none there,
-                                     the desk item opens again); blank -> open again in both; stale -> the row
-                                     reopens (its answer kept in earlierAnswers[]), so no open call is lost,
-                                     unless the row was closed as overtaken (#384): then the desk item closes too;
-                                     dropped -> taken verbatim onto the desk.
+                                     the desk item opens again); blank -> open again in both; stale -> the desk item
+                                     closes when the row's answer is in the answers log (nothing changes when that
+                                     line can't be checked); with no logged answer the row reopens (its answer kept
+                                     in earlierAnswers[]), so no open call is lost. A row closed as overtaken
+                                     (#384) closes the desk item too;
+                                     dropped -> taken verbatim onto the desk. A joined twin whose row is not
+                                     answered yet stays open (the desk's words are kept in keptAnswers[]).
                                      dupid is reported only. Runs `fleet-goal check` on the goal file after.
 
 Python 3.9+ stdlib only.
@@ -101,6 +104,59 @@ def _answers(row, it):
     return _closed_blank(it) or _same_choice(row, it) and mesh.asked_by(row, it.get("answeredAt"))
 
 
+def _answered(row, copy, old, store):
+    """Is the open row, once joined, answered by the desk copy? It takes an answer whose line is in the answers log under
+    the row's id. `old` is the copy's old id when this run joined the two and both asked the same choice: a line under
+    that id counts too. A report of an answer given elsewhere is not an answer."""
+    if copy.get("status") != "answered":
+        return False
+    answer, given = copy.get("answer"), copy.get("answeredAt")
+    closed = dict(row, status="answered", answer=answer, answeredAt=given, givenAt=given)
+    closed.pop("answerCaller", None)  # closing the call drops it
+    line = next((rec for rec in reversed(mesh.answer_log().rows)
+                 if rec.get("id") == row["id"] and not rec.get("action") and _standing(row, rec)), None)
+    if line and line.get("verbatim") == answer and mesh.answer_signed(line, closed):
+        return True
+    if not old:
+        return False
+    closed["sameCallIds"] = [old]
+    return bool(mesh.old_id_answer_line(closed, store))
+
+
+def _ambiguous(items, it):
+    """Does another desk item hold the same id? An answer to that id could be to either, so neither is joined."""
+    return any(o is not it and o.get("id") == it.get("id") for o in items)
+
+
+def _standing(row, rec):
+    """Was the line written since the call was last reopened? An earlier one is about an answer that was taken back."""
+    since = [mesh._iso_epoch(e.get("reopenedAt")) for e in row.get("earlierAnswers") or [] if isinstance(e, dict)]
+    since, at = [t for t in since if t is not None], mesh._iso_epoch(rec.get("at"))
+    return not since or at is None or at > max(since)
+
+
+def _logged(row, copy, rows):
+    """The newest answers-log line about the call under any id it or its desk copy has, or None."""
+    others = {i for r in rows if r is not row for i in mesh._decision_identities(r)}
+    ids = set(mesh._decision_identities(row)) | set(mesh._decision_identities(copy)) - others
+    return next((rec for rec in reversed(mesh.answer_log().rows)
+                 if rec.get("id") in ids and not rec.get("action") and not rec.get("retry") and _standing(row, rec)),
+                None)
+
+
+def _left_open(copy):
+    """Open the desk copy again, and keep its words on it."""
+    kept = copy.get("keptAnswers")
+    if not isinstance(kept, list):
+        kept = [] if kept is None else [kept]
+    keys = ("status", "answer", "answeredAt", "elsewhereLine", *mesh.OVERTAKEN_FIELDS)
+    kept.append({key: copy[key] for key in keys if copy.get(key) is not None})
+    copy["keptAnswers"] = kept
+    for key in mesh.OVERTAKEN_FIELDS:
+        copy.pop(key, None)
+    _open_again(copy)
+
+
 def _saved_words(row, item=None):
     """The words of an answer that a blank copy lost: in the item's saved line or the answers log. None with no such."""
     line = mesh.desk_elsewhere_line(item) if item else None
@@ -167,7 +223,9 @@ def scan(rows=None, goal=None, key=None, damaged=()):
         if row is None:
             m = _LABEL.search((it.get("short") or "") + " " + (it.get("question") or ""))
             tgt = by_id.get(m.group(1)) if m else None
-            if tgt is not None and m.group(1) not in claimed and _same_asker(tgt.get("from"), it.get("from")):
+            if tgt is not None and _same_asker(tgt.get("from"), it.get("from")) and _ambiguous(items, it):
+                find["dupid"].append({"id": m.group(1), "desk": iid})  # named on every run, joined on none
+            elif tgt is not None and m.group(1) not in claimed and _same_asker(tgt.get("from"), it.get("from")):
                 claimed.add(m.group(1))
                 on_desk.add(m.group(1))
                 find["twin"].append({"id": iid, "row": m.group(1), "rowStatus": tgt.get("status"),
@@ -177,7 +235,7 @@ def scan(rows=None, goal=None, key=None, damaged=()):
                                         "label": m.group(1) if m else None})
             continue
         if row["id"] != rid:  # only the desk item says that both ids are this call
-            if row["id"] in claimed or not _same_call(row, it) or (
+            if row["id"] in claimed or not _same_call(row, it) or _ambiguous(items, it) or (
                     row.get("status") == "open" and it.get("status") in ("answered", mesh.ELSEWHERE)
                     and not _answers(row, it)):  # it would close a call that this answer doesn't answer
                 find["dupid"].append({"id": row["id"], "desk": iid})
@@ -186,6 +244,8 @@ def scan(rows=None, goal=None, key=None, damaged=()):
                 find["twin"].append({"id": iid, "row": row["id"], "rowStatus": row.get("status"),
                                      "deskStatus": it.get("status")})
             continue
+        if iid != rid and rid in seen and not _same_call(row, it):
+            continue  # the call has a desk copy of its own, and this item asks something else
         _status_pair(find, rid, row, it)
     for t in find["twin"]:  # a twin's status pair is checked against its row too
         _status_pair(find, t["row"], by_id[t["row"]], seen[t["id"]], desk_id=t["id"])
@@ -264,9 +324,13 @@ def apply():
         items = goal.get(key, []) if goal else []
         idx = {it.get("id"): it for it in reversed(items)}  # of two with one id the first, as in scan
         stamp, same = mesh.now(), {}
+        joined, reworded = set(), set()  # ids of the rows joined in this run; of those, with a copy worded otherwise
         for t in find["twin"]:
             it, row = idx[t["id"]], by_id[t["row"]]
             old = it["id"]
+            joined.add(row["id"])
+            if it.get("question") != row.get("question"):
+                reworded.add(row["id"])
             if _same_choice(row, it):  # looked at before the lines below fill the item in from the row
                 same[row["id"]] = old
             it["aliases"] = sorted(set((it.get("aliases") or []) + [old]))
@@ -317,11 +381,19 @@ def apply():
         refind = scan(rows, goal, key, damaged)
         for gh in refind["ghost"]:
             row = by_id[gh["id"]]
+            if row.get("status") != "open":  # another desk copy closed it a moment ago
+                continue
+            copy = desk[gh["desk"]]
+            # the old id of a joined copy: on both, whichever run or kit joined the two
+            old = min({gh["desk"], *(copy.get("aliases") or [])} & set(row.get("aliases") or []), default=None)
             if gh["deskStatus"] == mesh.OVERTAKEN:  # issue #384: closed without an answer
+                if old and (gh["id"] in reworded or copy.get("question") != row.get("question")):
+                    _left_open(copy)
+                    actions.append("twin %s -> %s left open: its desk copy asks something else" % (old, gh["id"]))
+                    continue
                 row.update(_overtaken_fields(desk[gh["desk"]]), status=mesh.OVERTAKEN, via="doctor")
                 actions.append("ghost %s closed as overtaken, as on the desk" % gh["id"])
                 continue
-            copy = desk[gh["desk"]]
             if _closed_blank(copy):
                 if _saved_words(row, copy):
                     actions.append("ghost %s left for repair: an answer is saved, but not in the desk copy" % gh["id"])
@@ -338,6 +410,10 @@ def apply():
                 continue
             if answer.get("answerAmendment"):
                 actions.append("ghost %s left for repair: the desk answer was amended" % gh["id"])
+                continue
+            if old and not _answered(row, copy, same.get(gh["id"]), (rows, damaged, items)):
+                _left_open(copy)
+                actions.append("twin %s -> %s left open: it is not answered yet" % (old, gh["id"]))
                 continue
             given = copy.get("answeredAt") or "an unknown date"  # maybe long ago: this only copies it
             line = mesh.desk_elsewhere_line(copy)
@@ -368,6 +444,20 @@ def apply():
                 desk[sl["desk"]].update(status="answered", answer=row.get("answer"), answeredAt=row.get("answeredAt"))
                 actions.append("stale %s closed on the desk with the answer of its join %s"
                                % (sl["id"], row["joinedAnswerOf"]))
+                continue
+            copy = desk[sl["desk"]]
+            line = None if row["id"] in joined else _logged(row, copy, rows)  # a join made now keeps it open
+            if line and {sl["desk"], *(copy.get("aliases") or [])} & set(row.get("aliases") or []) \
+                    and copy.get("question") != row.get("question"):
+                actions.append("stale %s left as it is: its desk copy asks something else" % sl["id"])
+                continue
+            if line:
+                own = line.get("id") == row["id"]  # under any other id it only says not to reopen
+                if own and mesh.answer_signed(line, row) and line.get("verbatim") == row.get("answer"):
+                    desk[sl["desk"]].update({k: row[k] for k in ("status", "answer", "answeredAt") if row.get(k)})
+                    actions.append("stale %s closed on the desk with its logged answer" % sl["id"])
+                else:
+                    actions.append("stale %s left as it is: its logged answer can't be checked" % sl["id"])
                 continue
             mesh.reopen_decision(row, stamp, why="the desk still had it open, so your answer was not recorded there",
                                  by="doctor")

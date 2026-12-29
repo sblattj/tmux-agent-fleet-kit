@@ -11,6 +11,7 @@
   - `fleet decisions recent` and the page's list of answered calls no longer crash on a damaged saved answer. They list the call as damaged and say what can't be read.
   - `fleet decisions pick <id> --refuse --text " "` no longer saves `--text` as your answer. It prints the usage line.
   - Every new call keeps the time it was really added as `appendedAt`, whatever time the caller gives it.
+- When `fleet decisions doctor` joins two records of one call, the call stays open until it is answered. The doctor names a call it left open. It no longer reopens a call whose answer is logged, unless it joins that call's two records in the same run.
 
 ## v1.0.52 (2026-12-29)
 
