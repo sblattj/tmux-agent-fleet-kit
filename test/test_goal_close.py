@@ -278,10 +278,17 @@ class Closes(Base):
         self.assertEqual(len(self.inbox()), 1)
 
     def test_closed_stdin(self):
-        run = lambda *a: subprocess.run(["sh", "-c", 'exec "$@" <&-', "sh", GOAL, "close", self.goal] + list(a),
-                                        env=self.env, capture_output=True, text=True, timeout=60)
-        self.refused(run("--report-file", "-"), "--report-file cannot be read")
-        self.closed(run("--report", SAID))
+        other = os.path.join(self.T, "other.txt")
+        with open(other, "w") as f:
+            f.write("not the report")
+        # fd 3 may hold a file of the caller then, and Ubuntu 26.04's env hands a closed stdin on as /dev/null
+        for fds in ("<&-", '<&- 3<"$OTHER"', "</dev/null"):
+            with self.subTest(fds):
+                shutil.rmtree(os.path.join(self.state, "inbox"), True)
+                run = lambda *a: subprocess.run(["sh", "-c", 'exec "$@" ' + fds, "sh", GOAL, "close", self.goal] + list(a),
+                                                env=dict(self.env, OTHER=other), capture_output=True, text=True, timeout=60)
+                self.refused(run("--report-file", "-"), "--report-file cannot be read")
+                self.closed(run("--report", SAID))
 
     def test_route_that_cannot_be_reached_has_the_report_in_its_inbox(self):
         for what, row in (("no lane", None), ("reopen fails", {"name": "ROUTE", "cli": "claude", "role": "route",

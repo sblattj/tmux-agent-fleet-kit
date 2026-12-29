@@ -65,11 +65,15 @@ done
 FLEET_GOAL_LIB=$(dirname "$SELF")/../lib  # `wait`, a `tools` answer and the check for the real records read it
 export FLEET_GOAL_LIB
 
-# the caller's stdin for `close --report-file -`: python3 reads this program from its own
-if [ "$1" = close ] && ( exec 3<&0 ) 2>/dev/null; then exec 3<&0; fi
+# The caller's stdin for `close --report-file -`, as fd 3: python3 reads this program from its own. With a closed stdin
+# fd 3 may be something else, so the program is told which it is.
+FLEET_GOAL_STDIN=
+if [ "$1" = close ] && ( exec 3<&0 ) 2>/dev/null; then exec 3<&0; FLEET_GOAL_STDIN=3; fi
+export FLEET_GOAL_STDIN
 
 exec python3 - "$@" <<'PY'
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -906,9 +910,12 @@ def cmd_close(args):
     if '--report-file' in fl:
         try:
             # stdin is this program itself (python3 -), so the shell part hands the caller's stdin on as fd 3
-            src = 3 if fl['--report-file'] == '-' else fl['--report-file']
-            with open(src, encoding='utf-8', errors='replace') as fh:
-                text = fh.read()
+            src, fd = fl['--report-file'], os.environ.get('FLEET_GOAL_STDIN')
+            if src != '-' or fd:
+                with open(int(fd) if src == '-' else src, encoding='utf-8', errors='replace') as fh:
+                    text = fh.read()
+            if src == '-' and not text.strip():  # some `env` programs hand a closed stdin on as /dev/null
+                raise OSError(errno.EBADF, 'stdin is closed or empty')
         except OSError as e:
             missing.append('--report-file cannot be read: %s' % e.strerror)
     text = text.strip()

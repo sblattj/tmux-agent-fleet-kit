@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Issue #699: follow-ups in a finished lane's report that need the human's yes become one DECIDE call each,
 opened by ROUTE before it parks the lane. ROUTE's role text (both copies) carries the rule (#920 moved the fleet
-rules' copy there); the worker close step does not change and never asks a lane to open them."""
+rules' copy there); the worker close step never asks a lane to open them."""
 import os
 import tomllib
 import unittest
@@ -52,17 +52,17 @@ class TestRouteFollowupCalls(unittest.TestCase):
         self.assert_rule(hits[0], "roles/route.md")
         self.assertIn("open one call on DECIDE (`decision_open`) per follow-up", hits[0])
 
-    def test_worker_close_step_unchanged(self):
+    def test_worker_close_step_asks_for_no_followup_calls(self):
         for rel in ("roles/worker.md",):
             text = read(rel)
-            close = [ln for ln in text.splitlines() if ln.startswith("- When the goal is met, close in this order")]
+            close = [ln for ln in text.splitlines() if ln.startswith("- When the goal is met:") and "fleet-goal close" in ln]
             self.assertEqual(len(close), 1, rel)
             self.assertNotIn("follow-up", close[0].lower(), rel)
             self.assertEqual(followup_lines(text), [], "%s asks a worker to open follow-up calls" % rel)
         instr = tomllib.loads(read("roles/worker.codex.toml"))["developer_instructions"]
         self.assertEqual(followup_lines(instr), [], "worker.codex.toml asks a worker to open follow-up calls")
         rules = read("rules/AGENTS.fleet.md")
-        close = [ln for ln in rules.splitlines() if ln.startswith("- A lane whose goal is met closes in this order")]
+        close = [ln for ln in rules.splitlines() if ln.startswith("- A lane whose goal is met closes with one command")]
         self.assertEqual(len(close), 1)
         self.assertNotIn("follow-up", close[0].lower())
         self.assertNotIn("decision_open", close[0])
