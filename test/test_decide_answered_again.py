@@ -410,13 +410,17 @@ class AnsweredAgain(revised.RevisedTask):
         self.take(a, b)
         self.assertEqual(self.about(), ["12", "13", "14"])
 
-    def test_a_change_told_before_a_call_takes_the_answer_is_not_repeated(self):
+    def test_a_call_does_not_take_a_shared_answer_that_was_changed(self):
+        """The change is told once, and the call that had not taken the answer yet stays open for its own."""
         a, b, facts = self.taken_later()
         self.py(facts + "m.amend_decision(sys.argv[2], 'blue', caller='decide')\nd.forward_answered()", b, a)
+        told = self.about()
         self.assertEqual(self.about("ANSWER-AMENDED "), ["12", "13", "14"])
-        self.take(a, b)
-        self.assertEqual(self.about(), ["12", "13", "14"])
-        self.assertEqual(self.about("ANSWER-AMENDED "), ["12", "13", "14"])
+        self.py("m.update_decision(sys.argv[1], lambda row: None)", a)
+        self.forward()
+        self.forward()
+        self.assertEqual(self.py("print(m.get_decision(sys.argv[1])['status'])", b).strip(), "open")
+        self.assertEqual((self.about(), self.about("ANSWER-AMENDED ")), (told, ["12", "13", "14"]))
 
     def test_a_change_to_an_answer_an_older_kit_shared_is_told_once(self):
         a, b, c = self.joined_again()

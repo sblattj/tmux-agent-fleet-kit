@@ -232,16 +232,17 @@ def asked_by(row, when):
     return None not in times and max(times[1:]) < times[0]
 
 
-def old_id_answer_line(row, store=None):
+def old_id_answer_line(row, store=None, log=None):
     """The signed log line of the answer `row` holds when it was logged under the call's old id, before `fleet
     decisions doctor` gave it the id it has now. None unless all of it fits: the doctor saw that both ids asked the same
     thing when it closed the call (`sameCallIds`), the call was asked before the answer and not changed since, the
     id belongs to no other call, the line is the newest one about this call under any of its ids, and its asker, words
     and time are those of the answer. `store` is (rows, damaged, desk items) for a
-    caller that already holds the store lock and has desk changes it hasn't written yet."""
+    caller that already holds the store lock and has desk changes it hasn't written yet. `log` is for one that holds the
+    log file's lock: reading the file again would wait for that lock."""
     answer, times = row.get("answer"), (row.get("answeredAt"), row.get("givenAt"))
     ids = _decision_identities(row)
-    log = answer_log()
+    log = answer_log() if log is None else log
     if (row.get("status") != "answered" or blank_answer(answer) or row.get("answerAmendment")
             or _revisions().current_rev(row) != 1 or row.get("revisions") or row.get("earlierAnswers") or row.get("refreshedAt")
             or log.unresolved_damage(row)):  # a torn later line may be a change to it
@@ -305,7 +306,7 @@ def _check_answer(row, log, store):
     try:
         log = answer_log() if log is None else log
         row = effective_answer_row(row, log)
-        renamed = old_id_answer_line(row, store)
+        renamed = old_id_answer_line(row, store, log)
     except (OSError, ValueError) as exc:
         return no("the decisions log can't be read for it (%s)" % exc, wait=fresh)
     if renamed:
@@ -354,6 +355,18 @@ def receipt_signed(row, receipt):
     caller = row.get("answerCaller")
     return (isinstance(caller, str) and caller in fleet_caller.CALLERS
             and (receipt.get("from") == HUMAN) == (answer_sender(caller) == HUMAN))
+
+
+def recorded_caller(row, check):
+    """The caller label for a copy of an answer check_answer accepted: the one the call keeps, else the one on the log
+    line it accepted. That line in the desk's own name with no label is DECIDE's. None: nothing says who gave it."""
+    import fleet_caller
+
+    line = (check.ok and check.line) or {}
+    for caller in (row.get("answerCaller"), line.get("caller")):
+        if isinstance(caller, str) and caller in fleet_caller.CALLERS:
+            return caller
+    return "decide" if line.get("by") == desk_name() and not line.get("caller") else None
 
 
 def refuse_name_claim(by, verb):
@@ -9742,15 +9755,18 @@ def _recover_answer_logs(rows, results=None, extra=None):
                     continue
                 rev = _revisions().current_rev(row)
                 existing = legacy.get((row["id"], row["answer"]), ())
-                if delivery["key"] not in keys and not receipt_signed(row, delivery):
-                    log("decision %s: no log line, its receipt doesn't say who answered" % row["id"])
-                    continue
                 if delivery["key"] not in keys and not any(
                         str(line.get("at") or "") >= row["answeredAt"] and line.get("answeredRev", rev) == rev
-                        for line in existing):
-                    line = _answer_log_line(row, delivery, results if results is not None else _delivery_results(delivery))
-                    line.update(extra or {})
-                    _append_record(f, json.dumps(line))
+                        and answer_signed(line, row) for line in existing):
+                    if receipt_signed(row, delivery):
+                        line = _answer_log_line(row, delivery,
+                                                results if results is not None else _delivery_results(delivery))
+                        line.update(extra or {})
+                        _append_record(f, json.dumps(line))
+                    # Its line can be there with another time. Not for a renamed call: that look takes the store's lock.
+                    elif row.get("sameCallIds") or not check_answer(row, amendments).ok:
+                        log("decision %s: wrote no log line, its receipt doesn't say who answered" % row["id"])
+                        continue
                 delivery["logged"] = True
             # The log must survive before we persist the receipts marking its entries complete.
             f.flush()
@@ -10115,9 +10131,9 @@ def _settle_joins(rows, damaged=()):
         if (not isinstance(row, dict) or not row.get("joinedWith") or row.get("status") != "open"
                 or len(row.get("earlierAnswers") or []) != row.get("joinBase")):
             continue
-        source = next((p for p in (joined.get(cid) for cid in row["joinedWith"])
-                       if p is not None and p.get("joinedWith") and p.get("status") == "answered"
-                       and not p.get("joinedAnswerOf") and isinstance(p.get("answer"), str)), None)
+        group = [p for p in (joined.get(cid) for cid in row["joinedWith"])
+                 if p is not None and p.get("joinedWith") and p.get("status") == "answered"]
+        source = next((p for p in group if not p.get("joinedAnswerOf") and isinstance(p.get("answer"), str)), None)
         if source is None:
             continue
         renamed = source.get("sameCallIds")  # its line can stand under an old id: look with the rows held here
@@ -10130,17 +10146,23 @@ def _settle_joins(rows, damaged=()):
             source["sharedAnswer"] = uuid.uuid4().hex
         before = copy.deepcopy(row)
         try:
+            # Once any answer in the join was changed (maybe in the log only), the open calls need their own: a copy
+            # doesn't say it was changed, and another call's answer can be older than the change.
+            changed = next((p["id"] for p in group if effective_answer_row(p).get("answerAmendment")), None)
+            if changed:
+                raise Refused("the answer to %s was changed later, so %s needs its own" % (changed, row["id"]))
+            caller = recorded_caller(source, check)
+            if not caller:  # the call's own log line could never be written
+                raise Refused("nothing says who gave that answer")
             kind = source.get("answerKind")
             check_answer_facts(row, kind)
             fields = {"via": "join", "joinedAnswerOf": source["id"], "answeredRev": row.get("rev") or 1,
-                      "givenAt": source.get("givenAt") or source.get("answeredAt")}  # maybe long before this call took it
+                      "givenAt": source.get("givenAt") or source.get("answeredAt"),  # maybe long before this call took it
+                      "answerCaller": caller}
             if kind:
                 fields["answerKind"] = kind
-            if source.get("answerCaller"):
-                fields["answerCaller"] = source["answerCaller"]
             set_decision_answer(row, source["answer"], fields, recorded=True, explicit=True)
-            delivery = source.get("answerDelivery") or {}
-            queue_decision_delivery(row, delivery.get("from") or desk_name(), delivery.get("note") or "")
+            queue_decision_delivery(row, answer_sender(caller), (source.get("answerDelivery") or {}).get("note") or "")
             row["sharedAnswer"] = source["sharedAnswer"]
         except Exception as exc:  # never fail the write that settled it: the call stays open, still joined
             row.clear()
@@ -10327,6 +10349,24 @@ def t_decision_answer(args):
         return _answer_decision_locked(args, row, answer, caller)
 
 
+def _repeated_answer(did, delivery):
+    """What the tool says when an answer the call already holds is given again: "answered" only if it is on record."""
+    row = get_decision(did)
+    check, receipt = check_answer(row), _current_delivery(row)
+    line, rev = check.line or {}, _revisions().current_rev(row)
+    # Upkeep writes no second line beside this one: the same test as in _recover_answer_logs.
+    counted = bool(line and not isinstance(line.get("deliveryId"), str) and line.get("verbatim") == row["answer"]
+                   and str(line.get("at") or "") >= row["answeredAt"] and line.get("answeredRev", rev) == rev
+                   and answer_signed(line, row))
+    owed = check.wait or bool(not counted and receipt and not receipt.get("logged") and receipt_signed(row, receipt))
+    sent = "; ".join(delivery.values()) or "no asker to deliver to"
+    if check.ok:
+        return "answered %s; %s" % (did, sent)
+    return "%s holds this answer, but it is %s (%s); %s" % (
+        did, "not on record yet: upkeep tries again" if owed else
+        "not on record as the human's answer and this didn't record it: ask again in a new call", check.why, sent)
+
+
 def _answer_decision_locked(args, row, answer, caller):
     _check_desk_closed(row)
     answer = answer_with_text(row, answer)
@@ -10339,7 +10379,7 @@ def _answer_decision_locked(args, row, answer, caller):
         if _current_delivery(row) or "pending" in receipt:
             delivery = retry_decision_delivery(row["id"], retry_wakes=True, locked=True)
             if delivery is not None:
-                return "answered %s; %s" % (row["id"], "; ".join(delivery.values()) or "no asker to deliver to")
+                return _repeated_answer(row["id"], delivery)
         if not receipt and (row.get("via") in ("desk", "doctor") or not row.get("laneCall")):
             check_send_answer(row)
             note = row.get("subjectCheck") or ""
@@ -10349,15 +10389,26 @@ def _answer_decision_locked(args, row, answer, caller):
                 except Refused as exc:
                     note = "recorded after relay; facts moved or could not be confirmed: %s" % exc
 
+            check = check_answer(row)
+            recorded = recorded_caller(row, check) if check.ok else None
+
             def adopt(current):
-                if decision_version(current) != decision_version(row):
+                if (decision_version(current) != decision_version(row)
+                        or answer_delivery_identity(current) != answer_delivery_identity(row)):
                     raise AnswerVersionChanged("%s changed while recovering delivery" % current["id"])
                 if current_answer_amendment(current):
                     raise closed_error(current)
-                queue_decision_delivery(current, answer_sender(current.get("answerCaller")), note, desk_relay=True)
+                current["answerCaller"] = recorded or caller
+                if not recorded and asks_was_it_you(caller):  # this repeat is what puts the answer on record
+                    queue_was_it_you(current, current, answer)
+                queue_decision_delivery(current, answer_sender(current["answerCaller"]), note, desk_relay=True)
+                key = check.line.get("deliveryId") if check.ok and check.line.get("id") == current["id"] else None
+                if isinstance(key, str) and key.strip():
+                    current["answerDelivery"]["key"] = key  # its line is there: write no second one
             update_decision(row["id"], adopt)
             delivery = retry_decision_delivery(row["id"], record_log=True, locked=True) or {}
-            return "answered %s; %s" % (row["id"], "; ".join(delivery.values()) or "no asker to deliver to")
+            flush_was_it_you(caller)
+            return _repeated_answer(row["id"], delivery)
     if row.get("status") != "open":
         raise closed_error(row)
     version = args.get("version")
