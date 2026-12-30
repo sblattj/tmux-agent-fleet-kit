@@ -1319,7 +1319,8 @@ class TestDecideQueue(Base):
         self.assertEqual(self.log_lines(), [])
         self.assertEqual(self.answers_in("lane-a"), [])
 
-    def test_doctor_reopen_clears_proof_before_a_pick_without_version(self):
+    def picked_then_old_desk_file(self):
+        """A call picked at the desk, then the desk file from before the pick put back."""
         self.opened("Q10", options=["Yes", "No"])
         self.store_rows()
         self.run_ok([GOAL, "new", self.goal, "--goal", "Run the decisions desk"])
@@ -1333,6 +1334,26 @@ class TestDecideQueue(Base):
         self.assertEqual(self.log_lines()[-1]["shownVersion"], version)
         # Reproduce a desk mirror that missed the store's answered transition.
         Path(self.goal).write_bytes(open_goal)
+        return old
+
+    def test_doctor_closes_a_stale_desk_copy_with_its_logged_answer(self):
+        old = self.picked_then_old_desk_file()
+        logged = self.log_lines()
+        repaired = self.fleet("doctor", "--apply")
+        self.assertEqual(repaired.returncode, 0, repaired.stderr + repaired.stdout)
+        self.assertIn("stale Q10 closed on the desk with its logged answer", repaired.stdout)
+        self.assertEqual(self.rows()["Q10"], old)
+        self.assertEqual(self.log_lines(), logged)
+        with open(self.goal) as f:
+            goal = json.load(f)
+        items = goal.get("openCalls") or goal.get("openForHuman")
+        self.assertEqual([(i["status"], i["answer"]) for i in items if i["id"] == "Q10"],
+                         [("answered", "b: No")])
+
+    def test_doctor_reopen_clears_proof_before_a_pick_without_version(self):
+        old = self.picked_then_old_desk_file()
+        # With no answer in the log the call really reopens.
+        Path(decisions.mesh.decisions_log_path()).write_text("")
         repaired = self.fleet("doctor", "--apply")
         self.assertEqual(repaired.returncode, 0, repaired.stderr + repaired.stdout)
         self.assertIn("stale Q10 reopened", repaired.stdout)
