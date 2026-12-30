@@ -241,6 +241,8 @@ if [ -n "$ZSH" ]; then
   cp "$T/.zshrc.was" "$HOME/.zshrc"
   printf 'export BASH_ENV='"'"'$HOME/ub.sh'"'"'\n' >> "$HOME/.zshenv"; echo 'UB=ran' > "$HOME/ub.sh"
   t "a BASH_ENV written with \$HOME still runs" eval '[ "$("${K[@]}" zsh -c '"'"'bash -c "echo \$UB"'"'"')" = ran ]'
+  { echo skip_global_compinit=1; echo "export BASH_ENV='~/ub.sh'"; } > "$HOME/.zshenv"
+  t "a BASH_ENV written with ~ still runs" eval '[ "$("${K[@]}" zsh -c '"'"'bash -c "echo \$UB"'"'"')" = ran ]'
   for v in '${HOME@P}/ub.sh' '${NOPE:?x}'; do
     { echo skip_global_compinit=1; printf "export BASH_ENV='%s'\n" "$v"; } > "$HOME/.zshenv"
     t "a BASH_ENV zsh can't expand ($v): the keys still go, in zsh and the bash below it" eval '[ "$("${K[@]}" names="$names" zsh -lc '"'"'eval "$names"; bash -c "$names"'"'"')" = "SECTEST_KEEP SECTEST_KEEP " ]'

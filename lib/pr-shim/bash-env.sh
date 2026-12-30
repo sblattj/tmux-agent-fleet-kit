@@ -25,6 +25,7 @@ if [ -n "${FLEET_SECRET_DROP:-}" ]; then
 fi
 case ${FLEET_USER_BASH_ENV:-} in *[\$\`]*)  # bash expands a BASH_ENV itself ('$HOME/x.sh'); in a subshell, since ${x:?} would exit
   FLEET_USER_BASH_ENV=$(eval "printf %s \"$FLEET_USER_BASH_ENV\"" 2>/dev/null) || FLEET_USER_BASH_ENV= ;;
+  "~/"*) FLEET_USER_BASH_ENV=$HOME/${FLEET_USER_BASH_ENV#??} ;;
 esac
 if [ -n "${FLEET_USER_BASH_ENV:-}" ] && [ "$FLEET_USER_BASH_ENV" != "${BASH_ENV:-}" ] && [ -r "$FLEET_USER_BASH_ENV" ] &&
    case $FLEET_USER_BASH_ENV in */lib/pr-shim/bash-env.sh) false ;; *) true ;; esac; then

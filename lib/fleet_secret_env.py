@@ -289,9 +289,8 @@ def _names_by_line(text, every=False, dotenv=False):
             end = next((j for j in range(i + 1, len(lines)) if closes(q[1], lines[j])), -1)
         if re.match(r"^\s*[\w+/]*=+\s*$", line):  # the end of a key in base64, or nothing worth holding back
             continue
-        if dotenv and "=" in line:  # it may be a shell file too: export A=1 B=2, or A=1; B=2
-            out += [n for n in read_shell(line, every)[0] if n + "=" in line]
-            continue
+        if dotenv:  # it may be a shell file too: export A=1 B=2, or A=1; B=2. The first name is found below, whatever follows
+            out += [n for n in read_shell(line, every)[0] if re.search(r"\s%s=" % n, line)]
         m = _EXPORT.match(line)
         if m:
             word, opts, rest = m.groups()
@@ -459,6 +458,8 @@ def every_secret(strict=False):
     def said(w):
         if strict and "not held back" in w:
             raise SecretEnvError(w)
+        if strict:
+            sys.stderr.write("warn: %s\n" % w)
     try:
         st = setting()
         if st is None:

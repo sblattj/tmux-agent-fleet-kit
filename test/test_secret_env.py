@@ -46,7 +46,13 @@ class Names(unittest.TestCase):
         for text, want in (("QQab==\nA_K=1", "A_K"), ("A_K=abc;c2VjcmV0=\nB_K=1", "A_K B_K"), ("export A_K=a tail\nB_K=1", "A_K B_K"),
                            ("B_K=it's\nA_K='-----BEGIN\nMII/x\nQQab==\n'\nC_K=1", "B_K A_K C_K"),
                            ("export A_K=1 B_K=2\nC_K=1; D_K=2\nif x; then export E_K=1; fi", "A_K B_K C_K D_K E_K")):
-            self.assertEqual(" ".join(se.exported_names(text, True, True)), want, text)
+            self.assertEqual(sorted(se.exported_names(text, True, True)), sorted(want.split()), text)
+
+    def test_any_value_in_an_env_file(self):
+        for v in ("abcd efgh ijkl mnop", "Bearer abc", '{"a": "b"}', "-----BEGIN KEY-----MII/x==-----END KEY-----", " abc", "(x", "&x", ";x", "|x",
+                  ")x", "<<x", "it's", "a#b", "$x", "`x", "$(x", "a=b=c", "aB3&NOT_1=q2", "aB3;NOT_1=q2", "\\", '"a b" c', "'a' b"):
+            self.assertEqual(" ".join(se.exported_names("A_K=%s\nB_K=1\nexport C_K=%s\nD_K=1" % (v, v), True, True)), "A_K B_K C_K D_K", v)
+        self.assertEqual(sorted(se.exported_names("export A_K B_K=2\nset -gx C_K abc==\n", True, True)), ["A_K", "B_K", "C_K"])
 
     def test_a_substitution_hides_no_later_key(self):
         for sub in ('op read "op://Sam\'s vault/x"', "# it's\n echo x", "cat <<E\nit's ) \"\nE\n", "echo $'it\\'s'", 'echo "$(echo ")\'")"',
