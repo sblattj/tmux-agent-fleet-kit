@@ -1369,4 +1369,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    # the imported module, not this script's own copy: the steps in other modules import it, and what a pass keeps for
+    # its looking part (_PASS) must be one thing for all of them
+    import fleet_account_dialog
+    sys.exit(fleet_account_dialog.main(sys.argv[1:]))

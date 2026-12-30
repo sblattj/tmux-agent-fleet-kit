@@ -117,6 +117,25 @@ class Idle(Base):
         self.assertEqual(many, few)
         self.assertLessEqual(sum(many.values()), 3, many)  # the panes, their screens, the processes
 
+    def test_the_watcher_as_it_really_runs_starts_as_few(self):
+        """The script itself, not the imported module: its steps in other modules must see the same pass."""
+        for i in range(5):
+            lane("a%d" % i, "sid-a%d" % i)
+        log = T + "/programs"
+        for prog in ("tmux", "ps"):
+            put("%s/count/%s" % (T, prog), '#!/bin/sh\necho %s "$@" >> %s\nexec %s "$@"\n' % (
+                prog, shlex.quote(log), shlex.quote(shutil.which(prog))))
+            os.chmod("%s/count/%s" % (T, prog), 0o755)
+        put(log, "")
+        p = subprocess.run([sys.executable, ad.__file__, "run", "--once"], timeout=60, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                           env=dict(os.environ, PATH="%s/count:%s" % (T, os.environ["PATH"])))
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+        with open(log) as f:
+            started = f.read().splitlines()
+        self.assertTrue(started, "control: the programs are counted")
+        self.assertLessEqual(len(started), 3, "\n".join(started))
+
     def test_other_kinds_of_lane_do_not_add_programs(self):
         def mixed(group):
             lane(group + "c", "sid-%sc" % group)
