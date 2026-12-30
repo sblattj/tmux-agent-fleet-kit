@@ -129,6 +129,7 @@ untouched "newest still running"
 # ---- answers that can't be trusted, from a local HTTP stub
 cat > "$tmp/stub.py" <<'EOF'
 import http.server, json, subprocess, sys, time
+from loopback_httpd import ThreadingServer  # copied next to this file: no reverse DNS lookup at bind (#367)
 portfile, origin, other = sys.argv[1:4]
 
 
@@ -199,11 +200,12 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send(b"{}", code=404)
 
 
-s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+s = ThreadingServer(("127.0.0.1", 0), H)
 with open(portfile, "w") as f:
     f.write(str(s.server_address[1]))
 s.serve_forever()
 EOF
+cp "$HERE/loopback_httpd.py" "$tmp/"
 python3 -B "$tmp/stub.py" "$tmp/port" "$tmp/origin.git" "$c9" 2>"$tmp/stub.err" & stub_pid=$!
 for _ in $(seq 1 200); do [ -s "$tmp/port" ] && break; sleep 0.05; done
 url=http://127.0.0.1:$(cat "$tmp/port")
