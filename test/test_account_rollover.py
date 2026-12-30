@@ -394,6 +394,28 @@ class Move(Steps):
         self.hooks([fact("DECIDE", "decide")])
         self.assertFalse(ro.holds("DECIDE"))
 
+    def test_dry_run_set_during_a_drain_ends_it(self):
+        self.usage([account("alpha", 98, True), account("beta", 10, False)])
+        self.assertEqual(self.run_step([fact("w1", turn=True)])["phase"], "drain", "control: a drain is running")
+        self.setting('account_rollover = "dry-run"\naccount_dialog = "copy"\n')
+        self.run_step([fact("w1")], t=NOW + 60)
+        st = self.run_step([fact("w1")], t=NOW + 120)
+        self.assertEqual((self.swaps(), st["phase"], ro.holds("w1", t=NOW + 121)), ([], "idle", False))
+
+    def test_dry_run_set_after_the_swap_ends_the_move(self):
+        facts = [fact("w1"), fact("DECIDE", "decide")]
+        moving = {"phase": "moving", "target": "beta", "source": "alpha", "swappedAt": NOW, "done": {},
+                  "order": [["w1", "idle workers"], ["DECIDE", "DECIDE"]]}
+        for mode, handled, phase in (("on", ["w1", "DECIDE"], "done"), ("dry-run", [], "idle")):  # "on" is the control
+            with self.subTest(mode):
+                self.setting('account_rollover = "%s"\naccount_dialog = "copy"\n' % mode)
+                self.handled.clear()
+                ro.save_state(json.loads(json.dumps(moving)))
+                self.assertTrue(ro.holds("w1", t=NOW + 4) and ro.holds("DECIDE", t=NOW + 4))
+                st = self.run_step(facts, t=NOW + 5, handle=lambda n: "copied (a -> b)")
+                self.assertEqual(([n for n, _ in self.handled], st["phase"]), (handled, phase))
+                self.assertFalse(ro.holds("w1", t=NOW + 6) or ro.holds("DECIDE", t=NOW + 6))
+
     def test_the_account_dialog_watcher_skips_a_held_lane(self):
         import fleet_account_dialog as ad
         ro.save_state({"phase": "moving", "swappedAt": NOW, "order": [["DECIDE", "DECIDE"]], "done": {}})

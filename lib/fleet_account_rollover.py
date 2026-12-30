@@ -10,6 +10,7 @@ limit, in order, so no turn is cut and nobody races the limit dialog.
 Setting, roles.toml top level:
   account_rollover = "off"     off (kit default) | dry-run (log the plan once per episode, tell ROUTE, act on nothing) | on
   account_rollover_at = 98     percent (50..100) of the active account's limit that starts a rollover
+  Changing to dry-run or off during a rollover ends it; a login already swapped stays swapped.
 
 Driven by `fleet tick` and the schedule's tick-hooks job (lib/fleet_tick_hooks.py, under its hooks lock). One step per
 run; the state is a small machine in $FLEET_STATE/account-rollover/state.json:
@@ -608,11 +609,12 @@ def step(facts, emit, tell, t=None, handle=None):
     mode, at = settings()
     st = load_state()
     phase = st.get("phase", "idle")
+    if mode != "on" and phase in ("drain", "moving"):  # changed during a rollover: neither mode swaps or presses
+        st.update(phase="idle", order=[], done={})
+        save_state(st)
+        emit("ROLLOVER %s: holds lifted" % mode)
+        return
     if mode == "off":
-        if phase in ("drain", "moving"):
-            st.update(phase="idle", order=[], done={})
-            save_state(st)
-            emit("ROLLOVER off: holds lifted")
         return
     if phase in ("idle", "done"):
         r, why = reading(t)
