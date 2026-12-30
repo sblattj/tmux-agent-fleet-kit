@@ -6,10 +6,10 @@
 
 - `fleet pr-grant resolve-thread KEY THREAD_ID` resolves a review thread (refs #1193). A lane that had handed over one open PR could no longer resolve any thread, not even its own, so a person had to. The command looks the thread up first and resolves it only on the lane's own PR, only when the posting account started the thread and nobody else wrote in it, and only under an active PR grant. Whatever can't be read in full is refused. The plain `gh` call stays refused, and its message now names the command.
 - INBOX, AUTH and OUTBOX can open a call with a recommended option only when `fleet reground` ran in their own lane in the last 60 minutes (fixes #1195). Otherwise the call is refused, nothing is written, and the refusal says what to do: run it, or ask without a recommendation.
-  - A call without a recommendation always goes through. Other lanes, a revised call and the calls the kit opens itself are not checked.
+  - A call without a recommendation always goes through. The check covers a new call that one of these three lanes opens.
   - `fleet reground` now leaves one small file per lane, `$FLEET_STATE/reground/<lane>.json`, with the time and the topic.
   - `reground_check = "off"` in `roles.toml` turns it off.
-  - Two ways to mark the recommended option that were missed now count, in every lane's calls: `keep it (downside: slow) (rec)`, and `(a, rec) keep it` in `fleet decisions ask --options`.
+  - Both `keep it (downside: slow) (rec)` and, in `fleet decisions ask --options`, `(a, rec) keep it` count as a marked recommendation, in every lane's calls.
 - `fleet-goal close <goal.json> --report "<text>"` ends a finished goal with one command (refs #395). It checks that every phase and gate has an entry with evidence and that no call is open, sends the final report once and prints one `GOAL CLOSED` line, which the `/goal` judge takes. If something is missing it names each thing, sends nothing and exits 1.
   - Running it twice, or after the lane sent its full report on this goal, gate lines included, by hand to a desk of its own fleet, sends no second report. If the desk can't be reached, the report waits in its inbox. A goal with no `reportTo` closes without `--report`.
   - A phase or gate you dropped counts when its entry names the answered call: `{"phase": "P2", "dropped": "Q12"}`. The answer must have words in it. It is shown as dropped, never as passed.
