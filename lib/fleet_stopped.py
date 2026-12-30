@@ -172,6 +172,7 @@ def wake(frm, name, entry, sid, pane, error, row, text):
         return True, "inbox line and doorbell"
 
     def still():
+        forget(sid)  # about to type: never by a kept path
         r = stop(sid, error)
         return bool(r) and row_id(r) == row
     why = mesh.not_own_pane(name, dict(entry, pane=pane))  # issue #388

@@ -240,6 +240,49 @@ class Changes(Base):
             self.assertEqual(ad.scan(ad.watches_on()), [("b", "account-dialog: continued")])
         self.assertEqual(len(killed), 1)
 
+    def refused(self):
+        """Lane c's last turn was stopped by the login change: a message is due."""
+        self.path = "%s/home/.claude/projects/p/sid-c.jsonl" % T
+        self.add({"type": "assistant", "uuid": "E1", "isApiErrorMessage": True, "apiError": ad.stopped.LOGIN,
+                  "message": {"model": "<synthetic>"}})
+
+    def add(self, row):
+        with open(self.path, "a") as f:
+            f.write(json.dumps(row) + "\n")
+
+    def test_a_turn_that_went_on_in_the_middle_of_a_pass_gets_no_message(self):
+        self.refused()
+        real, done = ad.still_so, []
+
+        def still_so(name, got, *a):
+            if name == "c" and not done:
+                done.append(self.add({"type": "assistant", "uuid": "R2", "message": {"model": "m"}}))
+            return real(name, got, *a)
+        with mock.patch.object(ad, "still_so", still_so), \
+                mock.patch.object(ad, "_nudge", side_effect=AssertionError("a message to a turn that went on")):
+            self.assertEqual(ad.scan(ad.watches_on()), [])
+        self.assertEqual(len(done), 1)
+
+    def test_a_dialog_opened_after_the_look_keeps_the_gave_up_record(self):
+        ad._save_try("c", {"sid": "sid-c", "pane": self.panes["c"], "gaveUp": "refused"})
+        real, shown = ad._screens, []
+
+        def screens(panes):
+            out = real(panes)
+            if not shown:
+                shown.append(self.show_dialog("c"))
+            return out
+        with mock.patch.object(ad, "_screens", screens):
+            self.assertEqual(ad.scan(ad.watches_on()), [])
+        self.assertTrue(ad.gave_up("c", "sid-c", self.panes["c"]))
+
+    def test_a_failed_process_list_is_asked_for_again(self):
+        real = ad._processes
+        answers = iter([lambda: ""])
+        with mock.patch.object(ad, "_processes", side_effect=lambda: next(answers, real)()) as ps:
+            self.assertEqual(ad.scan(ad.watches_on()), [])
+        self.assertEqual(ps.call_count, 2)
+
     def test_a_dialog_on_the_passs_screen_is_read_again(self):
         with mock.patch.object(ad, "_glimpse", lambda pane: DIALOG):
             self.assertFalse(ad.shows_now("%1", mesh.account_dialog, lambda pane: False))
@@ -306,13 +349,26 @@ class Transcripts(unittest.TestCase):
     def test_a_check_before_an_act_searches_for_the_transcript_again(self):
         self.write(self.reply)
         self.assertIsNone(self.found())
-        other = "%s/home/.claude/projects/0/%s.jsonl" % (T, self.sid)  # a second one, sorting first
-        put(other, self.stop)
-        self.addCleanup(os.remove, other)
-        self.assertIsNone(self.found())
-        ad.still_so("nobody", ({}, self.sid, "%1"))
-        with mock.patch.object(ad.stopped.mesh, "_claude_transcript", lambda sid: other):  # glob's order is the disk's
+        with self.second(self.stop):
+            self.assertIsNone(self.found())
+            ad.still_so("nobody", ({}, self.sid, "%1"))
             self.assertEqual(self.found(), "E1")
+
+    def second(self, text):
+        """A second transcript of the session, which a new search finds first."""
+        other = "%s/home/.claude/projects/0/%s.jsonl" % (T, self.sid)
+        put(other, text)
+        self.addCleanup(os.remove, other)
+        return mock.patch.object(ad.stopped.mesh, "_claude_transcript", lambda sid: other)
+
+    def test_the_check_before_typing_searches_again(self):
+        self.write(self.stop)
+        self.assertEqual(self.found(), "E1")
+        with self.second(self.reply), mock.patch.object(mesh, "not_own_pane", lambda *a: None), \
+                mock.patch.object(mesh, "no_type", lambda entry: False), \
+                mock.patch.object(mesh, "type_wake", lambda pane, text, cli, still: (still(), "asked")):
+            got = ad.stopped.wake("x", "n", {}, self.sid, "%1", ad.stopped.LOGIN, "E1", "go on")
+        self.assertEqual(got, (False, "asked"))
 
     def test_owner_row_near_the_end_and_far_from_it(self):
         own = json.dumps(dict(IDS, type="session-owner")) + "\n"
