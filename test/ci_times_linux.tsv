@@ -770,3 +770,4 @@ test_pr_verdict.py	20.0
 test_pr_resolve_thread.py	45.0
 test_reground_before_rec.py	20.0
 test_goal_close.py	12.0
+test_tick_reads.py	175.0

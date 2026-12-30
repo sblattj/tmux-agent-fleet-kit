@@ -987,7 +987,7 @@ class LastLook(Case):
     def test_a_key_during_the_last_look(self):
         real, n = ic.facts, []
 
-        def slow():
+        def slow(*a):
             n.append(1)
             if len(n) == 3:  # the first look, before the paste, before the Enter
                 self.box.tmux("send-keys", "-t", self.pane, "-l", " wait")
@@ -1001,7 +1001,7 @@ class LastLook(Case):
         for err in (OSError("cannot verify pane ownership"), subprocess.TimeoutExpired("x", 300)):
             real, n = ic.facts, []
 
-            def broken():
+            def broken(*a):
                 n.append(1)
                 if len(n) == 3:
                     raise err

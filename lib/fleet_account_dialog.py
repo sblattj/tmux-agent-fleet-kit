@@ -158,12 +158,13 @@ def pick(how, sid, explicit=False):
     return "fresh" if how == "copy" else how
 
 
-def refusal(sid):
-    """None when the session's account and the signed-in one are both vaulted, else why not (no ids, no names)."""
+def refusal(sid, started=False):
+    """None when the session's account and the signed-in one are both vaulted, else why not (no ids, no names).
+    started: owner.session_owner_ids(sid), from a caller that has read it."""
     v = vault()
     if not v:
         return "no macsub vault to check the accounts against"
-    started, now = owner.session_owner_ids(sid), owner.signed_in_ids()
+    started, now = owner.session_owner_ids(sid) if started is False else started, owner.signed_in_ids()
     if not started:
         return "the session's transcript does not say which account started it"
     if not now:
@@ -175,9 +176,9 @@ def refusal(sid):
     return None
 
 
-def handles(sid):
+def handles(sid, started=False):
     """True when the setting is on and session sid's accounts are both vaulted: fleet tick has nothing to warn about."""
-    return mode() in MODES and refusal(sid) is None
+    return mode() in MODES and refusal(sid, started) is None
 
 
 # ---------------------------------------------------------------- the keys
