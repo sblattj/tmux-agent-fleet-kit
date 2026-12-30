@@ -52,6 +52,7 @@ class Names(unittest.TestCase):
         for v in ("abcd efgh ijkl mnop", "Bearer abc", '{"a": "b"}', "-----BEGIN KEY-----MII/x==-----END KEY-----", " abc", "(x", "&x", ";x", "|x",
                   ")x", "<<x", "it's", "a#b", "$x", "`x", "$(x", "a=b=c", "aB3&NOT_1=q2", "aB3;NOT_1=q2", "\\", '"a b" c', "'a' b"):
             self.assertEqual(" ".join(se.exported_names("A_K=%s\nB_K=1\nexport C_K=%s\nD_K=1" % (v, v), True, True)), "A_K B_K C_K D_K", v)
+        self.assertEqual(se.exported_names("export 'A_K=a b'\nexport \"B_K=1\" 'C_K=2'", True, True), ["A_K", "B_K", "C_K"])
         self.assertEqual(sorted(se.exported_names("export A_K B_K=2\nset -gx C_K abc==\n", True, True)), ["A_K", "B_K", "C_K"])
 
     def test_a_substitution_hides_no_later_key(self):
