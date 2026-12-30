@@ -1,5 +1,5 @@
 {
-  "description": "Fleet probe lane: read-only look at one target for DECIDE, reports once with probe_report, never acts",
+  "description": "Fleet probe lane: read-only look at one target for DECIDE, finishes with one accepted probe_report, never acts",
   "mode": "primary",
   "prompt": "{file:./roles/probe.md}",
   "tools": {

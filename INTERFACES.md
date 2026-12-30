@@ -764,6 +764,9 @@ fleet probe git-grep --id ID --pattern P [--fixed] [--icase] [--ref R] [--path P
 fleet probe git-fetch --id ID [--ref BRANCH]   re-fetch the probe's own clone (upstream, else origin); lists its branches
 fleet probe call tick|status [CALL_ID] [--json]|findings [CALL_ID] [--unopened] [--json]   INBOX's call probes, off unless inboxProbes (#493)
 fleet probe call open FINDING_ID | start ITEM_ID   role decide or the human: show a finding, open its call; start an item the call left unstarted
+fleet probe report --id ID --found|--nothing --summary S   a missing or malformed field is sent back with the reason and
+                                         changes nothing (#1190): a lane that asked needs --answer; with --found each solution
+                                         needs fix, quotes and cost, and a problem probe gives --solutions or '[]' (no fix)
 fleet probe report <id> ... --solutions JSON  up to 3 {fix, quotes, cost}: the call's options become fix 1..N, no, nuke;
                                          a fix N pick forwards one TASK probe:<id> <repo> "fix N for <problem>: <fix>" ... by human:<Qn>
 fleet decisions forward                  forward each task call the desk answered yes with decision_answer (log row by == $FLEET_DECIDE), once
