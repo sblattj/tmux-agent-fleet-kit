@@ -761,7 +761,7 @@ def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_m
         else:
             for to in card["askerOf"].get(i, []):
                 try:
-                    delivery[to] = mesh.deliver(frm, to, mesh.decision_answer_line(i, verbatim, stale, kind))
+                    delivery[to] = mesh.deliver(frm, to, mesh.decision_answer_line(i, verbatim, stale, kind, fields))
                 except (ValueError, OSError) as exc:
                     delivery[to] = "FAILED %s: %s" % (to, exc)
     copied = []
@@ -923,7 +923,7 @@ def _retry_legacy(cid, row):
     delivery = dict(ln["delivery"])
     frm = mesh.answer_sender(ln.get("caller"))
     askers = _uniq(decision_askers(row or {}) + (ln.get("relayedTo") or []))
-    answer = mesh.decision_answer_line(cid, ln.get("verbatim"), ln.get("warning"), ln.get("kind"))
+    answer = mesh.decision_answer_line(cid, ln.get("verbatim"), ln.get("warning"), ln.get("kind"), ln)
     if any(to in fleet_desks_retired.RETIRED for to in askers + list(delivery)):
         fleet_desks_retired.check()  # before the first send, so a refusal leaves nothing half done
     for to in askers:

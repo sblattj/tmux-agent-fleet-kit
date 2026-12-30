@@ -340,7 +340,7 @@ class Wired(unittest.TestCase):
         self.assertEqual(self.rows()[0]["answeredRev"], 2)
         self.assertNotIn("warning", self.log_lines()[-1])
         self.assertEqual(self.log_lines()[-1]["answeredRev"], 2)
-        self.assertIn("[answer Q1] a: cap at 3", self.inbox("lane-a"))
+        self.assertIn("[answer Q1] (given without a terminal) a: cap at 3", self.inbox("lane-a"))
 
     def test_revise_after_answer_is_refused(self):
         self.desk_answer({"id": "Q1", "answer": "a"})

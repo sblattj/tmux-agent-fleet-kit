@@ -7,7 +7,9 @@
 Off (the default, and also when the setting is missing or can't be read): the page types nothing into DECIDE's pane, and
 says so. An answer to a call on the page still goes in: a letter, or your own words for that call.
 On: the page's message box reaches DECIDE too. Single keys, tabs, the word send (alone or with a number) and a line that
-starts with ! stay in DECIDE's own terminal. DECIDE gets one line when you change this. A running page reads it at each request, so nothing restarts.
+starts with ! stay in DECIDE's own terminal. While it is on, DECIDE can't see which ordinary messages came from the page;
+a send line is asked again when the page may have left text in the box. DECIDE gets one line when you change this. A
+running page reads it at each request, so nothing restarts.
 
 What this does not do: a program running as you can edit the setting's file itself. And typing into another lane from
 the page works as before, on or off.

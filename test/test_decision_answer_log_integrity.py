@@ -180,7 +180,7 @@ class AnswerLogIntegrity(unittest.TestCase):
         mesh.t_decision_answer({"id": "Q1", "answer": "b"})
         desk.retry("Q1")
         mesh.retry_pending_decision_deliveries()
-        self.assertEqual(self.inbox(), ["[answer Q1] " + NO])
+        self.assertEqual(self.inbox(), ["[answer Q1] (given without a terminal) " + NO])
         self.assertEqual(mesh.latest_decision_answers()["Q1"]["verbatim"], NO)
         # A brand-new tear after the replacement is a new hold, even with identical bytes.
         with self.log.open("ab") as stream:
@@ -227,7 +227,7 @@ class AnswerLogIntegrity(unittest.TestCase):
         mesh.t_decision_answer({"id": "Q1", "answer": "a"})
         mesh.retry_pending_decision_deliveries()
         desk.retry("Q1")
-        self.assertEqual(self.inbox(), ["[answer Q1] " + YES])
+        self.assertEqual(self.inbox(), ["[answer Q1] (given without a terminal) " + YES])
 
     def test_cli_find_withholds_a_store_answer_instead_of_using_the_desk_copy(self):
         self.seed(logs=record(id="Q1", verbatim=YES, at=ANSWERED) +

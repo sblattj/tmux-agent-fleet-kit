@@ -1167,7 +1167,7 @@ m.retry_decision_delivery({cid!r})
 
         def record_wake(sender, lane, text, entry, *_):
             if text.startswith("[answer "):
-                wakes.append((lane, text))
+                wakes.append((lane, TD.without_note(text)))
             return "stub", True, "ok"
 
         first = open_call("lane-a")

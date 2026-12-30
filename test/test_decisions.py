@@ -109,6 +109,11 @@ def _restore_fixture(snap, state):
         os.chmod(os.path.join(state, rel), snap["dirs"][rel])
 
 
+def without_note(text):
+    """An answer line without the note a pick here gets for having no terminal; test_answers_signed_human.py checks it."""
+    return text.replace("] (given without a terminal) ", "] ", 1).replace("; given without a terminal) ", ") ", 1)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="dectest-")
@@ -225,7 +230,7 @@ class Base(unittest.TestCase):
             return [json.loads(x) for x in f if x.strip()]
 
     def answers_in(self, name):
-        return [m["text"] for m in self.inbox(name) if m["text"].startswith("[answer ")]
+        return [without_note(m["text"]) for m in self.inbox(name) if m["text"].startswith("[answer ")]
 
     def log_lines(self):
         p = os.path.join(self.state, "decisions-log.jsonl")
@@ -577,7 +582,7 @@ class TestSameStateAsDesk(Base):
         latest = {}
         for ln in self.log_lines():
             latest[ln["id"]] = {f: ln.get(f) for f in ("id", "asker", "verbatim", "relayedTo")}
-        inboxes = {n: [m["text"] for m in self.inbox(n)] for n in ("lane-a", "lane-b", "lane-c")}
+        inboxes = {n: [without_note(m["text"]) for m in self.inbox(n)] for n in ("lane-a", "lane-b", "lane-c")}
         return {"rows": rows, "openCalls": ofh, "decisions": decs, "log": latest, "inboxes": inboxes}
 
     def test_ui_pick_and_desk_pane_answer_end_in_the_same_state(self):

@@ -1172,6 +1172,11 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   `pr_grant`, the TASK forward and `watch_repos` ask `fleet_mesh.answer_signed(line, row)`: the desk's name, or `human`
   with a `caller` that is not DECIDE's and equals the store row's `answerCaller`. The name `human` alone is no proof: it
   re-arms no goal (an `[answer Qn]` line does, from any sender) and never stands in for an answer already relayed.
+  When the stored caller of the answer is `no-terminal`, the asker's line reads
+  `[answer Qn] (given without a terminal) <answer>` (`fleet_mesh.given_without_terminal`, one place for every writer of
+  the line). That only informs the asker: whether the answer counts, wakes a lane or re-arms a goal is as before.
+  The kit sends no line for words added to an answer: DECIDE relays those, and writes the same note when their caller
+  is `no-terminal`. A joined call that settles later gets the note when the answer it follows was given that way.
   `human`, `plain-shell` and `unnamed`, in any case, are refused as lane names (`fleet_names.py lane` exits 3).
   `fleet_mesh.py send FROM TO TEXT` takes the desk's name or `human` only from whoever really is that (exit 4).
 - Was this you (issue #1045): an answer or amendment whose caller is `fleet-pane` or `no-terminal` is recorded and
