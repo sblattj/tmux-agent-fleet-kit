@@ -34,7 +34,14 @@ FAKE = textwrap.dedent(r'''
         u = json.load(f)
     a = sys.argv[1:]
     if a[:2] == ["usage", "--json"]:
-        print(json.dumps(u)); sys.exit(0)
+        out = json.dumps(u)
+        if os.path.exists(os.path.join(d, "usage-cut")):
+            out = out[:len(out) // 2]
+        rc = 2 if any(x.get("error") or x.get("cached") or not x.get("usage") for x in u["accounts"]) else 0
+        f = os.path.join(d, "usage-rc")
+        if os.path.exists(f):
+            rc = int(open(f).read())
+        print(out); sys.exit(rc)
     if a[:3] == ["watch", "status", "--json"]:
         j = os.path.join(d, "watch.json")
         if not os.path.exists(j):
@@ -61,6 +68,18 @@ def account(name, weekly, active, fetched=NOW - 60, resets=NOW + 3 * DAY, sessio
     if session is not None:
         u["session"] = {"pct": session, "resetsAt": (NOW + 3600) * 1000}
     return {"name": name, "email": "%s@example.com" % name, "usage": u, "active": active}
+
+
+GONE = "token refresh failed: oauth error invalid_grant (HTTP 400): Refresh token revoked"
+
+
+def unread(name, active=False, error=GONE, weekly=None):
+    """One account macsub could not read live, shaped as `usage --json` gives it: `error`, and the last cached numbers
+    (`cached`) when it has any."""
+    a = {"name": name, "email": "%s@example.com" % name, "active": active, "error": error}
+    if weekly is not None:
+        a.update(usage=account(name, weekly, active)["usage"], cached=True)
+    return a
 
 
 def fact(name, role="worker", turn=False, cli="claude", status="live", alive=True):
@@ -380,6 +399,175 @@ class Move(Steps):
         with mock.patch.object(ad, "entry_of", return_value=({}, "sid", "%1")), \
                 mock.patch.object(ad, "handle", side_effect=AssertionError("pressed a held lane")):
             self.assertEqual(ad._watch_lane("DECIDE"), "none")
+
+
+class Unread(Steps):
+    """Issue: macsub exits 2, with the whole list, when one account could not be read live."""
+
+    def asks(self):
+        return [x for x in self.log("fleet").splitlines() if x.startswith("auth ask")]
+
+    def test_an_expired_spare_does_not_stop_the_rollover(self):
+        self.usage([account("alpha", 98, True), unread("beta", weekly=1), account("gamma", 50, False)])
+        self.run_step([fact("w1")])
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), ["swap gamma"])
+
+    def test_only_an_expired_spare_no_swap_one_ask_and_the_reason(self):
+        self.usage([account("alpha", 99, True), unread("beta", weekly=1)])
+        for _ in range(4):
+            self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), [])
+        self.assertEqual(len(self.asks()), 1, self.asks())
+        self.assertIn("beta", self.asks()[0])
+        self.assertEqual(len(self.told), 1, self.told)
+        self.assertIn("beta: its sign-in expired", self.told[0][1])
+        for verb in ("status", "plan"):
+            self.assertIn("beta: its sign-in expired", self.cli(verb), verb)
+
+    def test_under_the_threshold_the_tick_says_once_that_no_spare_is_usable(self):
+        self.usage([account("alpha", 50, True), unread("beta")])
+        self.run_step([fact("w1")])
+        self.run_step([fact("w1")])
+        said = [x for x in self.out if "no spare account is usable: beta: its sign-in expired" in x]
+        self.assertEqual(len(said), 1, self.out)
+        self.assertEqual(len(self.asks()), 1)
+
+    def test_asked_again_only_after_the_account_worked_in_between(self):
+        dead = [account("alpha", 50, True), unread("beta")]
+        self.usage(dead)
+        self.run_step([])
+        self.usage([account("alpha", 50, True), unread("beta", error="usage request failed (HTTP 429)")])
+        self.run_step([], fresh=True)
+        self.usage(dead)
+        self.run_step([], fresh=True)
+        self.assertEqual(len(self.asks()), 1, "a passing read failure is not the account working")
+        self.usage([account("alpha", 50, True), account("beta", 10, False)])
+        self.run_step([], fresh=True)
+        self.usage(dead)
+        self.run_step([], fresh=True)
+        self.assertEqual(len(self.asks()), 2)
+
+    def test_a_passing_read_failure_asks_nothing_and_is_no_target(self):
+        for err in ("usage request failed (HTTP 429): rate limited", "token refresh failed: fetch failed: ETIMEDOUT"):
+            self.usage([account("alpha", 99, True), unread("beta", error=err, weekly=1)])
+            self.run_step([], fresh=True)
+        self.assertEqual((self.swaps(), self.asks()), ([], []))
+
+    def test_a_401_from_the_usage_endpoint_is_an_expired_sign_in(self):
+        self.usage([account("alpha", 50, True), unread("beta", error="usage request failed (HTTP 401)")])
+        self.run_step([])
+        self.assertEqual(len(self.asks()), 1)
+
+    def test_active_account_expired_starts_no_swap(self):
+        self.usage([unread("alpha", True, weekly=99), account("beta", 10, False)])
+        self.run_step([fact("w1")])
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), [])
+        self.assertEqual(len(self.asks()), 1)
+        self.assertIn("alpha", self.asks()[0])
+        for verb in ("status", "plan"):
+            self.assertIn("alpha (its sign-in expired)", self.cli(verb), verb)
+
+    def test_an_unread_account_is_never_empty_or_full(self):
+        r = ro.normalize({"accounts": [account("alpha", 98, True), unread("beta", weekly=1), unread("gamma", weekly=100),
+                                       unread("delta")]}, NOW)
+        for n in ("beta", "gamma", "delta"):
+            a = r["accounts"][n]
+            self.assertEqual((a["used"], a["left"], a["weekly"], a["session"]), (None, None, None, None), n)
+        self.assertIsNone(ro.pick(r, 98)[0])
+        self.assertNotIn("example.com", json.dumps(r))
+
+    def test_old_numbers_are_no_target(self):
+        self.usage([account("alpha", 99, True), account("beta", 1, False, fetched=NOW - 3600),
+                    account("gamma", 50, False)])
+        self.run_step([])
+        self.assertEqual(self.swaps(), ["swap gamma"])
+
+    def test_other_exit_codes_and_broken_json_are_failed_reads(self):
+        two = [account("alpha", 98, True), account("beta", 10, False)]
+        for name, text, accounts in (("usage-rc", "1", two), ("usage-rc", "3", two), ("usage-cut", "", two),
+                                     ("usage-rc", "2", [])):
+            self.usage(accounts, best="alpha")
+            path = os.path.join(self.mac, name)
+            with open(path, "w") as f:
+                f.write(text)
+            r, why = ro.reading(fresh=True)
+            self.assertIsNone(r, (name, text))
+            self.assertIn("macsub usage --json", why)
+            self.assertIn("rc=%s" % (text or "0"), why)
+            self.run_step([])
+            self.assertEqual(self.swaps(), [])
+            self.assertIn("no swap: macsub usage --json", self.cli("status"))
+            os.remove(path)
+        self.usage(two)
+        self.assertTrue(ro.reading(fresh=True)[0])
+        self.assertNotIn("no swap", self.cli("status"))
+
+    def test_the_cache_of_a_warned_read_holds_no_address_and_keeps_the_reason(self):
+        self.usage([account("alpha", 50, True), unread("beta", error=GONE + " for beta@example.com", weekly=1)])
+        self.assertTrue(ro.reading()[0])
+        with open(os.path.join(self.state, "account-rollover", "usage.json")) as f:
+            text = f.read()
+        self.assertNotIn("example.com", text)
+        self.assertEqual(ro.reading()[0]["accounts"]["beta"]["bad"], "expired")
+
+    def test_a_target_that_expires_during_the_drain_is_not_swapped_to(self):
+        self.usage([account("alpha", 98, True), account("beta", 10, False)])
+        self.run_step([fact("w1", turn=True)])
+        self.usage([account("alpha", 98, True), unread("beta")])
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), [])
+        self.assertEqual(len(self.asks()), 1)
+
+    def test_a_failed_refresh_asks_once_over_many_ticks(self):
+        open(os.path.join(self.mac, "refresh-fails"), "w").close()
+        for _ in range(8):
+            self.run_step([], fresh=True)
+        self.assertEqual((self.swaps(), len(self.asks())), ([], 1))
+
+    def test_dry_run_asks_nothing(self):
+        self.setting('account_rollover = "dry-run"\naccount_dialog = "copy"\n')
+        self.usage([account("alpha", 99, True), unread("beta")])
+        self.run_step([])
+        self.assertEqual(self.asks(), [])
+
+    def test_two_ticks_at_once_give_one_ask(self):
+        with open(os.path.join(self.tmp, "fleet"), "w") as f:  # slow, so the two runs overlap
+            f.write('#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nsleep 1\n' % os.path.join(self.tmp, "fleet.log"))
+        self.usage([account("alpha", 50, True), unread("beta")])
+        env = dict(os.environ, FLEET_ROLLOVER_FACTS=os.path.join(self.tmp, "facts.json"))
+        with open(env["FLEET_ROLLOVER_FACTS"], "w") as f:
+            f.write("[]")
+        ps = [subprocess.Popen([sys.executable, os.path.join(ROOT, "lib", "fleet_account_rollover.py"), "run"], env=env,
+                               stdout=subprocess.DEVNULL) for _ in range(2)]
+        self.assertEqual([p.wait(timeout=60) for p in ps], [0, 0])
+        self.assertEqual(len(self.asks()), 1, self.asks())
+
+    def test_auth_not_running_the_ask_waits_in_its_inbox_once(self):
+        os.environ["FLEET_ROLLOVER_FLEET"] = ""  # the real bin/fleet, on this test's own state: no AUTH lane in it
+        self.usage([account("alpha", 50, True), unread("beta")])
+        with mock.patch.dict(os.environ, {"FLEET_TMUX_SOCKET": "rollover-test-%d" % os.getpid()}):
+            os.environ.pop("TMUX", None)
+            for _ in range(3):
+                self.run_step([], fresh=True)
+        with open(os.path.join(self.state, "auth", "auth-log.jsonl")) as f:
+            rows = [json.loads(x) for x in f]
+        self.assertEqual([r["event"] for r in rows], ["requested"], rows)
+
+    def run_step(self, facts, fresh=False):
+        if fresh:
+            try:
+                os.remove(os.path.join(self.state, "account-rollover", "usage.json"))
+            except OSError:
+                pass
+        return super().run_step(facts)
+
+    def cli(self, verb):
+        buf = io.StringIO()
+        with redirect_stdout(buf), mock.patch.object(ro, "tick_facts", return_value=[]):
+            self.assertEqual(ro.main([verb]), 0)
+        return buf.getvalue()
 
 
 class Cli(Box):

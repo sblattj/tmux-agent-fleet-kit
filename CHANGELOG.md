@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The account rollover still starts when a spare account needs a new sign-in (fixes #1218). `macsub usage --json` exits 2, with the whole account list, when any one account can't be read live, and the kit took that for a failed read: nothing swapped and nothing said why. Such a reading is used now. An account that could not be read, or whose numbers are missing or old, is never a target and never counts as empty or full; with no numbers for the active account nothing starts. AUTH is asked once to sign an expired account in again, and `fleet account-rollover status`, `plan` and the tick say why. Any other exit code, or output that is not the whole list, is still a failed read.
+
 ## v1.0.53 (2026-12-30)
 
 ### Added
