@@ -588,6 +588,33 @@ class Unread(Steps):
         self.run_step([], fresh=True, t=NOW + 60)
         self.assertEqual(self.swaps(), ["swap gamma"])
 
+    def test_two_failed_spares_take_turns_and_old_failures_stop_counting(self):
+        fails = os.path.join(self.mac, "refresh-fails")
+        beta = account("beta", 10, False, resets=NOW + DAY)
+        gamma = account("gamma", 50, False, resets=NOW + 6 * DAY)
+        open(fails, "w").close()
+        for n, spare in enumerate((beta, gamma)):
+            self.usage([account("alpha", 99, True), spare])
+            self.run_step([], fresh=True, t=NOW + n * 60)
+        os.remove(fails)
+        self.usage([account("alpha", 99, True), beta, gamma])
+        self.run_step([], fresh=True, t=NOW + 120)
+        self.assertEqual(self.swaps(), ["swap beta"], "the one that failed longest ago is tried first")
+
+    def test_a_day_old_failed_refresh_does_not_move_a_spare_back(self):
+        fails = os.path.join(self.mac, "refresh-fails")
+        open(fails, "w").close()
+        beta = account("beta", 10, False, resets=NOW + 3 * DAY)
+        self.usage([account("alpha", 99, True), beta])
+        self.run_step([], fresh=True)
+        os.remove(fails)
+        later = NOW + DAY + 60
+        self.usage([account("alpha", 99, True, fetched=later),
+                    account("beta", 10, False, fetched=later, resets=NOW + 3 * DAY),
+                    account("gamma", 50, False, fetched=later, resets=NOW + 6 * DAY)])
+        self.run_step([], fresh=True, t=later)
+        self.assertEqual(self.swaps(), ["swap beta"])
+
     def test_dry_run_sees_a_spare_that_reads_live_again(self):
         open(os.path.join(self.mac, "refresh-fails"), "w").close()
         self.usage([account("alpha", 99, True), account("beta", 10, False)])

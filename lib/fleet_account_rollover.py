@@ -376,10 +376,12 @@ def read_live(names, at):
     _asked(change)
 
 
-def failed_refresh():
-    """Accounts whose token did not refresh and has not since: picked only when no other spare is left."""
+def failed_refresh(t):
+    """{account: when} for tokens that did not refresh in the last day. pick() tries these after the others, the one
+    that failed longest ago first."""
     d = _read_json(os.path.join(_state_dir(), "asked.json"), {})
-    return frozenset(n for n, v in d.items() if v.get("by") == "refresh")
+    return {n: float(v.get("at") or 0) for n, v in d.items()
+            if v.get("by") == "refresh" and t - float(v.get("at") or 0) < 86400}
 
 
 def stuck_refresh():
@@ -437,7 +439,7 @@ def trigger(r, at, st, t):
     return True, "%s at %g%% (threshold %g%%)" % (r["active"], a["used"], at)
 
 
-def pick(r, at, stuck=(), last=()):
+def pick(r, at, stuck=(), last=None):
     """(target or None, why)."""
     if not r:
         return None, "no reading"
@@ -448,7 +450,9 @@ def pick(r, at, stuck=(), last=()):
         skipped = _skipped(r, stuck)
         return None, "no other account has headroom (under %g%% with %d%%+ of its week left)%s" % (
             at, MIN_LEFT, "; " + skipped if skipped else "")
-    cands.sort(key=lambda na: (na[0] in last, na[1].get("resets") or float("inf"), -(na[1].get("left") or 0), na[0]))
+    last = last or {}
+    cands.sort(key=lambda na: (last.get(na[0], 0), na[1].get("resets") or float("inf"), -(na[1].get("left") or 0),
+                               na[0]))
     n, a = cands[0]
     return n, "%s: %g%% used, its week resets soonest of %d with headroom" % (n, a["used"], len(cands))
 
@@ -500,7 +504,7 @@ def plan(facts, at=None, usage_file=None, t=None):
     r, why = reading(t, usage_file)
     go, twhy = trigger(r, at, st, t) if r else (False, why)
     stuck = stuck_refresh()
-    target, pwhy = pick(r, at, stuck, failed_refresh())
+    target, pwhy = pick(r, at, stuck, failed_refresh(t))
     pre = preconditions()
     warn = []
     if macsub_bin() and macsub_watch_on():
@@ -626,7 +630,7 @@ def step(facts, emit, tell, t=None, handle=None):
         ep = _episode(r)
         if st.get("episode") != ep:
             st = {"lastSwapAt": st.get("lastSwapAt"), "episode": ep, "told": []}
-        target, pwhy = pick(r, at, stuck, failed_refresh())
+        target, pwhy = pick(r, at, stuck, failed_refresh(t))
         if not target:
             line = no_swap(r, at, stuck)
             if "noroom" in st.get("told", []) and line and line != st.get("said"):
@@ -709,7 +713,7 @@ def _swap(st, facts, why, busy, emit, tell, t, already=False):
         if ask_signin(target, "refresh", what, t):
             asked = "asked AUTH"
         else:
-            asked = "AUTH was asked before" if target in failed_refresh() else "AUTH could not be asked"
+            asked = "AUTH was asked before" if target in failed_refresh(t) else "AUTH could not be asked"
         st.update(phase="idle")
         _once(st, "refresh", "swap to %s not done: its token did not refresh (rc=%d); %s" % (target, rc, asked), tell,
               emit)
