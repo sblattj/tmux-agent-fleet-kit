@@ -385,7 +385,7 @@ def _pane_claude_session(entry, pane, shared=False):
     if look is None:
         out = _processes()
     else:
-        if look.procs is None:
+        if not look.procs:  # none yet, or ps failed
             look.procs = _processes()
         out = look.procs
     parent = {}
@@ -828,6 +828,7 @@ def _seen(pane):
 def still_so(name, got, find=None):
     """The lane read again right before a step acts on it (issue #388): the new (entry, sid, pane), or None when it is
     not in the pane or the session `got` named any more. Outside scan() `got` was read just now."""
+    stopped.forget(got[1])  # and whatever reads its transcript from here on searches for it again (issue #1210)
     if getattr(_PASS, "look", None) is None:
         return got
     now = (find or entry_of)(name)
@@ -952,6 +953,8 @@ def handle(name, how, only_continue=False, explicit=False):
         if not got:
             return "none"
         e = got[0]
+        if stop and getattr(_PASS, "look", None) is not None and _refused_turn(sid) != stop:
+            return "none"  # the message follows a read of the stop made now, not the look's
     if mesh.lane_parking(name):
         return "busy: the lane is being parked"
     if not already:
@@ -1030,7 +1033,7 @@ def _watch_lane(name):
                 return "none"
         else:
             # someone got it past: a later dialog is a new one
-            if not stopped.stop(sid, stopped.LOGIN) and not _look(pane)[1] and still_so(name, got):
+            if not _shows(pane) and not _look(pane)[1] and still_so(name, got) and not stopped.stop(sid, stopped.LOGIN):
                 _save_try(name, None)
             return "none"
     how = mode()  # read again per lane: off by now, or a file read in the middle of a rewrite, presses nothing (issue #403)

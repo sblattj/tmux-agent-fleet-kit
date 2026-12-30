@@ -104,6 +104,11 @@ def _transcript(sid):
     return p
 
 
+def forget(sid):
+    """Search for the session's transcript again at the next read: what is about to act never reads by a kept path."""
+    _AT.pop((mesh._claude_home(), sid), None)
+
+
 def last_main(sid):
     """The last row of the main conversation in the transcript's last TAIL bytes, or None (issue #1210)."""
     p = _transcript(sid)

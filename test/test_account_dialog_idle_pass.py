@@ -195,17 +195,19 @@ class Changes(Base):
         self.assertEqual(self.pressed, [(self.panes["b"], "sid-b")])
 
     def middle(self, change):
-        """A pass in which lane c changes after the screens were read and before c's turn."""
+        """A pass in which lane c changes after its step has read its row and its screen, before the step acts."""
         self.show_dialog("c")
-        real = ad._watch_lane
+        real, changed = ad._shows, []
 
-        def watch(name):
-            res = real(name)
-            if name == "a":
-                change()
+        def shows(pane):
+            res = real(pane)
+            if pane == self.panes["c"] and not changed:
+                changed.append(change())
             return res
-        with mock.patch.object(ad, "WATCHES", [(ad.FROM, lambda: True, watch)] + ad.WATCHES[1:]):
-            return ad.scan(ad.watches_on())
+        with mock.patch.object(ad, "_shows", shows):
+            out = ad.scan(ad.watches_on())
+        self.assertEqual(len(changed), 1)
+        return out
 
     def test_parked_in_the_middle_of_a_pass(self):
         self.assertEqual(self.middle(lambda: fleet_roster.merge("c", {"status": "parked"})), [])
@@ -228,8 +230,21 @@ class Changes(Base):
 
     def test_a_pane_gone_in_the_middle_does_not_blind_the_others(self):
         self.show_dialog("b")
-        tmux("kill-pane", "-t", self.panes["a"])
-        self.assertEqual(ad.scan(ad.watches_on()), [("b", "account-dialog: continued")])
+        real, killed = ad._screens, []
+
+        def screens(panes):  # after the pass listed its panes, before it reads them: the chain ends at a's
+            if not killed:  # the pass reads the screens again after a lane acts
+                killed.append(tmux("kill-pane", "-t", self.panes["a"]))
+            return real(panes)
+        with mock.patch.object(ad, "_screens", screens):
+            self.assertEqual(ad.scan(ad.watches_on()), [("b", "account-dialog: continued")])
+        self.assertEqual(len(killed), 1)
+
+    def test_a_dialog_on_the_passs_screen_is_read_again(self):
+        with mock.patch.object(ad, "_glimpse", lambda pane: DIALOG):
+            self.assertFalse(ad.shows_now("%1", mesh.account_dialog, lambda pane: False))
+        with mock.patch.object(ad, "_glimpse", lambda pane: "> "):
+            self.assertFalse(ad.shows_now("%1", mesh.account_dialog, lambda pane: self.fail("read again")))
 
 
 class Transcripts(unittest.TestCase):
@@ -248,6 +263,11 @@ class Transcripts(unittest.TestCase):
         then = time.time() - age
         os.utime(self.path, (then, then))
 
+    def later(self):
+        """The clock as if the file had long been still, so that what is read of it is kept."""
+        real = time.time_ns
+        return mock.patch.object(time, "time_ns", lambda: real() + 10 ** 10)
+
     def found(self):
         return (ad.stopped.stop(self.sid, ad.stopped.LOGIN) or {}).get("uuid")
 
@@ -260,12 +280,39 @@ class Transcripts(unittest.TestCase):
             self.assertEqual(ad.stopped.stop(self.sid, ad.stopped.LOGIN), all_rows, len(text))
 
     def test_a_change_is_seen_at_once(self):
+        with self.later():
+            self.write(self.reply)
+            self.assertIsNone(self.found())
+            self.assertIn(self.path, ad.stopped._LAST)
+            with mock.patch.object(ad.stopped, "_end_rows", side_effect=AssertionError("read an unchanged file")):
+                self.assertIsNone(self.found())
+            self.write(self.reply + self.stop, age=30)
+            self.assertEqual(self.found(), "E1")
+            self.write(self.reply + self.stop + self.reply, age=10)
+            self.assertIsNone(self.found())
+
+    def test_owner_ids_follow_a_change_of_a_kept_file(self):
+        rows = [json.dumps(dict(IDS, type="session-owner", accountUuid=who)) + "\n" for who in ("cccc-3", "dddd-4")]
+        with self.later():
+            for i, row in enumerate(rows):
+                self.write("".join(rows[:i + 1]), age=60 - i)
+                self.assertEqual(ad.owner.session_owner_ids(self.sid), ad.owner.ids_of(json.loads(row)))
+                self.assertIn(self.path, ad.owner._OWNERS)
+
+    def test_rows_cut_at_a_chunks_edge(self):
+        with mock.patch.object(ad.stopped, "CHUNK", 64):
+            self.test_the_same_answer_as_reading_every_row()
+
+    def test_a_check_before_an_act_searches_for_the_transcript_again(self):
         self.write(self.reply)
         self.assertIsNone(self.found())
-        self.write(self.reply + self.stop, age=30)
-        self.assertEqual(self.found(), "E1")
-        self.write(self.reply + self.stop + self.reply, age=10)
+        other = "%s/home/.claude/projects/0/%s.jsonl" % (T, self.sid)  # a second one, sorting first
+        put(other, self.stop)
+        self.addCleanup(os.remove, other)
         self.assertIsNone(self.found())
+        ad.still_so("nobody", ({}, self.sid, "%1"))
+        with mock.patch.object(ad.stopped.mesh, "_claude_transcript", lambda sid: other):  # glob's order is the disk's
+            self.assertEqual(self.found(), "E1")
 
     def test_owner_row_near_the_end_and_far_from_it(self):
         own = json.dumps(dict(IDS, type="session-owner")) + "\n"
