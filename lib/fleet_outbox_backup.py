@@ -10,16 +10,18 @@ KEEP newer ones stood at least as long, so the newest KEEP always stay and a bur
 pushes out what stood before it. On top stays, per hour for a day and per day for two weeks, the copy that stood longest.
 Over LIMIT the ones with the most such newer copies go first (the burst), the spaced ones last, and FLOOR are never cut.
 
-Restore joins one copy into the live list; it never swaps the file, and nothing it brings back can be sent without a new
-card and a new typed send. The live row wins. The writes go in this order, and a crash after any of them leaves nothing
-sendable, because each one only takes away or blocks and running it again finishes the work:
+Restore joins one copy into the live list; it never swaps the file, and the live row wins. A restore that has something to
+do closes every open draft, live or from the copy, and lists it; a text still wanted is added again as a new draft. A draft
+is closed only when log.jsonl covers it from its first event and neither the log nor the approvals, live and copy together,
+show a try to send it that isn't settled as not sent. Otherwise it is delivery-unclear, and a person answers.
+The writes go in this order. A crash after any of them leaves nothing sendable without a new card and a new typed send, and
+running it again finishes the work:
   1. the current lists are copied; if that fails, nothing is restored
   2. preview-sequence goes up past every number in the copy, so no old card number is given out again
-  3. approvals.jsonl: rows from the copy come back voided, and every unused approval of a draft that comes back is voided
-  4. holds.json: rows are only added, and a hold that a new row would answer is written down as its own row
-  5. ledger.json, last: open drafts come back without a card and with a new revision, which no approval matches
-A draft that isn't in the live ledger comes back open only when log.jsonl covers it from its first event and neither the
-log nor the approvals show a try to send it that isn't settled as not sent. Otherwise it is delivery-unclear."""
+  3. ledger.json: drafts closed or made unclear, without a card and with a new revision, which no approval matches
+  4. approvals.jsonl: every unused approval is voided, and rows from the copy come back voided
+  5. holds.json: rows are only added, and a hold that a new row would answer is written down as its own row
+It works on the rows as they are on disk, so a list nobody can read doesn't stop it."""
 import contextlib
 import errno
 import hashlib
@@ -310,20 +312,42 @@ def cmd_restore(a):
         if ob.card_caller("restore", "restores a list") != kind:
             raise ob.Fail("restore: this runs no longer in the live DECIDE desk, so it restores nothing")
         live, bad = _live()
+        if a.apply and which != "ledger" and "ledger" in bad:
+            raise ob.Fail("restore: the live ledger can't be read, so no draft can be closed; restore a ledger copy first")
         lines, back, numbers = [], {}, list(_numbers([copy, live]))
         for x in bad:
             lines.append("the live %s list can't be read, so none of its rows count here" % x)
-        writes = {"ledger": _ledger, "approvals": _approvals, "holds": _holds}[which](copy, live, lines, back)
+        ledger, (journal, torn) = ob.living.split_damaged(live["ledger"]), live["approvals"]
+        if a.apply:
+            for m in ledger.values():
+                if ob.snapshot_active(m):
+                    raise ob.Fail("restore: %s is being sent right now; wait for the result" % m["id"])
+        ob.living.finish_not_sent(ledger, journal)  # as every load does
+        reason = "closed by the restore of %s" % a.copy
+        if which == "ledger":
+            back = _ledger(copy, live["ledger"], ledger, lines)
+            unused = {r["id"] for r in journal if not r["used"] and not r.get("voided")}
+            todo = back or any(m.get("droppedReason") == reason and mid in unused for mid, m in ledger.items())
+        elif which == "approvals":
+            todo = _approvals(copy, live, ledger, lines)
+            journal, torn = todo or (journal, torn)
+        else:
+            todo = {r["key"] for r in copy} - {r["key"] for r in live["holds"]}
+        touched = _close(ledger, back, journal, torn, live["holds"], reason, lines, a.apply) if todo else []
+        journal = [r if r["used"] else {**r, "voided": True} for r in journal]
+        holds = _holds(copy, live["holds"], ledger, journal, lines) if which == "holds" else None
         print("%s %s" % ("restoring" if a.apply else "dry run, nothing was changed:", a.copy))
         for line in lines:
             print("  " + line)
-        if not writes:
+        if not todo:
             print("OK nothing to restore: the live list has everything in this copy")
             return 0
         if not a.apply:
             if APPLY:
-                print("To do it: fleet outbox restore %s --apply" % a.copy)
+                print("To do it: fleet outbox restore %s --apply. That closes every open draft and voids every approval not used "
+                      "yet" % a.copy)
             return 0
+        print("Don't stop it half way. If it was stopped, run it again: a second run is safe", flush=True)
         for path in (ob.LEDGER, ob.APPROVALS, ob.hand.path()):
             try:
                 _copy(path, spare=a.copy)
@@ -331,12 +355,11 @@ def cmd_restore(a):
                 raise ob.Fail("restore: the current lists couldn't be copied first (%s), so nothing was restored"
                               % (getattr(e, "strerror", None) or type(e).__name__))
         ob.save_preview_sequence({}, [{"number": n} for n in numbers], allocate=False)
-        for x in ("approvals", "holds"):
-            if x in writes:
-                ob.living.write_private(_paths()[x], writes[x])
-        if "ledger" in writes:
-            ob.save_ledger(writes["ledger"])
-        for m in back.values():
+        ob.save_ledger(ledger)
+        ob.living.write_private(_paths()["approvals"], _dump_approvals(journal, torn))
+        if holds:
+            ob.living.write_private(_paths()["holds"], holds)
+        for m in touched:
             ob.log("restored", m, state=m["state"], copy=a.copy)
     print("OK restored; the lists as they were before are in fleet outbox backups")
     return 0
@@ -358,7 +381,7 @@ def _numbers(x):
 # ---- joining a copy into the live list ----------------------------------------------------------------------
 
 def _dump_approvals(rows, bad):
-    return b"".join(bad) + b"".join(map(ob.approval_record, rows))
+    return b"".join(x if x.endswith(b"\n") else x + b"!\n" for x in bad) + b"".join(map(ob.approval_record, rows))
 
 
 def _event(row):
@@ -366,9 +389,8 @@ def _event(row):
     return json.dumps({k: v for k, v in row.items() if k not in ("voided", "takenOver")}, sort_keys=True)
 
 
-def _approvals(copy, live, lines, back):
+def _approvals(copy, live, ledger, lines):
     (old, old_bad), (now, now_bad) = copy, live["approvals"]
-    ledger = ob.living.split_damaged(live["ledger"])
     known, open_now = {_event(r) for r in now}, {r["approval"] for r in ob.living.unsettled(now)}
     unclear = {mid for mid, m in ledger.items() if m["state"] == ob.UNCLEAR}
     was = {_event(r): r for r in old}
@@ -395,15 +417,12 @@ def _approvals(copy, live, lines, back):
     more = [x for x in more if x not in now_bad]
     if more:
         lines.append("%d damaged line(s) come back too and block sends until fleet outbox repair-approvals" % len(more))
-    if not (added or voided or more):
-        return {}
-    now_bad = [x if x.endswith(b"\n") else x + b"!\n" for x in now_bad]
-    return {"approvals": _dump_approvals(added + kept, more + now_bad)}  # older first: the last row of a card counts
+    # older first: the last row of a card counts
+    return (added + kept, more + now_bad) if added or voided or more else None
 
 
-def _holds(copy, live, lines, back):
-    now, ledger = live["holds"], ob.living.split_damaged(live["ledger"])
-    known, journal = {r["key"] for r in now}, live["approvals"][0]
+def _holds(copy, now, ledger, journal, lines):
+    known = {r["key"] for r in now}
     added = [r for r in copy if r["key"] not in known]
     for r in added:
         lines.append("comes back: hold %s of %s (%s)" % (r["key"], r["id"], r["reason"]))
@@ -411,56 +430,84 @@ def _holds(copy, live, lines, back):
         if r["key"] not in {x["key"] for x in copy}:
             lines.append("only in the live list, stays: hold %s of %s (%s)" % (r["key"], r["id"], r["reason"]))
     if not added:
-        return {}
+        return None
     joined = now + added
     # A hold that only follows from the ledger can end when the record gets a row about the same text: write it down
     after = {r["key"] for r in ob.hand.derived(ledger, joined, journal) + joined}
     held = {(r["id"], r.get("sha")) for r in joined if ob.hand.status(r, ledger.get(r["id"]), journal) == ob.hand.HELD}
     joined += [{k: v for k, v in r.items() if k != "derived"} for r in ob.hand.derived(ledger, now, journal)
                if r["key"] not in after and (r["id"], r["sha"]) not in held]
-    return {"holds": json.dumps(joined, indent=1, sort_keys=True).encode("utf-8")}
+    return json.dumps(joined, indent=1, sort_keys=True).encode("utf-8")
 
 
-def _ledger(copy, live, lines, back):
-    now, copy = live["ledger"], ob.living.split_damaged(copy)
-    ledger = ob.living.split_damaged(now)
-    journal, bad = live["approvals"]
-    history = _history()
+def _ledger(copy, now, ledger, lines):
+    copy, back = ob.living.split_damaged(copy), {}
     for mid in sorted(copy.damaged):
         lines.append("damaged in the copy, left out: %s" % mid)
     for mid, m in sorted(copy.items()):
-        if mid in now:
-            if now[mid] != m:
-                state = now[mid].get("state") if mid in ledger else "damaged"
-                lines.append("differs, the live row stays: %s (%s; in the copy %s)" % (mid, state, m["state"]))
-            continue
-        back[mid] = m
-        state, why = _state(m, ledger, journal, bad, live["holds"], history)
-        if m.get("sendPreview") or state in ob.OPEN:
+        if mid not in now:
+            back[mid] = m
+        elif now[mid] != m:
+            state = now[mid].get("state") if mid in ledger else "damaged"
+            lines.append("differs, the live row stays: %s (%s; in the copy %s)" % (mid, state, m["state"]))
+    for mid in sorted(set(now) - set(copy) - set(copy.damaged)):
+        lines.append("only in the live list, stays: %s (%s)" % (mid, ledger[mid]["state"] if mid in ledger else "damaged"))
+    return back
+
+
+def _close(ledger, back, journal, torn, holds, reason, lines, full):
+    """Close every open draft, or make it a question. full: say chat, topic and text too. Gives the drafts to log."""
+    history, before, touched = _history(), dict(ledger), []
+    ledger.update(back)
+    for mid, m in sorted(ledger.items()):
+        was, again = m["state"], m.get("droppedReason") == reason
+        if mid not in back and not again and (was not in ob.OPEN or m.get("orphan")):
+            continue  # an orphan is text in a chat app's box; sync keeps those rows
+        state, why = (was, (None, None)) if again else _state(m, before, journal, torn, holds, history)
+        if m.get("sendPreview") or was in ob.OPEN:
             ob.living.new_revision(m)
-        if state in ob.OPEN:
+        if state == "dropped" and was in ob.OPEN:
             for k in CARD:
                 m.pop(k, None)
-        if state == ob.UNCLEAR and m["state"] != ob.UNCLEAR:
+            m["droppedReason"] = reason
+        if state == ob.UNCLEAR and was != ob.UNCLEAR:
             m.pop("sendSnapshot", None)
             m.pop("approval", None)
             if why[1]:
                 m["approval"] = why[1]
         if state == ob.UNCLEAR and m.get("approval"):
             m["restoredTry"] = m["approval"]  # what was settled about it since is only known to a person now
-        lines.append("comes back: %s as %s%s" % (mid, state, " (%s)" % why[0] if why[0] else ""))
-        if state != m["state"]:
+        lines.append("%s: %s as %s%s" % ("comes back" if mid in back else "closed before by this restore" if again else
+                                         "live draft", mid, state, " (%s)" % why[0] if why[0] else ""))
+        if state != was:
             ob.set_state(m, state)
-    for mid in sorted(set(now) - set(copy) - set(copy.damaged)):
-        lines.append("only in the live list, stays: %s (%s)" % (mid, ledger[mid]["state"] if mid in ledger else "damaged"))
-    if not back:
-        return {}
-    ledger.update(back)
-    writes, used = {"ledger": ledger}, {r["approval"] for r in journal if r["used"]}
-    if any(r["id"] in back and r["approval"] not in used and not r.get("voided") for r in journal):
-        journal = [{**r, "voided": True} if r["id"] in back and r["approval"] not in used else r for r in journal]
-        writes["approvals"] = _dump_approvals(journal, [x if x.endswith(b"\n") else x + b"!\n" for x in bad])
-    return writes
+        touched.append(m)
+        if full and (again or was in ob.OPEN):
+            lines += _tell(m, was, journal)
+    return touched
+
+
+def _tell(m, was, journal):
+    """The lines a person needs to go on with a draft that was open."""
+    parts = (m.get("merge") or {}).get("parts") or []
+    try:
+        texts = [ob.living.read_part(p) for p in parts] or [ob.hand.local_text(m)]
+    except ob.Fail:
+        texts = [None]
+    out = ["  chat: %s, topic: %s" % tuple(ob.living.plain(str(m.get(k) or "none")) for k in ("chat", "topic"))]
+    for text in texts:
+        shown = "its text isn't in the outbox" if text is None else ob.desk.plain(ob.mask_preview(text)[0], keep="\n\t")[0]
+        out += ["  | " + x for x in shown.split("\n")]
+    if parts or m.get("mergedFrom"):
+        out.append("  it joins more than one text: look in the chat for each of them before you add it again")
+    if was == "staged":
+        out.append("  it may still stand in the chat app's box")
+    if m["state"] == ob.UNCLEAR:
+        n = ob.desk.label(next((r for r in journal if r["approval"] == m.get("approval") and r.get("version")), None)
+                          or m.get("sendPreview") or {})
+        out.append("  look in the chat, then " + ("have DECIDE show its card and type sent %s or not sent %s" % (n, n) if n else
+                   "run fleet outbox mark-sent %s or fleet outbox drop %s in your own shell" % (m["id"], m["id"])))
+    return out
 
 
 def _history():
@@ -507,6 +554,8 @@ def _state(m, ledger, journal, bad, holds, history):
         parts = (host.get("merge") or {}).get("parts", []) + host.get("mergedFrom", [])
         if host["id"] != mid and any(p["id"] == mid for p in parts):
             return ob.UNCLEAR, ("its text went into %s" % host["id"], None)
+    if ob.desk.copied(m) and not any(r["id"] == mid and ob.hand.status(r, m, journal) == ob.hand.HELD for r in holds):
+        return ob.UNCLEAR, ("it was copied by hand and may have been pasted", None)
     events = (history or {}).get(ob.living.log_names(m)[0]) or []
     if history is None or not events or events[0]["event"] not in FIRST:
         return ob.UNCLEAR, ("the log can't show that it wasn't sent", None)
@@ -517,10 +566,7 @@ def _state(m, ledger, journal, bad, holds, history):
                 or e["event"] == "copy" and m.get("copiedAt") and _soon(e.get("at"), m["copiedAt"])):
             continue
         return ob.UNCLEAR, ("the log says %s" % e["event"], e.get("approval") or e.get("attempt"))
-    if [e["event"] for e in events if e["event"] in FIRST | {"update", "verified", "restored", "drop", "dropped"}][-1] in (
-            "drop", "dropped"):
-        return "dropped", ("it was dropped since", None)
-    return "verified" if state == "staged" else state, ("needs a new card", None)
+    return "dropped", (None, None)
 
 
 def add_parsers(sp):

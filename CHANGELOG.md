@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `fleet outbox restore COPY` also shows what a restore would do with the open drafts in the live list: close them, or ask about one that may have gone out. `--apply` is still off in this version (refs #1140).
+- When more than one send of a draft waits for your answer, `not sent N` answers one of them, and its text stays held until the others are answered too (refs #1140). The line it prints says so.
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed

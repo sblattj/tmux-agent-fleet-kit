@@ -2059,7 +2059,7 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 - `repair-approvals`: removes damaged lines from `approvals.jsonl`, voids the unused approvals of the drafts they touch and
   moves those open drafts to `delivery-unclear`.
 - `backups [--json]` (lib/fleet_outbox_backup.py): `{backups: [{copy, list, at, bytes, rows}]}`, rows null for a damaged copy.
-- `restore COPY` (DECIDE or the human): shows what joining the copy into its live list would change; the live row wins. `--apply` is off in this version.
+- `restore COPY` (DECIDE or the human): shows what joining the copy into its live list would change, and what it would do with the open drafts there; otherwise the live row wins. `--apply` is off in this version.
 - `log [--json]`, `config`. Env: FLEET_OUTBOX_TIMEOUT (adapter, 120 s), FLEET_OUTBOX_RELOOK (`sent N`'s pauses in seconds before each further look at the chat while nothing is found, comma-separated, default `2,3,5`, at most 5, each at most 30, empty for one look; every further look ends within 20 s of the start, #753).
 
 ## fleet inbox (lib/fleet_inbox.py, issue #346; the INBOX desk's sources, umbrella #345)

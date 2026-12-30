@@ -1338,8 +1338,13 @@ def settle(mid, this, answer, by, wait=None):
             wait_for(m, other_tries(m, this), named)
             ob.log("sent-earlier-text", m, attempt=this, settledBy=by)
         elif answer == "sent":
-            if any(r["approval"] == this for r in rows):
+            row = next((r for r in rows if r["approval"] == this), None)
+            if row:
                 m["approval"] = this  # the try he answered about, which mark-unsent takes back
+                if other_tries(m, this) and row.get("version") not in (None, (m.get("sendPreview") or {}).get("version")):
+                    # its card too: the number of another open try answers that try's hold
+                    m["sendPreview"] = {"number": row["number"], "letter": ob.desk.tag(row)[len(str(row["number"])):],
+                                        "version": row["version"], "at": row.get("at"), "what": ob.desk.what(m)}
             ob.set_state(m, "sent")
             m.update(sentAt=ob.iso(), sentBy=by, sentProof="confirmed")
             ob.log("sent", m, attempt=this, settledBy=by)
