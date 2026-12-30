@@ -3857,7 +3857,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   - Each new answer keeps how its caller was identified: `answerCaller` on the call, `caller` on its log line and on an
     addendum's line. Values: `decide`, `decide-unverified` (a DECIDE session the roster can't vouch for), `info-pane`, `page`,
     `fleet-pane` (a pane or popup on the fleet's tmux server that is no lane), `terminal`, `no-terminal` (no lane above it,
-    no terminal either). A call answered through a join takes the label of the answer it followed. Older rows have none.
+    no terminal either). A call answered through a join takes the label of the answer it
+    followed. If that answer has none, it takes the one on its log line, or `decide` when that line is signed in the desk's
+    name and has none. Once an answer in the join was changed, a call that is still open takes none through it. Older rows
+    have no label.
   - What it can't stop: a program that runs as the same user can still write these files directly.
     The check catches mistakes and lanes that overstep; it is no wall between programs of one user.
   - Only the settings are checked, as before, for the desk's other commands (`forward`, `snooze`, `topic`, `intake`,
