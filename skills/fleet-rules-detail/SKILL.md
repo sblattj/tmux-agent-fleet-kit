@@ -24,7 +24,7 @@ The fleet operating rules every lane loads at start (`rules/AGENTS.fleet.md`) ar
 - On 1.x no desk babysits PRs: each swept PR gets a lane (PR lanes on: its shared or own PR lane). Only while an old WATCH runs (fleet still on 0.x) does `prSweep.watchBabysits` leave cheap PRs to it; a pr-loop lane then starts only for heavy work (a failing required check or a needs-work review on the human's own PR).
 
 ## Standing desks
-- ROUTE, DECIDE, AUTH, OUTBOX and INBOX follow the box's `roles.toml`: ROUTE and DECIDE never park; others follow `idle_park` (no file or `off`: never); each Claude desk follows `model` (no file: Opus); desk CLI is `[cli] desks` (default Claude). `fleet roles show` lists model and effort defaults.
+- ROUTE, DECIDE, AUTH, OUTBOX and INBOX follow the box's `roles.toml`: ROUTE and DECIDE never park; others follow `idle_park`; each Claude desk follows `model` (no file: Opus); desk CLI is `[cli] desks` (default Claude). `fleet roles show` lists model and effort defaults.
 - `fleet desks up` starts them, DECIDE included (never with a `/goal`): window `deskA` (AUTH top left over ROUTE, DECIDE the right column), `deskB` (INBOX), `deskC` (OUTBOX). The `desks` list may omit any desk but ROUTE and DECIDE.
 
 ## Asking in plain text

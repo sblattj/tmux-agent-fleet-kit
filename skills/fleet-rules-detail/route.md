@@ -33,7 +33,7 @@ ROUTE's role text (`roles/route.md`) and the fleet rules hold the rules. This fi
 - `fleet tick` shows who is due to park. `fleet cleanup` (dry run) finds quiet goal-less workers, orphan windows and processes, dead roster entries; `--apply` acts, archiving the roster first.
 
 ## Moving a lane
-- ROUTE moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, with a new handoff, `--recover` after an interrupted move); goal file and inbox stay.
+- ROUTE moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, with a new handoff); goal file and inbox stay.
 
 ## Desk wakes
 - `fleet roles show` prints the desk settings. AUTH, OUTBOX, INBOX and an old WATCH, LEARN or BROWSE park only with `idle_park` set (no file or `off`: never); an old LISTEN never parks. A desk marked parked with a live pane is just woken and set live.

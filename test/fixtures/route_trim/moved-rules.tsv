@@ -49,7 +49,6 @@ old_line	old_phrase	to_file	phrase
 12	`fleet move NAME --cli CLI --dry-run`: can a parked tmux worker move CLI;	roles/route.md	`--dry-run` first
 12	apply once parked; `--back` resumes the previous session with a new handoff;	roles/route.md	`fleet move NAME --cli CLI` moves a tmux worker to another CLI, only once it is parked
 12	apply once parked; `--back` resumes the previous session with a new handoff;	skills/fleet-rules-detail/route.md	`--back` back to the previous session after parking, with a new handoff
-12	`--recover` after an interrupted move.	skills/fleet-rules-detail/route.md	`--recover` after an interrupted move
 12	Bad fleet tmux server (macOS: lanes lost local-network access):	roles/route.md	Bad fleet tmux server (macOS: lanes lost local-network access)
 12	`fleet tmux-socket restart --dry-run` shows the plan;	roles/route.md	`fleet tmux-socket restart --dry-run` shows the plan
 12	the human runs `--apply` in a plain terminal and types `restart`.	roles/route.md	the human runs `--apply` in a plain terminal and types `restart`

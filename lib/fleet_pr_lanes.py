@@ -835,8 +835,7 @@ def dedicated_doc(key, row, lane):
         + doc["phases"][0]["title"])
     doc["phases"][-1]["title"] = (
         "Before you sleep, save what only you know with `fleet pr-lanes note %s --text-file F`. When the code work is "
-        "pushed and no failing check or needs-work review is left, run `fleet pr-lanes return %s --worktree DIR`; a "
-        "refusal that says this role uses dedicated lanes means you keep the PR. " % (key, key)
+        "pushed and no failing check or needs-work review is left, run `fleet pr-lanes return %s --worktree DIR`. " % (key, key)
         + doc["phases"][-1]["title"])
     for p in doc["phases"]:
         if p["id"] == "P4-decide":

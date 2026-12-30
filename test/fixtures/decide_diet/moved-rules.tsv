@@ -29,7 +29,7 @@ rules/AGENTS.fleet.md	roles/route.md	moved	No park with an unread inbox message 
 rules/AGENTS.fleet.md	roles/route.codex.toml	moved	No park with an unread inbox message under 1 hour old, or a background command running in a Claude worker (`keep-shell`).	
 rules/AGENTS.fleet.md	roles/route.md	trimmed	A goal-less worker (`orchestrator-decides`) is parked or kept only by	
 rules/AGENTS.fleet.md	roles/route.codex.toml	trimmed	A goal-less worker (`orchestrator-decides`) is parked or kept only by	
-rules/AGENTS.fleet.md	skills/fleet-rules-detail/route.md	moved	moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, with a new handoff, `--recover` after an interrupted move); goal file and inbox stay.	
+rules/AGENTS.fleet.md	skills/fleet-rules-detail/route.md	moved	moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, with a new handoff); goal file and inbox stay.	
 rules/AGENTS.fleet.md	roles/route.md	moved	A parked lane keeps its roster entry and session.	
 rules/AGENTS.fleet.md	roles/route.codex.toml	moved	A parked lane keeps its roster entry and session.	
 rules/AGENTS.fleet.md	roles/route.md	moved	resumes the same session id; `--fresh` (from a handoff) only with a reason: context too big, transcript missing, or stale.	

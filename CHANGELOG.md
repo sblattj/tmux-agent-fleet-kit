@@ -9,6 +9,7 @@
   - A report is sent back with the reason when `found` is not yes or no, the summary is empty, a lane is waiting and there is no answer, or a fix lacks its line, a quote or a cost. A problem probe that found something gives fixes, or `[]` for no fix.
   - A refused report changes nothing and may be sent again. A probe that found nothing needs no quotes and no fixes.
   - `fleet probe report` now needs `--summary`.
+- Some role texts and skills are a little shorter (refs #1197), about 270 tokens in all. Most of it is in text a session reads only when it needs it. In made-up situations played with the old and the new text, no desk and no worker lane did worse.
 
 ### Fixed
 
