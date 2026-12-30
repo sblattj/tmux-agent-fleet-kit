@@ -100,6 +100,9 @@ class FakeOpenCode:
         return [p[1] for p in self.posts if p[0] == sid]
 
 
+NO_TERMINAL_WAIT = 30  # seconds, as FLEET_PANE_RETRY
+
+
 class Box:
     def __init__(self):
         self.root = tempfile.mkdtemp(prefix="cloop.")
@@ -131,7 +134,12 @@ class Box:
         shutil.rmtree(self.root, ignore_errors=True)
 
     def tmux(self, *a):
-        p = subprocess.run(["tmux", "-L", self.sock] + list(a), env=self.env, capture_output=True, text=True)
+        end = time.time() + NO_TERMINAL_WAIT
+        while True:
+            p = subprocess.run(["tmux", "-L", self.sock] + list(a), env=self.env, capture_output=True, text=True)
+            if not p.returncode or "fork failed" not in p.stderr or time.time() > end:
+                break
+            time.sleep(0.5)  # the machine has no free terminal right now: the kit's own launches wait for one too
         if p.returncode:
             raise AssertionError("tmux %s: exit %d: %s" % (" ".join(a), p.returncode, p.stderr.strip()))
         return p.stdout.strip()
@@ -154,6 +162,14 @@ class Box:
                         "port": self.oc.port if cli == "opencode" else None, "dir": self.work, "model": "local/m",
                         "pid": None, "status": "live", "at": "2026-01-01T00:00:00Z"}, **extra)
         self.put_roster(r)
+
+    def drop(self, name):
+        """Take a lane that did not come up out of the fleet, so what a test does next is not about it."""
+        r = self.roster()
+        pane = r.pop(name, {}).get("pane")
+        self.put_roster(r)
+        if pane:
+            subprocess.run(["tmux", "-L", self.sock, "kill-pane", "-t", pane], env=self.env, capture_output=True)
 
     def oc_lane(self, name, messages, halts=True, **extra):
         sid = "ses_" + name

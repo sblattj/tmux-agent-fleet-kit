@@ -25,6 +25,7 @@ if [ -e "$FLEET_STATE" ]; then echo "FAIL $FLEET_STATE is there already"; exit 1
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$FLEET_CONFIG_DIR" "$W" "$T/bin"
 . "$HERE/reap_run_procs.sh"
+STEP_TOTAL=${STEP_TOTAL:-1450}  # under this file's 1500 s in ci_caps.tsv
 . "$HERE/step_watch.sh"  # prints each step with its time, and says where a stuck one was
 cleanup() {
   local rc=$?

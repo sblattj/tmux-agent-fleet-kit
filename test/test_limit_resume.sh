@@ -23,7 +23,7 @@ G=$T/lim-goal.goal.json
 out=$("$FLEET" launch --dir "$W" lim-goal goal "$T/lim-goal.txt" 2>&1)
 t "B: a goal lane launches on a working account" until_ok 40 nturns lim-goal 1 || echo "$out"
 rm -f "$LIM_STUB/lim-goal.turns"
-block a 30
+block a 600  # far past the checks below on any machine; section C ends it
 tm send-keys -t "$(pane lim-goal)" -l "next item"; tm send-keys -t "$(pane lim-goal)" Enter  # its next turn hits the limit
 lane lim-plain >/dev/null
 touch "$LIM_STUB/lim-nodlg.nodialog"; lane lim-nodlg >/dev/null
@@ -38,7 +38,18 @@ t "B: Claude's own continue is off in a lane, its role settings stay" own_off li
 t "B: and in a desk" own_off AUTH auth
 settle 3
 t "B: nothing is sent while the limit is on" bash -c '[ -z "$1" ]' _ "$(keys lim-goal)$(keys lim-plain)$(keys AUTH)$(turns lim-nodlg)"
+# the limit ends when the test says so: the login works again, and the reset time the watcher reads in each transcript is now
 unblock a
+t "C: the limit ends" python3 - "$FLEET_CLAUDE_HOME/projects/slug" <<'PY'
+import glob, re, sys, time
+n = 0
+for p in glob.glob(sys.argv[1] + "/*.jsonl"):
+    with open(p, "r+b") as f:
+        for m in reversed(list(re.finditer(rb'"resetsAt": (\d{10})\b', f.read()))):
+            if int(m[1]) > time.time() + 60:  # not the short limit of section A
+                f.seek(m.start(1)); f.write(b"%d" % time.time()); n += 1
+assert n == 4, n
+PY
 for n in lim-goal lim-plain lim-nodlg AUTH; do t "C: $n goes on by itself" until_ok 240 nturns "$n" 1; done
 for n in lim-goal lim-plain AUTH; do t "C: $n: one Esc, nothing picked, nothing lost" test "$(keys "$n")" = "esc "; done
 for n in lim-goal lim-plain lim-nodlg AUTH; do t "C: $n is told to check the real state first" checks_first "$n" || turns "$n"; done

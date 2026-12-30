@@ -44,6 +44,8 @@ JOB_FILES = ("state/tick-hooks.lock", "state/hold-recheck.lock", "state/hold-rec
 # Its hooks-only tick also runs the approval-dialog check (#370), whose first run makes state/approval-dialog/ and its
 # lock and may write an episode file there; only an `added` line is runtime (#804).
 JOB_DIRS += ("state/approval-dialog",)
+# Its first tick also makes the decisions desk's intake lock and the tick's saved lane and folder lists (#1204).
+JOB_DIRS += ("state/decide", "state/tick-cache")
 
 
 def schedule_runtime(line):

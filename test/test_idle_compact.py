@@ -111,8 +111,12 @@ class Case(unittest.TestCase):
             fh.write("exec python3 '%s' %s '%s'\n" % (COMPACTOR, stub or cli, f))
         os.replace(script + ".new", script)  # the pane's first bash may not have read it yet: an emptied file ends the pane
         pane = self.box.roster()[name]["pane"]
-        self.box.tmux("respawn-pane", "-k", "-t", pane, "bash '%s'" % script)
-        self.wait(lambda: ">" in self.box.tmux("capture-pane", "-p", "-t", pane), "the stub's prompt")
+        try:
+            self.box.tmux("respawn-pane", "-k", "-t", pane, "bash '%s'" % script)
+            self.wait(lambda: ">" in self.box.tmux("capture-pane", "-p", "-t", pane), "the stub's prompt")
+        except AssertionError:
+            self.box.drop(name)  # the steps of one test share a fleet: a lane that never came up is not theirs
+            raise
         if cli == "claude":
             self.status(sid, "idle", ago)
         return f

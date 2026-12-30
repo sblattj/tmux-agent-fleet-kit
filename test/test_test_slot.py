@@ -657,6 +657,11 @@ main.__file__ = path
 exec(code, main.__dict__)
 """
 
+    def set_load(self, root, load):
+        """The runner may read the file at any moment, so it never sees a half-written one."""
+        (root / "load.new").write_text(str(load))
+        os.replace(root / "load.new", root / "load")
+
     def start(self, load, *args, names=20, **extra):
         root = Path(self.dir())
         (root / "test").mkdir()
@@ -667,7 +672,7 @@ exec(code, main.__dict__)
         shutil.copy(Path(HERE).parent / "lib" / "fleet_state_guard.py", root / "lib")
         shutil.copy(Path(HERE) / "run_all.py", root / "test")
         (root / "driver.py").write_text(self.DRIVER)
-        (root / "load").write_text(str(load))
+        self.set_load(root, load)
         for i in range(names):
             (root / "test" / f"test_p{i:02}.sh").write_text(
                 f'touch "$UP/{i}"\nuntil [ -e "$UP/go" ] || [ -e "$UP/go{i}" ]; do [ "$SECONDS" -lt 60 ] || exit 1; sleep 0.05; done\n'
@@ -696,7 +701,7 @@ exec(code, main.__dict__)
         self.assertTrue(wait_for(lambda: up() >= 4, 40), log.read_text())
         time.sleep(1)  # a minute on its clock: a fifth test would have started
         self.assertEqual(up(), 4, log.read_text())
-        (root / "load").write_text("3")
+        self.set_load(root, 3)
         self.assertTrue(wait_for(lambda: up() >= 8), "no test ended, and there is room again\n" + log.read_text())
         time.sleep(1)
         self.assertEqual(up(), 8, "-j 16 still means 8\n" + log.read_text())

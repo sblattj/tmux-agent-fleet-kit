@@ -16,10 +16,10 @@ import tempfile
 import threading
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [os.path.join(ROOT, "test"), os.path.join(ROOT, "lib")]
 import loopback_httpd  # noqa: E402
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FA = os.path.join(ROOT, "bin", "fleet-auth")
 FIX = os.path.join(ROOT, "test", "fixtures", "githost")
 STEP = os.path.join(FIX, "fake_step")

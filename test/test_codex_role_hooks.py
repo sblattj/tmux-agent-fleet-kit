@@ -19,6 +19,7 @@ Run: python3 -m unittest test/test_codex_role_hooks.py
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,22 @@ def hook_verdict(role, payload):
         return "allow"
     out = json.loads(r.stdout)["hookSpecificOutput"]
     return "deny" if out.get("permissionDecision") == "deny" else "allow"
+
+
+def children_cpu():
+    """The processor time of the programs this test started and that ended."""
+    t = os.times()
+    return t.children_user + t.children_system
+
+
+def one_unit():
+    """The processor time this machine needs for a fixed piece of the work the guard does: a slow text search."""
+    text, runs = "x" * 20000, []
+    for _ in range(3):
+        began = time.process_time()
+        re.search("x+y", text)
+        runs.append(time.process_time() - began)
+    return min(runs)
 
 
 def bash(role, command):
@@ -134,12 +151,15 @@ class GuardHook(unittest.TestCase):
                         self.check(r, c, want)
 
     def test_a_long_word_and_an_odd_loop_name_get_the_same_answer_in_time(self):
+        # Measured against this machine's own speed, so a slow or busy one passes too: about 40 units are normal.
+        unit = one_unit()
+        limit = 160 * unit
         for r in ("worker", "lane"):
             for word in ("0a" * 40000, "x-" * 40000):
-                began = time.monotonic()
+                began = children_cpu()
                 self.check(r, "cat > f <<'EOF'\n%s\nEOF\ntmux kill-server" % word, "deny")
                 self.check(r, "cat > f <<'EOF'\n%s\nEOF\nls" % word, "allow")
-                self.assertLess(time.monotonic() - began, 10)
+                self.assertLess(children_cpu() - began, limit, "one unit here is %.2f s" % unit)
             for name in ("i[", "a+", "(", "1"):
                 with self.subTest(role=r, name=name):
                     self.check(r, "tmux kill-server; for %s in a b; do ls; done" % name, "deny")
