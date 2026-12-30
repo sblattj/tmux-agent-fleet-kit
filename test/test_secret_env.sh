@@ -95,8 +95,8 @@ end() { env -u TMUX tmux -L "$FLEET_TMUX_SOCKET" kill-window -t "=$FLEET_TMUX_SE
 # ---- (1) no table: as before
 rm -f "$FLEET_CONFIG_DIR/roles.toml"
 base=$("$FLEET" launch --dry-run --cli codex --dir "$T/plain" SECDRY prompt "$T/p.txt" 2>&1)
-up=${T%/*}; base=${base//$up/}  # run_all.py puts this file's name in the temp dir's
-t "no table: the lane script says nothing of secrets" no grep -qi secret <<< "$base"
+up=${T%/*}; said=${base//$up/}  # run_all.py puts this file's name in the temp dir's
+t "no table: the lane script says nothing of secrets" no grep -qi secret <<< "$said"
 run SECOLD --cli codex
 t "no table: the lane's shells load the keys, as before" eval 'has bash-lc SECTEST_B'
 end SECOLD
