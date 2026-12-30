@@ -38,6 +38,11 @@ def alive(pid):
     return bool(st) and not st.startswith("Z")
 
 
+def desk_line(rid, service, lane):
+    return ("AUTH %s wrong account: the %s sign-in for %s did not land on the expected account "
+            "(details: fleet auth log)" % (rid, service, lane))
+
+
 class McpLoginCase(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.mkdtemp(prefix="mcptest.")
@@ -261,6 +266,50 @@ class McpLoginCase(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("held the authorize URL; discarded unread", out)
         self.assert_clean()
+
+    # ------------------------------------------------------------ DECIDE hears of a wrong account (#1194)
+
+    def desk(self):
+        rows = read_jsonl(os.path.join(self.t, "state", "inbox", "DECIDE.jsonl"))
+        return [r["text"] for r in rows if not r["text"].startswith("AUTH heads-up:")]
+
+    def test_another_account_is_told_to_the_desk(self):
+        rc, out = self.run_fa("mcp-login", "acme", FAKE_HOOK_MODE="mismatch")
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "acme", "human")])
+
+    def test_a_sign_in_ended_by_someone_else_still_exits_3_and_tells_the_desk(self):
+        self.write_helpers({"hook": ["sh", "-c", '[ "$1" != consent ] || "%s" end A1 --result cancelled >&2; '
+                                     'exec "%s" "$@"' % (FA, os.path.join(FIX, "fake_hook")), "sh"]})
+        rc, out = self.run_fa("mcp-login", "acme", FAKE_HOOK_MODE="mismatch")
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "acme", "human")])
+
+    def test_a_sign_in_that_could_not_be_ended_says_so(self):
+        rc, out = self.run_fa("mcp-login", "acme", FAKE_HOOK_MODE="mismatch")
+        self.assertNotIn("was not ended", out)
+        self.write_helpers({"hook": ["sh", "-c", '[ "$1" != consent ] || "%s" end A3 --result cancelled >&2; '
+                                     'exec "%s" "$@"' % (FA, os.path.join(FIX, "fake_hook")), "sh"]})
+        rc, out = self.run_fa("mcp-login", "acme", FAKE_HOOK_MODE="mismatch")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("sign-in A3 was not ended here: sign-in A3 already ended", out)
+
+    def test_a_failed_step_or_verify_tells_the_desk_nothing(self):
+        rc, out = self.run_fa("mcp-login", "acme", FAKE_HOOK_MODE="fail")
+        self.assertEqual(rc, 1, out)
+        self.write_helpers({"verify": ["false"]})
+        rc, out = self.run_fa("mcp-login", "acme")
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [])
+
+    def test_an_unwritable_desk_inbox_keeps_the_result_and_says_so(self):
+        box = os.path.join(self.t, "state", "inbox", "DECIDE.jsonl")
+        self.write_helpers({"hook": ["sh", "-c", '[ -d "%s" ] || { rm -f "%s"; mkdir "%s"; }; exec "%s" "$@"'
+                                     % (box, box, box, os.path.join(FIX, "fake_hook")), "sh"]})
+        rc, out = self.run_fa("mcp-login", "acme", FAKE_HOOK_MODE="mismatch")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("DECIDE was not told", out)
+        self.assertEqual(self.rows("mcp-login")[-1]["result"], "mismatch")
 
     # ------------------------------------------------------------ refusals before anything starts
 

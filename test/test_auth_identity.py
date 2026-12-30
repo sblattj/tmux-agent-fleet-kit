@@ -314,6 +314,11 @@ class IdentityCase(unittest.TestCase):
         return out
 
 
+def desk_line(rid, service, lane):
+    return ("AUTH %s wrong account: the %s sign-in for %s did not land on the expected account "
+            "(details: fleet auth log)" % (rid, service, lane))
+
+
 class TestGitHost(IdentityCase):
     def setUp(self):
         super().setUp()
@@ -616,6 +621,96 @@ class TestVerifiedByTheCaller(IdentityCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         e = self.ended()
         self.assertEqual((e["result"], e["identityMatch"], e["identity"]), ("ok", "match", "exa***@example.test"))
+
+
+class TestDeskToldOfAWrongAccount(IdentityCase):
+    """#1194: the kit itself tells DECIDE, once, when `end` finds another account."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_map([{"site": "git.example.test", "kind": "git-host", "expect": "example-user"}])
+        self.set_who("other-user")
+
+    def desk(self):
+        return [t for t in self.lane_texts("DECIDE") if not t.startswith("AUTH heads-up:")]
+
+    def test_one_line_naming_the_service_and_the_lane_and_nothing_else(self):
+        self.begin("--site", "git.example.test", what="sign-in as someone@example.com")
+        rc, out = self.run_fa("end", "A1", "--result", "ok")
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "git.example.test", "W1")])
+        rc, out = self.run_fa("end", "A1", "--result", "ok")  # a retried end
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.desk()), 1)
+
+    def test_an_unread_identity_says_nothing_and_the_retried_end_says_it_once(self):
+        self.begin("--site", "git.example.test")
+        self.set_who("")
+        rc, out = self.run_fa("end", "A1", "--result", "ok")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.desk(), [])
+        self.set_who("other-user")
+        rc, out = self.run_fa("end", "A1", "--result", "ok")
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "git.example.test", "W1")])
+
+    def test_a_second_try_for_the_same_ask_adds_no_second_line(self):
+        rc, out = self.run_fa("ask", "--what", "git token expired", role="worker", name="W1")
+        self.assertEqual(rc, 0, out)
+        for rid in ("A1", "A1"):
+            self.begin("--site", "git.example.test", "--ask", rid)
+            started = [r["id"] for r in self.log() if r["event"] == "started"][-1]
+            rc, out = self.run_fa("end", started, "--result", "ok")
+            self.assertEqual(rc, 4, out)
+        self.assertEqual(len(self.desk()), 1, self.desk())
+
+    def test_a_sign_in_the_human_asked_for_is_told_too(self):
+        rc, out = self.run_fa("begin", "--what", "git host sign-in", "--site", "git.example.test")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_fa("end", "A1", "--result", "ok")
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "git.example.test", "human")])
+
+    def test_an_address_given_as_the_asking_lane_stays_out_of_the_line(self):
+        rc, out = self.run_fa("begin", "--what", "git host sign-in", "--site", "git.example.test", "--for",
+                              "someone@example.com")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_fa("end", "A1", "--result", "ok")
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [desk_line("A1", "git.example.test", "an unnamed lane")])
+        rows = read_jsonl(os.path.join(self.st, "inbox", "DECIDE.jsonl"))
+        self.assertNotIn("@", json.dumps([r for r in rows if "wrong account" in r["text"]]))  # the id too
+
+    def test_the_desk_as_the_asking_lane_hears_only_that_line_once_per_ask(self):
+        rc, out = self.run_fa("ask", "--what", "git token expired", role="worker", name="DECIDE")
+        self.assertEqual(rc, 0, out)
+        for _ in range(2):
+            rc, out = self.run_fa("begin", "--what", "sign-in as someone@example.com", "--site", "git.example.test",
+                                  "--ask", "A1")
+            self.assertEqual(rc, 0, out)
+            started = [r["id"] for r in self.log() if r["event"] == "started"]
+            rc, out = self.run_fa("end", started[-1], "--result", "ok")
+            self.assertEqual(rc, 4, out)
+        self.assertEqual(self.desk(), [desk_line(started[0], "git.example.test", "DECIDE")])
+
+    def test_failed_and_cancelled_ends_send_nothing(self):
+        for rid, result in (("A1", "failed"), ("A2", "cancelled")):
+            self.begin("--site", "git.example.test")
+            rc, out = self.run_fa("end", rid, "--result", result)
+            self.assertEqual(rc, 0, out)
+        self.assertEqual(self.desk(), [])
+
+    def test_an_unwritable_desk_inbox_keeps_the_result_and_says_so(self):
+        self.begin("--site", "git.example.test")
+        box = os.path.join(self.st, "inbox", "DECIDE.jsonl")
+        os.unlink(box)
+        os.mkdir(box)
+        rc, out = self.run_fa("end", "A1", "--result", "ok")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("DECIDE was not told", out)
+        self.assertEqual(self.ended()["result"], "wrong-account")
+        self.assertIsNone(self.slot())
+        self.assertIn("AUTH A1 wrong-account", self.lane_texts()[-1])
 
 
 if __name__ == "__main__":

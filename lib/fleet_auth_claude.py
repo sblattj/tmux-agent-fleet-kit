@@ -638,6 +638,7 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
     result, note, rc = "failed", "", 1
     typed = False
     code = None
+    wrong = False  # another account was read: DECIDE hears of it (#1194)
 
     def ended(note):
         return _with_said(note, cli) if "claude auth login ended early" in note else note
@@ -682,7 +683,12 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
                     else "no account confirmed, expected %s; nothing authorized: %s" % (
                         want, w.get("reason") or "no readable 'Logged in as'")
                 _log("claude-login", step="whoami", result="mismatch", note=note, sign_in=row["id"])
-                rc = 3
+                # no account read (or one masked with dots) is a failed step; a whole other address too short to parse
+                # is still another account
+                shown = _address(w.get("loggedInAs")) if page else None
+                dots = shown and re.search(r"\.\.|…", shown.group(1))
+                masked = bool(dots) and dots.start() < 3  # a mask further on leaves the account readable
+                rc, wrong = 3, (bool(page) and not masked) or other_full_address(w.get("loggedInAs"), email)
                 return 3, {"result": "mismatch", "reason": note}
             a = _step(argv, "authorize", dict(env, FLEET_AUTH_CODE_FILE=code_file,
                                               FLEET_AUTH_CLAUDE_ACCOUNT="%s@%s" % page,
@@ -727,7 +733,7 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
             note = "signed in, but as %s in %s organization; expected %s in the expected one. Put it right by hand" % (
                 mask(email2), "the expected" if org2 == org else "another", want)
             _log("claude-login", step="verify", result="account-changed", note=note, sign_in=row["id"])
-            rc = 4
+            rc, wrong = 4, bool(email2)  # a config that can't be read names no account
             return 4, {"result": "account-changed", "reason": note}
         result, rc = "ok", 0
         note = "signed in as %s, organization as expected" % want
@@ -757,5 +763,7 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
                   verified={"identity": email, "identityMatch": "match", "site": "claude"} if rc == 0 else None)
         except A.Refused:  # someone ended it already: the result above still stands
             pass
+        if wrong:
+            A.tell_desk_wrong_account(row["id"], "claude", row["for"], row.get("ask"), changed=rc == 4)
         for sig, was in caught.items():
             signal.signal(sig, was)

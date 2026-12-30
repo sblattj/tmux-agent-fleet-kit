@@ -59,6 +59,11 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    `identity` and `identityMatch: match`; another account ends the sign-in as `wrong-account` (handle only, exit 4,
    the lane told not to use the session); no expected account logs ok with `identityMatch: unverified`, said plainly;
    a configured site whose whoami gives no answer is refused and keeps the slot. `lib/fleet_auth_identity.py`.
+   A wrong account also sends DECIDE one line with the service and the asking lane only (#1194), from `end`, from
+   `claude-login` (another account was read, at exit 3 or 4) and from `mcp-login` (exit 3): once per service, lane and
+   ask (a `claude-login` that then exits 4 is told once more), and if DECIDE's inbox can't be written the result
+   stands and the output says so. A lane name holding `@` is written as `an unnamed lane`. DECIDE as the asking lane
+   gets this line in place of `end`'s result message.
 6. **Numbers, big and logged.** The moment a sign-in page shows a number to match, AUTH runs `fleet auth number NN`:
    the number prints as a block banner in AUTH's pane, which sits right beside DECIDE so the human reads it while
    their phone asks for it, and a `number-shown` row (time, sign-in, who asked) goes in the log. Every number shown
