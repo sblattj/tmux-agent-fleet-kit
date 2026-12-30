@@ -42,6 +42,8 @@ q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 { printf 'export SECTEST_A=%s\n' "$(q "$VA")"; printf 'export SECTEST_B=%s SECTEST_C=%s\nexport SECTEST_KEEP=words\n' "$VB" "$VC"; } > "$T/keys.sh"
 for f in .zshrc .zprofile .bash_profile .bashrc userenv.sh; do printf '. %s\n' "$T/keys.sh" > "$HOME/$f"; done
 export CLAUDE_ENV_FILE=$HOME/userenv.sh
+# Ubuntu's /etc/zsh/zshrc runs compinit, which asks on the terminal when a zsh folder is writable by all (GitHub's runner)
+echo 'skip_global_compinit=1' > "$HOME/.zshenv"
 
 # the stub every CLI is: which of the names each kind of shell holds, one line each: WHERE NAME VALUE-MD5
 cat > "$T/cli" <<'S'
@@ -93,6 +95,7 @@ end() { env -u TMUX tmux -L "$FLEET_TMUX_SOCKET" kill-window -t "=$FLEET_TMUX_SE
 # ---- (1) no table: as before
 rm -f "$FLEET_CONFIG_DIR/roles.toml"
 base=$("$FLEET" launch --dry-run --cli codex --dir "$T/plain" SECDRY prompt "$T/p.txt" 2>&1)
+up=${T%/*}; base=${base//$up/}  # run_all.py puts this file's name in the temp dir's
 t "no table: the lane script says nothing of secrets" no grep -qi secret <<< "$base"
 run SECOLD --cli codex
 t "no table: the lane's shells load the keys, as before" eval 'has bash-lc SECTEST_B'
@@ -218,9 +221,9 @@ t "a startup file that sets IFS: bash" eval '[ "$("${K[@]}" bash -lc "$names")" 
 [ -z "$ZSH" ] || t "a startup file that sets IFS: zsh" eval '[ "$("${K[@]}" zsh -ic "$names" 2>/dev/null)" = "SECTEST_KEEP " ]'
 for f in .zshrc .bash_profile; do cp "$T/$f.was" "$HOME/$f"; done
 if [ -n "$ZSH" ]; then
-  printf 'export BASH_ENV=%s\n' "$HOME/.bashrc" > "$HOME/.zshenv"
+  printf 'export BASH_ENV=%s\n' "$HOME/.bashrc" >> "$HOME/.zshenv"
   t "a .zshenv that sets BASH_ENV: a bash below it, and that file still runs" eval '[ "$("${K[@]}" names="$names" zsh -c '"'"'bash -c "$names"'"'"')" = "SECTEST_KEEP " ]'
-  rm -f "$HOME/.zshenv"
+  echo 'skip_global_compinit=1' > "$HOME/.zshenv"
 fi
 for s in bash ${ZSH:+zsh}; do
   t "$s -x: runs, and prints no given value" eval 'o=$("${K[@]}" SECTEST_B=traced-1209 $s -xc "echo ran; : after" 2>&1); grep -q "^ran" <<< "$o" && grep -q "after" <<< "$o" && ! grep -q traced-1209 <<< "$o"'
