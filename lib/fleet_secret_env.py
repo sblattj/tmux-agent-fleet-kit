@@ -292,7 +292,7 @@ def _names_by_line(text, every=False, dotenv=False):
         if dotenv:  # it may be a shell file too: export A=1 B=2, or A=1; B=2. The first name is found below, whatever follows
             # After a plain NAME= a second name must be exported or look like a key: A={"dsn": "host=x"} and A=my word=x are one value
             sure = read_shell(line)[0] if _ASSIGN.match(line) else None
-            out += [n for n in read_shell(line, every)[0] if re.search(r"\s['\"]?%s=" % n, line)
+            out += [n for n in read_shell(line, every)[0] if NAME.match(n) and re.search(r"\s['\"]?%s=" % n, line)
                     and (sure is None or n in sure or n.isupper() and re.search(r"\s%s=" % n, line))]
         m = _EXPORT.match(line)
         if m:

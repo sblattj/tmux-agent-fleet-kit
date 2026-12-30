@@ -62,6 +62,11 @@ class Names(unittest.TestCase):
                      "A_K=1; export b_k=2", "a_k=$(op read x); export \"B_K=$a_k\"", "A_K=1; declare -x b_k=2"):  # a second key still counts
             self.assertEqual(sorted(n.upper() for n in se.exported_names(text, True, True)), ["A_K", "B_K"], text)
 
+    def test_a_word_that_is_no_name_in_an_env_file(self):
+        for w in ("*", "[", "'('", "'*'", "+", "'+'", "'a['"):
+            for text in ("A=1\nset -x %s y\nSECRET_B=2", "A=1; set -x %s y\nSECRET_B=2"):
+                self.assertEqual(se.exported_names(text % w, True, True), ["A", "SECRET_B"], w)
+
     def test_a_substitution_hides_no_later_key(self):
         for sub in ('op read "op://Sam\'s vault/x"', "# it's\n echo x", "cat <<E\nit's ) \"\nE\n", "echo $'it\\'s'", 'echo "$(echo ")\'")"',
                     "echo `echo \\'`", "cat <<<x"):
