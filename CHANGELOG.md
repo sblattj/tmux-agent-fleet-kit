@@ -1,16 +1,16 @@
 # Changelog
 
-## Unreleased
+## v1.0.53 (2026-12-30)
 
 ### Added
 
-- `fleet pr-grant resolve-thread KEY THREAD_ID` resolves a review thread (refs #1193). A lane that had handed over one open PR could no longer resolve any thread, not even its own, so a person had to. The command looks the thread up first and resolves it only on the lane's own PR, only when the posting account started the thread and nobody else wrote in it, and only under an active PR grant. Whatever can't be read in full is refused. The plain `gh` call stays refused, and its message now names the command.
+- `fleet pr-grant resolve-thread KEY THREAD_ID` resolves a review thread (fixes #1193). A lane that had handed over one open PR could no longer resolve any thread, not even its own, so a person had to. The command looks the thread up first and resolves it only on the lane's own PR, only when the posting account started the thread and nobody else wrote in it, and only under an active PR grant. Whatever can't be read in full is refused. The plain `gh` call stays refused, and its message now names the command.
 - INBOX, AUTH and OUTBOX can open a call with a recommended option only when `fleet reground` ran in their own lane in the last 60 minutes (fixes #1195). Otherwise the call is refused, nothing is written, and the refusal says what to do: run it, or ask without a recommendation.
   - A call without a recommendation always goes through. The check covers a new call that one of these three lanes opens.
   - `fleet reground` now leaves one small file per lane, `$FLEET_STATE/reground/<lane>.json`, with the time and the topic.
   - `reground_check = "off"` in `roles.toml` turns it off.
   - Both `keep it (downside: slow) (rec)` and, in `fleet decisions ask --options`, `(a, rec) keep it` count as a marked recommendation, in every lane's calls.
-- `fleet-goal close <goal.json> --report "<text>"` ends a finished goal with one command (refs #395). It checks that every phase and gate has an entry with evidence and that no call is open, sends the final report once and prints one `GOAL CLOSED` line, which the `/goal` judge takes. If something is missing it names each thing, sends nothing and exits 1.
+- `fleet-goal close <goal.json> --report "<text>"` ends a finished goal with one command (fixes #395). It checks that every phase and gate has an entry with evidence and that no call is open, sends the final report once and prints one `GOAL CLOSED` line, which the `/goal` judge takes. If something is missing it names each thing, sends nothing and exits 1.
   - Running it twice, or after the lane sent its full report on this goal, gate lines included, by hand to a desk of its own fleet, sends no second report. If the desk can't be reached, the report waits in its inbox. A goal with no `reportTo` closes without `--report`.
   - A phase or gate you dropped counts when its entry names the answered call: `{"phase": "P2", "dropped": "Q12"}`. The answer must have words in it. It is shown as dropped, never as passed.
   - The worker role, the fleet rules and the `/goal` text now name this command. The ending from before it (report, check, gate lines) still counts, so running lanes can finish as they started. Waiting and halting did not change.
@@ -21,7 +21,7 @@
   - A `BASH_ENV` of your own written with `$HOME` or `~` now runs in a lane's bash too, as it does in plain bash. This holds with or without the table.
   - Tested with the real Claude Code, Codex and OpenCode. Kiro and agy were tested with stand-ins only.
 - `fleet decisions overtaken Q12 --rule "<rule>" [--option a]`: DECIDE closes a call under a standing rule of yours. The call keeps the rule and the option it went by, never counts as your pick and sends no task. When the rule is one of your earlier answers, name it (`--rule Q8`): it must be on record as yours.
-- `fleet update --green-only` takes the newest release newer than yours whose Linux CI passed, instead of simply the highest tag, and installs the commit it checked (refs #1215). A release with a failed Linux part, or with no Linux CI runs yet, is skipped for an older green one. When a newer release's Linux CI is still running and no part has failed, or the results can't be read in full, it refuses and changes nothing. Git checkouts only; not together with `--to`.
+- `fleet update --green-only` takes the newest release newer than yours whose Linux CI passed, instead of simply the highest tag, and installs the commit it checked (fixes #1215). A release with a failed Linux part, or with no Linux CI runs yet, is skipped for an older green one. When a newer release's Linux CI is still running and no part has failed, or the results can't be read in full, it refuses and changes nothing. Git checkouts only; not together with `--to`.
 
 ### Changed
 
@@ -30,7 +30,7 @@
   - A report is sent back with the reason when `found` is not yes or no, the summary is empty, a lane is waiting and there is no answer, or a fix lacks its line, a quote or a cost. A problem probe that found something gives fixes, or `[]` for no fix.
   - A refused report changes nothing and may be sent again. A probe that found nothing needs no quotes and no fixes.
   - `fleet probe report` now needs `--summary`.
-- Some role texts and skills are a little shorter (refs #1197), about 270 tokens in all. Most of it is in text a session reads only when it needs it. In made-up situations played with the old and the new text, no desk and no worker lane did worse.
+- Some role texts and skills are a little shorter (fixes #1197), about 270 tokens in all. Most of it is in text a session reads only when it needs it. In made-up situations played with the old and the new text, no desk and no worker lane did worse.
 - A lane can approve a GitHub PR, or request changes on it, only on your recorded yes (fixes #1192). The yes is an answered call for that PR and that act, at the PR's current commit, and it covers one review. Of several such calls you answered for that PR at that commit, your newest answer counts. An approval or a request for changes waits while another question about the same PR and commit is open; the refusal names that call. Otherwise the lane's `gh` refuses and says why and how to ask.
   - It also refuses when the record of your answers can't be read, or has a damaged line, and says so.
   - A yes stays used when `gh` ends with an error, since the review can be on the PR all the same. The refusal then says to look there first.
@@ -41,7 +41,7 @@
 - The account dialog watcher uses much less CPU while nothing is happening (fixes #1210). It acts on the same things as before.
   - One pass asks tmux for the panes once and for their screens once (up to 64 lanes in a call), and lists processes once. Right before it presses a key, sends a message or writes the roster it still reads that lane again.
   - A lane's transcript is read from its end, and again only after the file changed. Its account rows are read only when something else says there may be something to do.
-  - On made-up data (26 live Claude lanes, 1,650 roster rows, 200 project folders, 4 MB transcripts) an idle pass takes 0.13 to 0.17 s of CPU instead of 2.9 to 3.2 s, counting the programs it starts, and starts 3 programs instead of 131.
+  - On made-up data (26 live Claude lanes, 1,650 roster rows, 200 project folders, 4 MB transcripts) an idle pass takes about 0.08 s of CPU instead of 1.5 to 1.8 s, counting the programs it starts, and starts 3 programs instead of 131.
 - `test/test_privacy.sh` says `SKIPPED` when `FLEET_PRIVACY_TERMS` is not set or there is no local term list, where it said `PASS` (refs #1209).
 - The stub CLIs of the tests write down only the variables a test asks for, not the whole environment (refs #1209).
 - These now use one check, the answer's own line in the decisions log: the watched repos, the PR repos, the inbox sources, the account routing, the task a yes sends to ROUTE, joined calls, `fleet decisions ask` and the two outbox questions about a send.
@@ -60,7 +60,7 @@
   - A lane moved out of tmux and back kept the no-pane kind on its record: it listed as dead, stop failed with "no live ACP host" and messages did not wake it. A tmux start now records its kind. A record already saved wrong is repaired by the next `fleet` command that reads lanes (`ls`, `send`, `stop`, `launch`, `pause`, `sleep`, `prepare-restart`, park, reopen, tick). Dry runs and read-only ticks change nothing.
   - A start in a pane that fails now leaves a lane with no pane as it was.
 - `fleet tick`, its hooks job and the keep-warm job no longer read the files of every lane ever launched (fixes #1204). They read the live lanes each time, and a parked or closed lane's files only when one of them changed. What they print and send stays the same.
-  - On a made-up fleet of 1,646 lanes, 24 of them live, with 1,500 project folders, a repeat run takes this much CPU: hooks job 1.2 s instead of 21.3, keep-warm 0.8 s instead of 30.1, the full table 3.0 s instead of 60.8. The first full table after the update takes longer, since it reads each file once.
+  - On a made-up fleet of 1,646 lanes, 24 of them live, with 25 project folders, a repeat run takes this much CPU: hooks job 0.9 to 1.0 s instead of 17.0 to 17.1, keep-warm 0.7 to 0.8 s instead of 16.6 to 21.8, the full table 2.2 to 2.8 s instead of 38.5 to 39.3. The first full table after the update takes longer, since it reads each file once.
   - With 1,507 parked lanes a repeat run opens as many files as with 20. It still asks for the size and time of each parked lane's files.
   - What was read is kept in `$FLEET_STATE/tick-cache/`, which is safe to delete. It never decides a park or a goal re-arm: the goal and activity of a lane that is live, or has a live pane, are read each time.
   - Keep-warm and idle-compact now look only at the lanes they serve, so another lane whose pane can't be checked no longer stops them.
@@ -73,6 +73,7 @@
   - `fleet decisions pick <id> --refuse --text " "` no longer saves `--text` as your answer. It prints the usage line.
   - Every new call keeps the time it was really added as `appendedAt`, whatever time the caller gives it.
 - When `fleet decisions doctor` joins two records of one call, the call stays open until it is answered. The doctor names a call it left open. It no longer reopens a call whose answer is properly logged, unless it joins that call's two records in the same run.
+- The test of `fleet tools apply` makes its own refused connection, so it no longer depends on how the machine refuses one (fixes #1206).
 
 ## v1.0.52 (2026-12-29)
 
