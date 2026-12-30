@@ -116,6 +116,12 @@ settings_managed() {
   fc_warn "not running claude plugin $1: $SETTINGS is $FC_MD_WHY (claude would write into it; nothing written)."
   fc_warn "set these two keys in $FC_MD_SRC${FC_MD_ROOT:+ in the repo $FC_MD_ROOT} (claude loads the plugin from them at the next start):"
   printf '    %s\n' "$keys" >&2
+  # that path is this machine's checkout; a dotfiles repo shared across machines would carry it to boxes without it
+  local shown
+  shown=$(fc_tilde "$FC_REPO")
+  # FC_REPO is physical, so a HOME reached through a link (/tmp on macOS) is matched physically too
+  [ "$shown" != "$FC_REPO" ] || shown=$(HOME=$(fc_phys "$HOME"); fc_tilde "$FC_REPO")
+  fc_warn "that path is this machine's kit checkout ($shown); if the file is shared with other machines, each one needs the path of its own checkout there"
   fc_warn "or rerun with --allow-git-dir to let claude write them"
   return 0
 }

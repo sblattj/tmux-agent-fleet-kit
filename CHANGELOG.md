@@ -20,6 +20,7 @@
   - Without the table, or with `mode = "off"`, nothing changes. A session can still load the keys file by hand, so this makes a leak less likely and is not a wall.
   - Tested with the real Claude Code, Codex and OpenCode. Kiro and agy were tested with stand-ins only.
 - `fleet decisions overtaken Q12 --rule "<rule>" [--option a]`: DECIDE closes a call under a standing rule of yours. The call keeps the rule and the option it went by, never counts as your pick and sends no task. When the rule is one of your earlier answers, name it (`--rule Q8`): it must be on record as yours.
+- `fleet update --green-only` takes the newest release newer than yours whose Linux CI passed, instead of simply the highest tag, and installs the commit it checked (refs #1215). While a newer release's CI is still running, or when the results can't be read in full, it refuses and changes nothing. Git checkouts only; not together with `--to`.
 
 ### Changed
 
@@ -47,6 +48,7 @@
   - An answer whose log line isn't written yet is looked at again at the next run. If the line is missing, nothing is changed or sent, and one line says why. The watched repos, PR repos and inbox sources then ask again.
   - `decision_find` and a follow-up call say so when the earlier answer isn't on record as yours.
 - `fleet mesh decision append` opens a call and nothing else. A field it doesn't take is refused by name, and nothing is written.
+- When `install/claude.sh` prints the marketplace keys for a settings file it must not write, it now says that the printed path is this machine's checkout, so a file shared between machines needs each one's own path (refs #1215).
 
 ### Fixed
 

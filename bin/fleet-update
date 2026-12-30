@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fleet-update: `fleet update` / `tafk update` [--check] [--dry-run] [--to TAG]: move this kit to the latest release tag.
+# fleet-update: `fleet update` / `tafk update` [--check] [--dry-run] [--to TAG | --green-only]: move this kit to the latest release tag.
 #
 #   git checkout (ROOT is a git work tree root): the current version is the nearest vX.Y.Z tag at HEAD
 #     (VERSION as a fallback); the latest is the highest vX.Y.Z tag on the `origin` remote (git ls-remote).
@@ -28,6 +28,11 @@
 #   A CLI whose files could not be refreshed (issue #542) is named in a "STILL OLD:" line with the command to run; the
 #     others are still refreshed, the last line says so, and the exit code is 4 instead of 0.
 #   --to TAG: select an exact stable or vX.Y.Z-rc.N tag on origin (Git checkouts only).
+#   --green-only: of the vX.Y.Z tags on origin newer than the installed one, take the newest whose tag commit passed
+#     every Linux part of the kit's CI (lib/fleet_update_green.py reads $FLEET_UPDATE_API/commits/SHA/check-runs for the
+#     commit each tag points at, newest first, at most FLEET_UPDATE_GREEN_MAX tags, default 6). None green: "already at"
+#     and nothing moves. A run still going, or results that can't be read in full: refused, nothing changed. Git
+#     checkouts only; not with --to.
 #   --check: report versions and any pending migration in the installed release; writes nothing.
 #   --dry-run: fetch or download the destination into scratch storage to preview its migration.
 #     Leaves the installed tree, Git refs, links and settings unchanged. A preview can fail while a real update works.
@@ -39,12 +44,13 @@ set -euo pipefail
 
 # The whole body is a function called on the last line: bash has parsed it before a tree swap moves this file.
 update_main() {
-  local check=0 dry=0 refresh=0 target=
+  local check=0 dry=0 refresh=0 target= green=0
   while [ "$#" -gt 0 ]; do
     case $1 in
       --check) check=1 ;;
       --dry-run) dry=1 ;;
       --refresh) refresh=1 ;;  # for the migration: only the links, rules and plugin entry of this tree
+      --green-only) green=1 ;;
       --to)
         if [ -n "$target" ]; then
           echo "fleet update: --to may only be specified once" >&2; return 2
@@ -58,6 +64,12 @@ update_main() {
     esac
     shift
   done
+  if [ "$green" = 1 ] && [ -n "$target" ]; then
+    echo "fleet update: --green-only picks the tag itself; it can't go with --to" >&2; return 2
+  fi
+  if [ "$green" = 1 ] && ! [[ ${FLEET_UPDATE_GREEN_MAX:-6} =~ ^[1-9][0-9]{0,2}$ ]]; then
+    echo "fleet update: FLEET_UPDATE_GREEN_MAX must be a number from 1 to 999" >&2; return 2
+  fi
   local self=$0 l
   while [ -L "$self" ]; do l=$(readlink "$self"); case $l in /*) self=$l ;; *) self=$(dirname "$self")/$l ;; esac; done
   ROOT=$(cd "$(dirname "$self")/.." && pwd -P)
@@ -85,6 +97,7 @@ update_main() {
     update_git "$check" "$dry" "$target"
   else
     [ -z "$target" ] || refuse "--to requires a Git checkout"
+    [ "$green" = 0 ] || refuse "--green-only requires a Git checkout"
     update_tree "$check" "$dry"
   fi
 }
@@ -110,6 +123,11 @@ staging_error() {
 }
 
 bounded() { perl -e 'alarm shift; exec @ARGV or exit 127' "$T" "$@"; }  # macOS has no timeout(1)
+
+# What a "rerun fleet update" hint has to repeat: without --green-only the advice would install an unchecked release.
+rerun_args() {
+  if [ "${green:-0}" = 1 ]; then printf ' --green-only'; elif [ -n "${target:-}" ]; then printf ' --to %s' "$target"; fi
+}
 
 # Keep warnings separate from Git values without saving either stream to disk.
 git_value() {
@@ -272,7 +290,7 @@ run_migration() {
       wait "$MIGRATION_PID" || status=$?
       trap - HUP INT TERM
       if [ "$status" != 0 ]; then
-        echo "fleet update: migration failed ($from -> $to); fix the error and rerun fleet update${target:+ --to $target}" >&2
+        echo "fleet update: migration failed ($from -> $to); fix the error and rerun fleet update$(rerun_args)" >&2
         exit 1
       fi
       ;;
@@ -282,7 +300,7 @@ run_migration() {
 stop_migration() {
   kill -TERM "$MIGRATION_PID" 2>/dev/null || true
   wait "$MIGRATION_PID" 2>/dev/null || true
-  printf 'fleet update: migration interrupted (exit %s); rerun fleet update%s\n' "$1" "${target:+ --to $target}" >&2
+  printf 'fleet update: migration interrupted (exit %s); rerun fleet update%s\n' "$1" "$(rerun_args)" >&2
   exit "$1"
 }
 
@@ -349,7 +367,7 @@ check_tag() {
   local actual
   actual=$(git_value git "$@" rev-parse --verify "refs/tags/$tag") \
     || staging_error "can't resolve fetched tag $tag"
-  [ "$actual" = "$expected" ] || refuse "tag $tag moved during the update; rerun fleet update${target:+ --to $target}"
+  [ "$actual" = "$expected" ] || refuse "tag $tag moved during the update; rerun fleet update$(rerun_args)"
 }
 
 refuse_diverged() {
@@ -368,7 +386,7 @@ refuse_diverged() {
 To keep them, run these one by one and stop if one fails:
   git -C $kit branch my-fleet-changes
   git -C $kit reset --keep $base
-  fleet update${target:+ --to $target}
+  fleet update$(rerun_args)
   git -C $kit cherry-pick $base..my-fleet-changes
 If the last one reports a conflict, your commits are still on my-fleet-changes"
 }
@@ -541,6 +559,7 @@ update_git() {
   fi
   [ -n "$cur" ] || refuse "can't read the current version of $ROOT (no vX.Y.Z tag reachable from HEAD, no VERSION file)"
   [ -z "$target" ] || remote_tags=(origin "refs/tags/$target" "refs/tags/$target^{}")
+  [ "${green:-0}" = 0 ] || remote_tags=(origin 'v*')  # without --refs: the commit each annotated tag points at is listed too
   origin=$(git -C "$ROOT" remote get-url origin 2>/dev/null) \
     || refuse "$ROOT has no origin remote to update from"
   if ! out=$(git_value bounded git -C "$ROOT" ls-remote --tags "${remote_tags[@]}"); then
@@ -551,6 +570,30 @@ update_git() {
     | awk -F'[v.]' '{printf "%d %d %d %s\n",$2,$3,$4,$0}' | sort -n -k1,1 -k2,2 -k3,3 | tail -1 | awk '{print $4}')
   [ -z "$target" ] || latest=$target
   [ -n "$latest" ] || refuse "origin has no vX.Y.Z release tag"
+  if [ "${green:-0}" = 1 ] && ver_gt "$latest" "$cur"; then
+    local api picked status=0 t commit l
+    local -a newer=()
+    api=${FLEET_UPDATE_API:-https://api.github.com/repos/$REPO}
+    # Each candidate goes to the helper as TAG=COMMIT, both from the one ls-remote answer that also gives the sha
+    # installed below, so a tag that moves later can't swap in a commit that was not checked (check_tag refuses it).
+    while IFS= read -r t; do
+      [ -n "$t" ] && ver_gt "$t" "$cur" || continue
+      commit=$(printf '%s\n' "$out" | awk -v r="refs/tags/$t" '$2==r"^{}" {p=$1} $2==r {s=$1} END {print p ? p : s}')
+      newer+=("$t=$commit")
+      [ "${#newer[@]}" -lt "${FLEET_UPDATE_GREEN_MAX:-6}" ] || break
+    done <<< "$(printf '%s\n' "$out" | awk '{sub("refs/tags/","",$2); print $2}' \
+      | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+      | awk -F'[v.]' '{printf "%d %d %d %s\n",$2,$3,$4,$0}' | sort -rn -k1,1 -k2,2 -k3,3 | awk '{print $4}')"
+    picked=$(python3 -B "$ROOT/lib/fleet_update_green.py" --timeout "$T" --api "$api" "${newer[@]}") || status=$?
+    case $status in
+      0) latest=$picked ;;
+      3) echo "fleet update: none of the ${#newer[@]} newest releases after $cur is green on Linux CI"
+         update_current "$check" "$dry" "$cur" "$latest"
+         return 0 ;;
+      4) refuse "--green-only: the CI of a newer release is still running; run it again when it has finished" ;;
+      *) refuse "--green-only can't read the CI results from $api" ;;
+    esac
+  fi
   sha=$(printf '%s\n' "$out" | awk -v t="refs/tags/$latest" '$2==t {print $1}')
   [ -n "$sha" ] || refuse "origin has no $latest release tag"
   if ! ver_gt "$latest" "$cur"; then

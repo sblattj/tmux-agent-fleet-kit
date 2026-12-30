@@ -237,13 +237,16 @@ class Refused(Base):
                 self.assertNotIn("fleet: ", p.stderr)
 
     def test_help_and_version_work_and_read_nothing(self):
-        for argv in (["@/bin/fleet", "version"], ["@/bin/fleet", "help"], ["@/bin/fleet", "outbox"]):
+        for argv in (["@/bin/fleet", a] for a in ("version", "--version", "help", "-h", "--help", "outbox")):
             before = snapshot(self.state)
             p = self.run_in(self.work, argv)
             self.assertNotIn(CANARY, p.stdout + p.stderr)
             self.assertEqual(snapshot(self.state), before)
             if argv[1] != "outbox":
                 self.allowed(p, argv)
+                want = 0 if argv[1] in ("version", "--version") else 2  # usage exits 2, asked for or not
+                self.assertEqual(p.returncode, want, "%s: %s%s" % (argv, p.stdout, p.stderr))
+                self.assertTrue(p.stdout.strip(), argv)
 
 
 class TestSlots(Base):
