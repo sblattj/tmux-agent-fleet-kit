@@ -46,8 +46,8 @@ Unread accounts: `macsub usage --json` exits 2, with the whole list, when any on
 entry carries `error`, and cached numbers if macsub has some); such a reading is used. That account's numbers are
 dropped: it is never a target and never counts as empty or full, and neither is one with no numbers or numbers older
 than the stale bound. With no numbers for the active account nothing starts, and a drain waits for them (up to its bound).
-A reading with a passing failure in it is not reused from the cache. A target whose token did not refresh is left out
-until it reads live again. `run` takes the tick's hooks lock. An expired sign-in (invalid_grant, or a
+A reading with a passing failure in it is reused for a minute only. A target whose token did not refresh is left out
+until it reads live again, then tried after the others for a day. `run` takes the tick's hooks lock. An expired sign-in (invalid_grant, or a
 401 from the usage endpoint) or a target whose token does not refresh is one `fleet auth ask` per account (asked.json),
 asked again only after that account worked in between; dry-run asks nothing. Any other exit code, or output that is not
 the whole JSON, is a failed read (read.json keeps why until a read works).
@@ -451,9 +451,14 @@ def pick(r, at, stuck=(), last=None):
         return None, "no other account has headroom (under %g%% with %d%%+ of its week left)%s" % (
             at, MIN_LEFT, "; " + skipped if skipped else "")
     last = last or {}
-    cands.sort(key=lambda na: (last.get(na[0], 0), na[1].get("resets") or float("inf"), -(na[1].get("left") or 0),
-                               na[0]))
+    def soonest(na):
+        return (na[1].get("resets") or float("inf"), -(na[1].get("left") or 0), na[0])
+
+    cands.sort(key=lambda na: (last.get(na[0], 0),) + soonest(na))
     n, a = cands[0]
+    passed = min(cands, key=soonest)[0]
+    if passed != n:
+        return n, "%s: %g%% used, picked over %s, whose token did not refresh" % (n, a["used"], passed)
     return n, "%s: %g%% used, its week resets soonest of %d with headroom" % (n, a["used"], len(cands))
 
 
@@ -661,7 +666,7 @@ def step(facts, emit, tell, t=None, handle=None):
         busy = [f["name"] for f in claude_lanes(facts) if f.get("turnOpen")]
         r, _ = reading(t, fresh=True)  # not the cache: a swap by someone else during the drain must show
         if r:
-            ask_expired(r, t, emit)
+            ask_expired(r, t, emit, mode == "on")
         mine = (r or {}).get("accounts", {}).get((r or {}).get("active")) or {}
         used = mine.get("used") or 0
         moved = (r or {}).get("active")

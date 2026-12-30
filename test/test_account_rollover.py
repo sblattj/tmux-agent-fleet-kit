@@ -588,6 +588,14 @@ class Unread(Steps):
         self.run_step([], fresh=True, t=NOW + 60)
         self.assertEqual(self.swaps(), ["swap gamma"])
 
+    def test_dry_run_asks_nothing_during_a_drain(self):
+        self.usage([account("alpha", 98, True), account("beta", 10, False)])
+        self.run_step([fact("w1", turn=True)])
+        self.setting('account_rollover = "dry-run"\naccount_dialog = "copy"\n')
+        self.usage([account("alpha", 98, True), account("beta", 10, False), unread("delta")])
+        self.run_step([fact("w1", turn=True)])
+        self.assertEqual(self.asks(), [])
+
     def test_two_failed_spares_take_turns_and_old_failures_stop_counting(self):
         fails = os.path.join(self.mac, "refresh-fails")
         beta = account("beta", 10, False, resets=NOW + DAY)
