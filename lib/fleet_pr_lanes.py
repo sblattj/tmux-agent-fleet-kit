@@ -1526,6 +1526,10 @@ def lines(f):
         out.append("  call %s %s%s" % (c["id"], c["status"], detail))
     out.append("  grant: %s" % f["grant"])
     for u in f["unsettled"]:
+        if u["action"] == "resolve-thread":
+            out.append("  unsettled grant write: resolve-thread (%s); run `fleet pr-grant resolve-thread %s %s` again" % (
+                u["outcome"], f["key"], (u["request"] or "").partition(":")[2]))
+            continue
         out.append("  unsettled grant write: %s request-id=%s (%s); rerun it with the same id" % (
             u["action"], u["request"], u["outcome"]))
     for v in f["verdicts"]:
@@ -1640,10 +1644,14 @@ def gh_refusal(args):
     def no(why):
         return "%s lost %s and %s. Name a PR of its own with `gh pr COMMAND NUMBER -R OWNER/REPO`, or use `fleet pr-grant " \
             "run`. On a PR of its own it can answer a review thread with `gh api repos/OWNER/REPO/pulls/NUMBER/comments/ID/" \
-            "replies -f body=TEXT` and change its last comment with `gh pr comment NUMBER -R OWNER/REPO --edit-last`. To " \
-            "resolve a thread or change an older comment, open a call that asks the human to do it" \
+            "replies -f body=TEXT` and change its last comment with `gh pr comment NUMBER -R OWNER/REPO --edit-last`. Under a " \
+            "PR grant, `fleet pr-grant resolve-thread OWNER/REPO#NUMBER THREAD_ID` resolves a thread there that its own " \
+            "account started. To resolve another thread or change an older comment, open a call that asks the human to do it" \
             % (name, ", ".join(sorted(lost)[:5]), why)
     if c.kind == "unknown":
+        import fleet_pr_thread
+        if fleet_pr_thread.is_send(args):  # the one line `fleet pr-grant resolve-thread` sends, for every lane
+            return fleet_pr_thread.guard(args, name)
         return no("this command can't be checked") if lost else None
     likely = c.repo or c.guess
     for n in c.numbers if likely else ():

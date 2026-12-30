@@ -744,3 +744,4 @@ test_lighter_server_and_bash_check.py	30.0
 test_outbox_answer_one_try.py	85.6
 test_no_pane_lanes.sh	60.0
 test_pr_verdict.py	30.0
+test_pr_resolve_thread.py	55.0

@@ -4568,6 +4568,7 @@ fleet pr-grant status KEY | log KEY               the grant row (null for none) 
 fleet pr-grant stop KEY                           revoke (the operator or DECIDE only)
 fleet pr-grant run KEY ACTION --request-id ID [--body-file F] [--head SHA] [--comment-id N] [--event E] [--method M]
 fleet pr-grant resolve KEY RECEIPT --outcome posted|not-posted   record what GitHub shows for an unclear receipt; sends nothing
+fleet pr-grant resolve-thread KEY THREAD_ID       resolve one review thread, checked before it is sent (#1193)
 ```
 
 - The call question is `Authorize standing PR actions for <key> until stopped or closed?` with the option `Yes, grant standing
@@ -4591,6 +4592,19 @@ fleet pr-grant resolve KEY RECEIPT --outcome posted|not-posted   record what Git
   `GH_HOST` is. A closed or merged PR ends the grant.
 - While PR lanes are on, `run` refuses a lane that doesn't own the PR before it reserves a write (exit 1). The lookup that
   settles an earlier `started` receipt is not blocked.
+- `resolve-thread` (`lib/fleet_pr_thread.py`) takes a thread's GraphQL id (`PRRT_...`) and looks the thread up first. It
+  resolves it only when the calling lane owns the PR in `pr-loops.json` (PR lanes on or off), the thread is on that PR, the
+  posting account started it and wrote every other comment in it, and the grant is active. A shell with no `FLEET_NAME`, a PR
+  with no row, a closed PR, a reply by anybody else (a bot too), a comment that isn't posted yet, more than 100 comments and
+  anything GitHub or the records don't show in full are refused, and nothing is sent. "Our own" means the account: a thread the
+  human started by hand with the same account counts.
+- `resolve-thread` prints the receipt, with the thread id as `host_id`; `outcome` is `already-resolved`, with no receipt, when
+  there was nothing to do. It needs no request id: run it again after an unclear outcome. It first settles that receipt by what
+  GitHub shows: `succeeded` when the same account resolved the thread, `not-posted` when it is open or another account did,
+  and still unclear when GitHub names nobody. That sends nothing and works after a
+  stop, a close or a reply too, for the lane that owns the PR; a new send needs everything above.
+  With PR lanes on, everything is looked at once more right before the send. A run that takes over 15 seconds from its receipt
+  to the send is refused; run it again. A reply that lands in the last moment before the send is not seen.
 - Known limits: a post that GitHub stored but did not list yet can be sent twice on a same-id retry after a 4xx; a merge by a
   bypass-capable account can land if a review is withdrawn after the eligibility check (GitHub has no such precondition on the
   single-PR endpoint); losing the receipts and then picking a new yes can let an old request id post again.
@@ -4666,7 +4680,7 @@ fleet pr-lanes sync                   finish interrupted moves; no model calls
   pr-loop update|ack|check-ack` exit 3; `fleet pr-grant run` is refused (exit 1); `fleet pr-loop migrate` is refused; the `gh`
   shim (`lib/pr-shim/gh`, `fleet_pr_lanes.py gate-gh`) exits 3 for a write that clearly names a PR another lane owns. A lane
   that lost an open PR is also refused any `gh` command that is not known to read, to create something new, or to go to another
-  PR or repo; the message says how to name the PR, or to use `fleet pr-grant run`. Reads, `gh pr create` and `gh pr checkout`
+  PR or repo; the message says how to name the PR, or to use `fleet pr-grant run` or `resolve-thread`. Reads, `gh pr create` and `gh pr checkout`
   pass. `FLEET_PR_SHIM=0` set in a running lane doesn't turn the check off. While off, the shim runs at most two `grep`s for the
   setting and mark.
 - Write limits, exactly: the check covers `fleet pr-grant run` and `gh pr`, `gh issue` and `gh api` run from the kit's shim. It

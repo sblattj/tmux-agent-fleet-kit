@@ -818,6 +818,8 @@ def receipt_result(row):
 
 
 def sent_receipt_busy(receipt, action):
+    if action == "resolve-thread":
+        return f"PR grant receipts are busy; action {receipt} may have been sent; run the same command again"
     recovery = ("check GitHub and use resolve after the receipt is no longer in progress"
                 if action == "push-base" else "retry with the same request ID")
     return f"PR grant receipts are busy; action {receipt} may have been sent; {recovery}"
@@ -980,12 +982,13 @@ def run(db, authority, key, options, host):
 def parser():
     parser = argparse.ArgumentParser(prog="fleet pr-grant", description=__doc__)
     cmds = parser.add_subparsers(dest="cmd", required=True)
-    for verb in ("grant", "stop", "status", "log", "run", "resolve"):
+    for verb in ("grant", "stop", "status", "log", "run", "resolve", "resolve-thread"):
         cmds.add_parser(verb).add_argument("pr", type=key_for)
     cmds.choices["grant"].add_argument("--call", required=True)
     resolver = cmds.choices["resolve"]
     resolver.add_argument("receipt", type=int)
     resolver.add_argument("--outcome", choices=("posted", "not-posted"), required=True)
+    cmds.choices["resolve-thread"].add_argument("thread", metavar="THREAD_ID", help="its GraphQL node id (PRRT_...)")
     runner = cmds.choices["run"]
     runner.epilog = ("For a bypass-capable account, GitHub can accept a merge if a review is withdrawn "
                      "after eligibility was checked. The merge pins the commit, and GitHub exposes no "
@@ -1074,6 +1077,9 @@ def main(argv=None):
                 result = grant(db, authority, key, args.call, host)
             elif args.cmd == "run":
                 result = run(db, authority, key, args, host)
+            elif args.cmd == "resolve-thread":
+                import fleet_pr_thread  # lazy: it uses this module
+                result = fleet_pr_thread.run(db, authority, key, args.thread)
             elif args.cmd == "resolve":
                 result = resolve(db, key, args)
             elif args.cmd == "status":

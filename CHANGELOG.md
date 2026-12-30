@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet pr-grant resolve-thread KEY THREAD_ID` resolves a review thread (refs #1193). A lane that had handed over one open PR could no longer resolve any thread, not even its own, so a person had to. The command looks the thread up first and resolves it only on the lane's own PR, only when the posting account started the thread and nobody else wrote in it, and only under an active PR grant. Whatever can't be read in full is refused. The plain `gh` call stays refused, and its message now names the command.
+
 ### Changed
 
 - A sign-in that lands on the wrong account is now told to DECIDE by the kit itself, in one line with the service and the asking lane (fixes #1194). This covers `fleet auth end`, `fleet auth claude-login` and `fleet auth mcp-login`; a retry for the same ask adds no second line (a Claude login that then ends on another account is told once more), and an ordinary failed step sends nothing. A lane name holding an address is written as "an unnamed lane". `fleet auth mcp-login` now keeps its exit code when someone else ended the sign-in during the run. If DECIDE's inbox can't be written, the sign-in result stands and the output says so.
