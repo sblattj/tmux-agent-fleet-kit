@@ -39,7 +39,8 @@ import sys
 import time
 import uuid
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # A keys file may also export these. No session runs without them, and the kit sets some itself.
