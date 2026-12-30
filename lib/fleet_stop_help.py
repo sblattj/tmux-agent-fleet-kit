@@ -236,6 +236,7 @@ NOT_LISTED_VERBS = {pair: why for why, pairs in (
     ("`restart` and `off` of the relay agent: the other half of `relay stop` and a join setting",
      [("lib/fleet_relay_agent.py", "restart"), ("lib/fleet_relay_agent.py", "off")]),
     ("stops copying one remote call transcript", [("lib/fleet_feed.py", "stop")]),
+    ("reports a finished goal; its lane stays up until ROUTE parks it", [("bin/fleet-goal", "close")]),
     ("the commands above, as bin/fleet and bin/fleet-lifecycle dispatch them",
      [('bin/fleet', 'cleanup'), ('bin/fleet', 'night'), ('bin/fleet', 'off'), ('bin/fleet', 'park'), ('bin/fleet', 'pause'), ('bin/fleet', 'stop'), ('bin/fleet-lifecycle', 'cleanup'), ('bin/fleet-lifecycle', 'forget'), ('bin/fleet-lifecycle', 'park'), ('bin/fleet-lifecycle', 'retire')]),
     ("lists what `desks off` turned off; changes nothing",
