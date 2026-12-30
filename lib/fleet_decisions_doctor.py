@@ -46,6 +46,7 @@ import fleet_mesh as mesh  # noqa: E402
 KEYS = ("openCalls", "openForHuman")
 _LABEL = re.compile(r"\bmesh (Q\d+)\b")
 CLOSED = ("answered", "answered-elsewhere", mesh.OVERTAKEN)
+SAME_SECOND = "the answer's time isn't clearly after the question's, so the call is asked again"
 
 
 def _overtaken_fields(src):
@@ -195,6 +196,19 @@ def _open_again(item):
     item["status"] = "open"
 
 
+def _same_second(row, it):
+    """The answer's time isn't clearly after the question's, so the call is asked again."""
+    asked = [mesh._iso_epoch(row.get(key)) for key in ("at", "appendedAt")]
+    return None not in asked and max(asked) == mesh._iso_epoch(it.get("answeredAt"))
+
+
+def _stays_open(row, it):
+    """What the read-only run says about a twin that --apply joins and leaves open for this reason."""
+    if row.get("status") == "open" and it.get("status") in ("answered", mesh.ELSEWHERE) and _same_second(row, it):
+        return {"staysOpen": SAME_SECOND}
+    return {}
+
+
 def scan(rows=None, goal=None, key=None, damaged=()):
     if rows is None:
         return mesh._with_decisions(lambda live, skipped: scan(live, goal, key, skipped),
@@ -234,7 +248,7 @@ def scan(rows=None, goal=None, key=None, damaged=()):
                 claimed.add(m.group(1))
                 on_desk.add(m.group(1))
                 find["twin"].append({"id": iid, "row": m.group(1), "rowStatus": tgt.get("status"),
-                                     "deskStatus": it.get("status")})
+                                     "deskStatus": it.get("status"), **_stays_open(tgt, it)})
             else:
                 find["unrowed"].append({"id": iid, "status": it.get("status"),
                                         "label": m.group(1) if m else None})
@@ -417,8 +431,9 @@ def apply():
                 actions.append("ghost %s left for repair: the desk answer was amended" % gh["id"])
                 continue
             if old and not _answered(row, copy, same.get(gh["id"]), (rows, damaged, items)):
+                why = SAME_SECOND if _same_second(row, copy) else "it is not answered yet"
                 _left_open(copy)
-                actions.append("twin %s -> %s left open: it is not answered yet" % (old, gh["id"]))
+                actions.append("twin %s -> %s left open: %s" % (old, gh["id"], why))
                 continue
             given = copy.get("answeredAt") or "an unknown date"  # maybe long ago: this only copies it
             line = mesh.desk_elsewhere_line(copy)

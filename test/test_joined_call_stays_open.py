@@ -8,6 +8,7 @@ Run: python3 -m unittest test/test_joined_call_stays_open.py
 import json
 import os
 import sys
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -33,9 +34,11 @@ class Base(TD.Base):
         goal = self.goalfile()
         return goal.get("openCalls") or goal.get("openForHuman") or []
 
-    def pair(self, logged=True, status="answered", drop=(), **differs):
-        """Q2 is open in the store. The desk holds a closed record of it under another id."""
-        row, given = mesh.get_decision("Q2"), mesh.now()
+    def pair(self, logged=True, status="answered", drop=(), after=1, **differs):
+        """Q2 is open in the store. The desk holds a closed record of it under another id, answered AFTER seconds later."""
+        row = mesh.get_decision("Q2")
+        given = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(
+            max(mesh._iso_epoch(row[k]) for k in ("at", "appendedAt") if row.get(k)) + after))
         with open(self.goal) as f:
             goal = json.load(f)
         for item in goal.get("openCalls") or goal.get("openForHuman"):
@@ -120,6 +123,16 @@ class LeftOpen(Base):
 
     def test_open_case_4(self):
         self.assert_left_open(answeredAt="2000-01-01T00:00:00Z")
+
+    def test_an_answer_from_the_second_of_its_question(self):
+        """Times are whole seconds, so nothing shows which of the two came first: the call is asked again."""
+        self.assert_left_open(after=0)
+        for after, said in ((0, True), (1, False)):  # the read-only run says it beforehand
+            with self.subTest(after):
+                self.tearDown()
+                self.setUp()
+                self.pair(after=after)
+                self.assertEqual(said, "the call is asked again" in self.fleet("doctor").stdout)
 
     def test_open_case_5(self):
         self.assert_left_open(logged=False, status="answered-elsewhere",
