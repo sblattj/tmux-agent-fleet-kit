@@ -211,7 +211,8 @@ LEFT = {
         launchWasContinuation legacyLaneSession mode nightParked opencodeApi pane parkLeft parkedAt pid port
         restorePending resume resumedAt retiredArchive retiredAt retiredFrom retiredWhy role session_id sidSince
         startFromGoal status tools.asks tools.out toolsHalt toolsTyped transport""".split()),
-    "call": set("answer answeredAt refreshes revisions subjectCheck table.kind table.token pr alerted hash".split()),
+    "call": set("""answer answeredAt appendedAt refreshes revisions subjectCheck table.kind table.token pr alerted
+        hash""".split()),
     "reminder": set("kind token id state resolvedAt".split()),
 }
 

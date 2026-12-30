@@ -128,11 +128,6 @@ def _closed_blank(entry):
         answer is None or isinstance(answer, str) and mesh.blank_answer(answer))
 
 
-def empty_report(entry):
-    """Closed with an answer that is there but has no words. One with no answer field at all says nothing either way."""
-    return _closed_blank(entry) and entry.get("answer") is not None
-
-
 def _open_again(item):
     for field in ("answer", "answeredAt", "elsewhereLine"):
         item.pop(field, None)
@@ -206,7 +201,7 @@ def _status_pair(find, rid, row, it, desk_id=None):
     rs, ds = row.get("status"), it.get("status")
     if rs == "open" and ds in CLOSED:
         find["ghost"].append({"id": rid, "desk": desk_id or it.get("id"), "answer": it.get("answer"), "deskStatus": ds,
-                              "blank": empty_report(it)})
+                              "blank": bool(desk_id) and _closed_blank(it)})
     elif rs in CLOSED and ds == "open":
         find["stale"].append({"id": rid, "desk": desk_id or it.get("id"), "answer": row.get("answer")})
 

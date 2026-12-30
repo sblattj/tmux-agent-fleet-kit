@@ -207,13 +207,15 @@ def answer_signed(line, row=None):
 
 
 # Characters that show as nothing though Python calls them printable: fillers, variation selectors, blank braille.
-_UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
+_UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+                     "\u2065\ufff0-\ufff8\U000e0000-\U000e0fff]")
 
 
 def blank_answer(answer):
     """True for an answer with no words in it: empty, only spaces or characters nobody sees, missing or not text."""
+    # A symbol of some font, or one newer than this Python knows, isn't "printable" but people see it.
     return not isinstance(answer, str) or not any(
-        c.isprintable() and not c.isspace() for c in _UNSEEN.sub("", answer))
+        (c.isprintable() or unicodedata.category(c) in ("Co", "Cn")) and not c.isspace() for c in _UNSEEN.sub("", answer))
 
 
 def check_answer_words(did, answer):
@@ -222,9 +224,11 @@ def check_answer_words(did, answer):
 
 
 def asked_by(row, when):
-    """Was the call asked at or before the time `when`? By its own time and the one append saw; an unknown time is no."""
-    times = [_iso_epoch(t) for t in (when, row.get("at"), row.get("appendedAt") or row.get("at"))]
-    return None not in times and max(times[1:]) <= times[0]
+    """Was the call asked before the time `when`? By its own time and by the one append_decision saw: a caller may give
+    `at` itself. An unknown time is no, so a call from before `appendedAt` was kept is too. So is the same second: times
+    are whole seconds, so the call may have come after."""
+    times = [_iso_epoch(t) for t in (when, row.get("at"), row.get("appendedAt"))]
+    return None not in times and max(times[1:]) < times[0]
 
 
 def old_id_answer_line(row):
@@ -7349,6 +7353,7 @@ def _answered_parent(rows, did):
 def append_decision(rec, *, desk_item=None, join=False, notice=False):
     """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
     rec.pop("sameCallIds", None)  # only the doctor writes it (issue #1191)
+    rec["appendedAt"] = now()  # the real time, whatever the caller says in `at`
     identified = join and not rec.get("id") and _decision_identified(rec)
     checked_at = None
     checked = []
@@ -11243,9 +11248,6 @@ def decision_cli(args):
             if not isinstance(rec, dict) or not rec.get("question"):
                 raise ValueError("append needs a JSON object with a question")
             check_question(rec["question"])  # issue #610: desk.sh add takes its question from argv
-            rec.pop("appendedAt", None)
-            if rec.get("at"):  # the caller's word for when it was asked, so keep the real time too (issue #1191)
-                rec["appendedAt"] = now()
             rec.setdefault("at", now())
             rec.setdefault("status", "open")
             rec.setdefault("answer", None)

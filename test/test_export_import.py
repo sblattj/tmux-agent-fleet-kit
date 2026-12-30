@@ -469,6 +469,8 @@ class RoundTrip(Case):
             a = json.loads(json.dumps(a).replace(str(o.home), str(self.new.home)))
             for row in (a, b):
                 (row.get("table") or {}).pop("token", None)
+            self.assertTrue(a.pop("appendedAt"))
+            self.assertNotIn("appendedAt", b)  # when it was really added is known only where that happened
             self.assertEqual({k: v for k, v in a.items() if b.get(k) != v}, {}, a["id"])
         listing = self.ok(self.new.run("table", "ls"))
         self.assertIn("Review it", listing)
