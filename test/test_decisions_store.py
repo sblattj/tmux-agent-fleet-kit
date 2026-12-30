@@ -225,8 +225,9 @@ class Store(unittest.TestCase):
         self.assertEqual(items["Q1"]["question"], "Ship alone or bundle?")
         self.assertEqual(items["Q1"]["short"], "mesh Q1: (a, rec) bundle (b) alone")
         self.assertEqual(self.row("Q1")["aliases"], ["Q700"])
-        # ghost: the row takes the desk answer
-        self.assertEqual((self.row("Q2")["status"], self.row("Q2")["answer"]), ("answered", "a"))
+        # Q2 is joined, and stays open until it is answered
+        self.assertEqual((self.row("Q2")["status"], self.row("Q2")["answer"]), ("open", None))
+        self.assertEqual(items["Q2"]["keptAnswers"], [{"status": "answered", "answer": "a"}])
         # stale: the desk still holds it open, so the row reopens and keeps its earlier answer
         self.assertEqual(self.row("Q3")["status"], "open")
         self.assertEqual(self.row("Q3")["earlierAnswers"][0]["answer"], "yes, part 1")
@@ -451,7 +452,7 @@ class Store(unittest.TestCase):
         p = self.run_(["python3", DECISIONS, "state", "--json"])
         self.assertEqual(p.returncode, 0, p.stderr)
         ids = sorted(c["id"] for c in json.loads(p.stdout)["open"])
-        self.assertEqual(ids, ["Q1", "Q3", "Q4"])
+        self.assertEqual(ids, ["Q1", "Q2", "Q3", "Q4"])
 
 
 if __name__ == "__main__":
