@@ -113,7 +113,8 @@ commit and adds two files to that release, about 0.5 MB together:
 
 The page is not in the tag: it would have to be built before the commit it names exists. So there is a gap of a few
 minutes after a release is published. Who installs or updates in it has no ready page yet: Fleet UI builds the page
-with bun or says what is missing, and looks again the next time it opens. The steps for whoever makes the release are
+with bun or says what is missing, and looks again the next time it opens. `fleet update` says when it found the
+release without its page, and `fleet ui page` looks again. The steps for whoever makes the release are
 in the [README](../../README.md#releasing-the-kit).
 
 **What the kit checks itself**, each time it takes a ready page: the record names this kit's version and this kit's own

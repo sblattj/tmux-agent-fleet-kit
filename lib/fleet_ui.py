@@ -651,6 +651,9 @@ def update_notes(say=print):
                 say("Fleet UI: the page of v%s is in place" % fleet_ui_page.version())
         except fleet_ui_page.BadPage as e:
             say("Fleet UI: %s" % e)
+        except fleet_ui_page.NotYet:
+            say("Fleet UI: v%s has no ready page yet%s. To look again later, run: fleet ui page" % (
+                fleet_ui_page.version(), "; the page you have still fits" if client_built() and not client_old() else ""))
         except fleet_ui_page.NoPage:
             pass  # the notes below say what to run when the page is old or gone
         if client_old():

@@ -48,6 +48,10 @@ class NoPage(Exception):
     """There is no ready page for this kit (not published, offline, or ui/ was changed)."""
 
 
+class NotYet(NoPage):
+    """The release is there and carries no ready page: its workflow needs some minutes after a release."""
+
+
 class BadPage(Exception):
     """A ready page was there and was refused."""
 
@@ -85,7 +89,7 @@ def get(url, wait):
         raise NoPage("curl could not run (%s)" % type(e).__name__)
     # no such file, over http or file://. By the status too: some curls end a 404 over HTTP/2 with 56, not 22
     if p.returncode == 37 or (p.returncode and p.stderr.split()[-1:] in ([b"404"], [b"410"])):
-        raise NoPage("this release has no ready page (yet)")
+        raise NotYet("this release has no ready page (yet)")
     if p.returncode:
         raise NoPage("the download failed (curl exit %d). Is this computer online?" % p.returncode)
     return p.stdout

@@ -318,6 +318,7 @@ class TestUpdate(Ready, old_page.TestAfterUpdate):
         self.page(self.current())
         out = self.update(FLEET_NAME="ROUTE", FLEET_ROLE="route")  # the control: not on the release yet
         self.assertIn("To get the new one, run: fleet ui build --client", out)
+        self.assertIn("Fleet UI: v0.9.0 has no ready page yet. To look again later, run: fleet ui page", out)
         self.assertIn("old page", self.body())
         self.new_release()
         out = self.update(FLEET_NAME="ROUTE", FLEET_ROLE="route")
@@ -326,6 +327,24 @@ class TestUpdate(Ready, old_page.TestAfterUpdate):
         self.assertFalse(self.old())
         self.assertFalse(self.bun_ran())
         self.assertNotIn("Fleet UI:", self.update(), "and says nothing the next time")
+
+    def test_a_page_that_still_fits_is_said_to(self):
+        self.new_release()
+        self.update()
+        old_page.write(os.path.join(self.src, "VERSION"), "0.10.0\n")  # the next release, with the same ui/
+        self.git(self.src, "commit", "-q", "-am", "c3")
+        self.git(self.src, "tag", "-a", "v0.10.0", "-m", "v0.10.0")
+        self.git(self.src, "push", "-q", "origin", "main", "v0.10.0")
+        out = self.update("v0.10.0")
+        self.assertIn("updated: v0.9.0 -> v0.10.0", out)
+        self.assertIn("v0.10.0 has no ready page yet; the page you have still fits. To look again", out)
+        self.assertNotIn("older kit", out)
+        self.new_release()
+        self.assertIn("Fleet UI: the page of v0.10.0 is in place", self.update("v0.10.0"))
+        self.assertNotIn("Fleet UI:", self.update("v0.10.0"))
+
+    def test_offline_is_not_called_a_release_without_a_page(self):
+        self.assertNotIn("no ready page yet", self.update(FLEET_UI_PAGES="http://127.0.0.1:9/nothing-listens"))
 
     def test_a_first_page_comes_with_the_update(self):
         self.new_release()

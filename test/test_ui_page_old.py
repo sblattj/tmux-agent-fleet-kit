@@ -228,12 +228,12 @@ class TestAfterUpdate(Case):
         self.git(src, "tag", "-a", "v0.9.0", "-m", "v0.9.0")
         self.git(src, "push", "-q", "origin", "main", "v0.9.0")
 
-    def update(self, **extra):
+    def update(self, to="v0.9.0", **extra):
         p = subprocess.run(["bash", os.path.join(self.kit, "bin", "fleet-update")], env=dict(self.env, **extra),
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                            timeout=180)
         self.assertEqual(p.returncode, 0, p.stdout)
-        self.assertIn("v0.9.0", p.stdout)
+        self.assertIn(to, p.stdout)
         return p.stdout
 
     def test_a_clone_keeps_the_old_page_and_is_told_how_to_build_the_new_one(self):
