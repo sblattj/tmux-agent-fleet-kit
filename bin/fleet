@@ -156,6 +156,8 @@
 #   fleet ui serve|url [--port P] [--tab T]             one loopback page for every desk: /decide /learn /watch /route,
 #                                                       one port, one token (lib/fleet_ui.py); `fleet decisions|learn|watch
 #                                                       serve` are aliases: they print the hub URL, or start the hub
+#   fleet ui decide-typing on|off|status                may the page type into DECIDE's pane? Off by default; only the human
+#                                                       changes it, in a normal terminal (lib/fleet_ui_decide_typing.py)
 #   fleet app urls|serve|notify|tunnel|build|open        the Fleet UI app and its helpers (lib/fleet_app.py, ui/src-tauri)
 #   fleet learn add|list|show|confirm|drop|bump|sync|lesson|lessons|session|digest|brief|curate|entity|rebuild|sources|due|quiz|review|proof|snapshot|export|serve ...
 #                                                       LEARN engine: ledger, quizzes, proof of learning (bin/fleet-learn)

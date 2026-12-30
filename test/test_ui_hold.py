@@ -29,11 +29,11 @@ class Case(UiCase):
         UiCase.setUp(self)
         side_list_calls.fill(self.state)
         self.typed, self.breaks = [], None
-        p = mock.patch.object(fleet_ui_input, "type_input", self.type_input)
+        p = mock.patch.object(fleet_ui_input, "type_answer", self.type_answer)
         p.start()
         self.addCleanup(p.stop)
 
-    def type_input(self, ctx, name, text, submit, images=None):
+    def type_answer(self, ctx, name, text):
         if self.breaks:
             raise self.breaks
         self.typed.append(text)
@@ -132,14 +132,14 @@ class TestWaitAndUndo(Case):
 
     def test_undo_while_it_is_being_typed_loses_and_says_so(self):
         e, got = self.put(self.item("Q217")), []
-        real = self.type_input
+        real = self.type_answer
 
         def typing(*a, **k):
             t = threading.Thread(target=lambda: got.append(self.undo(e["id"], T0 + 10)))
             t.start()
             t.join(20)
             return real(*a, **k)
-        with mock.patch.object(fleet_ui_input, "type_input", typing):
+        with mock.patch.object(fleet_ui_input, "type_answer", typing):
             self.step(T0 + hold.WAIT)
         self.assertEqual(got, [{"ok": True, "undone": False, "state": "sending"}])
         self.assertEqual(self.typed, ["217a"])
@@ -248,7 +248,7 @@ class TestHubStops(Case):
 
     def test_a_hub_that_died_while_typing_is_unsure_and_never_sends_again(self):
         e = self.put(self.item("Q217"))
-        with mock.patch.object(fleet_ui_input, "type_input", side_effect=KeyboardInterrupt):
+        with mock.patch.object(fleet_ui_input, "type_answer", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.step(T0 + hold.WAIT)
         hold.recover(self.ctx(), now=T0 + 20)
@@ -485,7 +485,7 @@ class TestWhenThingsFail(Case):
 
     def test_an_answer_being_typed_by_another_hub_is_not_taken_for_lost(self):
         e, seen, t = self.put(self.item("Q217")), [], []
-        real = self.type_input
+        real = self.type_answer
 
         def typing(*a, **k):
             t.append(threading.Thread(target=lambda: self.step(T0 + 10)))
@@ -493,7 +493,7 @@ class TestWhenThingsFail(Case):
             t[0].join(0.3)
             seen.append((t[0].is_alive(), self.entry(e["id"])["state"]))
             return real(*a, **k)
-        with mock.patch.object(fleet_ui_input, "type_input", typing):
+        with mock.patch.object(fleet_ui_input, "type_answer", typing):
             self.step(T0 + hold.WAIT)
         t[0].join(20)
         self.assertEqual((seen, self.typed, self.entry(e["id"])["state"]), ([(True, "sending")], ["217a"], "typed"))

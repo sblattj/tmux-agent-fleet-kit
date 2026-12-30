@@ -755,3 +755,6 @@ test_joined_call_stays_open.py	13.0
 test_account_dialog_idle_pass.py	12.0
 test_secret_env.sh	190.0
 test_secret_env.py	4.5
+test_ui_decide_typing.py	60.0
+test_decide_typed_from_page.py	15.0
+test_ui_words.py	1.0

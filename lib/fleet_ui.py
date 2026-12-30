@@ -14,6 +14,8 @@
                                       install + bun run build; --from-source always builds
   fleet ui page                       only the ready page of this kit's release; never builds. The installers and
                                       fleet update use it, so a lane may run it too
+  fleet ui decide-typing on|off|status   may the page type into DECIDE's pane? Off by default; only you can change it, in a
+                                      normal terminal (lib/fleet_ui_decide_typing.py)
 
 Tabs, each a mount of the desk page's own handler (the hub forks none of their code or HTML):
   /decide/   the DECISIONS page (fleet_decisions.make_handler, with its Hub thread for live updates and notify)
@@ -758,6 +760,9 @@ def main(argv=None):
     if argv[:1] == ["build"] and len(argv) == 2 and argv[1] in ("-h", "--help"):
         sys.stdout.write(BUILD_USAGE)
         return 0
+    if argv[:1] == ["decide-typing"]:
+        import fleet_ui_decide_typing
+        return fleet_ui_decide_typing.main(argv[1:])
     if argv == ["page"]:
         import fleet_ui_page
         return fleet_ui_page.command()

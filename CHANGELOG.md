@@ -25,6 +25,11 @@
 
 ### Changed
 
+- The Fleet UI page no longer types into DECIDE's pane by default. Answering a call on the page, with a letter or your own words, works as before; type anything else in DECIDE's own terminal. Typing into other lanes is unchanged.
+  - `fleet ui decide-typing on` switches it on, `off` switches it back, and `status` shows it. Run it in a normal terminal outside the fleet. No restart is needed.
+  - The page says when it is on or off, and DECIDE gets one line when it changes. When it is on, `send` with a number is still typed in DECIDE's own terminal.
+  - An answer with a character that can't be typed, or with the word send beside a number, is refused with the reason.
+  - A hub that already runs keeps its old behaviour until it is restarted.
 - A sign-in that lands on the wrong account is now told to DECIDE by the kit itself, in one line with the service and the asking lane (fixes #1194). This covers `fleet auth end`, `fleet auth claude-login` and `fleet auth mcp-login`; a retry for the same ask adds no second line (a Claude login that then ends on another account is told once more), and an ordinary failed step sends nothing. A lane name holding an address is written as "an unnamed lane". `fleet auth mcp-login` now keeps its exit code when someone else ended the sign-in during the run. If DECIDE's inbox can't be written, the sign-in result stands and the output says so.
 - A probe's report is checked when it comes in (fixes #1190). The text "false" is now a no, where it counted as found and opened a call.
   - A report is sent back with the reason when `found` is not yes or no, the summary is empty, a lane is waiting and there is no answer, or a fix lacks its line, a quote or a cost. A problem probe that found something gives fixes, or `[]` for no fix.

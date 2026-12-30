@@ -1983,12 +1983,14 @@ One window for the whole fleet (#124): a chat view of every lane's transcript wi
 fleet ui              # start the hub if needed, then open the built app, else <hub>/app/ in the browser
 fleet ui --browser    # the browser client even when the app is built
 fleet ui page         # fetch the page of this version, ready built; installers and fleet update do this for you
+fleet ui decide-typing on|off|status   # may the page type into DECIDE beside answering its calls? Off by default
 fleet ui build        # bun install + bun run build in ui/, then the Tauri app (target dir ~/.cache/fleet-ui/target)
 ```
 
 - **No bun needed** (#1021): each kit release carries the page ready built. It is used only when it matches this version and this `ui/` exactly. If you changed `ui/`, or run a checkout between two releases that changed it, the page is built with bun. What is checked: [docs/ui/release.md](docs/ui/release.md#the-page-on-every-kit-release).
 - **Main screen** (#989): three columns. Left: the calls that wait on you, your sessions, and the call tools. Centre: the chat with DECIDE, with answer cards. Right: tokens, drafts with the number `send N` takes (`Snooze 1d` puts one away for a day, #1054), and messages with other fleets. Nothing on it sends a draft. The tab bar is on every other screen.
 - **Tabs**: HOME (the main screen), CMD (AUTH short over ROUTE, DECIDE as the full right column with the call cards above its chat), MTR (on 0.x WATCH and BROWSE) and LRN (on 0.x LEARN), which stay in the bar as fixed tabs (`ui/src/App.tsx:17-19`) though 1.0 retires those desks, then one tab per live worker lane with a status dot and an unread pill. Cmd/Ctrl+1..9 switch tabs.
+- **Typing into DECIDE is off by default**: the page answers calls, and anything else is typed in DECIDE's own terminal. `fleet ui decide-typing on` in a normal terminal switches it on, `off` switches it back; no restart. The page and `status` say when it is on.
 - **Chat or Terminal**: every pane has the toggle. Claude lanes open in Chat; Codex and OpenCode lanes open in Terminal.
 - **Writes are the human's own keys**: the composer types into the lane's pane only when its input box is empty, a call card types the short answer (`901a`) into DECIDE's pane, and "tell ROUTE" sends ROUTE a mesh message. Half-typed text stays with its lane or its call, in memory only (#992). The cards' Snooze 1d, Refresh all, Retry and Notify buttons do what the older decisions page's do, through its routes (#985). The UI never launches, parks or stops a lane (Q341) and never writes the auth log; an answer you click is recorded by DECIDE, not by the UI (Q339).
 - Human only: inside a lane (`FLEET_ROLE` set) `fleet ui` exits 4. Prebuilt apps ship on `ui-v*` releases ([docs/ui/release.md](docs/ui/release.md)).
@@ -2853,6 +2855,7 @@ python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open c
 python3 -m unittest test/test_call_labels.py test/test_call_labels_display.py   # the label each call starts with, what counts as shown, follow-up references (#1052)
 python3 -m unittest test/test_call_summary.py   # a call's one-sentence summary: shown, length-checked, dropped when the question changes; answered calls keep their options (#996)
 python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN/LISTEN automation on|off, --for, gates, page toggle (#142)
+python3 -m unittest test/test_ui_decide_typing.py test/test_decide_typed_from_page.py test/test_ui_words.py   # the page types only answers into DECIDE unless `fleet ui decide-typing on`; which words an answer may hold
 python3 -m unittest test/test_burn_cache_waste.py   # `fleet burn` cache-expiry waste (5m vs 1h, compaction apart) and `--compare` for an A/B (#851)
 python3 -m unittest test/test_compact_loop.py       # compaction loop (#975): stopped, marked and told once; a healthy long lane, two compactions, a reopen and a desk never trip; the early first-request check; the other CLIs
 python3 test/test_idle_compact.py                   # idle compaction (#1062): off with no setting, one compact per idle spell on each CLI's record, a test per skip reason, what each CLI's own rows say of an inbox item, a standing instruction and a question, a message, new work or a key landing between the paste and Enter, a compact that fails, never ends or is killed

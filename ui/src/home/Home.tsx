@@ -362,6 +362,10 @@ export function Home(p: HomeProps): JSX.Element {
   };
   /** It has gone: only DECIDE can change it, in the human's own words. */
   const change = (e: AnswerEntry) => {
+    if (p.calls?.decideTyping === false) {
+      did({ text: `${idsOf(e)}: the answer has gone to ${desk ?? "DECIDE"}, so it can't be taken back here. Tell ${desk ?? "DECIDE"} in its own terminal what to change.`, error: true });
+      return;
+    }
     const one = e.items.length === 1 ? e.items[0]! : null;
     const filled = one ? fillChange(changeWords(one)) : false;
     const how = filled ? "Finish the words in the box and press Enter." : `Tell ${desk ?? "DECIDE"} in the box what to change.`;
@@ -701,6 +705,7 @@ export function Home(p: HomeProps): JSX.Element {
                   kept={held !== null}
                   desk={desk ?? "DECIDE"}
                   text={p.text}
+                  typing={p.calls?.decideTyping}
                   boxRef={view}
                   onClose={close}
                   post={post}
@@ -742,6 +747,7 @@ export function Home(p: HomeProps): JSX.Element {
               onText={p.onText}
               onSend={send}
               disabled={!desk}
+              typing={p.calls?.decideTyping}
               answer={heldCall && !heldCall.facts?.send && !ledger.live.has(heldCall.id) && (heldCall.allow?.includes("own") ?? true) ? { id: heldCall.id, run: answerOwn } : null}
             />
           </main>
@@ -755,7 +761,8 @@ export function Home(p: HomeProps): JSX.Element {
               onUndo={(id) => void undo(id)}
               onSettle={ledger.settle}
               onChange={(words) => {
-                if (!fillChange(words)) did({ text: "Your own words are in the box, so it was left alone.", error: true });
+                if (p.calls?.decideTyping === false) did({ text: `Tell ${desk ?? "DECIDE"} in its own terminal what to change.`, error: true });
+                else if (!fillChange(words)) did({ text: "Your own words are in the box, so it was left alone.", error: true });
               }}
               leavesAt={ledger.leavesAt}
             />

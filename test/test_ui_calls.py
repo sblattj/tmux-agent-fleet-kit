@@ -17,13 +17,13 @@ import fleet_ui_input  # noqa: E402
 
 
 class FakeInput(object):
-    """Stands in for fleet_ui_input.type_input until api-input lands: records (lane, text, submit)."""
+    """Stands in for fleet_ui_input.type_answer until api-input lands: records (lane, line)."""
 
     def __init__(self):
         self.calls = []
 
-    def __call__(self, ctx, name, text, submit):
-        self.calls.append((name, text, submit))
+    def __call__(self, ctx, name, line):
+        self.calls.append((name, line))
         return 200, {"ok": True, "detail": "typed"}
 
 
@@ -82,32 +82,32 @@ class TestCalls(UiCase):
     def test_answer_letter_types_num_and_letter_into_decide(self):
         fake = FakeInput()
         before = self._files()
-        with mock.patch.object(fleet_ui_input, "type_input", fake):
+        with mock.patch.object(fleet_ui_input, "type_answer", fake):
             code, body = fleet_ui_calls.answer(self.ctx(), "Q901", "a", None)
         self.assertEqual((code, body["ok"], body["typed"]), (200, True, "901a"))
-        self.assertEqual(fake.calls, [("DECIDE", "901a", True)])
+        self.assertEqual(fake.calls, [("DECIDE", "901a")])
         self.assertEqual(self._files(), before)
 
     def test_answer_text_types_id_and_text(self):
         fake = FakeInput()
         before = self._files()
-        with mock.patch.object(fleet_ui_input, "type_input", fake):
+        with mock.patch.object(fleet_ui_input, "type_answer", fake):
             code, body = fleet_ui_calls.answer(self.ctx(), "Q901", None, "ship it after lunch")
         self.assertEqual((code, body["typed"]), (200, "Q901: ship it after lunch"))
-        self.assertEqual(fake.calls, [("DECIDE", "Q901: ship it after lunch", True)])
+        self.assertEqual(fake.calls, [("DECIDE", "Q901: ship it after lunch")])
         self.assertEqual(self._files(), before)
 
     def test_answer_passes_input_refusals_through(self):
-        def busy(ctx, name, text, submit):
+        def busy(ctx, name, line):
             raise fleet_ui_api.ApiError(409, "busy", "the box holds text")
-        with mock.patch.object(fleet_ui_input, "type_input", busy):
+        with mock.patch.object(fleet_ui_input, "type_answer", busy):
             status, body, _ = fleet_ui_api.dispatch("POST", "/calls/Q902/answer", {}, {"letter": "b"}, self.ctx())
         self.assertEqual((status, body["error"]), (409, "busy"))
 
     def test_bad_letter_closed_id_and_empty_are_refused_without_typing(self):
         fake = FakeInput()
         before = self._files()
-        with mock.patch.object(fleet_ui_input, "type_input", fake):
+        with mock.patch.object(fleet_ui_input, "type_answer", fake):
             for cid, b, want in (("Q901", {"letter": "c"}, (400, "bad_letter")),
                                  ("Q902", {"letter": "zz"}, (400, "bad_letter")),
                                  ("Q900", {"letter": "a"}, (404, "no_call")),
@@ -121,7 +121,7 @@ class TestCalls(UiCase):
     def _answer(self, cid, body):
         """(status, error code, what was typed) of one POST /calls/<cid>/answer."""
         fake = FakeInput()
-        with mock.patch.object(fleet_ui_input, "type_input", fake):
+        with mock.patch.object(fleet_ui_input, "type_answer", fake):
             status, out, _ = fleet_ui_api.dispatch("POST", "/calls/%s/answer" % cid, {}, body, self.ctx())
         return status, out.get("error"), [c[1] for c in fake.calls]
 
@@ -157,7 +157,7 @@ class TestCalls(UiCase):
         path = os.path.join(self.state, "decisions.jsonl")
         held = []
 
-        def typing(ctx, name, text, submit):
+        def typing(ctx, name, line):
             with open(path + ".lock", "a") as f:
                 try:
                     fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -166,11 +166,11 @@ class TestCalls(UiCase):
                     held.append(True)
             return 200, {"ok": True}
         seen = fleet_ui_calls.calls(self.ctx())[1]["calls"][0]["version"]
-        with mock.patch.object(fleet_ui_input, "type_input", typing):
+        with mock.patch.object(fleet_ui_input, "type_answer", typing):
             fleet_ui_calls.answer(self.ctx(), "Q901", "a", None, seen)
             fleet_ui_calls.answer(self.ctx(), "Q902", "a", None)  # no version to check: still one at a time
         self.assertEqual(held, [True, True])
-        typing(None, None, None, None)  # the control: nobody answers now, so the lock is free
+        typing(None, None, None)  # the control: nobody answers now, so the lock is free
         self.assertEqual(held[-1], False)
 
     def test_version_is_the_one_a_pick_checks(self):
@@ -187,7 +187,7 @@ class TestCalls(UiCase):
         self.assertIn("calls", feats)
         self.assertIn("answer", feats)
 
-    @unittest.skipIf("type_input" in getattr(fleet_ui_input, "STUBS", ()), "api-input has not landed type_input")
+    @unittest.skipIf("type_answer" in getattr(fleet_ui_input, "STUBS", ()), "api-input has not landed type_answer")
     def test_end_to_end_answer_through_the_stub_tmux(self):
         before = self._files()
         with self.hub() as h:

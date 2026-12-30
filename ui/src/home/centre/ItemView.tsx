@@ -1,6 +1,6 @@
 // One call or draft over the chat, above the message box (#989). An open call is OpenCall.tsx. An answered call, a closed
 // one and a draft have the whole text at the top and a short version next to the box. A quick look (`kept` false) has no
-// button at all. A draft has no way to be sent from here: one button only writes "send N" in the box, the other puts the draft away for a day.
+// button at all. A draft has no way to be sent from here: one button only writes "send N" in the box (on a hub that still takes it), the other puts the draft away for a day.
 import { useEffect, useRef, useState, type JSX, type ReactNode, type Ref } from "react";
 import { isUnsupported } from "../../api/client";
 import type { Call, DecisionRow, DraftRow, DraftText } from "../../api/types";
@@ -19,6 +19,8 @@ export interface ItemViewProps {
   desk: string;
   /** what is in the message box now */
   text: string;
+  /** CallsState.decideTyping */
+  typing?: boolean;
   boxRef?: Ref<HTMLElement>;
   onClose(): void;
   post: Post;
@@ -100,8 +102,9 @@ function FullCall(p: { call: Call }): JSX.Element {
 }
 
 /** Writes the item's name in the box. The box goes to the desk as it reads, so the name there is what it answers. */
-function Address(p: { name: string; label: string; view: ItemViewProps }): JSX.Element {
+function Address(p: { name: string; label: string; view: ItemViewProps }): JSX.Element | null {
   const [left, setLeft] = useState(false);
+  if (p.view.typing === false) return null; // the box takes nothing but an answer to an open call
   return (
     <>
       <button type="button" className="item-quiet" onClick={() => setLeft(!p.view.onAddress(p.name))}>
@@ -236,7 +239,7 @@ function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.
       )}
       {v.kept && !p.gone && (
         <div className="item-foot">
-          {fill && (
+          {fill && v.typing === undefined && (
             <button type="button" className="item-quiet" onClick={() => setLeft(!v.onFill(fill))}>
               Write "{fill}" in the box
             </button>
@@ -256,7 +259,7 @@ function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.
         </p>
       )}
       {!p.gone && t && !fill && !copy && <p className="item-dim">Can't be sent yet: {t.cardWhy ?? "it has no card"}.</p>}
-      {fill && <p className="item-dim">Nothing here sends it. It goes out only when you type {fill} and press Enter.</p>}
+      {fill && <p className="item-dim">Nothing here sends it. It goes out only when you type {fill} {v.typing === undefined ? "" : `in ${v.desk}'s own terminal `}and press Enter.</p>}
     </Frame>
   );
 }

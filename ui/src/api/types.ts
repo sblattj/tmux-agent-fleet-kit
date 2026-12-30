@@ -274,6 +274,8 @@ export interface CallPolicy {
 export interface CallsState {
   rev: string;
   decide: string | null;
+  /** may this page type into DECIDE beside answering its calls? (`fleet ui decide-typing`). Missing on an older hub, which always could. */
+  decideTyping?: boolean;
   calls: Call[];
   /** #985: how many calls are snoozed. This and the next two are missing on an older hub, and then their buttons hide. */
   snoozed?: number;

@@ -141,11 +141,13 @@ cursor. A pane in fullscreen (every Claude lane by default) has no scrollback, s
 - `409 {"error": "unsure", "detail": "..."}` when Enter was pressed on a Claude or Codex pane and the box did not react in time:
   the text may or may not have been sent, so look at the lane before sending it again.
 - `404 {"error": "no_lane"}`, `404 {"error": "no_pane"}`, `422 {"error": "not_live"}`, `400 {"error": "empty"}`.
+- `403 {"error": "decide_typing_off"}` for DECIDE's pane, from this route and from `/keys`, unless typing into it is switched on:
+  nothing is typed, and `detail` says where to type instead. See "Typing into DECIDE" below.
 
 How: take `fleet_mesh._PaneLock(pane)`. Refuse when the box at the cursor is not empty (`fleet_mesh._box`). Deliver
 with a bracketed paste for Claude and Codex panes and `send-keys -l` otherwise. Press Enter only after the box reads exactly
 the text (whitespace squashed), and only when `submit` is true. This path is the human's own input, so it is not
-subject to `FLEET_NO_TYPE_ROLES`: it may type into DECIDE's pane (Q339).
+subject to `FLEET_NO_TYPE_ROLES`.
 
 A Claude or Codex pane gets the text in pieces of at most 300 characters and 3 lines, smaller in a low pane (issues #998
 and #1001, `lib/fleet_claude_box.py`). Codex shows over 1,000 characters at once as `[Pasted Content N chars]`.
@@ -187,12 +189,28 @@ Raw-terminal keystrokes, sent as they are with no box check. Allowed names: `Ent
 Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 512 characters. Anything else gets
 `400 {"error":"bad_key"}`. The response is `{"ok": true}`.
 
+### Typing into DECIDE
+
+Off by default. The page answers calls (`/calls/<id>/answer`, `/answers`); `/input` and `/keys` type nothing into DECIDE's
+pane and say so with `403 decide_typing_off`. The human switches it with `fleet ui decide-typing on|off`, in a normal
+terminal outside the fleet; `fleet ui decide-typing status` shows it, and so does `decideTyping` in `GET /calls`. The hub reads
+the setting (`ui-decide-typing.json` in the state folder) at each request, so nothing restarts. Only `{"on": true}` is on: a
+missing or damaged setting is off. No route changes it, and DECIDE gets one line when it changes.
+
+- DECIDE's pane is told by role, by name and by its launch script, and by a tmux window whose panes get the same keys. When
+  that can't be told, it counts as DECIDE's.
+- On, two things still belong in DECIDE's own terminal and are a `403 decide_terminal_only`: `send` with a number, and an
+  Enter or control characters through `/keys`.
+- On, what the page types into DECIDE is noted first in `ui-decide-typed.jsonl` (mode 0600; `500 not_recorded` when that fails, with nothing
+  typed).
+- A program running as the human can edit the setting's file itself. Typing into another lane works as before, on or off.
+
 ## Calls (DECIDE)
 
 ### `GET /api/v1/calls`
 
 ```json
-{"rev": "77ab", "decide": "DECIDE", "calls": [
+{"rev": "77ab", "decide": "DECIDE", "decideTyping": false, "calls": [
   {"id": "Q342", "num": "342", "from": "DECIDE", "at": "2026-12-01T03:31:22Z", "question": "fleet UI plan Q7, cross-platform.",
    "summary": "Use one UI codebase on every platform?",
    "options": [{"letter": "a", "text": "build on that split", "rec": true, "downside": null},
@@ -279,11 +297,15 @@ checks, so both pages leave the same state. Errors are `{"error": "<sentence>"}`
 
 ### `POST /api/v1/calls/<id>/answer` with body `{"letter": "a"}` or `{"text": "free form"}`, plus `"version"`
 
-This types the answer into the pane of the `decide` desk, through the same path as `/input` with `submit: true`. A
-letter types `<num><letter>` (`342a`). Text types `<id>: <text>` (`Q342: free form`), with line breaks as spaces. The response is `/input`'s, plus
+This types the answer into the pane of the `decide` desk, as `/input` does with `submit: true`, whether typing into DECIDE
+is on or not. A letter types `<num><letter>` (`342a`). Text types `<id>: <text>` (`Q342: free form`), with line breaks as spaces. The response is `/input`'s, plus
 `{"typed": "<what was typed>"}`. This route never writes the decisions log; DECIDE records the answer as it does for any
 answer the human types (Q339). `404 {"error":"no_call"}` when the id is not open. `400 {"error":"bad_letter"}` when the
 letter is not one of the call's options.
+
+Only an answer goes this way. `400 {"error":"bad_text"}` for own words with a character that can't be typed (a control
+character, a text direction mark) or with the word send beside a number, however it is spelled (`lib/fleet_ui_words.py`);
+they are refused as they are, never reworded. `409 {"error":"send_call"}` for a call that sends a draft.
 
 `version` (#989) is the one on the card the human clicked. `409 {"error":"stale_version"}` when the call changed or was
 closed since; nothing is typed, and the client reloads the calls. The check and the typing run under the store's lock, so
@@ -326,10 +348,9 @@ repeat of the same click one answer. `sawStale: true` says the page showed the c
 | `settled` | the human looked, and the call can be answered again |
 
 At the end of the wait the hub looks at the call again. One that closed, was snoozed, changed, went out of date, was
-joined with another call or became urgent meanwhile is `not-sent`, and so is an answer whose hub was off for more than an hour.
+joined with another call or became urgent meanwhile is `not-sent`, and so is one whose stored line is not what its items say, and so is an answer whose hub was off for more than an hour.
 
-Refused with nothing booked: `400 bad_body`, `bad_letter`, `empty`, `too_long`, `bad_text` (a character that can't be
-typed); `404 no_call`; `409 key_used` (the same key for another answer); `409 stale_version`, `already_answered`,
+Refused with nothing booked: `400 bad_body`, `bad_letter`, `empty`, `too_long`, `bad_text` (as above); `404 no_call`; `409 key_used` (the same key for another answer); `409 stale_version`, `already_answered`,
 `send_call`, `out_of_date` (without `sawStale`), `facts_changed`, and `not_in_a_batch`, whose `detail` names each call and
 why. A batch takes only the recommended letter of calls whose `facts.alone` is null. `500 ledger_failed` when the hub
 can't save the answer, `500 ledger_unreadable` when it can't read its list; it types nothing then.

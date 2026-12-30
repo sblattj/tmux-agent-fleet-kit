@@ -211,7 +211,7 @@ def start(pid, p):
 
 def fmt(f, pid, p):
     vals = {"pane_id": pid, "cursor_x": str(p["cursor"][0]), "cursor_y": str(p["cursor"][1]), "pane_in_mode": "0",
-            "pane_width": str(p.get("cols", 100)), "pane_height": str(p.get("rows", 40)), "pane_dead": "0",
+            "pane_width": str(p.get("cols", 100)), "pane_height": str(p.get("rows", 40)), "pane_dead": "0", "pane_synchronized": "0",
             "pane_pid": "0", "window_activity": "0", "pane_start_command": start(pid, p)}
     for k, v in vals.items():
         f = f.replace("#{%s}" % k, v)

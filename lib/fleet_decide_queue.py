@@ -24,6 +24,7 @@ import fleet_decide_hold as hold
 import fleet_decisions as decisions
 import fleet_mesh as mesh
 import fleet_stale as stale
+import fleet_ui_decide_typing
 
 SLOTS = 2
 LABEL_LINES = 3
@@ -1168,6 +1169,7 @@ def route_input(words, context, shown, send_cards=None, card=None):
         print(json.dumps({"route": "quiz", "text": words}))
         return 0
     if re.match(r"send(?:\s|$)", text, re.I):
+        fleet_ui_decide_typing.check_send(mesh.state_dir())
         several = several_sends(text) or []
         if len(several) > 1:
             return sends_route(words, several, send_cards or [])

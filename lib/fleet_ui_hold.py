@@ -23,7 +23,6 @@ import os
 import secrets
 import sys
 import time
-import unicodedata
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
@@ -41,7 +40,8 @@ KEEP = 24 * 3600  # how long a finished answer stays listed
 MAX_ITEMS = 60
 FILE = "ui-answers.json"
 ENDED = ("undone", "recorded", "not-sent", "settled")
-NOTHING_TYPED = ("busy", "no_lane", "no_pane", "not_live", "empty", "too_long")  # of fleet_ui_input.type_input
+NOTHING_TYPED = ("busy", "no_lane", "no_pane", "not_live", "empty", "too_long", "not_an_answer",
+                 "decide_typing_off")  # of fleet_ui_input.type_answer
 LOOK = "Look at the call in DECIDE before you answer it again."
 
 
@@ -227,9 +227,6 @@ def _item(ctx, i, row, now_utc):
     """What the ledger keeps of one answer: what is typed, and what was true of the call at the click."""
     typed = ui_calls._typed(_api(), ctx, row, i["id"], i.get("letter"), i.get("text"), i["version"])
     letter = (i.get("letter") or "").strip().lower() or None
-    if not letter and any(unicodedata.category(c) == "Cc" for c in typed):
-        raise _error(400, "bad_text", "Your words for %s hold a character that can't be typed. Nothing was sent."
-                     % i["id"])
     says = next((o["text"] for o in ui_calls._options(row)[1] if o["letter"] == letter), None)
     return {"id": i["id"], "letter": letter, "text": None if letter else " ".join((i.get("text") or "").split()),
             "says": says, "summary": ctx.mesh.call_summary(row), "version": i["version"], "typed": typed,
@@ -247,9 +244,6 @@ def _checked(ctx, items, rows):
     out = [_item(ctx, i, rows.get(i["id"]), now_utc) for i in items]
     for i, got in zip(items, out):
         row = rows[got["id"]]
-        if ctx.mesh.is_send_call(row):
-            raise _error(409, "send_call", "%s sends a draft. In DECIDE, type send NUMBER for the card it shows."
-                         % got["id"])
         if stale.facts_changed(row, ctx.state):
             raise _error(409, "facts_changed", "The facts behind %s changed. Nothing was sent; look at it in DECIDE."
                          % got["id"])
@@ -393,6 +387,18 @@ def _held_back(ctx, e, rows, now):
             why = ui_calls.alone_why(ctx, row, rows)
         if why:
             return "%s %s while the answer waited. Nothing was sent; read it again." % (i["id"], why)
+    return _not_as_booked(ctx, e, rows)
+
+
+def _not_as_booked(ctx, e, rows):
+    """The line is made again from the stored answers. One that differs from the stored line is not typed."""
+    try:
+        parts = [ui_calls._typed(_api(), ctx, rows[i["id"]], i["id"], i.get("letter"), i.get("text"), i["version"])
+                 for i in e["items"]]
+    except _api().ApiError:
+        parts = []
+    if not parts or parts != [i.get("typed") for i in e["items"]] or " ".join(parts) != e["typed"]:
+        return "The stored answer changed while it waited. Nothing was sent; look at the call and answer again."
     return None
 
 
@@ -409,7 +415,7 @@ def _leave(ctx, eid, now):
                 return _set(e, "not-sent", now, why)
             _set(e, "sending", now)
         try:
-            type_booked(ctx, eid, lambda: fleet_ui_input.type_input(ctx, ui_calls.decide_desk(ctx), e["typed"], True),
+            type_booked(ctx, eid, lambda: fleet_ui_input.type_answer(ctx, ui_calls.decide_desk(ctx), e["typed"]),
                         now)
         except Exception as err:
             ctx.mesh.log("ui answers: %s: %s: %s" % (e["typed"], type(err).__name__, err))

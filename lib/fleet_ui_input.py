@@ -3,11 +3,13 @@
 
   screen(ctx, name, lines)          GET  /api/v1/lanes/<name>/screen   capture-pane -e -J plus the size and cursor
   type_input(ctx, name, text, submit, images) POST /api/v1/lanes/<name>/input  typed into the pane as the human
+  type_answer(ctx, name, line)      an answer to a call, for fleet_ui_calls and fleet_ui_hold; no route of its own
   keys(ctx, name, keys)             POST /api/v1/lanes/<name>/keys     raw-terminal keystrokes from an allowlist
   tell(ctx, lane, text)             POST /api/v1/tell                  a mesh message from the human to ROUTE
 
-/input is the human's own input, so FLEET_NO_TYPE_ROLES does not apply (it types into DECIDE's pane, Q339), but it
-never types over the human's keys: it takes the pane lock, refuses a pane whose input box is not empty, and presses
+/input is the human's own input, so FLEET_NO_TYPE_ROLES does not apply. DECIDE's pane takes only an answer to a call,
+unless `fleet ui decide-typing` is on (fleet_ui_decide_typing.py): _Gate asks before anything is typed, and _tmux types
+only into a pane the gate has opened. /input never types over the human's keys: it takes the pane lock, refuses a pane whose input box is not empty, and presses
 Enter only once the box reads back exactly the text. A Claude or Codex pane gets the text in small checked pieces and a
 failed send takes them out again (fleet_claude_box.py, issues #998, #1001). Python 3.9+ stdlib only. Lanes come from ctx's roster."""
 import base64
@@ -23,6 +25,8 @@ import fleet_images
 import fleet_names
 import fleet_pane_owner
 import fleet_rows
+import fleet_ui_decide_typing as decide_typing
+import fleet_ui_words
 from fleet_ui_api import ApiError
 
 STUBS = ()
@@ -36,6 +40,7 @@ READBACK_SEC = 2.0  # seconds to wait for the box to read back the typed text
 TRIES = 3  # attempts when the box ends up holding a fragment of our own text (keys eaten)
 _buf_n = [0]
 _buf_lock = threading.Lock()
+_open = threading.local()  # .pane: the pane this thread's gate has opened
 
 
 # ---------------------------------------------------------------- lanes and panes
@@ -63,8 +68,10 @@ def _entry(ctx, name):
 
 
 def _tmux(ctx, *args):
-    """(ok, stdout) for one tmux call (no shell, 15 s timeout)."""
+    """(ok, stdout) for one tmux call (no shell, 15 s timeout). It types only into the pane that _Gate has opened."""
     import subprocess
+    if {"send-keys", "paste-buffer"} & set(args[:1]) and args[args.index("-t") + 1] != getattr(_open, "pane", None):
+        raise RuntimeError("typing into a pane that was not checked")
     try:
         p = fleet_rows.run(ctx.mesh._tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
     except (subprocess.TimeoutExpired, OSError) as e:
@@ -103,6 +110,63 @@ def _live_pane(ctx, name):
     if _pane_info(ctx, pane) is None:
         raise ApiError(404, "no_pane", "pane %s of %s is gone" % (pane, name))
     return e, pane
+
+
+class _Gate(object):
+    """Whether this request may type into its pane (fleet_ui_decide_typing.py). check() raises ApiError when it may not.
+    `with gate:`, under the pane's lock, asks again, notes what is typed into DECIDE, and opens the pane for _tmux."""
+
+    def __init__(self, ctx, name, pane, how, text, submit, answer=False):
+        self.ctx, self.name, self.pane = ctx, name, pane
+        self.how, self.text, self.submit, self.answer = how, text, submit, answer
+        self.decides = False
+
+    def check(self):
+        if self.answer:  # type_answer has read the line
+            return
+        self.decides = decide_typing.is_decides(self.ctx, self.name, self.pane)
+        if not self.decides:
+            return
+        if not decide_typing.is_on(self.ctx.state):
+            raise ApiError(403, "decide_typing_off", decide_typing.OFF)
+        if self.how == "input" and fleet_ui_words.send_words(self.text):
+            raise ApiError(403, "decide_terminal_only", "This page can't type send with a number into DECIDE, so nothing "
+                           "was typed. " + decide_typing.TERMINAL)
+        plain = self.text if self.how == "keys" else self.text.replace("\n", "").replace("\t", "")
+        if self.how == "keys" and self.submit or fleet_ui_words.odd(plain):
+            raise ApiError(403, "decide_terminal_only", "This page can't press Enter by itself or type control keys in "
+                           "DECIDE, so nothing was typed. Use the message box, or DECIDE's own terminal.")
+
+    def still(self):
+        """check() as a yes or no, for the moment before Enter."""
+        try:
+            self.check()
+        except ApiError as e:
+            self.why = e
+            return False
+        return True
+
+    def _note(self, submit):
+        try:
+            decide_typing.record(self.ctx.state, self.pane, self.how, self.text, submit)
+        except OSError as e:
+            raise ApiError(500, "not_recorded", "What this page types into DECIDE could not be written down (%s), so "
+                           "nothing was typed." % (e.strerror or e))
+
+    def __enter__(self):
+        self.check()
+        if self.decides:
+            self._note(self.submit)
+        _open.pane = self.pane
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        _open.pane = None
+        if kind and self.decides and self.submit:  # some of it may still stand in the box
+            try:
+                self._note(False)
+            except ApiError as e:
+                self.ctx.mesh.log("ui input %s: %s" % (self.name, e.detail))
 
 
 def _now():
@@ -173,7 +237,7 @@ def _maybe_left(why, left=True):
     return e
 
 
-def _type_pieces(ctx, name, pane, text, submit, cli, blobs=()):
+def _type_pieces(ctx, name, pane, text, submit, cli, blobs, gate):
     """type_input for a Claude or Codex pane, under its lock: the text in small checked pieces (#998, #1001), after the
     pictures (#1018), whose files go away again when the message surely was not sent."""
     busy, why = ctx.mesh.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
@@ -186,12 +250,15 @@ def _type_pieces(ctx, name, pane, text, submit, cli, blobs=()):
     gone = False
     try:
         fleet_claude_box.send(lambda *a: _tmux(ctx, *a), ctx.mesh, pane, name, text, submit, info[:2],
-                              lambda part: _send_text(ctx, pane, part, True), vim=cli == "claude",
+                              lambda part: _send_text(ctx, pane, part, True), vim=cli == "claude", still=gate.still,
                               pictures=[fleet_images.typed(p) for p in paths])
         gone = True
     except fleet_claude_box.MaybeSent as e:
         gone = True
         raise ApiError(409, "unsure", str(e))
+    except fleet_claude_box.Skipped as e:
+        gate.why.left = e.left
+        raise gate.why
     except fleet_claude_box.NotSent as e:
         raise _maybe_left(str(e), e.left)
     finally:
@@ -226,13 +293,28 @@ def _store(ctx, blobs):
 
 def type_input(ctx, name, text, submit, images=None):
     """(200, {"ok": True, "detail": "typed"}) or ApiError 409 busy / 404 no_lane|no_pane / 422 not_live / 400 empty,
-    per api-v1.md "Input". fleet_ui_calls.answer calls this with the decide desk's name."""
+    per api-v1.md "Input"; 403 decide_typing_off for DECIDE's pane while `fleet ui decide-typing` is off."""
+    return _type(ctx, name, text, submit, images)
+
+
+def type_answer(ctx, name, line):
+    """type_input for an answer to a call, into the decide desk `name`. The line must be an answer and nothing else
+    (fleet_ui_words.why_not), or it is a 400 not_an_answer."""
+    why = fleet_ui_words.why_not(line)
+    if why:
+        raise ApiError(400, "not_an_answer", why)
+    return _type(ctx, name, line, True, answer=True)
+
+
+def _type(ctx, name, text, submit, images=None, answer=False):
     blobs, text = _blobs(images), text or ""
     if not text.strip() and not blobs:
         raise ApiError(400, "empty", "nothing to type")
     if len(text) > MAX_TEXT:
         raise ApiError(400, "too_long", "text over %d characters" % MAX_TEXT)
     e, pane = _live_pane(ctx, name)
+    gate = _Gate(ctx, name, pane, "input", text, submit, answer)
+    gate.check()
     if blobs and e.get("cli") not in ("claude", "codex"):
         raise ApiError(422, "no_images", "%s takes no pictures from this box. In a terminal, "
                        "fleet send %s --image FILE works." % (name, name))
@@ -241,31 +323,35 @@ def type_input(ctx, name, text, submit, images=None):
     with m._PaneLock(pane, wait=LOCK_WAIT) as got_lock:
         if not got_lock:
             raise ApiError(409, "busy", "Something else is typing into %s's input box right now. Try again in a moment." % name)
-        if e.get("cli") in ("claude", "codex"):
-            return _type_pieces(ctx, name, pane, text, submit, e["cli"], blobs)
-        for attempt in range(1, TRIES + 1):
-            busy, why = m.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
-            if busy:
-                raise ApiError(409, "busy", "%s's input box is not empty or not ready (%s). Nothing was typed." % (name, why))
-            ok, detail = _send_text(ctx, pane, text, False)
-            if not ok:
-                raise ApiError(502, "tmux_failed", "could not type into %s: %s" % (pane, detail))
-            got = _readback(ctx, pane, want)
-            if got is not None and m._squash(got) == want:
-                if submit:
-                    ok, detail = _tmux(ctx, "send-keys", "-t", pane, "Enter")
-                    if not ok:
-                        raise ApiError(502, "tmux_failed", "typed, but Enter failed: %s" % detail)
-                return 200, {"ok": True, "detail": "typed"}
-            if got is None or (m._squash(got) and not m._ours(got, want)):
-                # the box holds something we did not type: a human key landed at the same moment. Leave it be.
-                raise _maybe_left("typed, but %s's input then read %r, not the text alone; Enter not sent"
-                                  % (name, (got or "")[:80]))
-            m.log("ui input %s: attempt %d left %r in the input (keys eaten); clearing it" % (pane, attempt, got))
-            if not m._clear_ours(pane, want):
-                raise _maybe_left("typed, but %s's input read %r and could not be cleared; Enter not sent"
-                                  % (name, (got or "")[:80]))
-    raise ApiError(409, "busy", "%s's input ate part of the text %d times; input cleared, nothing sent" % (name, TRIES))
+        with gate:
+            if e.get("cli") in ("claude", "codex"):
+                return _type_pieces(ctx, name, pane, text, submit, e["cli"], blobs, gate)
+            for attempt in range(1, TRIES + 1):
+                busy, why = m.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
+                if busy:
+                    raise ApiError(409, "busy", "%s's input box is not empty or not ready (%s). Nothing was typed." % (name, why))
+                ok, detail = _send_text(ctx, pane, text, False)
+                if not ok:
+                    raise ApiError(502, "tmux_failed", "could not type into %s: %s" % (pane, detail))
+                got = _readback(ctx, pane, want)
+                if got is not None and m._squash(got) == want:
+                    if submit:
+                        if not gate.still():
+                            gate.why.left = not m._clear_ours(pane, want)
+                            raise gate.why
+                        ok, detail = _tmux(ctx, "send-keys", "-t", pane, "Enter")
+                        if not ok:
+                            raise ApiError(502, "tmux_failed", "typed, but Enter failed: %s" % detail)
+                    return 200, {"ok": True, "detail": "typed"}
+                if got is None or (m._squash(got) and not m._ours(got, want)):
+                    # the box holds something we did not type: a human key landed at the same moment. Leave it be.
+                    raise _maybe_left("typed, but %s's input then read %r, not the text alone; Enter not sent"
+                                      % (name, (got or "")[:80]))
+                m.log("ui input %s: attempt %d left %r in the input (keys eaten); clearing it" % (pane, attempt, got))
+                if not m._clear_ours(pane, want):
+                    raise _maybe_left("typed, but %s's input read %r and could not be cleared; Enter not sent"
+                                      % (name, (got or "")[:80]))
+            raise ApiError(409, "busy", "%s's input ate part of the text %d times; input cleared, nothing sent" % (name, TRIES))
 
 
 # ---------------------------------------------------------------- POST /keys
@@ -293,23 +379,27 @@ def keys(ctx, name, keys):
     """(200, {"ok": True}) or ApiError 400 bad_key, per api-v1.md "POST .../keys". No box check: raw keys, as typed."""
     items = _check_keys(keys)
     _, pane = _live_pane(ctx, name)
+    gate = _Gate(ctx, name, pane, "keys", "".join(v if kind == "literal" else "<%s>" % v for kind, v in items),
+                 ("key", "Enter") in items)
+    gate.check()
     with ctx.mesh._PaneLock(pane, wait=LOCK_WAIT) as got_lock:
         if not got_lock:
             raise ApiError(409, "busy", "Something else is typing into %s's input box right now. Try again in a moment." % name)
-        i = 0
-        while i < len(items):
-            kind, val = items[i]
-            if kind == "literal":
-                ok, detail = _tmux(ctx, "send-keys", "-t", pane, "-l", "--", ctx.mesh.tmux_literal(val))
-                i += 1
-            else:
-                run = []
-                while i < len(items) and items[i][0] == "key":
-                    run.append(items[i][1])
+        with gate:
+            i = 0
+            while i < len(items):
+                kind, val = items[i]
+                if kind == "literal":
+                    ok, detail = _tmux(ctx, "send-keys", "-t", pane, "-l", "--", ctx.mesh.tmux_literal(val))
                     i += 1
-                ok, detail = _tmux(ctx, "send-keys", "-t", pane, *run)
-            if not ok:
-                raise ApiError(502, "tmux_failed", "send-keys to %s failed: %s" % (pane, detail))
+                else:
+                    run = []
+                    while i < len(items) and items[i][0] == "key":
+                        run.append(items[i][1])
+                        i += 1
+                    ok, detail = _tmux(ctx, "send-keys", "-t", pane, *run)
+                if not ok:
+                    raise ApiError(502, "tmux_failed", "send-keys to %s failed: %s" % (pane, detail))
     return 200, {"ok": True}
 
 
