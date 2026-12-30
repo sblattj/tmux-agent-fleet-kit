@@ -24,9 +24,15 @@ class FromPage(base.Base):
         self.words = "send " + self.number
 
     def page(self, text="hello", left=False):
-        typing.record(str(self.state), "%3", "input", text, True)
+        mark = typing.record(str(self.state), "%3", "input", text, True)
         if left is not None:
-            typing.done(str(self.state), left)
+            typing.done(str(self.state), mark, left)
+
+    def later(self):
+        """Every line of the record is older than one message takes to type."""
+        path = self.state / typing.LOG
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        path.write_text("".join(json.dumps(dict(r, t=r["t"] - typing.TYPING) if "t" in r else r) + "\n" for r in rows))
 
     def test_the_desk_asks_again_after_text_left_by_the_page(self):
         self.page(left=True)
@@ -38,6 +44,11 @@ class FromPage(base.Base):
         self.assertEqual(self.approvals(), [])
         self.assertEqual(self.route(self.words, self.shown)["route"], "send")  # typed again: nothing from the page since
         self.page(left=None)  # the hub stopped half way
+        self.page()  # and a whole message of another request does not make up for it
+        for _ in range(2):  # it may still be typing, so one question is not enough yet
+            self.assertIn("terminal", self.route(self.words, self.shown, rc=None))
+            self.assertNotEqual(self.rc, 0)
+        self.later()
         self.assertIn("terminal", self.route(self.words, self.shown, rc=None))
         self.assertNotEqual(self.rc, 0)
         self.assertEqual(self.route(self.words, self.shown)["route"], "send")  # control

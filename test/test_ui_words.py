@@ -45,6 +45,12 @@ class TestWords(unittest.TestCase):
         for text in ODD:
             self.assertEqual(words.why_not("Q12: " + text), words.ODD, ascii(text))
 
+    def test_the_word_alone_on_the_last_line(self):
+        for text in ("send", " SEND: ", "ok\nsend\n", "s e n d", "\u017fend", "5end", "sending", "send the draft", "send no.", "\u0455end\n\u200b\n"):
+            self.assertTrue(words.send_alone(text), ascii(text))
+        for text in ("", "\n", "Tell me what to send.", "please send the draft", "a godsend", "send\nit on", "sender", "send it", "resend"):
+            self.assertFalse(words.send_alone(text), ascii(text))
+
     def test_a_line_that_starts_with_an_exclamation_mark(self):
         for text in ("!ls", " !ls", "ok\n!ls", "\uff01ls", "\u200b!ls", "\u00a0!ls", "!"):
             self.assertTrue(words.shell_line(text), ascii(text))

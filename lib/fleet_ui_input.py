@@ -121,7 +121,7 @@ class _Gate(object):
     def __init__(self, ctx, name, pane, how, text, submit, answer=False):
         self.ctx, self.name, self.pane = ctx, name, pane
         self.how, self.text, self.submit, self.answer = how, text, submit, answer
-        self.decides = False
+        self.decides, self.mark = False, None
 
     def check(self):
         if self.answer:  # type_answer has read the line
@@ -140,9 +140,9 @@ class _Gate(object):
         if fleet_ui_words.send_words(self.text):
             raise ApiError(403, "decide_terminal_only", "This page can't type send with a number into DECIDE, so nothing "
                            "was typed. " + decide_typing.TERMINAL)
-        if fleet_ui_words.send_words(self.text + " 1"):  # the next message could hold the number
-            raise ApiError(403, "decide_terminal_only", "This page can't type a message that ends in send into DECIDE, so "
-                           "nothing was typed. Put the whole sentence in one message.")
+        if fleet_ui_words.send_alone(self.text):  # the next message could hold the number
+            raise ApiError(403, "decide_terminal_only", "This page can't type the word send by itself into DECIDE, so "
+                           "nothing was typed. " + decide_typing.TERMINAL)
         if fleet_ui_words.odd(self.text.replace("\n", "")):
             raise ApiError(403, "decide_terminal_only", "Your words hold a character this page can't type into DECIDE, so "
                            "nothing was typed. " + decide_typing.TERMINAL)
@@ -168,21 +168,25 @@ class _Gate(object):
 
     def __enter__(self):
         self.check()
-        if self.decides:
+        if self.decides or self.answer:
             try:
-                decide_typing.record(self.ctx.state, self.pane, self.how, self.text, self.submit)
+                self.mark = decide_typing.record(self.ctx.state, self.pane, "answer" if self.answer else self.how, self.text,
+                                                 self.submit)
             except OSError as e:
-                raise ApiError(500, "not_recorded", "What this page types into DECIDE could not be written down (%s), so "
-                               "nothing was typed." % (e.strerror or e))
+                if self.answer:  # an answer goes in all the same
+                    self.ctx.mesh.log("ui input %s: %s" % (self.name, e))
+                else:
+                    raise ApiError(500, "not_recorded", "What this page types into DECIDE could not be written down (%s), "
+                                   "so nothing was typed." % (e.strerror or e))
         _open.pane, _open.typed = self.pane, False
         return self
 
     def __exit__(self, kind, exc, tb):
         typed, _open.pane = _open.typed, None
         left = bool(kind and typed and (exc.left or exc.code in ("tmux_failed", "unsure") if isinstance(exc, ApiError) else True))
-        if self.decides or self.answer and left:
+        if self.mark or left and self.answer:
             try:
-                decide_typing.done(self.ctx.state, left)
+                decide_typing.done(self.ctx.state, self.mark or "answer", left)
             except OSError as e:  # the record then still says that typing goes on, so the desk asks again
                 self.ctx.mesh.log("ui input %s: %s" % (self.name, e))
 

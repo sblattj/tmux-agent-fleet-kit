@@ -3,6 +3,7 @@
 
   why_not(line)     None for a line that is an answer and nothing else, else one plain sentence for the page
   send_words(text)  does the text hold the word send with a number after it, however it is spelled?
+  send_alone(text)  is its last line that word and nothing else, so that a number typed next would complete it?
   shell_line(text)  does a line of it start with an exclamation mark?
 
 An answer is `12a`, `12a 13b` or `Q12: own words`. A line that can't go is refused as it is, never reworded.
@@ -42,7 +43,9 @@ def _words():
     yield r"(?<![a-z?])" + r"[^a-z0-9?]+".join("send")
 
 
-AFTER = re.compile(r"(?:%s)(?:s|ing)?%s%s%s" % ("|".join(_words()), FILL, GAP, NUMBER))
+HEAD = r"(?:%s)(?:s|ing)?%s%s" % ("|".join(_words()), FILL, GAP)
+AFTER = re.compile(HEAD + NUMBER)
+ALONE = re.compile(GAP + HEAD)
 
 
 def _flat(text):
@@ -64,10 +67,17 @@ def _flat(text):
     return "".join(out)
 
 
-def send_words(text):
+def _readings(text):
     flat = _flat(text)
-    spelled = re.sub(r"[a-z0-9$?]+", lambda m: m[0].translate(LEET) if re.search("[a-z]", m[0]) else m[0], flat)
-    return any(AFTER.search(s) for s in (flat, spelled))
+    return flat, re.sub(r"[a-z0-9$?]+", lambda m: m[0].translate(LEET) if re.search("[a-z]", m[0]) else m[0], flat)
+
+
+def send_words(text):
+    return any(AFTER.search(s) for s in _readings(text))
+
+
+def send_alone(text):
+    return any(ALONE.fullmatch(s) for s in _readings(([""] + [t for t in text.splitlines() if _flat(t).strip()])[-1]))
 
 
 def shell_line(text):

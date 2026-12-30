@@ -6,8 +6,8 @@
 
 Off (the default, and also when the setting is missing or can't be read): the page types nothing into DECIDE's pane, and
 says so. An answer to a call on the page still goes in: a letter, or your own words for that call.
-On: the page's message box reaches DECIDE too. Single keys, `send NUMBER` and a line that starts with ! stay in DECIDE's
-own terminal. DECIDE gets one line when you change this. A running page reads it at each request, so nothing restarts.
+On: the page's message box reaches DECIDE too. Single keys, tabs, the word send (alone or with a number) and a line that
+starts with ! stay in DECIDE's own terminal. DECIDE gets one line when you change this. A running page reads it at each request, so nothing restarts.
 
 What this does not do: a program running as you can edit the setting's file itself. And typing into another lane from
 the page works as before, on or off.
@@ -15,8 +15,8 @@ the page works as before, on or off.
 The page's gate is fleet_ui_input's _Gate; this module answers what it asks:
   is_on(state)             the setting, $FLEET_STATE/ui-decide-typing.json; only {"on": true} is on
   is_decides(ctx, name, pane)   is this DECIDE's pane, or can't that be told?
-  record(state, ...)       one line in $FLEET_STATE/ui-decide-typed.jsonl (0600) before the page types while it is on
-  done(state, left)        one more line after it; left: some of the text may still stand in the box
+  record(state, ...)       one line in $FLEET_STATE/ui-decide-typed.jsonl (0600) before the page types; returns its id
+  done(state, id, left)    one more line after it; left: some of the text may still stand in the box
   check_send(state)        used by the desk's queue when a send line comes in: ValueError when the page may have
                            left text in the box since the last time it asked
 Python 3.9+ stdlib only."""
@@ -24,6 +24,8 @@ import json
 import os
 import re
 import sys
+import time
+import uuid
 
 import fleet_pane_owner
 
@@ -35,6 +37,7 @@ OFF = "Typing into DECIDE from this page is off, so nothing was typed. " + TERMI
 UNSURE = "Typing into %s from this page is off: its pane is DECIDE's, or that can't be told. Nothing was typed. Type it in its own terminal."
 ROLE = re.compile(r"\bFLEET_ROLE=([^\s;]*)")
 KEEP_TEXT = 2000  # characters of one line of the record
+TYPING = 120  # seconds the page may need to type one message
 
 
 # ---------------------------------------------------------------- the setting
@@ -134,23 +137,27 @@ def _append(state, row):
 
 
 def record(state, pane, how, text, submit):
-    """how: "input" (the message box) or "keys". Raises OSError when it can't be written."""
-    _append(state, {"from": "page", "how": how, "pane": pane, "submit": bool(submit), "text": text[:KEEP_TEXT]})
+    """how: "input" (the message box), "keys" or "answer". Returns the id for done(). OSError when it can't be written."""
+    mark = uuid.uuid4().hex
+    _append(state, {"from": "page", "id": mark, "t": time.time(), "how": how, "pane": pane, "submit": bool(submit),
+                    "text": text[:KEEP_TEXT]})
+    return mark
 
 
-def done(state, left):
-    """The typing is over. Without this line it counts as still going on, so a hub that stopped half way is noticed."""
-    _append(state, {"done": True, "left": bool(left)})
+def done(state, mark, left):
+    """The typing `mark` is over. Until then it counts as going on, so a hub that stopped half way is noticed."""
+    _append(state, {"done": mark, "left": bool(left)})
 
 
 def _loose(state):
-    """Did the page leave text in DECIDE's box, or may it have, since check_send last asked?"""
+    """(loose, busy). loose: the page left text in DECIDE's box, or may have, since check_send last asked. busy: it may
+    be typing right now."""
     try:
         with open(os.path.join(state, LOG), encoding="utf-8", errors="replace") as f:
             lines = f.read().split("\n")
     except FileNotFoundError:
-        return False
-    loose = going = False
+        return False, False
+    loose, going = False, {}
     for line in filter(None, lines):
         try:
             row = json.loads(line)
@@ -159,20 +166,24 @@ def _loose(state):
         if not isinstance(row, dict):
             loose = True
         elif row.get("asked") is True:
-            loose = going = False
-        elif row.get("done") is True:
-            loose, going = loose or row.get("left") is not False, False
+            loose, going = False, {}
+        elif row.get("done"):
+            going.pop(str(row["done"]), None)
+            loose = loose or row.get("left") is not False
         else:
-            going = True
-    return loose or going
+            going[str(row.get("id"))] = row.get("t")
+    now = time.time()
+    return loose or bool(going), any(isinstance(t, (int, float)) and 0 <= now - t < TYPING for t in going.values())
 
 
 def check_send(state):
-    """A send line arrived at the desk. ValueError, once, when part of it may have come from the page."""
+    """A send line arrived at the desk. ValueError, once (and while the page is typing), when part of it may have come from the page."""
     try:
-        if not _loose(state):
+        loose, busy = _loose(state)
+        if not loose:
             return
-        _append(state, {"asked": True})
+        if not busy:  # else what it is typing could still be left there after this question
+            _append(state, {"asked": True})
     except OSError as e:
         raise ValueError("What the fleet UI page typed here can't be read (%s: %s), so it can't be told who typed this "
                          "line. Nothing was approved. Move that file away, then ask for the line again."
