@@ -427,6 +427,7 @@ def account_reason(start):
         mine = ic.table(ic.table((r or {}).get("accounts")).get((r or {}).get("active")))
         used = mine.get("used")
         if used is None:
+            why = why or rollover.BAD.get(mine.get("bad"), "")
             return "can't tell how full its account is%s" % (" (%s)" % why if why else "")
         if time.time() - cl.num(mine.get("fetched")) > rollover.stale_secs():
             return "can't tell how full its account is (macsub's reading is old)"

@@ -707,6 +707,33 @@ class Skips(Case):
             self.share(99, left)
             self.is_skipped(want)
 
+    def test_a_spare_macsub_cannot_read_does_not_hide_the_share(self):
+        """macsub exits 2, with the whole list, when one account could not be read live."""
+        self.ready()
+        fake = os.path.join(self.box.state, "fake-macsub")
+        usage = os.path.join(self.box.state, "fake-usage.json")
+        with open(fake, "w") as fh:
+            fh.write('#!/bin/sh\ncat "%s"\nexit 2\n' % usage)
+        os.chmod(fake, 0o755)
+        now = time.time()
+        live = {"name": "a", "active": True, "usage": {"fetchedAt": now * 1000, "weekly": {"pct": 10, "resetsAt": None}}}
+        dead = {"name": "b", "active": False, "error": "token refresh failed: oauth error invalid_grant (HTTP 400)"}
+
+        def read(accounts):
+            with open(usage, "w") as fh:
+                json.dump({"accounts": accounts}, fh)
+            try:
+                os.remove(os.path.join(rollover._state_dir(), "usage.json"))
+            except OSError:
+                pass
+
+        with mock.patch.object(rollover, "settings", lambda: ("on", 85)), \
+                mock.patch.dict(os.environ, {"FLEET_MACSUB": fake}):
+            read([live, dead])
+            self.assertIsNone(self.why())
+            read([dict(live, error=dead["error"], cached=True)])
+            self.is_skipped("can't tell how full its account is (its sign-in expired)")
+
     def test_a_full_week(self):
         self.ready()
         for kw_, want in ((dict(week=99), "its account is at 99% of a usage limit"), (dict(week=99, week_left=-5), "None")):
