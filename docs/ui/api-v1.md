@@ -199,8 +199,11 @@ missing or damaged setting is off. No route changes it, and DECIDE gets one line
 
 - DECIDE's pane is told by role, by name and by its launch script, and by a tmux window whose panes get the same keys. When
   that can't be told, it counts as DECIDE's.
-- On, two things still belong in DECIDE's own terminal and are a `403 decide_terminal_only`: `send` with a number, and an
-  Enter or control characters through `/keys`.
+- On, `/input` with `"submit": true` types into DECIDE. The rest still belongs in DECIDE's own terminal and is a
+  `403 decide_terminal_only`: anything through `/keys`, text without Enter, `send` with a number after it, a line that starts
+  with `!`, and control characters.
+- When typing stops before Enter and the text could not be taken back, the `detail` says that part of it may still be in
+  the box.
 - On, what the page types into DECIDE is noted first in `ui-decide-typed.jsonl` (mode 0600; `500 not_recorded` when that fails, with nothing
   typed).
 - A program running as the human can edit the setting's file itself. Typing into another lane works as before, on or off.
@@ -304,7 +307,7 @@ answer the human types (Q339). `404 {"error":"no_call"}` when the id is not open
 letter is not one of the call's options.
 
 Only an answer goes this way. `400 {"error":"bad_text"}` for own words with a character that can't be typed (a control
-character, a text direction mark) or with the word send beside a number, however it is spelled (`lib/fleet_ui_words.py`);
+character, a text direction mark) or with the word send and a number after it, however it is spelled (`lib/fleet_ui_words.py`);
 they are refused as they are, never reworded. `409 {"error":"send_call"}` for a call that sends a draft.
 
 `version` (#989) is the one on the card the human clicked. `409 {"error":"stale_version"}` when the call changed or was

@@ -2,7 +2,8 @@
 """Which lines the page may type into the decisions desk as an answer to a call (docs/ui/api-v1.md, "Answers").
 
   why_not(line)     None for a line that is an answer and nothing else, else one plain sentence for the page
-  send_words(text)  does the text hold the word send beside a number, however it is spelled?
+  send_words(text)  does the text hold the word send with a number after it, however it is spelled?
+  shell_line(text)  does a line of it start with an exclamation mark?
 
 An answer is `12a`, `12a 13b` or `Q12: own words`. A line that can't go is refused as it is, never reworded.
 Python 3.9+ stdlib only."""
@@ -13,7 +14,7 @@ LETTERS = re.compile(r"[0-9]+[a-z](?: [0-9]+[a-z])*")
 WORDS = re.compile(r"Q[0-9]+: (\S.*)")
 
 ODD = "Your words hold a character that can't be typed. Nothing was sent."
-SEND = ("An answer can't hold the word send beside a number. Nothing was sent. Leave the number out, or type it in the "
+SEND = ("An answer can't hold the word send with a number after it. Nothing was sent. Leave the number out, or type it in the "
         "decisions desk's own terminal.")
 SHAPE = "This is not an answer to a call. Nothing was sent."
 
@@ -28,17 +29,20 @@ for plain, others in (("s", "\u0455\u0282\u01bd\ua731\u10fd\u054f\u13da\u00a7"),
 LEET = str.maketrans("5$3", "sse")
 
 GAP = r"[^a-z0-9?]*"
-FILL = r"(?:%s(?:number|numbers|num|no|nr|nos|card|cards|draft|drafts|message|msg|version|the|it|them|this|that|now|please|pls|out|q|v)(?![a-z?]))*" % GAP
-NUMBER = r"(?:[0-9]|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|first|second|third)(?![a-z]))"
+FILL = r"(?:%s(?:the|this|that|number|numbers|num|no|nr|nos|card|cards|draft|drafts|message|msg|version)(?![a-z?]))*" % GAP
+NUMBER = (r"(?:[0-9]|(?:zero|(?<!that )(?<!this )(?<!the )one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|first|second|third)"
+          r"(?=[^a-z0-9?]*$|[.,;:!)]))")  # a number in letters counts when nothing follows: "send two reminders" may go, and "send that one"
 
 
-def _letter(c):
-    return "[%s?]" % c + "+"
+def _words():
+    """The word as one run, with one letter of another alphabet in it at most, or with every letter apart."""
+    yield "s+e+n+d+"
+    for i in range(4):
+        yield r"(?<![a-z?])" + "".join(r"\?" if k == i else c + "+" for k, c in enumerate("send"))
+    yield r"(?<![a-z?])" + r"[^a-z0-9?]+".join("send")
 
 
-WORD = r"(?:%s|(?<![a-z?])%s)(?:s|ing)?" % ("".join(map(_letter, "send")), GAP.join(map(_letter, "send")))
-AFTER = re.compile(r"(%s)%s%s%s" % (WORD, FILL, GAP, NUMBER))
-BEFORE = re.compile(r"[0-9]+[a-z]?%s(%s)(?![a-z?])" % (GAP, WORD))
+AFTER = re.compile(r"(?:%s)(?:s|ing)?%s%s%s" % ("|".join(_words()), FILL, GAP, NUMBER))
 
 
 def _flat(text):
@@ -63,7 +67,12 @@ def _flat(text):
 def send_words(text):
     flat = _flat(text)
     spelled = re.sub(r"[a-z0-9$?]+", lambda m: m[0].translate(LEET) if re.search("[a-z]", m[0]) else m[0], flat)
-    return any(re.search("[a-z]", m[1]) for s in {flat, spelled} for rule in (AFTER, BEFORE) for m in rule.finditer(s))
+    return any(AFTER.search(s) for s in (flat, spelled))
+
+
+def shell_line(text):
+    """Does a line of it start with an exclamation mark? In a CLI's box such a line can run as a shell command."""
+    return any(_flat(line).strip()[:1] == "!" for line in text.splitlines())
 
 
 def odd(text):

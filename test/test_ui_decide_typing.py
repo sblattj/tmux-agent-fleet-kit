@@ -169,6 +169,18 @@ class TestOff(Base):
         with mock.patch.object(ui_input, "_live_pane", then):
             self.assertEqual(self.post("/lanes/demo-api/keys", {"keys": ["Enter"]})[:2], OFF)
         self.assertEqual(len(self.writes()), seen[0])
+        self.roster(lambda r: r["demo-api"].update(role="worker"))
+        ctx, test = self.ctx(), self
+
+        class Lock(ctx.mesh._PaneLock):
+            def __enter__(self):
+                test.roster(lambda r: r["demo-api"].update(role="decide"))
+                return super().__enter__()
+        for path, body in (("keys", {"keys": ["Up"]}), ("input", {"text": "x", "submit": False})):
+            self.roster(lambda r: r["demo-api"].update(role="worker"))
+            with mock.patch.object(ctx.mesh, "_PaneLock", Lock):
+                self.assertEqual(self.post("/lanes/demo-api/" + path, body)[:2], OFF, path)
+        self.assertEqual(len(self.writes()), seen[0])
 
     def test_other_lanes_are_typed_into_as_before(self):
         for lane, pane in (("ROUTE", "%2"), ("demo-api", "%7"), ("demo-codex", "%9")):
@@ -280,8 +292,7 @@ class TestOn(Base):
 
     def test_what_the_page_types_is_on_record_first(self):
         self.assertEqual(self.post("/lanes/DECIDE/input", {"text": "hello"})[0], 200)
-        self.assertEqual(self.post("/lanes/DECIDE/keys", {"keys": [{"literal": "s"}, "Up"]})[0], 200)
-        self.assertEqual([(r["from"], r["how"], r["text"]) for r in self.log()], [("page", "input", "hello"), ("page", "keys", "s<Up>")])
+        self.assertEqual([(r["from"], r["how"], r["text"], r["submit"]) for r in self.log()], [("page", "input", "hello", True)])
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.state, typing.LOG)).st_mode), 0o600)
         before = self.writes()
         os.unlink(os.path.join(self.state, typing.LOG))
@@ -295,13 +306,31 @@ class TestOn(Base):
         self.assertFalse(os.path.exists(os.path.join(self.state, typing.LOG)))
 
     def test_what_still_belongs_in_the_terminal(self):
-        for path, body in (("input", {"text": "send 3"}), ("input", {"text": "send 3", "submit": False}), ("input", {"text": "ok\n\u017fend\u00a03b"}),
+        for path, body in (("input", {"text": "send 3"}), ("input", {"text": "hello", "submit": False}), ("input", {"text": "ok\n\u017fend\u00a03b"}),
+                           ("input", {"text": "!ls"}), ("input", {"text": "ok\n !ls"}), ("input", {"text": "a\x1bb"}),
+                           ("keys", {"keys": ["Up"]}), ("keys", {"keys": ["Tab"]}), ("keys", {"keys": ["C-c"]}), ("keys", {"keys": [{"literal": "s"}]}),
                            ("keys", {"keys": ["Enter"]}), ("keys", {"keys": [{"literal": "a"}, "Enter"]}), ("keys", {"keys": [{"literal": "a\r"}]}),
                            ("keys", {"keys": [{"literal": "a\n"}]}), ("keys", {"keys": [{"literal": "\x1b[13u"}]})):
             got = self.post("/lanes/DECIDE/" + path, body)
             self.assertEqual(got[:2], (403, "decide_terminal_only"), body)
             self.assertIn("DECIDE's own terminal", got[2])
         self.assertEqual(self.writes(), [])
+
+    def test_text_left_in_the_box_is_said_and_noted(self):
+        real = ui_input.fleet_claude_box.send
+        for left in (True, False):
+            def stop(*a, **k):
+                self.switch('{"on": false}')
+                self.assertFalse(k["still"]())
+                raise ui_input.fleet_claude_box.Skipped("stopped" + (ui_input.fleet_claude_box.LEFT if left else ""))
+            self.switch('{"on": true}')
+            with mock.patch.object(ui_input.fleet_claude_box, "send", stop):
+                got = self.post("/lanes/DECIDE/input", {"text": "hello"})
+            self.assertEqual(got[:2], OFF)
+            self.assertEqual("may still be in" in got[2], left, got)
+            self.assertEqual("nothing was typed" in got[2], not left, got)
+            self.assertEqual(self.log()[-1]["submit"], False)  # so the desk asks again at the next send
+        self.assertIs(ui_input.fleet_claude_box.send, real)
 
 
 @unittest.skipUnless(shutil.which("tmux"), "no tmux")
@@ -372,12 +401,14 @@ class TestRealTmux(Base):
 class TestSwitch(Base):
     AS = os.path.join(ROOT, "test", "fleet_as.py")
 
-    def run_(self, *args, who="human", tty=True, env=None, under=()):
+    def run_(self, *args, who="human", tty=True, env=None, under=(), feed=""):
         """`fleet ui decide-typing ...` as `who`, with a real terminal on its input unless told otherwise."""
         mode, role, name = {"human": ("human", None, None)}.get(who) or ("lane:%s:%s" % (who, "as-" + who), who, "as-" + who)
         full = dict(clean_env(self.env), PATH=self.env["PATH"], **(env or {}))
         full.update({"FLEET_ROLE": role, "FLEET_NAME": name} if role and not (env or {}).get("BARE") else {})
         cmd = [os.path.join(ROOT, "bin", "fleet"), "ui", "decide-typing"] + list(args)
+        if feed:
+            cmd = ["/bin/sh", "-c", '"$@" ' + feed, "sh"] + cmd
         if tty:
             cmd = [sys.executable, "-c", "import pty,sys,os; s=pty.spawn(sys.argv[1:], lambda fd: os.read(fd, 1024)); sys.exit(os.waitstatus_to_exitcode(s))"] + cmd
         p = subprocess.run([sys.executable, self.AS, mode, "--"] + list(under) + cmd, env=full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
@@ -430,6 +461,9 @@ class TestSwitch(Base):
         code, out = self.run_("on", tty=False)
         self.assertEqual((code, self.on()), (4, False), out)
         self.assertIn("terminal", out)
+        code, out = self.run_("on", feed="</dev/null")  # in a terminal, but fed from elsewhere
+        self.assertEqual((code, self.on()), (4, False), out)
+        self.assertEqual(self.run_("on", feed="2>&1")[0], 0)  # control
 
     def test_not_under_the_pages_own_server_or_a_timer(self):
         for name, verb in (("fleet_ui.py", "serve"), ("fleet_schedule.py", "job")):

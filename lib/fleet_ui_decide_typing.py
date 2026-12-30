@@ -6,8 +6,8 @@
 
 Off (the default, and also when the setting is missing or can't be read): the page types nothing into DECIDE's pane, and
 says so. An answer to a call on the page still goes in: a letter, or your own words for that call.
-On: the page's message box and raw keys reach DECIDE too, but Enter by itself and `send NUMBER` stay in DECIDE's own
-terminal. DECIDE gets one line when you change this. A running page reads it at each request, so nothing restarts.
+On: the page's message box reaches DECIDE too. Single keys, `send NUMBER` and a line that starts with ! stay in DECIDE's
+own terminal. DECIDE gets one line when you change this. A running page reads it at each request, so nothing restarts.
 
 What this does not do: a program running as you can edit the setting's file itself. And typing into another lane from
 the page works as before, on or off.
@@ -16,8 +16,8 @@ The page's gate is fleet_ui_input's _Gate; this module answers what it asks:
   is_on(state)             the setting, $FLEET_STATE/ui-decide-typing.json; only {"on": true} is on
   is_decides(ctx, name, pane)   is this DECIDE's pane, or can't that be told?
   record(state, ...)       one line in $FLEET_STATE/ui-decide-typed.jsonl (0600) for what the page types while it is on
-  check_send(state)        used by the desk's queue when a send line comes in: ValueError when the page typed loose
-                           keys since the last time it asked
+  check_send(state)        used by the desk's queue when a send line comes in: ValueError when the page may have
+                           left text in the box since the last time it asked
 Python 3.9+ stdlib only."""
 import json
 import os
@@ -163,8 +163,8 @@ def check_send(state):
         raise ValueError("What the fleet UI page typed here can't be read (%s: %s), so it can't be told who typed this "
                          "line. Nothing was approved. Move that file away, then ask for the line again."
                          % (LOG, e.strerror or e))
-    raise ValueError("The fleet UI page typed keys into this pane since the last send, so this line may not be the human's "
-                     "own. Nothing was approved. Show the card again and ask them to type send NUMBER here, in "
+    raise ValueError("The fleet UI page may have left text in this pane's input since the last send, so this line may not be "
+                     "all the human's own. Nothing was approved. Show the card again and ask them to type send NUMBER here, in "
                      "DECIDE's own terminal.")
 
 

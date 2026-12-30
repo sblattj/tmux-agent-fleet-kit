@@ -76,7 +76,7 @@ thing you did, with **Undo** while there is something to take back. The screen i
   command such as `217a 218b` or `snooze Q217 2d`, in DECIDE's own terminal. `fleet ui decide-typing on`, in a normal
   terminal outside the fleet, switches it on; `off` switches it back and `status` shows it. Nothing restarts, and a line
   under the box says which it is. On, Enter or **Ask DECIDE** sends the box to DECIDE as you typed it, at once and without
-  Undo.
+  Undo; single keys, `send NUMBER` and a line that starts with `!` still go in DECIDE's own terminal.
 - **A click you did not mean** does nothing: a button that moved or came up under the mouse a moment ago does not answer,
   and the foot of the page says so. In the chat, a card whose pick posts something, or that is out of date, opens the call.
 - Nothing on this screen sends a draft. `send N` is typed in DECIDE's own terminal, also when typing into

@@ -129,13 +129,18 @@ class _Gate(object):
             return
         if not decide_typing.is_on(self.ctx.state):
             raise ApiError(403, "decide_typing_off", decide_typing.OFF)
-        if self.how == "input" and fleet_ui_words.send_words(self.text):
+        if self.how == "keys" or not self.submit:
+            raise ApiError(403, "decide_terminal_only", "This page sends DECIDE whole messages, not single keys or text "
+                           "without Enter, so nothing was typed. Use the message box, or DECIDE's own terminal.")
+        if fleet_ui_words.shell_line(self.text):
+            raise ApiError(403, "decide_terminal_only", "This page can't type a line that starts with ! into DECIDE, so "
+                           "nothing was typed. " + decide_typing.TERMINAL)
+        if fleet_ui_words.send_words(self.text):
             raise ApiError(403, "decide_terminal_only", "This page can't type send with a number into DECIDE, so nothing "
                            "was typed. " + decide_typing.TERMINAL)
-        plain = self.text if self.how == "keys" else self.text.replace("\n", "").replace("\t", "")
-        if self.how == "keys" and self.submit or fleet_ui_words.odd(plain):
-            raise ApiError(403, "decide_terminal_only", "This page can't press Enter by itself or type control keys in "
-                           "DECIDE, so nothing was typed. Use the message box, or DECIDE's own terminal.")
+        if fleet_ui_words.odd(self.text.replace("\n", "").replace("\t", "")):
+            raise ApiError(403, "decide_terminal_only", "Your words hold a character this page can't type into DECIDE, so "
+                           "nothing was typed. " + decide_typing.TERMINAL)
 
     def still(self):
         """check() as a yes or no, for the moment before Enter."""
@@ -145,6 +150,15 @@ class _Gate(object):
             self.why = e
             return False
         return True
+
+    def stopped(self, left):
+        """The error to raise after still() said no. left: some of the text may still stand in the box."""
+        e = self.why
+        if left:
+            e = ApiError(e.status, e.code, "Typing into %s was stopped before Enter. Part of your text may still be in its "
+                         "input box; clear it there." % self.name)
+            e.left = True
+        return e
 
     def _note(self, submit):
         try:
@@ -257,8 +271,7 @@ def _type_pieces(ctx, name, pane, text, submit, cli, blobs, gate):
         gone = True
         raise ApiError(409, "unsure", str(e))
     except fleet_claude_box.Skipped as e:
-        gate.why.left = e.left
-        raise gate.why
+        raise gate.stopped(e.left)
     except fleet_claude_box.NotSent as e:
         raise _maybe_left(str(e), e.left)
     finally:
@@ -337,8 +350,7 @@ def _type(ctx, name, text, submit, images=None, answer=False):
                 if got is not None and m._squash(got) == want:
                     if submit:
                         if not gate.still():
-                            gate.why.left = not m._clear_ours(pane, want)
-                            raise gate.why
+                            raise gate.stopped(not m._clear_ours(pane, want))
                         ok, detail = _tmux(ctx, "send-keys", "-t", pane, "Enter")
                         if not ok:
                             raise ApiError(502, "tmux_failed", "typed, but Enter failed: %s" % detail)

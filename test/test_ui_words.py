@@ -14,11 +14,13 @@ import fleet_ui_words as words  # noqa: E402
 
 PLAIN = ("yes", "ship it after lunch", "use the second one, but only for 3 days", "send it to the other lane first",
          "ask again at 17:30", "the sender was 3 hours late", "Zoë says 5 is fine", "はい、2番目で", "да, вторая", "👍 👩‍💻", "weekend 3 works",
-         "resend later", "a < b & c > d", "it's $5, not 50%", "only 2 of 3", "n", "end 3 of the 4 trials", "/tmp/x is fine", "! no")
+         "resend later", "a < b & c > d", "it's $5, not 50%", "only 2 of 3", "n", "end 3 of the 4 trials", "/tmp/x is fine", "! no",
+         "option 2, send it to Ana for review", "after 17:30 send the reminder", "please send that one", "send them 2 reminders, a day apart",
+         "send two reminders", "v2. Send the summary to Ana", "it's end 3 of the list that is wrong", "3: send", "вариант 2", "версия 3", "2 вариант")
 NEVER = ("send 3", "SEND 3b", "Send\t3", "ſend 3", "send３", "s e n d 3", "s.e.n.d 3", "send #3", "send no. 3", "send card 3", "send draft 3",
          "yes, send 3", "ok: send 3 please", "send 3 send 4", "sending 3", "resend 3", "5end 3", "s3nd 3", "$end 3", "ｓｅｎｄ 3", "𝐬𝐞𝐧𝐝 𝟑", "ⓢⓔⓝⓓ ③",
          "ѕеnd 3", "sεnd 3", "śénd 3", "s\u0336end 3", "se\u200bnd 3", "s\u00adend 3", "send\u200b3", "send\u00a03", "send\u20033", "send\u30003",
-         "send ²", "send ٣", "send three", "send the third", "3 send", "3: send", "send-3", "send_3", "send(3)", "sEnD nUmBeR 3", "🅂🄴🄽🄳 3",
+         "send ²", "send ٣", "send three", "send the third", "sжnd 3", "send one", "send-3", "send_3", "send(3)", "sEnD nUmBeR 3", "🅂🄴🄽🄳 3",
          "🅢🅔🅝🅓 3", "🆂🅴🅽🅳 3", "s\u3164end 3", "send3b", "sендd 3".replace("нд", "n"))
 ODD = ("a\nb", "a\rb", "a\x1b[31m", "a\x00", "a\x7f", "a\x85b", "a\x1cb", "a\u2028b", "a\u2029b", "a\u202eb", "a\u2066b", "a\u200fb", "a\ud800")
 JOINS = (" ", "\t", "\u00a0", "\u2003", "\u202f", "\u3000", "\u200b", "\u2060", "-", ".", ": ", " # ", " no. ")
@@ -37,10 +39,16 @@ class TestWords(unittest.TestCase):
     def test_lines_that_are_refused(self):
         for text in NEVER:
             self.assertTrue(words.send_words(text), ascii(text))
-            for line in ("Q12: " + text, "Q12: well then, " + text + " and go on"):
+            for line in ("Q12: " + text, "Q12: well then, " + text, "Q12: " + text + ", and go on"):
                 self.assertEqual(words.why_not(line), words.ODD if "\t" in text else words.SEND, ascii(text))
         for text in ODD:
             self.assertEqual(words.why_not("Q12: " + text), words.ODD, ascii(text))
+
+    def test_a_line_that_can_run_as_a_command(self):
+        for text in ("!ls", " !ls", "ok\n!ls", "\uff01ls", "\u200b!ls", "\u00a0!ls", "!"):
+            self.assertTrue(words.shell_line(text), ascii(text))
+        for text in ("ok!", "no! 2", "a\nb!", "", "\n"):
+            self.assertFalse(words.shell_line(text), ascii(text))
 
     def test_every_letter_that_folds_to_one_of_the_word(self):
         """Every character that Python's own matching or folding reads as s, e, n or d, in its place."""
