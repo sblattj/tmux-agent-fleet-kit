@@ -237,8 +237,9 @@ def _authentic(row):
     """(ok, by): the human gave this answer: a `fleet decisions pick` or the UI (human_only-gated; its row carries
     `via` such as "ui"), or the desk's own decision_answer (its log row's `by` is the desk, or `human`
     with the caller label the call holds). `via: "desk"` alone proves nothing: `fleet mesh mark` stamps it for any
-    caller, so that case needs the log row. Only a call that is `answered` counts: `answered-elsewhere` is a report of
-    what the human said, whatever an earlier answer to the same call left in the log."""
+    caller, so that case needs the log row, which can stand under the call's old id. Only a call that is `answered`
+    counts: `answered-elsewhere` is a report of what the human said, whatever an earlier answer to the same call left
+    in the log."""
     import fleet_mesh as mesh
     typed = row.get("status") == "answered"
     if typed and row.get("via") and row.get("via") != "desk" and row.get("answerKind") in mesh.ANSWER_KINDS:
@@ -249,6 +250,9 @@ def _authentic(row):
             by, signed = rec.get("by"), mesh.answer_signed(rec, row)
     if signed and typed:
         return True, by
+    renamed = mesh.old_id_answer_line(row) if typed else None
+    if renamed:
+        return True, renamed["by"]
     return False, by
 
 

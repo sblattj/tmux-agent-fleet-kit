@@ -41,6 +41,13 @@
   - What was read is kept in `$FLEET_STATE/tick-cache/`, which is safe to delete. It never decides a park or a goal re-arm: the goal and activity of a lane that is live, or has a live pane, are read each time.
   - Keep-warm and idle-compact now look only at the lanes they serve, so another lane whose pane can't be checked no longer stops them.
   - The hooks job no longer asks a parked OpenCode worker's own log whether a message was read. The full table still does, for each one it shows.
+- Four older faults in the code that keeps your calls (fixes #1191).
+  - An empty answer or an empty "answered elsewhere" report no longer closes a call. `fleet decisions doctor --apply` opens a call again that was closed with no answer.
+  - `fleet decisions doctor --apply` no longer crashes when a desk item and its call have different ids and only the item knows both. It joins them when the same lane asked the same question. An item that was answered also has to show all that the call holds, options included, and the call must have been asked before the answer. Otherwise the call stays open and the doctor names the pair. That is also so for a call opened before this release: nothing says when it was really added.
+  - After the doctor gave a call a new id, an answer that DECIDE logged under the old id still counts as yours. DECIDE's copy must have shown all that the call holds: the question, the options, the lane and any other detail. The doctor must have closed the call with that answer in the run that joined the two. The call must have been asked before the answer and not changed since, and the line must be the newest one about that call. Otherwise the answer doesn't count.
+  - `fleet decisions recent` and the page's list of answered calls no longer crash on a damaged saved answer. They list the call as damaged and say what can't be read.
+  - `fleet decisions pick <id> --refuse --text " "` no longer saves `--text` as your answer. It prints the usage line.
+  - Every new call keeps the time it was really added as `appendedAt`, whatever time the caller gives it.
 
 ## v1.0.52 (2026-12-29)
 

@@ -244,7 +244,10 @@ def _limit(limit, default):
 
 def decisions_recent(ctx, limit=20):
     data, fields = _get(ctx, "decisions", _rows)
-    return _answer(fields, decisions=None if data is None else data[:_limit(limit, 20)])
+    if data is not None:  # a damaged answer with no date sorts last and is never left out (issue #1191)
+        n = _limit(limit, 20)
+        data = data[:n] + [r for r in data[n:] if r.get("damaged") and not r.get("at")]
+    return _answer(fields, decisions=data)
 
 
 def relay_messages(ctx, limit=50):

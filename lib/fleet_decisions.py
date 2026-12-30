@@ -248,7 +248,7 @@ def latest_log():
 def latest_reports():
     out = {}
     for rec in mesh._parse_lines(mesh.reports_path()):
-        if rec.get("id"):
+        if rec.get("id") and isinstance(rec["id"], str):
             out[rec["id"]] = rec
     return out
 
@@ -308,8 +308,11 @@ def all_calls():
     alias = {a: d["id"] for d in rows for a in (d.get("aliases") or [])}  # issue #58: old desk ids
     for g in goal_items():
         gid = g.get("id")
-        if not gid:
+        if not gid or not isinstance(gid, str):
             continue
+        if not isinstance(g.get("question") or "", str) or not isinstance(g.get("relayTo") or [], list):
+            g = dict(g, question=str(g.get("question") or ""),  # damaged: one item never takes the lists down
+                     relayTo=g["relayTo"] if isinstance(g.get("relayTo"), list) else [])
         gid = alias.get(gid, gid)
         c = calls.get(gid)
         if c is None:
@@ -409,7 +412,7 @@ def _rev_rows():
     """Issue #60: id -> the row that carries rev/revisions (decisions.jsonl first, then the desk's copy)."""
     rows = {}
     for g in goal_items():
-        if g.get("id"):
+        if g.get("id") and isinstance(g["id"], str):
             rows[g["id"]] = g
     for d in mesh.decisions():
         rows[d["id"]] = d
@@ -455,10 +458,19 @@ def called_list():
     logs, reports = latest_log(), latest_reports()
     meta, learned = calls_meta(), learned_ids()
     out = []
+    for cid in mesh.answer_log().damage:  # a torn line is its only one: name it
+        c = calls.get(cid) or {}
+        if (c.get("mesh") or c.get("goal")) in ("answered", mesh.ELSEWHERE):
+            logs.setdefault(cid, {"id": cid, "verbatim": "(this saved answer is damaged: its line can't be read)"})
     for cid, ln in logs.items():
         c = calls.get(cid) or {}
         if c.get("open"):
             continue
+        bad = _damaged_line(ln)
+        if bad:  # issue #1191: one damaged line never takes the list down, and is named in it
+            words = "" if "verbatim" in bad else ln.get("verbatim") or ""
+            ln = dict(ln, **{key: None for key in bad})
+            ln["verbatim"] = ("%s (this saved answer is damaged: %s)" % (words, ", ".join(bad))).strip()
         delivery = ln.get("delivery") or {}
         receipt = c.get("answerDelivery") or {}
         if receipt.get("key") and ln.get("deliveryId") == receipt["key"]:
@@ -782,7 +794,7 @@ def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_m
     if forwarded:
         rec_extra["forwarded"] = orch
     rec_extra.update(extra or {})
-    goal_open = {g.get("id") for g in goal_items() if g.get("status") == "open"}
+    goal_open = {g.get("id") for g in goal_items() if g.get("status") == "open" and isinstance(g.get("id"), str)}
     for i in ids:
         if marked is not None and marked.get("answerDelivery"):
             mesh.record_answer_delivery_log(marked, delivery, rec_extra, locked=True)
@@ -1356,9 +1368,10 @@ def find(text):
     logs = latest_log()
     entries = mesh.answer_log()
     for g in goal_items():
-        if g.get("id") in seen or g.get("status") not in ("answered", "answered-elsewhere"):
+        if not isinstance(g.get("id"), str) or g["id"] in seen or g.get("status") not in (
+                "answered", "answered-elsewhere"):
             continue
-        q = mesh._norm(g.get("question"))
+        q = mesh._norm(str(g.get("question") or ""))
         if want and (q == want or want in q or q in want):
             try:
                 if mesh.decision_write_target(g["id"], g) is not None:
@@ -1390,9 +1403,38 @@ def _answer_kind(row, kind):
     return mesh.ELSEWHERE if row.get("status") == mesh.ELSEWHERE else kind
 
 
+def _damaged_line(line):
+    """The fields of an answers-log line that a list can't show because they have the wrong type, or []."""
+    bad = [key for key in ("at", "verbatim", "kind") if line.get(key) is not None and not isinstance(line[key], str)]
+    delivery = line.get("delivery")
+    if delivery is not None and not (isinstance(delivery, dict) and all(
+            isinstance(v, str) or v is None for v in delivery.values())):
+        bad.append("delivery")
+    return bad + [key for key in ("relayedTo", "copiedTo") if line.get(key) is not None and not (
+        isinstance(line[key], list) and all(isinstance(v, str) for v in line[key]))]
+
+
+def _damaged_row_ids(logs):
+    """Ids of answered calls whose decisions.jsonl line can't be read: closed by that line, or with a saved answer."""
+    rows, damaged = mesh._with_decisions(lambda rows, bad: (list(rows), list(bad)), write=False, with_damage=True)
+    known, out = {i for row in rows for i in mesh._decision_identities(row)}, []
+    for entry in damaged:
+        try:
+            row = json.loads(entry[1])
+        except (ValueError, RecursionError):
+            row = None
+        if isinstance(row, dict) and isinstance(row.get("id"), str):  # its other ids are only mentioned
+            found = [row["id"]] if row["id"] in logs or row.get("status") in ("answered", mesh.ELSEWHERE) else []
+        else:
+            found = sorted(i for i in mesh.damaged_decision_ids([entry]) if i in logs)
+        out += [i for i in found if i not in known and i not in out]
+    return out
+
+
 def recent(limit=20):
     """issue #953: answered calls, newest answer first: [{id, at, date, pick, kind, question, answer, asker,
-    summary, options}], the options as they were when answered (issue #996).
+    summary, options}], the options as they were when answered (issue #996). An answer that is saved damaged is still
+    listed: its pick and kind are "damaged", its answer is "" and `damaged` says what can't be read.
     The same sources as find: the store joined with the answer log (amendments applied), then desk-only answered
     items."""
     import fleet_calls_table  # lazy: it imports this module
@@ -1400,7 +1442,28 @@ def recent(limit=20):
     entries = mesh.answer_log()
     out, seen = [], set()
 
+    def text(value):
+        return value if isinstance(value, str) else ""
+
+    def add_damaged(row, why):
+        at = text(row.get("answeredAt"))
+        out.append({"id": row.get("id"), "at": at, "date": at[:10], "pick": "damaged", "kind": "damaged",
+                    "question": text(row.get("question")), "answer": "", "asker": text(row.get("from")),
+                    "summary": "", "options": [], "damaged": why})
+        seen.add(row.get("id"))
+
     def add(row, lg):
+        bad = [key for key in _damaged_line(lg) if key in ("at", "verbatim", "kind")]
+        bad += [key for key in ("answer", "answeredAt", "answerKind", "question", "from")
+                if row.get(key) is not None and not isinstance(row[key], str)]
+        if bad:
+            return add_damaged(row, "wrong type: " + ", ".join(bad))
+        try:
+            _add(row, lg)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            add_damaged(row, "can't be read: %s" % type(exc).__name__)
+
+    def _add(row, lg):
         verbatim = lg.get("verbatim") or row.get("answer") or ""
         row = mesh._revisions().as_of_rev(row, row.get("answeredRev") or lg.get("answeredRev"))  # issue #996
         pick, kind = _answer_pick(row, verbatim, _answer_kind(row, lg.get("kind") or row.get("answerKind")) or "")
@@ -1418,27 +1481,38 @@ def recent(limit=20):
         lg = logs.get(d.get("id")) or {}
         try:
             d = mesh.effective_answer_row(d, entries)
-        except mesh.UnverifiedDecisionAnswer:
+        except mesh.UnverifiedDecisionAnswer as exc:
+            add_damaged(d, str(exc))
             continue
         if d.get("answerAmendment"):
             lg = dict(lg, verbatim=d.get("answer"))
         add(d, lg)
     for g in goal_items():
-        if g.get("id") in seen or g.get("status") not in ("answered", "answered-elsewhere"):
+        if g.get("status") not in ("answered", "answered-elsewhere"):
+            continue
+        if not isinstance(g.get("id"), str):
+            add_damaged(dict(g, id="?"), "wrong type: id")
+            continue
+        if g["id"] in seen:
             continue
         try:
             if mesh.decision_write_target(g["id"], g) is not None:
                 continue
             g = mesh.effective_answer_row(g, entries)
-        except (mesh.Refused, mesh.UnverifiedDecisionAnswer):
+        except (mesh.Refused, mesh.UnverifiedDecisionAnswer) as exc:
+            add_damaged(g, str(exc))
             continue
         add(g, logs.get(g["id"]) or {})
+    for cid in _damaged_row_ids(logs):
+        if cid not in seen:
+            add_damaged({"id": cid, "answeredAt": (logs.get(cid) or {}).get("at")}, "the call's own line can't be read")
 
     def num(cid):
         m = re.match(r"^[A-Za-z]*(\d+)$", str(cid or ""))
         return int(m.group(1)) if m else -1
     out.sort(key=lambda r: (r["at"], num(r["id"])), reverse=True)
-    return out[:limit]
+    # A damaged answer with no readable date would always sort last, so the limit never leaves it out.
+    return out[:limit] + [r for r in out[limit:] if r.get("damaged") and not r["at"]]
 
 
 def recent_text(rows, width):
@@ -1452,7 +1526,7 @@ def recent_text(rows, width):
         at = r["at"]
         when = "%s %sZ" % (at[:10], at[11:16]) if len(at) >= 16 else (at or "?").ljust(17)
         head = "%s  %s  %s  " % (str(r["id"]).ljust(idw), when, r["pick"].ljust(pw))
-        q = " ".join(r["question"].split())
+        q = " ".join((("[%s] " % r["damaged"] if r.get("damaged") else "") + r["question"]).split())
         room = max(4, width - len(head))
         if len(q) > room:
             q = q[:room - 3].rstrip() + "..."
@@ -3344,6 +3418,8 @@ def _forward_one(cid, m, d, rows, logs):
         return {"id": cid, "forwarded": False, "result": None,
                 "notes": ["not settled yet, the next run tries again: %s" % exc]}
     log_line = logs["latest"].get(cid) or {}
+    if verdict != "sent" and not mesh.answer_signed(log_line, d):
+        log_line = mesh.old_id_answer_line(d) or log_line
     by = log_line.get("by")
     if verdict != "sent" and not mesh.answer_signed(log_line, d):
         choice = _old_pane_choice(d, log_line)
@@ -4593,7 +4669,7 @@ def main(argv):
                 res = pick(cid, text=r[1], kind="own", via="ui", frontend=fe, **binding)
             elif r[:1] == ["--edit"] and len(r) >= 2:
                 res = pick(cid, text=r[1], kind="edit", via="ui", frontend=fe, **binding)
-            elif r[:1] == ["--refuse"]:
+            elif r[:1] == ["--refuse"] and "--text" not in r:
                 res = pick(cid, text=r[1] if len(r) > 1 else None, refuse=True, via="ui", frontend=fe, **binding)
             elif len(r) == 1:
                 res = pick(cid, option=r[0], via="ui", frontend=fe, **binding)

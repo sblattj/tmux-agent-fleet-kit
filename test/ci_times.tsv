@@ -748,3 +748,4 @@ test_pr_resolve_thread.py	55.0
 test_reground_before_rec.py	20.0
 test_goal_close.py	12.0
 test_tick_reads.py	175.0
+test_calls_older_faults.py	60.0

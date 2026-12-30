@@ -471,7 +471,7 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
     warnings = warnings if warnings is not None else set()
     store = table.display_rows(warnings, rows=store)
     findings, desk_items = table.desk_findings(store, warnings, decisions.goal_path())
-    hidden = {item["id"] for item in findings["ghost"]}
+    hidden = {item["id"] for item in findings["ghost"] if not item["blank"]}
     legacy_open = any(item["status"] == "open" for item in findings["unrowed"])
     rows = {row["id"]: row for row in table.open_rows(store) if row["id"] not in hidden}
     now = stale.utcnow()

@@ -206,6 +206,65 @@ def answer_signed(line, row=None):
     return held == caller
 
 
+# Characters that show as nothing though Python calls them printable: fillers, variation selectors, blank braille.
+_UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+                     "\u2065\ufff0-\ufff8\U000e0000-\U000e0fff]")
+
+
+def blank_answer(answer):
+    """True for an answer with no words in it: empty, only spaces or characters nobody sees, missing or not text."""
+    # A symbol of some font, or one newer than this Python knows, isn't "printable" but people see it.
+    return not isinstance(answer, str) or not any(
+        (c.isprintable() or unicodedata.category(c) in ("Co", "Cn")) and not c.isspace() for c in _UNSEEN.sub("", answer))
+
+
+def check_answer_words(did, answer):
+    if blank_answer(answer):
+        raise ValueError("%s: the answer is empty, so the call stays open" % did)
+
+
+def asked_by(row, when):
+    """Was the call asked before the time `when`? By its own time and by the one append_decision saw: a caller may give
+    `at` itself. An unknown time is no, so a call from before `appendedAt` was kept is too. So is the same second: times
+    are whole seconds, so the call may have come after."""
+    times = [_iso_epoch(t) for t in (when, row.get("at"), row.get("appendedAt"))]
+    return None not in times and max(times[1:]) < times[0]
+
+
+def old_id_answer_line(row):
+    """The signed log line of the answer `row` holds when it was logged under the call's old id, before `fleet
+    decisions doctor` gave it the id it has now. None unless all of it fits: the doctor saw that both ids asked the same
+    thing when it closed the call (`sameCallIds`), the call was asked before the answer and not changed since, the
+    id belongs to no other call, the line is the newest one about this call under any of its ids, and its asker, words
+    and time are those of the answer."""
+    answer, times = row.get("answer"), (row.get("answeredAt"), row.get("givenAt"))
+    ids = _decision_identities(row)
+    log = answer_log()
+    if (row.get("status") != "answered" or blank_answer(answer) or row.get("answerAmendment")
+            or _revisions().current_rev(row) != 1 or row.get("revisions") or row.get("earlierAnswers") or row.get("refreshedAt")
+            or log.unresolved_damage(row)):  # a torn later line may be a change to it
+        return None
+    line = next((rec for rec in reversed(log.rows)
+                 if rec.get("id") in ids and not rec.get("action") and not rec.get("retry")), None)
+    known = row.get("sameCallIds")
+    if (line is None or line["id"] == row["id"] or not isinstance(known, list) or line["id"] not in known
+            or not line.get("asker") or line["asker"] != row.get("from") or "amend" in line
+            or line.get("verbatim") != answer or not isinstance(line.get("at"), str) or line["at"] not in times or not answer_signed(line, row)):
+        return None
+    if not asked_by(row, line["at"]):  # nobody answers a question before it is asked
+        return None
+    old = line["id"]
+
+    def foreign(rows, damaged):
+        return (any(old in _decision_identities(other) for other in rows if other["id"] != row["id"])
+                or old in damaged_decision_ids(damaged))
+    if (_with_decisions(foreign, write=False, with_damage=True)
+            or any(old in _decision_identities(item) and row["id"] not in _decision_identities(item)
+                   for item in decision_desk_items())):
+        return None
+    return line
+
+
 def refuse_name_claim(by, verb):
     """Issue #1033: only the desk itself acts under the desk's name, and only a shell that is no lane (or the desk, for
     the human) under HUMAN."""
@@ -7293,6 +7352,8 @@ def _answered_parent(rows, did):
 
 def append_decision(rec, *, desk_item=None, join=False, notice=False):
     """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
+    rec.pop("sameCallIds", None)  # only the doctor writes it (issue #1191)
+    rec["appendedAt"] = now()  # the real time, whatever the caller says in `at`
     identified = join and not rec.get("id") and _decision_identified(rec)
     checked_at = None
     checked = []
@@ -8884,6 +8945,8 @@ def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_t
 def mark_decision(did, answer, extra=None, only_open=False, status="answered", checked=None, answer_delivery=None,
                   desk_relay=False, relayed_to=(), already_relayed=False, askers=None, elsewhere=None):
     """Mark an answer and capture any delivery in the same store transaction."""
+    check_answer_words(did, answer)
+
     def fn(target):
         if target.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED) or (only_open and target.get("status") != "open"):
             raise closed_error(target)
@@ -10979,6 +11042,7 @@ def _desk_elsewhere_answer(did, answer, options, caller):
     parser = argparse.ArgumentParser(prog="fleet mesh decision elsewhere-line")
     _elsewhere_options(parser)
     parsed = parser.parse_args(options)
+    check_answer_words(did, answer)
     if get_decision(did) is not None:  # desk.sh also gets here when the store's answer can't be checked
         raise Refused("%s is in the store, but its answer can't be checked. Run fleet decisions doctor." % did)
     facts = _elsewhere_facts_from(parsed, did, caller)
@@ -11074,6 +11138,7 @@ def decision_cli(args):
             if verb == "mark" and not os.environ.get("FLEET_DECISION_EXTRA"):  # set by the page and the TUI
                 check_no_quiz()
             did, answer = args[1:3]
+            check_answer_words(did, answer)
             parser = argparse.ArgumentParser(prog="fleet mesh decision " + verb)
             if verb == "mark":
                 parser.add_argument("status", choices=("answered", "answered-elsewhere"), nargs="?",

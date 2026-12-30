@@ -9,14 +9,16 @@ working copy under the same id. The doctor reads both and lists what breaks that
   dropped    an open row the desk never took
   twin       a desk item that copies a row under another id (its text says "mesh Q<n>", same asker)
   unrowed    a desk item with no decisions.jsonl row (a goal-only call from before the one store)
-  dupid      one id used by two desk items
+  dupid      one id used by two desk items, or an item whose aliases name a call it can't be joined with
+  blank      a row that was closed with no answer: nobody answered it, so it is still a question
   damaged    a store line that cannot be decoded as a call row
 
   fleet decisions doctor [--json]    read-only; exit 0 clean, 1 findings
   fleet decisions doctor --apply     back up both stores and the log to $FLEET_STATE/archive/doctor-<ts>/, then:
                                      twin -> the desk item takes the row id, its old id goes in `aliases` (both
                                      stores) and its old text in `short`; unrowed -> a row with the item's own id
-                                     (origin "desk"); ghost -> the row takes the desk answer; stale -> the row
+                                     (origin "desk"); ghost -> the row takes the desk answer (with none there,
+                                     the desk item opens again); blank -> open again in both; stale -> the row
                                      reopens (its answer kept in earlierAnswers[]), so no open call is lost,
                                      unless the row was closed as overtaken (#384): then the desk item closes too;
                                      dropped -> taken verbatim onto the desk.
@@ -72,6 +74,66 @@ def _same_asker(a, b):
     return bool(a and b) and (a == b or a.startswith(b) or b.startswith(a))
 
 
+def _same_call(row, it):
+    """Does the desk item ask what the row asks, for the same lane? One that shows no options may still be the same."""
+    options = it.get("options") or []
+    return bool(row.get("from") and row.get("from") == it.get("from") and row.get("question")
+                and row.get("question") == it.get("question")
+                and (not options or options == (row.get("options") or []))
+                and mesh._revisions().current_rev(row) == 1 and not row.get("revisions"))
+
+
+# What the store keeps about a row that says nothing of what is asked. Its time is checked on its own.
+_BOOKKEEPING = {"id", "at", "appendedAt", "status", "answer", "answeredAt", "aliases", "sameCallIds", "laneCall", "rev"}
+
+
+def _same_choice(row, it):
+    """Did the desk item show all that the row asks? Only then is an answer to it one to the row. Whatever the row holds
+    has to be there and equal, fields nobody thought of here included: a copy that doesn't show it proves nothing."""
+    return bool(_same_call(row, it) and row.get("options") and not it.get("revisions") and it.get("rev") in (None, 1)
+                and (it.get("subject") or None) == (row.get("subject") or None)
+                and all(it.get(key) == value or key == "source" and value == row["from"]
+                        for key, value in row.items() if value and key not in _BOOKKEEPING))
+
+
+def _answers(row, it):
+    """Is the closed desk item's answer one to the row's call: the same choice, and asked before it was answered?"""
+    return _closed_blank(it) or _same_choice(row, it) and mesh.asked_by(row, it.get("answeredAt"))
+
+
+def _saved_words(row, item=None):
+    """The words of an answer that a blank copy lost: in the item's saved line or the answers log. None with no such."""
+    line = mesh.desk_elsewhere_line(item) if item else None
+    if line and not mesh.blank_answer(line.get("verbatim")):
+        return line["verbatim"]
+    ids, log = set(mesh._decision_identities(row)), mesh.answer_log()
+    if item:
+        ids |= set(mesh._decision_identities(item))
+    if log.unresolved_damage(row):  # the words may be in the torn line
+        return "a damaged line"
+    past = [e for e in row.get("earlierAnswers") or [] if isinstance(e, dict)][-1:]
+    past = past and mesh._iso_epoch(past[0].get("reopenedAt") or past[0].get("answeredAt"))
+    waiting = [dict(rec, id=row["id"]) for rec in row.get("pendingAnswerLog") or [] if isinstance(rec, dict)]
+    line = next((rec for rec in reversed(log.rows + waiting)
+                 if rec.get("id") in ids and not rec.get("action") and not rec.get("retry")
+                 # lines up to the last reopening are of an answer that no longer stands
+                 and not (past and (mesh._iso_epoch(rec.get("at")) or past + 1) <= past)
+                 and (rec.get("takenBack") or not mesh.blank_answer(rec.get("verbatim")))), None) or {}
+    return None if line.get("takenBack") else line.get("verbatim")
+
+
+def _closed_blank(entry):
+    answer = entry.get("answer")
+    return entry.get("status") in ("answered", mesh.ELSEWHERE) and (
+        answer is None or isinstance(answer, str) and mesh.blank_answer(answer))
+
+
+def _open_again(item):
+    for field in ("answer", "answeredAt", "elsewhereLine"):
+        item.pop(field, None)
+    item["status"] = "open"
+
+
 def scan(rows=None, goal=None, key=None, damaged=()):
     if rows is None:
         return mesh._with_decisions(lambda live, skipped: scan(live, goal, key, skipped),
@@ -81,7 +143,7 @@ def scan(rows=None, goal=None, key=None, damaged=()):
     items = (goal or {}).get(key, []) if goal else []
     by_id = {r.get("id"): r for r in rows}
     alias = {a: r.get("id") for r in rows for a in (r.get("aliases") or [])}
-    find = {"ghost": [], "stale": [], "dropped": [], "twin": [], "unrowed": [], "dupid": [],
+    find = {"ghost": [], "stale": [], "dropped": [], "twin": [], "unrowed": [], "dupid": [], "blank": [],
             "damaged": [detail for _, _, detail in damaged]}
     seen, on_desk = {}, set()
     for it in items:
@@ -114,9 +176,20 @@ def scan(rows=None, goal=None, key=None, damaged=()):
                 find["unrowed"].append({"id": iid, "status": it.get("status"),
                                         "label": m.group(1) if m else None})
             continue
+        if row["id"] != rid:  # only the desk item says that both ids are this call
+            if row["id"] in claimed or not _same_call(row, it) or (
+                    row.get("status") == "open" and it.get("status") in ("answered", mesh.ELSEWHERE)
+                    and not _answers(row, it)):  # it would close a call that this answer doesn't answer
+                find["dupid"].append({"id": row["id"], "desk": iid})
+            else:
+                claimed.add(row["id"])
+                find["twin"].append({"id": iid, "row": row["id"], "rowStatus": row.get("status"),
+                                     "deskStatus": it.get("status")})
+            continue
         _status_pair(find, rid, row, it)
     for t in find["twin"]:  # a twin's status pair is checked against its row too
         _status_pair(find, t["row"], by_id[t["row"]], seen[t["id"]], desk_id=t["id"])
+    find["blank"] = [{"id": r.get("id"), "status": r.get("status")} for r in rows if _closed_blank(r)]
     if goal is not None:
         for r in rows:
             if r.get("status") == "open" and r.get("id") not in on_desk:
@@ -127,7 +200,8 @@ def scan(rows=None, goal=None, key=None, damaged=()):
 def _status_pair(find, rid, row, it, desk_id=None):
     rs, ds = row.get("status"), it.get("status")
     if rs == "open" and ds in CLOSED:
-        find["ghost"].append({"id": rid, "desk": desk_id or it.get("id"), "answer": it.get("answer"), "deskStatus": ds})
+        find["ghost"].append({"id": rid, "desk": desk_id or it.get("id"), "answer": it.get("answer"), "deskStatus": ds,
+                              "blank": bool(desk_id) and _closed_blank(it)})
     elif rs in CLOSED and ds == "open":
         find["stale"].append({"id": rid, "desk": desk_id or it.get("id"), "answer": row.get("answer")})
 
@@ -188,11 +262,13 @@ def apply():
         find = scan(rows, goal, key, damaged)
         by_id = {r.get("id"): r for r in rows}
         items = goal.get(key, []) if goal else []
-        idx = {it.get("id"): it for it in items}
-        stamp = mesh.now()
+        idx = {it.get("id"): it for it in reversed(items)}  # of two with one id the first, as in scan
+        stamp, same = mesh.now(), {}
         for t in find["twin"]:
             it, row = idx[t["id"]], by_id[t["row"]]
             old = it["id"]
+            if _same_choice(row, it):  # looked at before the lines below fill the item in from the row
+                same[row["id"]] = old
             it["aliases"] = sorted(set((it.get("aliases") or []) + [old]))
             if it.get("question") != row.get("question"):
                 it["short"] = it.get("short") or it.get("question")
@@ -204,6 +280,14 @@ def apply():
             actions.append("twin %s -> %s (alias kept)" % (old, row["id"]))
         for u in find["unrowed"]:
             it = idx[u["id"]]
+            if _closed_blank(it) and not _saved_words(it, it):
+                _open_again(it)
+                actions.append("unrowed %s open again on the desk: it was closed there with no answer" % it["id"])
+            elif it.get("status") in ("answered", mesh.ELSEWHERE) and mesh.blank_answer(it.get("answer")):
+                why = ("an answer is saved, but not in the desk copy" if _closed_blank(it) else
+                       "the desk copy's answer can't be read")
+                actions.append("unrowed %s left for repair: %s" % (it["id"], why))
+                continue
             q = it.get("question") or ""
             rec = {"id": it["id"], "at": it.get("at") or stamp, "from": it.get("from"), "question": q,
                    "options": it.get("options") or [], "status": it.get("status") or "open",
@@ -219,8 +303,18 @@ def apply():
             by_id[rec["id"]] = rec
             actions.append("unrowed %s -> row (origin desk, %s)%s" % (
                 rec["id"], rec["status"], NO_LINE if rec["status"] == mesh.ELSEWHERE and not line else ""))
+        desk = {it.get("id"): it for it in reversed(items)}  # after the twin renames
+        for bl in scan(rows, goal, key, damaged)["blank"]:
+            row, copy = by_id[bl["id"]], desk.get(bl["id"])
+            moot = copy and copy.get("status") == mesh.OVERTAKEN  # then the ghost step below closes the row the same way
+            if _saved_words(row, copy) or copy and not moot and copy.get("status") in CLOSED and not _closed_blank(copy):
+                actions.append("blank %s left for repair: an answer is saved, but not in decisions.jsonl" % bl["id"])
+                continue
+            mesh.reopen_decision(row, stamp, why="it was closed with no answer", by="doctor")
+            if copy and not moot:
+                _open_again(copy)
+            actions.append("blank %s open again: it was closed with no answer" % bl["id"])
         refind = scan(rows, goal, key, damaged)
-        desk = {it.get("id"): it for it in items}  # after the twin renames
         for gh in refind["ghost"]:
             row = by_id[gh["id"]]
             if gh["deskStatus"] == mesh.OVERTAKEN:  # issue #384: closed without an answer
@@ -228,6 +322,13 @@ def apply():
                 actions.append("ghost %s closed as overtaken, as on the desk" % gh["id"])
                 continue
             copy = desk[gh["desk"]]
+            if _closed_blank(copy):
+                if _saved_words(row, copy):
+                    actions.append("ghost %s left for repair: an answer is saved, but not in the desk copy" % gh["id"])
+                    continue
+                _open_again(copy)  # nobody answered: never drop an open call
+                actions.append("ghost %s open again on the desk: it was closed there with no answer" % gh["id"])
+                continue
             recorded = dict(row, status=gh["deskStatus"], answer=gh.get("answer"),
                             answeredAt=copy.get("answeredAt"), aliases=[*mesh._decision_identities(row), gh["desk"]])
             try:
@@ -243,6 +344,8 @@ def apply():
             mesh.set_decision_answer(row, gh.get("answer"), {"via": "doctor", "givenAt": given},
                                      status=gh["deskStatus"], stamp=line["at"] if line else stamp, recorded=True,
                                      elsewhere=line or False)
+            if gh["id"] in same:  # closed with the answer that was given under the old id, and to this question
+                row["sameCallIds"] = [same[gh["id"]]]
             actions.append("ghost %s closed from the desk answer%s" % (
                 gh["id"], NO_LINE if gh["deskStatus"] == mesh.ELSEWHERE and not line else ""))
         for sl in refind["stale"]:  # the desk still holds it open: reopen the row, never drop an open call
@@ -305,7 +408,7 @@ def apply():
 
 def report(find):
     lines = []
-    for k in ("ghost", "stale", "dropped", "twin", "unrowed", "dupid", "damaged"):
+    for k in ("ghost", "stale", "dropped", "twin", "unrowed", "dupid", "blank", "damaged"):
         for f in find[k]:
             lines.append("%-8s %s" % (k, " ".join("%s=%s" % (a, b) for a, b in f.items() if b is not None)))
     counts = " ".join("%s=%d" % (k, len(v)) for k, v in find.items())
