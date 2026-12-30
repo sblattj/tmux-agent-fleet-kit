@@ -256,7 +256,8 @@
 #   fleet update [--check] [--dry-run] [--to TAG]       move this kit to the latest release tag, or to TAG: a git checkout fast-forwards
 #                                                       (refused when dirty, diverged or offline), a copied tree swaps in the
 #                                                       release tarball; then refreshes the bin links and re-renders
-#                                                       the rules layer (bin/fleet-update)
+#                                                       the rules layer (bin/fleet-update); --green-only takes the newest
+#                                                       newer tag whose Linux CI passed (git checkouts only)
 #   fleet install CLI [flags]                           run install/CLI.sh (claude|codex|opencode|kiro|agy)
 #   fleet rules refresh|uninstall|path|scope [--dry-run] [--cli LIST] [--rules-scope global|lanes]
 #                 [--human NAME] [--decide NAME] [--route NAME]

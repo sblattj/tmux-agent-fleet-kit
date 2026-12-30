@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `fleet update --green-only` takes the newest release newer than yours whose Linux CI passed, instead of simply the highest tag, and installs the commit it checked (refs #1215). While a newer release's CI is still running, or when the results can't be read in full, it refuses and changes nothing. Git checkouts only; not together with `--to`.
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed

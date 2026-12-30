@@ -2524,7 +2524,7 @@ fleet test-slot run [--slots N] [--holder H] [--wait SECS] [--lock NAME]... [--l
 ## bin/fleet-update (`fleet update`, `tafk update`, v0.9.0)
 
 ```
-fleet update [--check] [--dry-run] [--to TAG]   tafk update ... is the same (bin/tafk -> fleet)
+fleet update [--check] [--dry-run] [--to TAG | --green-only]   tafk update ... is the same (bin/tafk -> fleet)
 fleet version                         git describe --tags, else v$(cat VERSION), else `unknown`
 ```
 - Install type: ROOT (bin/..) is a git work tree root -> git; otherwise a copied tree (needs `VERSION`, `X.Y.Z`).
