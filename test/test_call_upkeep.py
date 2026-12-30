@@ -607,16 +607,23 @@ class CallUpkeep(TtlBase):
         self.assertEqual(self.log_lines(), [])
 
     def test_legacy_pinned_answer_with_nested_note_is_not_relayed_again(self):
-        cid = self.pin_ask("lane-a")
-        row = mesh.mark_decision(cid, "a: round icon")
-        self.set_row(cid, laneCall=False)
-        sent = self.pinned_answer(cid, "a: round icon")
-        self.rpc("peer_send", "DECISIONS", to="lane-a", text=sent)
-        mesh._append_line(mesh.decisions_log_path(), json.dumps(
-            dict(id=cid, verbatim=row["answer"], at=row["answeredAt"])))
-        self.assertFalse(self.rpc("decision_answer", "DECISIONS", id=cid, answer="a")["isError"])
-        self.assertEqual(self.answers_in("lane-a"), [sent])
-        self.assertEqual(len(self.log_lines()), 1)
+        """The asker hears once. A log line that names nobody is no answer's line: the repeat writes one, and only one."""
+        for name, by, lines in (("nobody", {}, 2), ("the desk", {"by": mesh.desk_name()}, 1)):
+            with self.subTest(by=name):
+                cid = self.pin_ask("lane-a", question="Which icon, by %s?" % name)
+                row = mesh.mark_decision(cid, "a: round icon")
+                self.set_row(cid, laneCall=False)
+                sent = self.pinned_answer(cid, "a: round icon")
+                self.rpc("peer_send", "DECISIONS", to="lane-a", text=sent)
+                old = dict(id=cid, verbatim=row["answer"], at=row["answeredAt"], **by)
+                mesh._append_line(mesh.decisions_log_path(), json.dumps(old))
+                for _ in range(2):
+                    self.assertFalse(self.rpc("decision_answer", "DECISIONS", id=cid, answer="a")["isError"])
+                    self.assertEqual([m for m in self.answers_in("lane-a") if cid in m], [sent])
+                    logged = [r for r in self.log_lines() if r["id"] == cid]
+                    self.assertEqual((len(logged), logged[0]), (lines, old))
+                    self.assertTrue(mesh.answer_signed(logged[-1], self.rows()[cid]))
+                    self.assertTrue(mesh.check_answer(self.rows()[cid]).ok)
 
     def test_no_retry_or_recovery_can_relay_an_answer_after_amendment(self):
         cid = self.pin_ask("lane-a")
