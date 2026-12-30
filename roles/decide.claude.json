@@ -53,6 +53,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_SECRET_DROP:-}\" ] || python3 \"${FLEET_MESH%/*}/fleet_secret_env.py\" hook; exit 0",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -107,6 +117,18 @@
           {
             "type": "command",
             "command": "[ -z \"${FLEET_MESH:-}\" ] || cat \"${FLEET_MESH%/*}/../roles/decide.precompact.txt\" 2>/dev/null; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_SECRET_DROP:-}\" ] || python3 \"${FLEET_MESH%/*}/fleet_secret_env.py\" hook; exit 0",
             "timeout": 10
           }
         ]

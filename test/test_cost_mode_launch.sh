@@ -24,6 +24,7 @@ export FLEET_STOP_WAIT=1
 export FLEET_COST_NOW=2026-06-01T12:00:00Z
 export FLEET_COST_MODE_PARTS=all  # issue #267: these checks are about the model part, which only an explicit set turns on
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR"
+printf '%s\n' CLAUDE_CODE_DISABLE_ARTIFACT > "$FLEET_STATE/stub-env-names"  # what the stub CLIs write down of their environment (#1209)
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?

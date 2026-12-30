@@ -210,6 +210,8 @@ class Pings(Case):
                          "\"hooks\":{\"Stop\":[]},\"theme\":\"dark\"}'")
         with open(self.talk) as fh:
             before = fh.read()
+        with open(os.path.join(self.bin, "env-words"), "w") as fh:  # the stub says which of these its environment holds
+            fh.write("%s %s %s" % (os.path.basename(self.box.root), self.name, self.sid))
         idle = ic.facts()[self.name]["lastActive"]
         self.assertIsNone(self.why())
         self.assertIn("PING  warm-one [claude] (context 150,000 tokens)", self.cmd("--dry-run")[1])
@@ -233,7 +235,7 @@ class Pings(Case):
         self.assertEqual(c["real"], os.path.realpath(self.talk))
         for word in (self.name, self.sid):
             self.assertNotIn(word, " ".join(a))
-            self.assertNotIn(word, json.dumps(c["env"]))
+        self.assertEqual(c["told"], [os.path.basename(self.box.root)])  # the control word is found, the lane's are not
         self.assertEqual([k for k in c["env"] if k.startswith(("FLEET_", "TMUX"))], [])
         self.assertEqual(c["cwd"], os.path.realpath(self.box.work))
         # the session saw nothing of it, and no clock moved

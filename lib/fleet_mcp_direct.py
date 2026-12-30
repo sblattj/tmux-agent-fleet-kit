@@ -21,7 +21,9 @@ Config: ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/mcp.json ("//" 
   }
 
   - roles[<role>] is that role's list; a role with no key gets roles["*"]; no roles key at all = nothing.
-  - "~" at the start of command/args/env values and ${VAR} anywhere in them are expanded at launch.
+  - "~" at the start of command/args/env values and ${VAR} anywhere in them are expanded at launch. Not a key that
+    [secret_env] in roles.toml holds back (issue #1209): its value would stay in the lane's launch files. Such a server
+    starts through lib/fleet_mcp_env.py, which fills in a key the lane was given when the server starts.
   - A server keeps its name, so its tools keep their names (mcp__<name>__<tool> in Claude Code). A server
     attached here replaces a same-named one from the user's own CLI config for that lane (Claude Code: the
     --mcp-config entry wins; codex: the -c override wins; opencode: OPENCODE_CONFIG_CONTENT is merged last;
@@ -52,6 +54,8 @@ Usage:
         The launcher writes it to $FLEET_STATE/launch/<lane>.agy-agent/.agents/agents/NAME.md and starts agy with
         --add-dir <that dir> --agent NAME (agy loads agents from an added dir's .agents/agents/, tmux and ACP)
   fleet_mcp_direct.py names --role R [--add ..] [--only ..]                   comma list of attached names
+  fleet_mcp_direct.py keys-held --role R [--add ..] [--only ..]               "SERVER KEY" lines: keys a server uses that the
+                                                                              lane is not given (issue #1209)
   fleet_mcp_direct.py ls [--json]                                             every role's resolved list
   fleet_mcp_direct.py check [NAME ...] [--role R] [--call NAME:TOOL:JSON] [--timeout S] [--json]
         start each server over stdio, initialize, tools/list (and the one --call); one line per server:
@@ -137,7 +141,44 @@ def load(path=None):
     return {"servers": servers, "roles": roles}
 
 
+_REF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def launch_keys():
+    """(given, held back): the key names of the lane being launched (bin/fleet sets both; issue #1209)."""
+    return tuple((os.environ.get(k) or "").split() for k in ("FLEET_PLAN_GIVEN", "FLEET_PLAN_HELD"))
+
+
+def _refs(spec):
+    """The variable names SPEC (as written in mcp.json) uses."""
+    text = [spec["command"], *spec.get("args", []), *spec.get("env", {}).values()]
+    return list(dict.fromkeys(a or b for t in text for a, b in _REF.findall(t)))
+
+
+def wrap_keys(written, spec):
+    """SPEC, started through fleet_mcp_env.py when WRITTEN uses a secret key: @@NAME@@ stands for it until then. An env text
+    with a key in it waits under another name in env, which is never on a command line; only the names go there."""
+    given, held = launch_keys()
+    used = [n for n in _refs(written) if n in given or n in held]
+    if not used:
+        return spec
+    late = [k for k, v in (spec.get("env") or {}).items() if any("@@%s@@" % n in v for n in used)]
+    env = {FILL + k if k in late else k: v for k, v in (spec.get("env") or {}).items()}
+    args = [ENVWRAP, "--keys", ",".join(used), "--given", ",".join(n for n in used if n in given), "--fill", ",".join(late)]
+    out = {"command": "python3", "args": args + ["--", spec["command"]] + spec["args"]}
+    if env:
+        out["env"] = env
+    return out
+
+
+def _given(args):
+    """The keys a server that wrap_keys wrapped is given; [] for any other, whatever its own arguments are."""
+    return _split(args[4]) if args[:2] == [ENVWRAP, "--keys"] and args[3:4] == ["--given"] else []
+
+
 def _expand(v):
+    given, held = launch_keys()
+    v = _REF.sub(lambda m: "@@%s@@" % (m[1] or m[2]) if (m[1] or m[2]) in given + held else m[0], v)
     v = os.path.expandvars(v)
     if v == "~" or v.startswith("~/"):
         v = os.path.expanduser(v)
@@ -154,6 +195,7 @@ def expand_spec(spec):
 
 FILTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_mcp_filter.py")
 ENVWRAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_mcp_env.py")
+FILL = "FLEET_MCP_FILL_"  # the same in fleet_mcp_env.py
 
 
 def wrap_filter(name, spec, tools):
@@ -190,6 +232,10 @@ def resolve(cfg, role, add="", only=None):
     for n in names:
         if n not in cfg["servers"]:
             raise ConfigError("server %s is not defined in %s" % (n, config_path()))
+        key = [k for k in _refs({"command": cfg["servers"][n]["command"]}) if k in sum(launch_keys(), [])]
+        if key:
+            raise ConfigError("server %s: command can't use %s, one of your secret keys; if it is not secret, put it under keep in "
+                              "[secret_env]" % (n, key[0]))
         spec = expand_spec(cfg["servers"][n])
         cmd = spec["command"]
         if os.sep in cmd:
@@ -205,7 +251,7 @@ def resolve(cfg, role, add="", only=None):
             if gw:
                 raise ConfigError("server %s: role probe can't allow gateway tool %s (it runs any tool by name)"
                                   % (n, ", ".join(gw)))
-        out[n] = wrap_filter(n, spec, tools) if tools else spec
+        out[n] = wrap_keys(cfg["servers"][n], wrap_filter(n, spec, tools) if tools else spec)
     return out
 
 
@@ -248,6 +294,8 @@ def render(cli, servers, base=None, env_file=None):
                 cmd, args = "python3", [ENVWRAP, "--file", env_file, "--server", n, "--", cmd] + args
             items += ["-c", "mcp_servers.%s.command=%s" % (n, _toml_str(cmd))]
             items += ["-c", "mcp_servers.%s.args=[%s]" % (n, ",".join(_toml_str(a) for a in args))]
+            if _given(s["args"]):  # codex starts a server without its own variables
+                items += ["-c", "mcp_servers.%s.env_vars=[%s]" % (n, ",".join(map(_toml_str, _given(s["args"]))))]
             if s.get("env"):  # as before, a same-named server's env in config.toml does not mix in
                 items += ["-c", "mcp_servers.%s.env={}" % n]
         return "\0".join(items)
@@ -420,6 +468,13 @@ def main(argv):
         if verb == "probe-listed":  # the launcher's: of NAMES (a comma list), those a probe can have now
             print(probe_listed(cfg, argv[0] if argv else ""))
             return 0
+        if verb == "keys-held":
+            role, add, only = _opt(argv, "--role", "worker"), _opt(argv, "--add", ""), _opt(argv, "--only", None)
+            for n in resolve(cfg, role, add, only):
+                for k in _refs(cfg["servers"][n]):
+                    if k in launch_keys()[1]:
+                        print(n, k)
+            return 0
         if verb == "agy-agent":  # issue #666: the per-lane agy agent (role agent + mcpServers) on stdout
             role = _opt(argv, "--role", "worker")
             add = _opt(argv, "--add", "")
@@ -444,6 +499,12 @@ def main(argv):
             cli = _opt(argv, "--cli", None)
             base = _opt(argv, "--base", None)
             env_file = _opt(argv, "--env-file", None)
+            if verb == "resolve" and "FLEET_PLAN_HELD" not in os.environ:  # typed by a person: a key shows as @@NAME@@
+                import fleet_secret_env
+                try:
+                    os.environ["FLEET_PLAN_HELD"] = " ".join(fleet_secret_env.every_secret(strict=True))
+                except fleet_secret_env.SecretEnvError as e:
+                    raise ConfigError("can't tell which values are secret: %s" % e)
             servers = resolve(cfg, role, add, only)
             if verb == "resolve":
                 print(json.dumps(servers, indent=2))

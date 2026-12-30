@@ -50,6 +50,28 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_SECRET_DROP:-}\" ] || python3 \"${FLEET_MESH%/*}/fleet_secret_env.py\" hook; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_SECRET_DROP:-}\" ] || python3 \"${FLEET_MESH%/*}/fleet_secret_env.py\" hook; exit 0",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }

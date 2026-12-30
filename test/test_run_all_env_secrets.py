@@ -81,6 +81,7 @@ K=__KEEP__
 umask > "$K/umask"
 env | sort > "$K/inner.env"
 mkdir -p "$K/state" "$K/kiro-home" "$K/agy-home"
+echo "__NAMES__" > "$K/state/stub-env-names"  # a stub writes only the names it is asked for (#1209)
 for s in __STUBS__; do
   FLEET_STATE=$K/state KIRO_HOME=$K/kiro-home FLEET_AGY_HOME=$K/agy-home "__STUBDIR__/$s" </dev/null >/dev/null 2>&1 &
   pid=$!
@@ -106,7 +107,7 @@ class Canary(unittest.TestCase):
         inner = os.path.join(self.t, "tree", "test", "test_envprobe.sh")
         with open(inner, "w") as f:
             f.write(INNER.replace("__KEEP__", self.keep).replace("__STUBS__", " ".join(STUB_NAMES))
-                    .replace("__STUBDIR__", STUBS))
+                    .replace("__STUBDIR__", STUBS).replace("__NAMES__", " ".join(["TAFK_CANARY_PLAIN", "TAFK_KEPT_TOKEN", *SECRET_VARS])))
 
     def run_runner(self):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.home, "XDG_CACHE_HOME": self.cache,
@@ -154,7 +155,7 @@ class StubsUnderLooseUmask(unittest.TestCase):
             os.chmod(dump, 0o644)
             os.utime(dump, (0, 0))
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.path.join(st, "home"),
-                   "FLEET_STATE": st, "KIRO_HOME": os.path.join(st, "home"), "FLEET_AGY_HOME": os.path.join(st, "home")}
+                   "FLEET_STATE": st, "FLEET_NAME": "STUBDUMP", "KIRO_HOME": os.path.join(st, "home"), "FLEET_AGY_HOME": os.path.join(st, "home")}
             p = subprocess.Popen(["/bin/sh", "-c", 'umask 022; exec "$0"', os.path.join(STUBS, s)], env=env,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True)

@@ -33,7 +33,8 @@ elif "-p" in args:
         settings = json.load(fh)
     how = json.loads(load("answer.json", "{}"))
     do = how.pop("do", None)
-    row = {"argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "pid": os.getpid(), "settings": settings,
+    row = {"argv": args, "env": sorted(os.environ),
+           "told": [w for w in load("env-words", "").split() if any(w in v for v in os.environ.values())], "cwd": os.getcwd(), "pid": os.getpid(), "settings": settings,
            "talk": after["--resume"], "real": os.path.realpath(after["--resume"]), "start": time.time()}
     if do == "child":
         row["child"] = subprocess.Popen(["sleep", "600"], stdout=subprocess.DEVNULL).pid

@@ -119,6 +119,14 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
   threshold = 150000
 
+  [secret_env]           # issue #1209: variables every session starts without, in each shell it opens too (fleet keys)
+  files = ["~/.config/acme/keys.sh"]             # each variable these export is one; read at every launch, names only
+  names = ["ACME_API_KEY"]                       # more names
+  keep = ["ACME_WORD_LIST"]                      # exported there, but not secret
+  mode = "on"                                    # on (the default once the table is there) | off: as without the table
+  [secret_env_give]      # issue #1209: who gets one: a role, default, or a folder (sessions started in or under it)
+  auth = ["ACME_LOGIN_SEED"]
+  "~/work/shop" = ["ACME_API_KEY"]
   [mcp_deny]             # issue #920: MCP servers this box leaves out of a role's lanes (merged into the lane's
   decide = ["oss-search"]  # --settings as deniedMcpServers); a role key or default; the fleet server can't be listed
 
@@ -208,7 +216,7 @@ KIT_MODEL = {"claude": "opus"}
 KIT_WAKE = {"inbox": "cron:15m"}
 TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache", "burn",
           "mcp_deny", "keep_tools", "compact_loop", "idle_compact", "idle_compact_min_context", "keep_warm",
-          "keep_warm_turns")
+          "keep_warm_turns", "secret_env", "secret_env_give")
 IDLE_COMPACT_LEAST = 300          # issue #1062: seconds; under it a lane between two messages would be compacted
 IDLE_COMPACT_MOST = 3300
 KIT_IDLE_COMPACT_CONTEXT = 100000 # tokens
@@ -476,7 +484,7 @@ def parse(text, findings=None):
             k, v = s.split("=", 1)
             k, v = k.strip().strip('"'), v.strip()
             full = k if table == "top" else "%s.%s" % (table, k)
-            if not _KEY.match(k):
+            if not _KEY.match(k) and not (table == "secret_env_give" and k[:1] in ("~", "/")):  # a folder (issue #1209)
                 raise RolesError(n, full, "bad key name")
             if k in out[table]:
                 raise RolesError(n, full, "key set twice")
@@ -504,6 +512,37 @@ def _role_keys(t, name, allowed):
 
 def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_secret_env(doc, s):
+    """issue #1209: which variables a session starts without, and who gets one (lib/fleet_secret_env.py reads both)."""
+    if "secret_env" in doc:
+        for k, (v, n) in doc["secret_env"].items():
+            full = "secret_env.%s" % k
+            if k == "mode":
+                if v not in ("on", "off"):
+                    raise RolesError(n, full, "\"on\" or \"off\"")
+            elif k == "files":
+                if not isinstance(v, list) or not all(isinstance(x, str) and x[:1] in ("~", "/") for x in v):
+                    raise RolesError(n, full, "a list of files, each from ~ or /, e.g. [\"~/.config/acme/keys.sh\"]")
+            elif k in ("names", "keep"):
+                if not isinstance(v, list) or not all(isinstance(x, str) and _ENV_NAME.match(x) for x in v):
+                    raise RolesError(n, full, "a list of variable names, e.g. [\"ACME_API_KEY\"]")
+            else:
+                raise RolesError(n, full, "unknown key (keys: files, names, keep, mode)")
+        s["secret_env"] = {k: v for k, (v, _) in doc["secret_env"].items()}
+    if "secret_env_give" in doc:
+        t = doc["secret_env_give"]
+        for k, (v, n) in t.items():
+            full = "secret_env_give.%s" % k
+            if k[:1] not in ("~", "/") and k != "default" and k not in ROLES + ("probe",):
+                raise RolesError(n, full, "a role (%s), default, or a folder from ~ or /" % ", ".join(ROLES + ("probe",)))
+            if not isinstance(v, list) or not all(isinstance(x, str) and _ENV_NAME.match(x) for x in v):
+                raise RolesError(n, full, "a list of variable names, e.g. [\"ACME_API_KEY\"]")
+        s["secret_env_give"] = {k: v for k, (v, _) in t.items()}
 
 
 def _validate_cost_keys(top, s):
@@ -1087,6 +1126,7 @@ def validate(doc):
                 if x in MCP_KEEP:
                     raise RolesError(n, "mcp_deny.%s" % k, "%s is the fleet's own server (the mesh); it stays on" % x)
         s["mcp_deny"] = {k: v for k, (v, _) in t.items()}
+    _validate_secret_env(doc, s)
     if "keep_tools" in doc:
         t = doc["keep_tools"]
         _role_keys(t, "keep_tools", KEEP_TOOLS_ROLES)
@@ -1255,6 +1295,15 @@ def _about_keep_tools(value):
     return any(x.strip(" \t\"'") in KEEP_TOOLS for x in value.strip("[] \t").split(","))
 
 
+_KEY_NAMES = re.compile(r"\[[\s,]*(?:(?:\"[A-Z_][A-Z0-9_]*\"|'[A-Z_][A-Z0-9_]*')[\s,]*)+\]")
+
+
+def _gives_keys(table, value):
+    """Issue #1209: a row of [secret_env_give], whose keys are roles and folders, holding variable names. A list of anything
+    else there may still be [mcp_deny]'s."""
+    return table == "secret_env_give" and bool(_KEY_NAMES.fullmatch(value))
+
+
 def _mcp_deny_findings(text, role=None):
     """(the raw [mcp_deny] table, every RolesError that could hide or change one of its entries).
 
@@ -1287,6 +1336,8 @@ def _mcp_deny_findings(text, role=None):
         elif s and not header:
             key, _, value = (x.strip() for x in s.partition("="))
             bare = key.strip("\"'")
+            if _gives_keys(table, value):
+                continue
             if "." in key or value.startswith("{") or (table is None and bare not in TOP and (
                     value.startswith("[") or bare in ROLES + ("probe", "default"))):
                 bad.append(RolesError(n, key, "this may be a misspelled [mcp_deny]: the list goes in that table, one "

@@ -208,7 +208,7 @@ NOTES = [
 NOT_STOPPING = (
     "account-dialog account-rollover app approval-decline artifact-tool attach auth bootstrap browse browser-job burn "
     "burn-pane calendar cost decisions desk-view desktop detach-others doctor export feed goal-rearm help idle-compact import inbox "
-    "info-pane install keep-warm lane-decisions lane-view launch layout learn listen ls mcp move move-stop opencode-sid outbox "
+    "info-pane install keep-warm keys lane-decisions lane-view launch layout learn listen ls mcp move move-stop opencode-sid outbox "
     "overnight pr-grant pr-ledger pr-lanes pr-loop pr-policy probe reground release-gate remote reopen restore resume "
     "resume-dialog roles rules saved-work send show side signin-view skills start start-cost status-label table "
     "test-slot tick tools ui uninstall update version wake watch watchers who-opened handoff").split()

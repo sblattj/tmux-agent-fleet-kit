@@ -603,7 +603,7 @@ find_node_once() { # issue #473: one look for every desk of this run; a login sh
   [ "$dry" = 1 ] || [ -n "$LOGIN_FOUND" ] || LOGIN_FOUND=$(python3 "$BINDIR/../lib/fleet_login_env.py" probe) || true
 }
 launch_desk() { # desk [extra fleet launch args...]
-  local d=$1 r b text hf sid dcli dmodel wk ws dm reuse= deff=; shift
+  local d=$1 r b text hf sid dcli dmodel wk ws dm reuse= deff= savedkeys=; shift
   if [ "$dry" = 0 ] && lane_paneless "$d"; then already "$d"; return 0; fi  # issue #836: never a second copy of it
   local cli_key=planned_cli_$d
   dcli=${!cli_key:-$(desk_cli "$d")}
@@ -641,6 +641,8 @@ launch_desk() { # desk [extra fleet launch args...]
   if { [ "$resume" = 1 ] || [ "$reopen" = "$d" ]; } && [ "$d" != "$moving" ] && [ -n "$(roster_get "$d" effortSource)" ]; then
     # The replacement still belongs to the existing desk when its transcript is gone.
     reuse=--reuse-settings
+  elif [ "$d" = "$moving" ] && jq -e '.keysAsked // [] | length > 0' "$STATE/launch/$d.launch.json" >/dev/null 2>&1; then
+    savedkeys=--saved-keys  # issue #1209: a desk on another CLI still needs the keys it was started with
   fi
   # roles.toml wake sentence (issue #143): it is part of the brief, so only a FRESH desk gets it; a resumed desk
   # (branch above) keeps the brief its session already holds
@@ -660,7 +662,7 @@ launch_desk() { # desk [extra fleet launch args...]
   fi
   if [ "$dry" = 1 ] && [ -z "$effort$reuse" ]; then deff=$(role_val "$r" effort); fi
   find_node_once
-  FLEET_NODE_FOUND=$NODE_FOUND FLEET_LOGIN_ENV_FOUND=$LOGIN_FOUND run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dm:+--model "$dm"} ${deff:+--effort "$deff"} ${reuse:+"$reuse"} --role "$r" "$@" "$d" desk "$text"
+  FLEET_NODE_FOUND=$NODE_FOUND FLEET_LOGIN_ENV_FOUND=$LOGIN_FOUND run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dm:+--model "$dm"} ${deff:+--effort "$deff"} ${reuse:+"$reuse"} ${savedkeys:+"$savedkeys"} --role "$r" "$@" "$d" desk "$text"
   [ "$d" != WATCH ] || watch_launched=1
   case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|INBOX) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
   [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true

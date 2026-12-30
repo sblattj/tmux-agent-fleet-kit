@@ -20,6 +20,7 @@ export FLEET_CONFIG_DIR=$T/config
 export FLEET_CLAUDE_HOME=$T/claude-home
 export FLEET_STOP_WAIT=1
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR"
+printf '%s\n' FLEET_COST_TAG OTEL_RESOURCE_ATTRIBUTES > "$FLEET_STATE/stub-env-names"  # what the stub CLIs write down of their environment (#1209)
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?

@@ -22,6 +22,7 @@ export FLEET_NO_DESKS=1  # issue #9: lanes here launch into a scratch fleet with
 export FLEET_CONFIG_DIR=$T/config  # issue #87: never read the host's mcp.json (direct MCP servers per role)
 export FLEET_STOP_WAIT=0  # the stub CLIs never exit on their own, so any grace only runs out before the TERM (#290)
 mkdir -p "$FLEET_STATE" "$T/nodebin"
+printf '%s\n' FLEET_AGY_HOME KIRO_HOME CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS > "$FLEET_STATE/stub-env-names"  # what the stub CLIs write down of their environment (#1209)
 printf '#!/bin/sh\n' > "$T/nodebin/node"; chmod +x "$T/nodebin/node"; PATH=$PATH:$T/nodebin  # issue #473: no node lookup, on any host
 # issue #100: lane wrappers (launch/<name>.sh) outlive the server's SIGHUP since v0.23.0, and the stub CLI under
 # each sleeps 300 s; left running, they fail the next run's resume checks. The helper is shared since #110.
@@ -130,7 +131,7 @@ t "lint control: a valid condition is accepted" "$FLEET" launch --dry-run L8 goa
 # ---- (3) real launch of a stub
 export CLAUDECODE=1 CLAUDE_CODE_CHILD_SESSION=1
 # control: a plain tmux window of this server does inherit the leaking var
-tm new-session -d -s ctl -n ctl "umask 077; env > $T/leak.env; sleep 300"  # lives the whole run: a pane that ended at 30 s broke the pane-count checks (#290)
+tm new-session -d -s ctl -n ctl "echo CLAUDECODE=\$CLAUDECODE > $T/leak.env; sleep 300"  # lives the whole run: a pane that ended at 30 s broke the pane-count checks (#290)
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/leak.env" ] && break; sleep 0.5; done
 t "control: unstripped tmux window inherits CLAUDECODE=1" grep -q '^CLAUDECODE=1$' "$T/leak.env"
 

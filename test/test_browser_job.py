@@ -29,7 +29,7 @@ CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 STUB = r'''#!/usr/bin/env bash
 printf '%s\n' "$$" >> "$FLEET_STATE/starts"
 printf '%s\n' "$@" > "$FLEET_STATE/argv"
-env | sort > "$FLEET_STATE/session-env"
+env | grep "^FLEET_" | sort > "$FLEET_STATE/session-env"
 mkdir -p "$HOME/.claude/sessions"; printf '{"pid":%s}' "$$" > "$HOME/.claude/sessions/$$.json"  # what a resume waits for
 work() {
   [ -e "$FLEET_STATE/auto" ] || return 0

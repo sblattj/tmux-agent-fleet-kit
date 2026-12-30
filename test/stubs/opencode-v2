@@ -76,7 +76,8 @@ def serve(argv):
         del os.environ["OPENCODE_PASSWORD"]
         threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
     with open(os.path.join(D, "shellenv.%d" % os.getpid()), "w") as fh:
-        fh.write("".join("%s=%s\n" % kv for kv in os.environ.items()))
+        # issue #1209: names only, and which of them hold the password; a value never goes in a file
+        fh.write("".join("%s%s\n" % (k, " HOLDS-PASSWORD" if password in v else "") for k, v in os.environ.items()))
     want = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
 
     def goal_plugin_sees_us():

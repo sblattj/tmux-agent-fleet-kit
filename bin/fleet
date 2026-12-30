@@ -354,12 +354,19 @@
 #                                 Artifact keeps the Artifact tool, which every claude lane and desk starts without
 #                                 (about 8k tokens, fleet artifact-tool, #976); "all" does not cover it. A desk keeps
 #                                 it with --env CLAUDE_CODE_DISABLE_ARTIFACT=0
+#   --saved-keys                  take the --key names stored by the lane's last launch (fleet desks move passes this)
 #   --saved-env                   take the --env set stored by the lane's last launch (fleet reopen passes this, so no value
 #                                 is on a command line); an --env on the same call replaces the whole set
 #   --env KEY=VALUE               repeatable: an export line in the window script (VALUE shell-quoted, KEY an env
 #                                 name, not one fleet sets itself). Stored in launch/<name>.launch.json; a resume
 #                                 with no --env reapplies the stored set, and fleet reopen passes it again. The
 #                                 claude env proof checks each KEY reached the CLI process.
+#                                 A name [secret_env] in roles.toml holds back is refused here: use --key.
+#   --key NAME                    repeatable: give the lane one of the secret keys [secret_env] in roles.toml holds back
+#                                 (issue #1209). The name is stored, never the value: the lane reads it from your login
+#                                 shell when it starts, and again at a reopen, a resume or a move. It adds to what
+#                                 [secret_env_give] gives its role and folder. --key none forgets the stored names.
+#                                 fleet ls shows keys=NAME,... for a lane that got some; `fleet keys` lists them.
 #                                 FLEET_PRELAUNCH_HOOK=<cmd>: run before launch (dry runs too) with NAME MODE ARG
 #                                 (an executable path gets them as args; other text runs in bash -c with $1 $2 $3);
 #                                 it prints KEY=VALUE lines to export ('#' and blank lines skipped), --env wins on a
@@ -718,6 +725,47 @@ env_add() { # KEY=VALUE source : append to ENVK/ENVV (a later KEY replaces an ea
   ENVK+=("$k"); ENVV+=("$v")
 }
 
+secret_keys_plan() { # issue #1209, cmd_launch's locals: keysheld and keysgiven (names, never a value) from lib/fleet_secret_env.py
+  local kargs=(--role "$role" --dir "$dir") k i js msg nk=() nv=() conv= secret
+  [ "$dry" = 0 ] || kargs+=(--dry)
+  for k in ${keysin[@]+"${keysin[@]}"}; do kargs+=(--key "$k"); done
+  js=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_secret_env.py" plan "${kargs[@]}") \
+    || die "$name not started: the secret keys setting can't be used (see above; fix it, or [secret_env] mode = \"off\")"
+  if [ "$(jq -r .on <<< "$js")" = true ]; then
+    # a secret in --env would be written into the lane's script and record. A set saved before the setting becomes a name
+    secret=" $(jq -r '.drop + .given | join(" ")' <<< "$js") "
+    for i in ${ENVK[@]+"${!ENVK[@]}"}; do
+      k=${ENVK[$i]}
+      case $secret in *" $k "*) ;; *) nk+=("$k"); nv+=("${ENVV[$i]}"); continue ;; esac
+      [ "$i" -ge "$hookn" ] || die "FLEET_PRELAUNCH_HOOK sets $k, one of your secret names: its value would be written to a file. Use --key $k, or [secret_env_give] in roles.toml"
+      [ "$envsaved" = 1 ] || die "--env $k: it is one of your secret names, and its value would be written to a file. Use --key $k"
+      conv="$conv $k"
+    done
+    if [ -n "$conv" ]; then
+      ENVK=(${nk[@]+"${nk[@]}"}) ENVV=(${nv[@]+"${nv[@]}"})
+      for k in $conv; do
+        keysin+=("$k"); kargs+=(--key "$k")
+        printf 'WARN %s: %s was saved with --env; the lane now gets it by name, from your shell\n' "$name" "$k" >&2
+      done
+      js=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_secret_env.py" plan "${kargs[@]}") || die "$name not started: the secret keys setting can't be used"
+    fi
+    keyson=1
+    keysheld=$(jq -r '.drop | join(" ")' <<< "$js"); keysgiven=$(jq -r '.given | join(" ")' <<< "$js")
+    FLEET_PLAN_GIVEN=$keysgiven FLEET_PLAN_HELD=$keysheld
+    if [ -n "$keysgiven" ]; then  # names only come back
+      if msg=$(python3 "$ROOT/lib/fleet_secret_env.py" unset $keysgiven); then
+        for k in $msg; do printf 'WARN %s: key %s: your shell does not set it, so the lane starts without it\n' "$name" "$k" >&2; done
+      else printf 'WARN %s: your shell gave no answer in time, so its keys could not be checked: %s\n' "$name" "$keysgiven" >&2; fi
+    fi
+  fi
+  while IFS= read -r msg; do [ -z "$msg" ] || printf 'WARN %s: %s\n' "$name" "$msg" >&2; done < <(jq -r '.warn[]' <<< "$js")
+  # the record: what was asked for by name (a later start asks again) and what the lane got (fleet ls)
+  if [ "${#keysin[@]}" -gt 0 ] || [ -n "$keysgiven" ] || [ -n "$(roster_get "$name" keys)$(roster_get "$name" keysAsked)" ]; then
+    clirec=$(jq -c --arg a "${keysin[*]-}" --arg g "$keysgiven" \
+      'def l($s): $s | split(" ") | map(select(. != "")) | unique | if . == [] then null else . end; . + {keysAsked: l($a), keys: l($g)}' <<< "$clirec")
+  fi
+}
+
 desk_off() { # desk -> 0 when `fleet desks off` turned it off (issue #268, $FLEET_STATE/desks-off.json)
   [ -s "$STATE/desks-off.json" ] && jq -e --arg d "$1" 'has($d)' "$STATE/desks-off.json" >/dev/null 2>&1
 }
@@ -1057,7 +1105,7 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   # silently comes back sandboxed with Guardian review, probe c7).
   local rules=
   if [ "$(rules_scope)" = lanes ] && [ -f "$FLEET_CONFIG_DIR/AGENTS.fleet.md" ]; then rules=$FLEET_CONFIG_DIR/AGENTS.fleet.md; fi
-  ccfg=$("${profile_python:-python3}" "$ROOT/lib/fleet_acp_codex.py" config --role "$role" --name "$name" --state "$STATE" \
+  ccfg=$(FLEET_KEYS_GIVEN="${keysgiven:-}" "${profile_python:-python3}" "$ROOT/lib/fleet_acp_codex.py" config --role "$role" --name "$name" --state "$STATE" \
     --mesh "$ROOT/lib/fleet_mesh_serve.py" --cwd "$dir" --codex-home "$codex_home" ${rules:+--rules "$rules"}) \
     || die "--transport acp --cli codex: no CODEX_CONFIG for role $role"
   if [ -n "$effort" ]; then
@@ -1191,7 +1239,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   fi
   [ "$noproof" = 1 ] || proof_acp "$name"
   roster_merge "$name" '{"launchPending":false}'
-  printf 'OK %s cli=%s mode=%s pane=none transport=acp session=%s goal=%s%s\n' "$name" "$cli" "$mode" "${sid:-pending}" "$gstate" "${pstart:+ start=$pstart}"
+  printf 'OK %s cli=%s mode=%s pane=none transport=acp session=%s goal=%s%s%s\n' "$name" "$cli" "$mode" "${sid:-pending}" "$gstate" "${pstart:+ start=$pstart}" "${keysgiven:+ keys=${keysgiven// /,}}"
 }
 
 proof_acp() { # name: issue #299, the ACP twin of env_check and the claude/kiro launch proofs (lib/fleet_acp_check.py).
@@ -1206,7 +1254,7 @@ server_cred_clear() { # issue #875: drop SERVER_CRED_STRIP from the fleet tmux s
   # panes the kit does not start (a split the human opens, a hand-run tmux) stop inheriting a pinned account too. Runs
   # on a real tmux launch only, after the server is up; never prints a value. A var the server does not hold is a no-op.
   local k
-  for k in $SERVER_CRED_STRIP; do
+  for k in $SERVER_CRED_STRIP FLEET_SECRET_DROP FLEET_SECRET_GIVEN FLEET_SECRET_DROP_SH FLEET_PLAN_GIVEN FLEET_PLAN_HELD; do  # the last five: #1209, a server a lane started
     if tm show-environment -g "$k" 2>/dev/null | grep -q "^$k="; then
       tm set-environment -gu "$k" 2>/dev/null && flog "fleet tmux server: removed $k from the global env (issue #875)"
     fi
@@ -1537,6 +1585,8 @@ cmd_launch() {
   local tools= toolsset=0 toolssaved= toolsunanswered= browsersaved= browserwhy= browserdropped= toolsgiven=0 toolsonly= toolsrec= toolsset_json= probeset= toolscut= toolsline= toolssrc= mcpstrict= targs=()
   local clisrcflag= clireason=
   local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0 savedenv=0
+  local keysin=() keysgiven= keysheld= keyson=0 keysclear=0 savedkeys=0
+  local -x FLEET_PLAN_GIVEN= FLEET_PLAN_HELD=  # issue #1209: the same names, for lib/fleet_mcp_direct.py
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] && [ -n "$2" ] || die "--cli needs a value"; cli=$2; shift 2 ;;
@@ -1556,6 +1606,8 @@ cmd_launch() {
       --tools-unanswered) toolsunanswered=1; shift ;;  # internal (issue #1168): nobody can answer for this lane, a shared PR lane for example
       --tools) [ $# -ge 2 ] || usage; [ "$toolsset" = 0 ] || die "--tools is given twice; one comma list"; tools=$2; toolsset=1; shift 2 ;;
       --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
+      --key) [ $# -ge 2 ] || usage  # issue #1209: a secret by its name, never its value
+        case $2 in none) keysclear=1 keysin=() ;; *) valid_env_name "$2" || die "--key takes a variable's name (or none), never a value"; keysin+=("$2") ;; esac; shift 2 ;;
       --cost-tag) [ $# -ge 2 ] || usage; costtag=$2; shift 2 ;;
       --cache-ttl) [ $# -ge 2 ] || usage; cachettl=$2; cachettlsrc=flag; shift 2 ;;  # issue #850
       --bundle-reason) [ $# -ge 2 ] || usage; bundlereason=$2; bundleset=1; shift 2 ;;
@@ -1567,6 +1619,7 @@ cmd_launch() {
       --no-proof) noproof=1; shift ;;
       --no-desks) nodesks=1; shift ;;
       --saved-env) savedenv=1; shift ;;  # fleet reopen: take the lane's stored --env set, off the command line (#1024)
+      --saved-keys) savedkeys=1; shift ;;  # fleet desks move: the --key names of the desk's last launch, nothing else (#1209)
       --reuse-settings) reuse_settings=1; shift ;;  # desks up replacing an existing desk session
       --resume-prompt) [ $# -ge 2 ] || usage; rpin=$2; shift 2 ;;  # issue #246
       --transport) [ $# -ge 2 ] || usage; transport=$2; shift 2 ;;  # issue #291
@@ -2088,8 +2141,9 @@ cmd_launch() {
   # issue #4: per-lane env. Stored in launch/<name>.launch.json; a resume with no --env reapplies the stored set
   # (fleet reopen asks for it with --saved-env). FLEET_PRELAUNCH_HOOK prints more KEY=VALUE lines; --env wins on a clash.
   # A desk that starts over in a new session (--reuse-settings) reapplies it too (issue #875).
-  local ENVK=() ENVV=() e k
+  local ENVK=() ENVV=() e k envsaved=0 hookn=0
   if { [ "$resume" = 1 ] || [ "$reuse_settings" = 1 ] || [ "$savedenv" = 1 ] || [ -n "$move_stage" ]; } && [ "${#envs[@]}" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
+    envsaved=1
     while IFS= read -r -d '' e; do envs+=("$e"); done < <(jq -j '(.env // {}) | del(.FLEET_GOAL_FILE) | to_entries[] | "\(.key)=\(.value)\u0000"' "$STATE/launch/$name.launch.json" 2>/dev/null)
   fi
   if [ -n "${FLEET_PRELAUNCH_HOOK:-}" ]; then
@@ -2105,7 +2159,14 @@ cmd_launch() {
       env_add "$e" "FLEET_PRELAUNCH_HOOK"
     done <<< "$hout"
   fi
+  hookn=${#ENVK[@]}
   for e in ${envs[@]+"${envs[@]}"}; do env_add "$e" "--env"; done
+  # issue #1209: which of the person's secret keys this lane starts without, and which it is given: by name at launch
+  # (kept for a resume, a reopen, a desk that starts over and a move, like --env), by role or by folder (roles.toml)
+  if { [ "$resume" = 1 ] || [ "$reuse_settings" = 1 ] || [ "$savedenv" = 1 ] || [ "$savedkeys" = 1 ] || [ -n "$move_stage" ]; } && [ "$keysclear" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
+    while IFS= read -r k; do ! valid_env_name "$k" || keysin+=("$k"); done < <(jq -r '.keysAsked // [] | .[]' "$STATE/launch/$name.launch.json" 2>/dev/null)
+  fi
+  secret_keys_plan
 
   # issue #1125: never leave a desk down over an old goal; say in one line what happens to it. Claude Code restores an
   # active /goal with the conversation, so such a resume gets /goal clear as its first prompt (Codex: after the start)
@@ -2315,9 +2376,14 @@ cmd_launch() {
     fi
     # agy attaches them through a per-lane agent (issue #666, the agy branch below); kiro has no per-launch way
     case $cli in kiro) [ -z "$mcpnames" ] || printf 'warn: direct MCP servers (%s) are not attached on --cli %s: add them to its own MCP config\n' "$mcpnames" "$cli" >&2; mcpnames= ;; esac
+    if [ -n "$mcpnames" ] && [ -n "$keysheld" ]; then  # issue #1209
+      while read -r k v; do
+        [ -z "$k" ] || printf 'WARN %s: MCP server %s uses key %s, which this lane is not given: start it with --key %s\n' "$name" "$k" "$v" "$v" >&2
+      done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" keys-held "${mcpargs[@]}")
+    fi
   fi
   # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
-  local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"
+  local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME FLEET_PLAN_GIVEN FLEET_PLAN_HELD"
   # issue #920: a desk's settings env (its short skills listing, its advisor switch) is in the env of the commands it runs,
   # and an ACP lane starts from its launcher's env, so a lane a desk launches or reopens would inherit that desk's trim.
   # FLEET_DESK_TRIM, in the same settings env, names what came from there (a reopen has cleared FLEET_ROLE by now), so
@@ -2329,6 +2395,11 @@ cmd_launch() {
     strip="$strip FLEET_DESK_TRIM"
   fi
   [ "$cli" != claude ] || strip="$strip $CLAUDE_CRED_STRIP"  # issue #875
+  # issue #1209: the held-back keys; and the names another lane left in this environment or in the server's
+  if [ "$keyson" = 1 ]; then strip="$strip${keysheld:+ $keysheld}"
+  elif [ -n "${FLEET_SECRET_DROP:-}${FLEET_SECRET_GIVEN:-}${FLEET_SECRET_DROP_SH:-}$(launch_config_env FLEET_SECRET_DROP)$(launch_config_env FLEET_SECRET_GIVEN)" ]; then
+    strip="$strip FLEET_SECRET_DROP FLEET_SECRET_GIVEN FLEET_SECRET_DROP_SH"
+  fi
   for k in ${FLEET_STRIP_EXTRA:-}; do
     valid_env_name "$k" || die "FLEET_STRIP_EXTRA: not an env var name: $k"
     strip="$strip $k"
@@ -2721,6 +2792,8 @@ cmd_launch() {
       local cparg  # Q844, #700: [compact.codex] > the user's codex config > [compact] > 175000, capped at 200000 (lib/fleet_compact_codex.py)
       while IFS= read -r -d '' cparg; do cmd="$cmd $(printf '%q' "$cparg")"; done < <(python3 "$ROOT/lib/fleet_compact_codex.py" args \
         --codex-home "$codex_home" --profile "$selected_profile")
+      # issue #1209: Codex saves its first shell's variables in a file, values too: not in a lane that was given a key
+      [ -z "$keysgiven" ] || cmd="$cmd -c features.shell_snapshot=false"
       cmd="$cmd -C $q_dir"
       # Keep the session writer in the pane process tree so its rollout can establish the session ID.
       if [ "$transport" = tmux ]; then
@@ -2867,6 +2940,8 @@ export GH_BROWSER=$q_bg"
           case $lline in *=*) ;; *) continue ;; esac
           lk=${lline%%=*} lv=${lline#*=} lset=0
           for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != "$lk" ] || lset=1; done
+          case " $keysheld $keysgiven " in *" $lk "*) lset=1  # issue #1209: its value would be written into the lane's script
+            printf 'WARN %s: %s is in FLEET_LOGIN_ENV and one of your secret names: name it with --key instead\n' "$name" "$lk" >&2 ;; esac
           [ "$lset" = 0 ] || continue
           [ "$lk" != CDP_BROWSER_APP ] || lbrowser=$lv
           userexp="$userexp
@@ -2890,6 +2965,13 @@ export $lk=$(printf '%q' "$lv")"
     printf '%s\n' "$lmsg" >&2
     [ "$dry" = 1 ] || flog "$lmsg"
   fi
+  if [ -n "$keysgiven" ]; then userexp="$userexp
+eval \"\$(python3 $(printf '%q' "$ROOT/lib/fleet_secret_env.py") fetch $keysgiven)\""; fi  # issue #1209: read when the lane starts, over a pipe
+  # issue #1209: the person's own CLAUDE_ENV_FILE may load the keys again in each command of a Claude, the lane's own or one
+  # a lane on another CLI runs: the kit's file runs it and takes the held-back names out after it
+  local keyenv=
+  [ -z "$keysheld" ] || keyenv="
+case \${CLAUDE_ENV_FILE:-} in ''|*/lib/claude-env.sh) ;; *) export FLEET_USER_CLAUDE_ENV_FILE=\"\$CLAUDE_ENV_FILE\" CLAUDE_ENV_FILE=$(printf '%q' "$ROOT/lib/claude-env.sh") ;; esac"
   for i in ${CAK[@]+"${!CAK[@]}"}; do userexp="$userexp
 export ${CAK[$i]}=$(printf '%q' "${CAV[$i]}")"; done
   local uval
@@ -2973,7 +3055,11 @@ $bgclean"
   # issue #687: inside a lane ZDOTDIR and BASH_ENV are the launching kit's shims. A lane launched from there by another
   # checkout (a test tree, a worktree kit) must not take them for the user's own: that other shim then sources itself
   # forever (every bash segfaults, zsh -l hits its recursion limit). The user's own, if any, is already in FLEET_USER_*.
-  if [ "$shimdir" != 0 ]; then
+  # issue #1209: they also take the held-back keys out again after the user's startup files, so with keys held back every
+  # lane has them, whatever the two switches say
+  if [ "$keyson" = 1 ]; then prpath="$prpath
+export FLEET_SECRET_DROP='$keysheld' FLEET_SECRET_GIVEN='$keysgiven' FLEET_SECRET_DROP_SH=$(printf '%q' "$ROOT/lib/pr-shim/secret-drop.sh")"; fi
+  if [ "$shimdir" != 0 ] || [ -n "$keysheld" ]; then
     local q_zd q_be; q_zd=$(printf '%q' "$ROOT/lib/pr-shim/zdotdir"); q_be=$(printf '%q' "$ROOT/lib/pr-shim/bash-env.sh")
     prpath="$prpath
 case \${ZDOTDIR:-} in $q_zd) ;; */lib/pr-shim/zdotdir) export ZDOTDIR=$q_zd ;; *) [ -z \"\${ZDOTDIR+x}\" ] || export FLEET_USER_ZDOTDIR=\"\$ZDOTDIR\"; export ZDOTDIR=$q_zd ;; esac
@@ -3079,7 +3165,7 @@ unset $strip
 export FLEET_NAME=$name FLEET_ROLE=$role FLEET_STATE=$q_state FLEET_TMUX_SESSION=$q_session$extra
 $prpath
 $exports$userexp${bglines:+
-$bglines}$localenv
+$bglines}$keyenv$localenv
 mkdir -p $q_logdir
 fl() { printf '%s %s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$*" >> $q_log; }
 fl "$name started cli=$cli mode=$mode role=$role session=${sid:-unknown}"
@@ -3284,7 +3370,7 @@ EOF
     PYTHONPATH="$ROOT/lib" python3 -c 'import sys, fleet_mesh as m; m.deliver("fleet", sys.argv[1], open(sys.argv[2]).read())' \
       "$name" "$rpin" || printf 'fleet: WARN %s: its resume prompt did not reach its inbox; it is in %s\n' "$name" "$rpin" >&2
   fi
-  printf 'OK %s cli=%s mode=%s pane=%s session=%s goal=%s%s\n' "$name" "$cli" "$mode" "$pane" "${sid:-pending}" "$goal" "${pstart:+ start=$pstart}"
+  printf 'OK %s cli=%s mode=%s pane=%s session=%s goal=%s%s%s\n' "$name" "$cli" "$mode" "$pane" "${sid:-pending}" "$goal" "${pstart:+ start=$pstart}" "${keysgiven:+ keys=${keysgiven// /,}}"
 }
 
 # ---------------------------------------------------------------- proofs
@@ -4223,7 +4309,7 @@ cmd_ls() { # [--alive]
   # them with the per-fleet lookups below. Per-row jq/awk forks made fleet ls take over a minute at 900 lanes.
   rows=$(jq -r 'def f($v): ($v // empty | if type == "string" then . else tojson end) // "";
     keys[] as $k | .[$k] as $r
-    | [$k, f($r.cli), f($r.mode), f($r.pane), f($r.transport), f($r.session_id), f($r.role), f($r.cliSource), f($r.fallbackReason)]
+    | [$k, f($r.cli), f($r.mode), f($r.pane), f($r.transport), f($r.session_id), f($r.role), f($r.cliSource), f($r.fallbackReason), (($r.keys // []) | join(","))]
     | join("\u001f")' "$ROSTER")
   # issue #754: a worker whose CLI is not the configured worker default gets cli-default=C source=S [reason="..."]
   local wcli; wcli=$(python3 "$ROOT/lib/fleet_roles.py" get cli worker 2>/dev/null) || wcli=
@@ -4271,6 +4357,7 @@ cmd_ls() { # [--alive]
       t = (name in itag) ? itag[name] : ""
       if (name in dtag) t = (t != "" ? t " " : "") dtag[name]
       if (name in ttag) t = (t != "" ? t " " : "") ttag[name]
+      if ($10 != "") t = (t != "" ? t " " : "") "keys=" $10  # issue #1209: the names it was given
       d = ""
       if (ENVIRON["LS_WCLI"] != "" && ($7 == "worker" || $7 == "") && $3 != "desk" && $2 != ENVIRON["LS_WCLI"]) {
         d = " cli-default=" ENVIRON["LS_WCLI"] " source=" ($8 != "" ? $8 : "unknown")
@@ -4712,6 +4799,7 @@ case $sub in
   start) case ${1:-} in -h|--help) ;; *) role_guard start ;; esac; exec bash "$BINDIR/fleet-start" "$@" ;;  # first start for a person: Claude's sign-in and consent by hand, then desks up in ~/fleet (issue #917)
   desks) case ${1:-} in status|restart|move|off-list|layout|adopt) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart and move guard themselves (issues #161, #660)
   auto) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auto.py" "$@" ;;  # issue #142: WATCH/LEARN automation on|off|status [--for D]
+  keys) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_secret_env.py" keys "$@" ;;  # issue #1209: which secret keys this session has, need, ask
   roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window|mcp-deny|keep-tools
   night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;

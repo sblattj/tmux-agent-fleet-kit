@@ -132,6 +132,8 @@ def build(role, name, state, mesh, codex_home, roles_dir, rules=None, cwd=None):
     fleet.update({"command": sys.executable or "python3", "args": [mesh, "serve"], "env": env})
     servers["fleet"] = fleet
     d["mcp_servers"] = servers
+    if os.environ.get("FLEET_KEYS_GIVEN"):  # issue #1209: the snapshot file would hold the given keys' values
+        d["features"] = dict(d.get("features") or {}, shell_snapshot=False)
     return d, src, note
 
 

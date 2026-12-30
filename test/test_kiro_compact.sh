@@ -36,6 +36,7 @@ export FLEET_ROLES_FILE=$T/roles.toml
 unset STUB_KIRO_WINDOW STUB_KIRO_LIST_FAIL
 W=$T/work
 mkdir -p "$FLEET_STATE" "$STUB_ACP_STORE" "$KIRO_HOME/settings" "$KIRO_HOME/agents" "$KIRO_HOME/sessions" "$W"
+printf '%s\n' KIRO_HOME > "$FLEET_STATE/stub-env-names"  # what the stub CLIs write down of their environment (#1209)
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?

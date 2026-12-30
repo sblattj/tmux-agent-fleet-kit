@@ -47,6 +47,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_SECRET_DROP:-}\" ] || python3 \"${FLEET_MESH%/*}/fleet_secret_env.py\" hook; exit 0",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -57,6 +67,18 @@
             "type": "command",
             "command": "[ -z \"${FLEET_MESH:-}\" ] && exit 0; exec python3 \"${FLEET_MESH%/*}/fleet_live_nudge.py\" hook",
             "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_SECRET_DROP:-}\" ] || python3 \"${FLEET_MESH%/*}/fleet_secret_env.py\" hook; exit 0",
+            "timeout": 10
           }
         ]
       }

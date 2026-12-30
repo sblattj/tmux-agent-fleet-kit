@@ -14,6 +14,11 @@
   - Running it twice, or after the lane sent its full report on this goal, gate lines included, by hand to a desk of its own fleet, sends no second report. If the desk can't be reached, the report waits in its inbox. A goal with no `reportTo` closes without `--report`.
   - A phase or gate you dropped counts when its entry names the answered call: `{"phase": "P2", "dropped": "Q12"}`. The answer must have words in it. It is shown as dropped, never as passed.
   - The worker role, the fleet rules and the `/goal` text now name this command. The ending from before it (report, check, gate lines) still counts, so running lanes can finish as they started. Waiting and halting did not change.
+- New sessions can start without your secret keys, and a job gets only the ones it names (fixes #1209). Name your keys file under `[secret_env]` in roles.toml. Lanes and desks on all five CLIs, and the shells they open, then start without what it exports.
+  - `fleet launch --key NAME` gives a lane one key, and `[secret_env_give]` gives them by role or by folder. A reopen or a move to another CLI gives the same ones again. Only names are stored, never a value. A server in `mcp.json` that uses `${NAME}` gets the key when the server starts, so its value is in no launch file.
+  - `fleet ls` shows which keys a lane got. `fleet keys` lists the names, `fleet keys need NAME` tells a script's user in one line which key is missing, and `fleet keys ask NAME --why TEXT` asks for one.
+  - Without the table, or with `mode = "off"`, nothing changes. A session can still load the keys file by hand, so this makes a leak less likely and is not a wall.
+  - Tested with the real Claude Code, Codex and OpenCode. Kiro and agy were tested with stand-ins only.
 
 ### Changed
 
@@ -34,6 +39,8 @@
   - One pass asks tmux for the panes once and for their screens once (up to 64 lanes in a call), and lists processes once. Right before it presses a key, sends a message or writes the roster it still reads that lane again.
   - A lane's transcript is read from its end, and again only after the file changed. Its account rows are read only when something else says there may be something to do.
   - On made-up data (26 live Claude lanes, 1,650 roster rows, 200 project folders, 4 MB transcripts) an idle pass takes 0.13 to 0.17 s of CPU instead of 2.9 to 3.2 s, counting the programs it starts, and starts 3 programs instead of 131.
+- `test/test_privacy.sh` says `SKIPPED` when `FLEET_PRIVACY_TERMS` is not set or there is no local term list, where it said `PASS` (refs #1209).
+- The stub CLIs of the tests write down only the variables a test asks for, not the whole environment (refs #1209).
 
 ### Fixed
 

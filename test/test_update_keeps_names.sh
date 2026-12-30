@@ -43,7 +43,7 @@ cat > "$runner" <<'EOF'
 #!/usr/bin/env bash
 # runner.sh TMP CASE CMD...: the pane's side. Writes CASE.env (what the pane got), CASE.out and CASE.rc.
 tmp=$1 case=$2; shift 2
-env > "$tmp/$case.env"
+env | grep "^FLEET_" > "$tmp/$case.env"  # never the whole environment (#1209)
 for v in HOME FLEET_STATE FLEET_CONFIG_DIR FLEET_PREFIX; do
   eval "p=\${$v:-}"
   case $p in "$tmp"/*) ;; *) echo "UNSAFE $v=$p" > "$tmp/$case.out"; echo 99 > "$tmp/$case.rc"; exit 0 ;; esac
@@ -164,7 +164,7 @@ fi
 # the migration here is a stub that records the environment it got, which must not carry the flag (a desk started with
 # it would keep a saved scope over a later FLEET_RULES_SCOPE=x fleet rules refresh).
 stub "$kit/bin/fleet-update"
-printf 'import os, sys\nwith open(os.environ["KEEPNAMES_MIGRATION_ENV"], "w") as f:\n    f.write("\\n".join("%%s=%%s" %% kv for kv in os.environ.items()) + "\\n" + " ".join(sys.argv[1:]) + "\\n")\n' \
+printf 'import os, sys\nwith open(os.environ["KEEPNAMES_MIGRATION_ENV"], "w") as f:\n    f.write("\\n".join("%%s=%%s" %% kv for kv in os.environ.items() if kv[0].startswith("FLEET_")) + "\\n" + " ".join(sys.argv[1:]) + "\\n")\n' \
   > "$kit/lib/fleet_update_migration.py"
 tmux -L "$SOCK" set-environment -g KEEPNAMES_MIGRATION_ENV "$tmp/old.migration.env"
 reset_cfg "FLEET_HUMAN='Configured Name'" "FLEET_RULES_SCOPE=lanes"

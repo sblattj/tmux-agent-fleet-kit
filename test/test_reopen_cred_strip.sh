@@ -49,14 +49,14 @@ tmx() { env -u TMUX tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
 cat > "$T/bin/claude" <<X
 #!/usr/bin/env bash
 printf '%s\n' "\$@" > "$T/argv/\$FLEET_NAME"
-env > "$T/env/.\$FLEET_NAME.\$\$"; mv "$T/env/.\$FLEET_NAME.\$\$" "$T/env/\$FLEET_NAME"
+env | grep -E "^(FLEET_NAME|HELPER_MARK_[A-Z]*|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=" > "$T/env/.\$FLEET_NAME.\$\$"; mv "$T/env/.\$FLEET_NAME.\$\$" "$T/env/\$FLEET_NAME"
 printf '> '
 while IFS= read -r _line; do printf '> '; done
 sleep 300
 X
 cat > "$T/bin/acp-agent" <<X
 #!/usr/bin/env bash
-env > "$T/env/.\$FLEET_NAME.\$\$"; mv "$T/env/.\$FLEET_NAME.\$\$" "$T/env/\$FLEET_NAME"
+env | grep -E "^(FLEET_NAME|HELPER_MARK_[A-Z]*|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=" > "$T/env/.\$FLEET_NAME.\$\$"; mv "$T/env/.\$FLEET_NAME.\$\$" "$T/env/\$FLEET_NAME"
 exec python3 "$HERE/stubs/acp-agent"
 X
 # a message's reopen takes no flags from the sender: this wrapper adds --no-proof for the stub CLI
