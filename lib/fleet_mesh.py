@@ -10657,7 +10657,7 @@ OPTIONS_SCHEMA = {"type": "array", "items": {"anyOf": [_S, {
                                                 "PR calls: the PR action this pick posts"}},
     "required": ["text"]}]}}
 PR_FACTS_SCHEMA = {"type": "object", "description": "PR calls: the PR facts you know (leave out the rest), so the "
-                   "human's PR action policy can prefill the rec. Nothing posts until the human picks",
+                   "human's PR action policy can prefill the rec. Suggestion only: nothing posts until the human picks",
                    "properties": {
                        "ask": {"type": "string", "enum": ["review", "merge", "threads"]},
                        "role": {"type": "string", "enum": ["author", "reviewer"]},
@@ -10692,7 +10692,7 @@ TOOLS = [
               "recheckAfter": {"type": "string", "description": "ISO 8601 time or duration (30m, 4h, 2d); past "
                                "it you are pinged to re-check"},
               "ttl": {"type": "string", "description": "30m, 4h, 2d. Default 2h when a pick acts outside the "
-                      "fleet, else 24h. Past it you are pinged to decision_refresh"},
+                      "fleet, else 24h. Past it the call shows STALE and you are pinged to decision_refresh"},
               "external": {"type": "boolean", "description": "true when a pick acts outside the fleet; "
                            "default inferred"},
               "urgent": {"type": "boolean", "description": "true only for a breakage (broken now, can't wait): "
@@ -10703,7 +10703,8 @@ TOOLS = [
                           "or a prSweep entry's name) when the repo is not on GitHub and watch.json lacks it, or a Jira key fits several entries. An irreversible pick is refused if it moved",
                           "properties": {"ref": _S, "host": _S, "headSha": _S, "state": _S, "reviewDecision": _S,
                                          "updatedAt": _S}, "required": ["ref"]},
-              "watch": {"type": "object", "description": "the feed event behind the call; url http/https only",
+              "watch": {"type": "object", "description": "the feed event behind the call: sourceKind, source, ref, "
+                        "url (http/https only), eid. Other keys are dropped",
                         "properties": {k: _S for k in WATCH_KEYS}},
               "source": {"type": "string", "description": "origin shown as 'from <source>': probe, listen, watch, human or a lane name. Default: the asker"},
               "topic": {"type": "string", "description": "parent topic, one word, to list and snooze by. Default: "
@@ -10714,7 +10715,7 @@ TOOLS = [
               "outboxDraftId": {"type": "string", "description": "OUTBOX draft of this send call"},
               "followUpTo": {"type": "string", "description": "the call this one grew out of (Q12); refused unless it is answered"},
               "claims": CLAIMS_SCHEMA,
-              "verified": {"type": "array", "description": "your refute pass over the claims: claim is an id "
+              "verified": {"type": "array", "description": "your refute pass over the claims, before opening: claim is an id "
                            "(c1) or its text, how the command or quote that checked it. A refuted claim refuses the "
                            "call",
                            "items": {"type": "object", "properties": {
@@ -10758,7 +10759,7 @@ TOOLS = [
      _schema({"parent": {"type": "string", "description": "default $FLEET_NAME; * for every lane"},
               "all": {"type": "boolean"}}), t_side_list),
     ("outbox_verify", "Check again if a Teams message OUTBOX sent landed: verified, or unverified with a reason. "
-     "Never sends.", _schema({"id": _S}, ["id"]), t_outbox_verify),
+     "Never sends; a verified record is never downgraded.", _schema({"id": _S}, ["id"]), t_outbox_verify),
     ("outbox", "OUTBOX only: run fleet outbox VERB ARGS... (add, verify, stage, drop, drop-ask, merge, recheck, ll, "
      "show, sync, status, switches, log, send, repair-approvals, config) outside your sandbox; stdin feeds --text-file -.",
      _schema({"args": {"type": "array", "items": _S}, "stdin": _S}, ["args"]), t_outbox),
@@ -10766,7 +10767,8 @@ TOOLS = [
 TOOL_MAP = {t[0]: t for t in TOOLS}
 # issue #1217: decision_revise lists the parameters it shares with decision_open without their descriptions, which are on
 # decision_open. Names, types and allowed values stay. A call is checked against TOOL_MAP as before.
-SHARED_PARAMS = {"decision_revise": ("options", "pr")}
+SHARED_PARAMS = {"decision_revise": {"options": "as in decision_open",
+                                     "pr": "as in decision_open. Suggestion only: nothing posts until the human picks"}}
 
 
 def no_descriptions(schema):
@@ -10778,8 +10780,8 @@ def no_descriptions(schema):
 
 
 def listed_schema(name, schema):
-    short = {p: {**no_descriptions(schema["properties"][p]), "description": "as in decision_open"}
-             for p in SHARED_PARAMS.get(name, ())}
+    short = {p: {**no_descriptions(schema["properties"][p]), "description": d}
+             for p, d in SHARED_PARAMS.get(name, {}).items()}
     return {**schema, "properties": {**schema["properties"], **short}} if short else schema
 
 
