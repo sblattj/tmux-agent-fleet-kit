@@ -338,6 +338,14 @@ class Pings(Case):
         return [n for n in os.listdir(os.path.join(self.box.root, "claude", "sessions")) if n == "%d.json" % self.copies()[-1]["pid"]] + [
             n for n in os.listdir(self.bin) if n.endswith(".sock")]
 
+    def listed(self):
+        """Whether the last copy wrote its whole row. The stub does that last, after its socket, which the row names."""
+        try:
+            with open(os.path.join(self.box.root, "claude", "sessions", "%d.json" % self.copies()[-1]["pid"])) as fh:
+                return bool(json.load(fh).get("messagingSocketPath"))
+        except (OSError, ValueError):
+            return False
+
     def test_what_a_copy_started_ends_with_it(self):
         self.ready()
         self.steer("answer.json", {"do": "child"})
@@ -408,7 +416,7 @@ class Pings(Case):
             p = subprocess.Popen([sys.executable, os.path.join(KIT, "lib", "fleet_keep_warm.py"), "tick"],
                                  env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             n = len(self.copies())
-            self.wait(lambda: len(self.copies()) > n, "the copy")
+            self.wait(lambda: len(self.copies()) > n and self.listed(), "the copy's row in Claude's list of sessions")
             p.send_signal(sig)
             p.wait(20)
             pid = self.copies()[-1]["pid"]
