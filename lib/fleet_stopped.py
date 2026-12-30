@@ -106,7 +106,8 @@ def _transcript(sid):
 
 def forget(sid):
     """Search for the session's transcript again at the next read: what is about to act never reads by a kept path."""
-    _AT.pop((mesh._claude_home(), sid), None)
+    if isinstance(sid, str):  # a damaged roster row can hold anything, and nothing was kept for it
+        _AT.pop((mesh._claude_home(), sid), None)
 
 
 def last_main(sid):
@@ -190,6 +191,7 @@ def _take_signal(name, sid):
     try:
         with open(signal_path(name)) as f:
             d = json.load(f)
+        forget(sid)  # about to hand a message over: never by a kept path
         if not any(r and row_id(r) == d["row"] for r in (stop(sid, e) for e in SETTINGS)):
             return None
         os.unlink(signal_path(name))

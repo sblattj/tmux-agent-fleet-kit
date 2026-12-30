@@ -117,6 +117,8 @@ _SHARED = threading.local()
 class Look:
     """One pass's list of panes (see sharing)."""
     snap = None
+    screens = procs = None  # the watcher's own, kept for its looking part (issue #1210)
+    panes = ()  # the ones whose screens it reads
 
 
 @contextlib.contextmanager

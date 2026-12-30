@@ -930,12 +930,14 @@ def handle(name, how, only_continue=False, explicit=False):
                 cpid, now_sid = _pane_claude_session(e, pane, shared=True)
                 # pick() reads transcripts and the vault: asked only once there is a fork (issue #1210)
                 if now_sid and now_sid != e["session_id"] and (asked == "copy" or pick(asked, sid, explicit) == "copy"):
-                    if not still_so(name, got):
-                        return "none"
-                    if getattr(_PASS, "look", None) is not None:  # the roster is written from a list read now
+                    if getattr(_PASS, "look", None) is not None:  # the roster is written from a screen and a list read now
+                        if _shows(pane):
+                            return "none"  # a dialog opened after the look: the next pass answers it
                         cpid, now_sid = _pane_claude_session(e, pane)
                         if not now_sid or now_sid == e["session_id"]:
                             return "none"
+                    if not still_so(name, got):  # last: the process list can take a while
+                        return "none"
                     if not mesh._claude_transcript(now_sid):
                         return "none"  # nothing to adopt yet (or a headless child): the next round looks again (#877)
                     # a roster id with no transcript is no session to keep (a wrong adopt, #877): it moves back to the
@@ -953,8 +955,11 @@ def handle(name, how, only_continue=False, explicit=False):
         if not got:
             return "none"
         e = got[0]
-        if stop and getattr(_PASS, "look", None) is not None and _refused_turn(sid) != stop:
-            return "none"  # the message follows a read of the stop made now, not the look's
+        if stop and getattr(_PASS, "look", None) is not None:  # a message follows reads made now, not the look's
+            if _shows(pane):
+                stop = None  # a dialog opened after the look: it is answered, and nothing is sent
+            elif _refused_turn(sid) != stop:
+                return "none"
     if mesh.lane_parking(name):
         return "busy: the lane is being parked"
     if not already:

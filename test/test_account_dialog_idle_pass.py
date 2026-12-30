@@ -22,10 +22,13 @@ for k in ("TMUX", "TMUX_PANE", "FLEET_ROLE", "FLEET_NAME", "FLEET_TMUX_SESSION",
     os.environ.pop(k, None)
 os.environ.update(FLEET_STATE=T + "/state", FLEET_CONFIG_DIR=T + "/config", HOME=T + "/home", CODEX_HOME=T + "/codex",
                   FLEET_TMUX_SOCKET=SOCK, TMUX_TMPDIR=T)
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 import fleet_account_dialog as ad  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_roster  # noqa: E402
+from own_tmux import kill_own_tmux  # noqa: E402
 
 IDS = {"accountUuid": "aaaa-1", "organizationUuid": "oooo-1"}
 DIALOG = ("\n " + "▔" * 60 + "\n This session belongs to another account\n\n Started as    old@example.com\n"
@@ -85,7 +88,7 @@ class Base(unittest.TestCase):
         tmux("new-session", "-d", "-x", "200", "-y", "50", "-s", "fake", "sleep 600")
 
     def tearDown(self):
-        subprocess.run(["tmux", "-L", SOCK, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        kill_own_tmux(SOCK)
 
     def counted(self):
         """One pass: what it did and every program it started."""
@@ -276,6 +279,35 @@ class Changes(Base):
             self.assertEqual(ad.scan(ad.watches_on()), [])
         self.assertTrue(ad.gave_up("c", "sid-c", self.panes["c"]))
 
+    def late_dialog(self):
+        """Lane c's dialog opens after the pass has read the screens."""
+        real, shown = ad._screens, []
+
+        def screens(panes):
+            out = real(panes)
+            if not shown:
+                shown.append(self.show_dialog("c"))
+            return out
+        return mock.patch.object(ad, "_screens", screens)
+
+    def test_a_dialog_opened_after_the_look_is_answered_and_nothing_is_sent(self):
+        self.refused()
+        with self.late_dialog(), mock.patch.object(ad, "_nudge", side_effect=AssertionError("sent past a dialog")):
+            self.assertEqual(ad.scan(ad.watches_on()), [("c", "account-dialog: continued")])
+
+    def test_a_dialog_opened_after_the_look_holds_back_the_roster_write(self):
+        pid = mesh.load_roster()["c"]["pid"]
+        put("%s/home/.claude/sessions/%d.json" % (T, pid), json.dumps({"pid": pid, "sessionId": "sid-new"}))
+        put(T + "/home/.claude/projects/p/sid-new.jsonl", json.dumps(dict(IDS, type="session-owner")) + "\n")
+        put(T + "/config/roles.toml", 'account_dialog = "copy"\n')
+        with self.late_dialog(), mock.patch.object(ad, "_adopt_copied_session",
+                                                   side_effect=AssertionError("written past a dialog")):
+            self.assertEqual(ad.scan(ad.watches_on()), [])
+
+    def test_a_damaged_session_id_is_no_error(self):
+        with mock.patch.dict(ad.stopped._AT, {("home", "sid"): ("path", 0)}):  # an empty dict hashes nothing
+            ad.stopped.forget(["damaged"])
+
     def test_a_failed_process_list_is_asked_for_again(self):
         real = ad._processes
         answers = iter([lambda: ""])
@@ -369,6 +401,14 @@ class Transcripts(unittest.TestCase):
                 mock.patch.object(mesh, "type_wake", lambda pane, text, cli, still: (still(), "asked")):
             got = ad.stopped.wake("x", "n", {}, self.sid, "%1", ad.stopped.LOGIN, "E1", "go on")
         self.assertEqual(got, (False, "asked"))
+
+    def test_the_hooks_signal_is_checked_by_a_new_search(self):
+        self.write(self.stop)
+        self.assertEqual(self.found(), "E1")
+        signal = ad.stopped.signal_path("n")
+        put(signal, json.dumps({"row": "E1", "text": "go on"}))
+        with self.second(self.reply):
+            self.assertIsNone(ad.stopped._take_signal("n", self.sid))
 
     def test_owner_row_near_the_end_and_far_from_it(self):
         own = json.dumps(dict(IDS, type="session-owner")) + "\n"
