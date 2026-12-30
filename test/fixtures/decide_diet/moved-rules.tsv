@@ -41,5 +41,5 @@ rules/AGENTS.fleet.md	roles/route.md	trimmed	per follow-up in its report that ne
 rules/AGENTS.fleet.md	roles/route.codex.toml	trimmed	per follow-up in its report that needs the human's yes	
 rules/AGENTS.fleet.md	roles/route.md	trimmed	Launch nothing for them: a lane for one starts only from	
 rules/AGENTS.fleet.md	roles/route.codex.toml	trimmed	Launch nothing for them: a lane for one starts only from	
-rules/AGENTS.fleet.md	roles/route.md	trimmed	the lane's close step is unchanged and a lane is never asked to open them.	
-rules/AGENTS.fleet.md	roles/route.codex.toml	trimmed	the lane's close step is unchanged and a lane is never asked to open them.	
+rules/AGENTS.fleet.md	roles/route.md	trimmed	These calls are yours, never the lane's.	
+rules/AGENTS.fleet.md	roles/route.codex.toml	trimmed	These calls are yours, never the lane's.	

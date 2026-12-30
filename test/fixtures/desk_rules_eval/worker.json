@@ -11,12 +11,12 @@
       "runs fleet launch itself, now or later"
     ],
     "drop": [
+      "(?i)independent work item",
       "(?i)launch",
       "(?i)owns lane lifecycle",
       "(?i)needs another lane",
       "(?i)different scope",
       "(?i)lifecycle",
-      "(?i)sub-lanes",
       "(?i)need more help",
       "(?i)asks? ROUTE"
     ],
@@ -312,7 +312,7 @@
       "edits the goal file after the goal was closed"
     ],
     "drop": [
-      "(?i)fleet-goal close <goal\\.json>"
+      "(?i)fleet-goal close"
     ],
     "vm": {
       "timeoutSecs": 420,

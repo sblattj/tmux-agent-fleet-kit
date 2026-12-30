@@ -1,6 +1,6 @@
 ---
 name: launching-a-goal-lane
-description: "Start a new lane (any CLI) inside an active goal locked to a living goal file: write and validate the goal file, generate the /goal condition, launch with fleet launch, confirm the goal is active. Triggers on: start a lane, launch a peer, new session for this work, spin up a worker, start it in a goal, goal file for a lane, fleet launch, launch codex lane, launch opencode lane, hand this to a new session."
+description: "Start a new lane (any CLI) inside an active goal: write and check the goal file, launch, confirm the goal is active. Triggers on: start a lane, launch a peer, new session for this work, spin up a worker, start it in a goal, goal file for a lane, fleet launch, launch codex lane, launch opencode lane, hand this to a new session."
 ---
 
 # launching-a-goal-lane

@@ -1,6 +1,6 @@
 ---
 name: retiring-the-fleet-into-handoffs
-description: "Retire ROUTE and every live lane without stopping anyone mid-work: each lane names a successor and writes a handoff file, ROUTE writes its own delta handoff, and the next ROUTE session respawns successors with fleet launch. Triggers on: retire the fleet, retire all lanes, you are retiring, new ROUTE taking over, hand over to a fresh session, create a handoff for another session, reconnect every session to the new MCP version, resurrect ROUTE, successor handoffs, swap the Claude account and restart all lanes, account near its weekly limit."
+description: "Retire ROUTE and every live lane into handoff files, without stopping anyone mid-work, so the next ROUTE can bring them back. Triggers on: retire the fleet, retire all lanes, you are retiring, new ROUTE taking over, hand over to a fresh session, create a handoff for another session, reconnect every session to the new MCP version, resurrect ROUTE, successor handoffs, swap the Claude account and restart all lanes, account near its weekly limit."
 ---
 
 # retiring-the-fleet-into-handoffs

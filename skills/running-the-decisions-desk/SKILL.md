@@ -1,6 +1,6 @@
 ---
 name: running-the-decisions-desk
-description: "Run the decisions desk: take lane calls into the desk goal file, dedupe, show the human the numbered queue, map terse answers (367a 364b) to item ids, relay verbatim to the asker only, record with desk.sh (which also appends the shared decisions log) and print the GATE line. Triggers on: calls?, what are the calls, ll, lc, lr, list calls and recs, list the calls in a table, 1a 2a 3a, new call for the human, record the answer, relay my answers, decisions desk, needs id and decision, answered it in ROUTE, one call at a time, what's the difference, relay failed not reachable, already answered, queued no live lane."
+description: "Run the decisions desk: take in lane calls, show the human the numbered queue, map terse answers (367a 364b) to ids, relay verbatim to the asker only, and record. Triggers on: calls?, what are the calls, ll, lc, lr, list calls and recs, list the calls in a table, 1a 2a 3a, new call for the human, record the answer, relay my answers, decisions desk, needs id and decision, answered it in ROUTE, one call at a time, what's the difference, relay failed not reachable, already answered, queued no live lane."
 ---
 
 # running-the-decisions-desk

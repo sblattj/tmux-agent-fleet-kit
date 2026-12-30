@@ -10652,17 +10652,12 @@ _PR_ACTIONS = list(_pr_policy().ACTIONS)
 OPTIONS_SCHEMA = {"type": "array", "items": {"anyOf": [_S, {
     "type": "object", "properties": {"letter": _S, "text": _S, "rec": {"type": "boolean"}, "downside": _S,
                                      "impact": {"type": "string", "description":
-                                                "one plain sentence: what happens if this option is picked (what "
-                                                "lands, is created, sent or merged); the info pane's RECS shows it "
-                                                "for the rec"},
+                                                "one plain sentence: what happens if this option is picked"},
                                      "action": {"type": "string", "enum": _PR_ACTIONS, "description":
-                                                "PR calls: the PR action this pick posts; the PR action policy "
-                                                "prefills the rec on the option naming it"}},
+                                                "PR calls: the PR action this pick posts"}},
     "required": ["text"]}]}}
-PR_FACTS_SCHEMA = {"type": "object", "description": "PR review/merge/thread calls: known PR facts, matched against "
-                   "the human's PR action policy (fleet pr-policy) to prefill the rec on the option whose action the "
-                   "first matching row names. Suggestion only: nothing posts until the human picks. Omit unknown "
-                   "facts.",
+PR_FACTS_SCHEMA = {"type": "object", "description": "PR calls: the PR facts you know (leave out the rest), so the "
+                   "human's PR action policy can prefill the rec. Nothing posts until the human picks",
                    "properties": {
                        "ask": {"type": "string", "enum": ["review", "merge", "threads"]},
                        "role": {"type": "string", "enum": ["author", "reviewer"]},
@@ -10694,42 +10689,34 @@ TOOLS = [
               "options": OPTIONS_SCHEMA, "from": _S,
               "pr": PR_FACTS_SCHEMA,
               "allow": {"type": "array", "items": {"type": "string", "enum": list(ALLOW_TYPES)}},
-              "recheckAfter": {"type": "string", "description": "re-check after an ISO 8601 time or duration "
-                               "(30m, 4h, 2d); past it the card says recheck and you are pinged"},
-              "ttl": {"type": "string", "description": "30m, 4h, 2d. Default 2h when a pick posts or changes "
-                      "something outside the fleet (review verdict, reply, merge, send), else 24h. Past it the "
-                      "call shows STALE and you are pinged to decision_refresh it"},
-              "external": {"type": "boolean", "description": "true when a pick acts outside the fleet (short "
-                           "TTL); default inferred from subject and option wording"},
+              "recheckAfter": {"type": "string", "description": "ISO 8601 time or duration (30m, 4h, 2d); past "
+                               "it you are pinged to re-check"},
+              "ttl": {"type": "string", "description": "30m, 4h, 2d. Default 2h when a pick acts outside the "
+                      "fleet, else 24h. Past it you are pinged to decision_refresh"},
+              "external": {"type": "boolean", "description": "true when a pick acts outside the fleet; "
+                           "default inferred"},
               "urgent": {"type": "boolean", "description": "true only for a breakage (broken now, can't wait): "
                          "shows at once even while the calendar says busy. Other calls wait for the busy block's "
                          "end, except AUTH asks and outside-the-fleet calls due before it ends"},
-              "subject": {"type": "object", "description": "PR or issue the call is about, pinned now: ref owner/repo#12, headSha, "
-                          "state, reviewDecision (read if left out; an issue has state only), or a Jira key "
-                          "PROJ-12 (state only, always read). host: github, bitbucket, gitlab, ado or a prSweep "
-                          "host name, when watch.json lacks the repo; jira or a prSweep.tickets jira entry's name "
-                          "for a Jira key (needed only with several). An "
-                          "irreversible pick is refused if it moved (subject moved: head abc -> def)",
+              "subject": {"type": "object", "description": "PR, issue or ticket the call is about, pinned now: ref owner/repo#12 "
+                          "or PROJ-12 (its state is always read); the rest is read if left out. host (github, bitbucket, gitlab, ado, jira "
+                          "or a prSweep entry's name) when the repo is not on GitHub and watch.json lacks it, or a Jira key fits several entries. An irreversible pick is refused if it moved",
                           "properties": {"ref": _S, "host": _S, "headSha": _S, "state": _S, "reviewDecision": _S,
                                          "updatedAt": _S}, "required": ["ref"]},
-              "watch": {"type": "object", "description": "WATCH source: sourceKind, source, ref, url (http/https "
-                        "only), eid. Other keys are dropped.",
+              "watch": {"type": "object", "description": "the feed event behind the call; url http/https only",
                         "properties": {k: _S for k in WATCH_KEYS}},
-              "source": {"type": "string", "description": "origin shown as 'from <source>': probe, listen, "
-                         "watch, human or a lane name. Default: the asker"},
-              "topic": {"type": "string", "description": "optional: the parent topic, one word (billing-export, "
-                        "owner/repo, a ticket); the human snoozes and lists calls by it. Default: the subject's "
-                        "repo, else your lane's repo, else your lane name"},
+              "source": {"type": "string", "description": "origin shown as 'from <source>': probe, listen, watch, human or a lane name. Default: the asker"},
+              "topic": {"type": "string", "description": "parent topic, one word, to list and snooze by. Default: "
+                        "the repo, else your lane name"},
               "sendApproval": {"type": "boolean", "description": "true for send approval (answered only by send "
                              "NUMBER on the draft card); else false, OUTBOX wording or recipient questions "
                              "included"},
               "outboxDraftId": {"type": "string", "description": "OUTBOX draft of this send call"},
-              "followUpTo": {"type": "string", "description": "ID of the answered call this one grew out of (Q12); "
-                             "refused unless that call is answered"},
+              "followUpTo": {"type": "string", "description": "the call this one grew out of (Q12); refused unless it is answered"},
               "claims": CLAIMS_SCHEMA,
-              "verified": {"type": "array", "description": "Your refute pass over the claims, before opening: "
-                           "claim is an id (c1) or its text, how the command or quote that checked it. Any refuted "
-                           "claim makes decision_open refuse the call.",
+              "verified": {"type": "array", "description": "your refute pass over the claims: claim is an id "
+                           "(c1) or its text, how the command or quote that checked it. A refuted claim refuses the "
+                           "call",
                            "items": {"type": "object", "properties": {
                                "claim": _S, "how": _S, "result": {"type": "string", "enum": list(VERIFIED_RESULTS)}},
                                "required": ["claim", "result"]}}}, ["question"]),
@@ -10770,14 +10757,36 @@ TOOLS = [
     ("side_list", "List side runs: id, status, host, model, elapsed/bound, tokens. all=true adds ended runs.",
      _schema({"parent": {"type": "string", "description": "default $FLEET_NAME; * for every lane"},
               "all": {"type": "boolean"}}), t_side_list),
-    ("outbox_verify", "Re-ask the chat app if a Teams message OUTBOX sent landed (fleet outbox check-delivery ID "
-     "--json): verified with message id, server time and source, or unverified with a reason. Never sends; a "
-     "verified record is never downgraded.", _schema({"id": _S}, ["id"]), t_outbox_verify),
+    ("outbox_verify", "Check again if a Teams message OUTBOX sent landed: verified, or unverified with a reason. "
+     "Never sends.", _schema({"id": _S}, ["id"]), t_outbox_verify),
     ("outbox", "OUTBOX only: run fleet outbox VERB ARGS... (add, verify, stage, drop, drop-ask, merge, recheck, ll, "
      "show, sync, status, switches, log, send, repair-approvals, config) outside your sandbox; stdin feeds --text-file -.",
      _schema({"args": {"type": "array", "items": _S}, "stdin": _S}, ["args"]), t_outbox),
 ]
 TOOL_MAP = {t[0]: t for t in TOOLS}
+# issue #1217: decision_revise lists the parameters it shares with decision_open without their descriptions, which are on
+# decision_open. Names, types and allowed values stay. A call is checked against TOOL_MAP as before.
+SHARED_PARAMS = {"decision_revise": ("options", "pr")}
+
+
+def no_descriptions(schema):
+    if isinstance(schema, list):
+        return [no_descriptions(s) for s in schema]
+    if not isinstance(schema, dict):
+        return schema
+    return {k: no_descriptions(v) for k, v in schema.items() if not (k == "description" and isinstance(v, str))}
+
+
+def listed_schema(name, schema):
+    short = {p: {**no_descriptions(schema["properties"][p]), "description": "as in decision_open"}
+             for p in SHARED_PARAMS.get(name, ())}
+    return {**schema, "properties": {**schema["properties"], **short}} if short else schema
+
+
+def listed_tools(role=""):
+    """The tools/list answer for a role. Issue #671: only OUTBOX sees its outbox tool; elsewhere it would only refuse."""
+    return [{"name": n, "description": d, "inputSchema": listed_schema(n, s)} for n, d, s, _ in TOOLS
+            if n != "outbox" or role == "outbox"]
 # The decision cleaners validate these fields and accept legacy input such as a claim without a source.
 DECISION_OPEN_SCHEMA = TOOL_MAP["decision_open"][2]
 DECISION_OPEN_DISPATCH_SCHEMA = {**DECISION_OPEN_SCHEMA, "properties": {
@@ -10903,9 +10912,7 @@ def handle(msg, kiro=False):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        # issue #671: only OUTBOX sees its outbox tool; for any other lane it would only refuse
-        result = {"tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS
-                            if n != "outbox" or os.environ.get("FLEET_ROLE", "") == "outbox"]}
+        result = {"tools": listed_tools(os.environ.get("FLEET_ROLE", ""))}
         if kiro:
             result["tools"].append(KIRO_TOOL)
     elif method == "tools/call":

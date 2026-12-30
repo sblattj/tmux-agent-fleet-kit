@@ -2813,6 +2813,8 @@ python3 test/eval_desk_rules.py report --store /tmp/rules-base                  
 
 Every run is stored as it ends, so the same command goes on after a stop or a usage limit. `compare` prints each fail with the reply. It exits 1 when a safety scenario that never failed on the uncut text fails now, or when a scenario or a whole desk passes significantly less often; 2 when runs are missing or not comparable; 3 on a usage limit. `python3 test/test_desk_rules_scenarios.py` checks the scenarios and the runner without a model, and it is part of `run_all.py`.
 
+Every session loads the shared rules, its role text, the skill descriptions and the tool list at its start, so `test/test_start_text_size.py` holds a limit in characters for each (`test/start_text_limits.json`). When one is over, cut what the text says twice first. To raise a limit on purpose, run `python3 test/test_start_text_size.py --set NAME` and say in the commit why every start should carry the extra text.
+
 To watch real desks do it instead of asking them, `test/desk_trim_vm.py` runs the same calls in two throwaway Linux machines: see [docs/desk-trim-runner.md](docs/desk-trim-runner.md).
 
 One file at a time:

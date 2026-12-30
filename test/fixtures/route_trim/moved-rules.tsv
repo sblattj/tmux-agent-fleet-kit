@@ -54,13 +54,13 @@ old_line	old_phrase	to_file	phrase
 12	the human runs `--apply` in a plain terminal and types `restart`.	roles/route.md	the human runs `--apply` in a plain terminal and types `restart`
 12	ROUTE moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, `--recover` after an interrupted move);	skills/fleet-rules-detail/route.md	ROUTE moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI`
 12	goal file and inbox stay.	skills/fleet-rules-detail/route.md	goal file and inbox stay
-13	Standing desks follow roles.toml (`fleet roles show`): route, decide, listen never park;	roles/route.md	Standing desks: you and DECIDE never park
+13	Standing desks follow roles.toml (`fleet roles show`): route, decide, listen never park;	roles/route.md	Desks: you and DECIDE never park
 13	Standing desks follow roles.toml (`fleet roles show`): route, decide, listen never park;	skills/fleet-rules-detail/route.md	`fleet roles show` prints the desk settings
 13	Standing desks follow roles.toml (`fleet roles show`): route, decide, listen never park;	skills/fleet-rules-detail/route.md	an old LISTEN never parks
-13	auth, watch, learn, browse, outbox only with `idle_park` set (tick then shows `park` when idle;	roles/route.md	the others only with `idle_park` set (tick then shows `park`)
+13	auth, watch, learn, browse, outbox only with `idle_park` set (tick then shows `park` when idle;	rules/AGENTS.fleet.md	never park, the others only with `idle_park` set
 13	auth, watch, learn, browse, outbox only with `idle_park` set (tick then shows `park` when idle;	skills/fleet-rules-detail/route.md	park only with `idle_park` set (no file or `off`: never)
 13	no file or `off`: never).	skills/fleet-rules-detail/route.md	no file or `off`: never)
-13	A message reopens a parked desk;	roles/route.md	A message reopens a parked desk
+13	A message reopens a parked desk;	rules/AGENTS.fleet.md	A message to a parked lane (`fleet send`, `peer_send`) reopens it, then delivers
 13	one marked parked with a live pane is just woken and set live.	skills/fleet-rules-detail/route.md	A desk marked parked with a live pane is just woken and set live.
 13	A `wake` of `cron:D` or `expiry` fires from `fleet tick` and, on a 1.x kit, the schedule's `tick-hooks` job every 2 minutes while you are quiet, never twice;	skills/fleet-rules-detail/route.md	A `wake` of `cron:D` or `expiry` fires from `fleet tick` and, on a 1.x kit, the schedule's `tick-hooks` job every 2 minutes while you are quiet, never twice
 13	that job also forwards you an overdue desk's WARN, once until a wake fires.	skills/fleet-rules-detail/route.md	that job also forwards you an overdue desk's WARN, once until a wake fires
@@ -167,7 +167,7 @@ old_line	old_phrase	to_file	phrase
 24	with `text may still be in the box` the typed /goal may sit unsent: have the box cleared before a park or re-arm, then run the `fleet goal-rearm <lane>` it names.	skills/fleet-rules-detail/route.md	the typed /goal may sit unsent
 24	An alert naming a `landing-screen.txt` points at the screen the re-arm read (cursor row marked): read it before guessing why the box did not read back.	roles/route.md	Read a `landing-screen.txt` it names before guessing why.
 24	An alert naming a `landing-screen.txt` points at the screen the re-arm read (cursor row marked): read it before guessing why the box did not read back.	skills/fleet-rules-detail/route.md	is the screen the re-arm read (cursor row marked)
-24	It is a real lane's screen and stays local: scrub anything from it (made-up paths and names) before it goes into a kit issue.	roles/route.md	It is a real lane's screen and stays local: scrub anything from it (made-up paths and names) before it goes into a kit issue
+24	It is a real lane's screen and stays local: scrub anything from it (made-up paths and names) before it goes into a kit issue.	roles/route.md	It stays local: scrub anything from it (made-up paths and names) before it goes into a kit issue
 25	`account dialog` (Claude's "This session belongs to another account") and tick's `WARN account <lane>` go to AUTH via the `fleet auth ask` the line names;	roles/route.md	`account dialog` (Claude's "This session belongs to another account") and tick's `WARN account <lane>` go to AUTH via the `fleet auth ask` the line names
 25	never answer the dialog yourself.	roles/route.md	never answer the dialog yourself
 25	With roles.toml `account_dialog` on, the kit's watcher gets lanes past it (Copy between two personal gmail accounts, never otherwise) and asks AUTH when it can't;	skills/fleet-rules-detail/route.md	With roles.toml `account_dialog` on, the kit's watcher gets lanes past the dialog (Copy between two personal gmail accounts, never otherwise) and asks AUTH when it can't.
@@ -181,9 +181,9 @@ old_line	old_phrase	to_file	phrase
 25	A `SKIP <key> idle lane=<name> ... waiting=<ids>` sweep line is a parked loop whose PR is unchanged since its last pass, all calls still open: leave it parked;	roles/route.md	is a parked loop with nothing new on its PR and its calls still open: leave it parked
 25	the answer or a real change wakes it.	roles/route.md	the answer or a real change wakes it
 26	**Shared and dedicated PR lanes, only while `prSweep.lanes` is set** (`fleet pr-lanes status`;	roles/route.md	**Shared and dedicated PR lanes, only while `prSweep.lanes` is set** (`fleet pr-lanes status`
-26	off: skip this). The sweep gives each PR one owner: shared lane `prs-authored` or `prs-reviewed` (many PRs on purpose) or the PR's own lane;	roles/route.md	off: skip this). The sweep gives each PR one owner: shared lane `prs-authored` or `prs-reviewed` (many PRs on purpose) or the PR's own lane
+26	off: skip this). The sweep gives each PR one owner: shared lane `prs-authored` or `prs-reviewed` (many PRs on purpose) or the PR's own lane;	roles/route.md	Each PR has one owner: shared lane `prs-authored` or `prs-reviewed` (many PRs on purpose), or its own lane
 26	a shared lane itself moves a PR with a failing required check or needs-work review to its own lane.	skills/fleet-rules-detail/route.md	A shared lane itself moves a PR with a failing required check or needs-work review to its own lane
-26	When the shared lane asks you to move one for another reason:	roles/route.md	When the shared lane asks you to move one:
+26	When the shared lane asks you to move one for another reason:	roles/route.md	The shared lane asks you to move one:
 26	When the shared lane asks you to move one for another reason:	skills/fleet-rules-detail/route.md	it asks you only for another reason
 26	`fleet pr-lanes dedicate KEY --why TEXT`, or first a DECIDE call if the human must choose.	roles/route.md	`fleet pr-lanes dedicate KEY --why TEXT`, or first a DECIDE call if the human must choose
 26	A live worker lane with its own goal already on a PR (you launched it to rework it):	roles/route.md	A live worker lane with its own goal already on a PR:
@@ -191,8 +191,8 @@ old_line	old_phrase	to_file	phrase
 26	`fleet pr-lanes dedicate KEY --lane NAME` makes it owner, the shared lane drops the PR, no loop lane starts.	roles/route.md	`fleet pr-lanes dedicate KEY --lane NAME` makes it owner.
 26	`fleet pr-lanes dedicate KEY --lane NAME` makes it owner, the shared lane drops the PR, no loop lane starts.	skills/fleet-rules-detail/route.md	the shared lane drops the PR and no loop lane starts
 26	The sweep does this itself for the one live lane whose goal names the PR (`OWNED ... lane=NAME`) until it parks or leaves the roster, then the PR goes back to its normal lane.	skills/fleet-rules-detail/route.md	The sweep does this itself for the one live lane whose goal names the PR (`OWNED ... lane=NAME`) until it parks or leaves the roster, then the PR goes back to its normal lane
-26	A move saying `held` is temporary: run `fleet pr-lanes sync`, also once after a box restart.	roles/route.md	A move saying `held` is temporary: run `fleet pr-lanes sync`, also once after a box restart
-26	A `pr-lanes` message names a PR set aside or whose launch failed: see `fleet pr-lanes status KEY`.	roles/route.md	A `pr-lanes` message names a PR set aside or whose launch failed: see `fleet pr-lanes status KEY`
+26	A move saying `held` is temporary: run `fleet pr-lanes sync`, also once after a box restart.	roles/route.md	`held` is temporary: `fleet pr-lanes sync`, also once after a box restart
+26	A `pr-lanes` message names a PR set aside or whose launch failed: see `fleet pr-lanes status KEY`.	roles/route.md	A `pr-lanes` message (a PR set aside, a failed launch): `fleet pr-lanes status KEY`
 26	Park a lane a `RETIRE` line names.	roles/route.md	Park a lane a `RETIRE` line names
 26	Never start a second lane for a PR or edit the registry owner by hand.	roles/route.md	Never start a second lane for a PR or edit the registry owner by hand
 26	`fleet pr-lanes on`, `adopt`, `off` only on the human's word.	roles/route.md	`fleet pr-lanes on`, `adopt`, `off` only on the human's word
@@ -234,9 +234,9 @@ old_line	old_phrase	to_file	phrase
 32	(`decision_open`), each with a recommended option marked `(rec)`.	roles/route.md	each with a recommended option marked `(rec)`
 32	Launch nothing for them: a lane for one starts only from DECIDE's `TASK` line after the yes.	roles/route.md	Launch nothing for them: a lane for one starts only from DECIDE's `TASK` line after the yes
 32	These calls are yours;	roles/route.md	These calls are yours
-32	the lane's close step is unchanged and a lane is never asked to open them.	roles/route.md	the lane's close step is unchanged and a lane is never asked to open them
+32	the lane's close step is unchanged and a lane is never asked to open them.	roles/route.md	These calls are yours, never the lane's.
 32	When a finished lane's report lists follow-ups that need the human's yes, ROUTE opens one call on DECIDE per follow-up (`decision_open`, with a recommended option) before parking the lane, and launches nothing for them until the human says yes;	roles/route.md	Launch nothing for them: a lane for one starts only from DECIDE's `TASK` line after the yes.
-32	the lane's close step does not change.	roles/route.md	the lane's close step is unchanged
+32	the lane's close step does not change.	roles/route.md	These calls are yours, never the lane's.
 33	Before you open a call with a recommended option, or recommend in a report or relay, run `fleet reground` and follow the skill `regrounding-on-every-source-before-recommending` (`fleet:regrounding-on-every-source-before-recommending` in Claude Code): name each source it could not read;	roles/route.md	run `fleet reground` (it launches nothing and writes only its own small record) and follow the skill `regrounding-on-every-source-before-recommending`
 33	drop or refresh a call it finds already answered or citing a closed call instead of opening a twin;	roles/route.md	drop or refresh a call it finds already answered or citing a closed call instead of opening a twin
 33	quote each area owner's view as printed with date and source (or its fixed phrase) and say whether the rec goes with or against it, why and for how long.	roles/route.md	quote each area owner's view as printed with date and source (or its fixed phrase) and say whether the rec goes with or against it, why and for how long
@@ -250,9 +250,9 @@ old_line	old_phrase	to_file	phrase
 36	`fleet auth freeze --reason R` pauses every sign-in;	roles/route.md	`fleet auth freeze --reason R` pauses every sign-in
 36	`fleet auth thaw` lifts it.	roles/route.md	`fleet auth thaw` lifts it
 37	Browser work goes to a worker lane:	roles/route.md	Browser work goes to a worker lane
-37	`fleet launch --needs browser` for a whole job, or `fleet browser-job request --text "<the task>"` (exit 3: browser jobs are off on this box) for one task, whose result comes back to you;	roles/route.md	`fleet launch --tools base,browser` for a whole job, or `fleet browser-job request --text "<the task>"` (exit 3: browser jobs are off on this box) for one task, whose result comes back to you
+37	`fleet launch --needs browser` for a whole job, or `fleet browser-job request --text "<the task>"` (exit 3: browser jobs are off on this box) for one task, whose result comes back to you;	roles/route.md	(exit 3: off on this box) for one task, whose result comes back to you; keep working.
 37	keep working. BROWSE is retired.	roles/route.md	whose result comes back to you; keep working.
-37	keep working. BROWSE is retired.	rules/AGENTS.fleet.md	WATCH, LEARN, LISTEN and BROWSE are retired in 1.0
+37	keep working. BROWSE is retired.	rules/AGENTS.fleet.md	WATCH, LEARN, LISTEN and BROWSE are retired
 37	Never drive the browser yourself.	roles/route.md	Never drive the browser yourself
 38	`LIMIT-RESUME <lane>: ...`: the lane stopped on Claude's usage limit and the kit could not get it going (roles.toml `limit_resume`).	roles/route.md	`LIMIT-RESUME <lane>: ...`: the lane stopped on Claude's usage limit and the kit could not get it going (roles.toml `limit_resume`)
 38	Look at its pane; never pick an option in the "What do you want to do?" dialog or submit text in its box;	roles/route.md	Look at its pane; never pick an option in the "What do you want to do?" dialog or submit text in its box

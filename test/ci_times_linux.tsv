@@ -782,3 +782,4 @@ test_ui_decide_typing.py	60.0
 test_decide_typed_from_page.py	15.0
 test_ui_words.py	1.0
 test_app_text_rule.py	1.0
+test_start_text_size.py	0.1

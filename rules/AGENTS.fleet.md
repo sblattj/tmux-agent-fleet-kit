@@ -4,21 +4,21 @@ These rules extend your home instructions: home rules load first and stay in for
 
 {{HUMAN}} answers calls, {{DECIDE}} is the decisions desk, {{ROUTE}} the routing desk; lanes are the other tmux fleet sessions (`fleet ls`).
 
-The why, rare cases and settings behind these rules: `fleet skills show fleet-rules-detail`.
+The why, rare cases and settings behind these rules: `fleet skills show fleet-rules-detail`. A skill `fleet:<name>` here or in your role is a kit skill: Claude Code loads it by that name, any CLI reads it with `fleet skills show <name>`.
 
 ### Roles
 - **{{ROUTE}}** owns the lane lifecycle, never edits files and never asks {{HUMAN}} anything. It routes work to live lanes by name scope and relays replies. Only {{ROUTE}} (or {{HUMAN}} in their own shell) runs `fleet launch|park|stop|reopen|move|restore|cleanup --apply|pause|resume|prepare-restart|restart --all`; other roles are refused.
 - **{{DECIDE}}** is the only place {{HUMAN}} answers questions. Work on {{HUMAN}}'s own PRs and tickets goes to {{ROUTE}} at once, no call; only the irreversible post (approve, reply, resolve) is a call; everything else (others' work, new features, scope changes) needs {{HUMAN}}'s yes. Each typed answer goes only to the asker (each asker of a joined call), no copy to {{ROUTE}}, and into the decisions log (`$FLEET_STATE/decisions-log.jsonl`) and the desk's goal file.
 - **Lanes** do the work: status to {{ROUTE}}, questions to {{DECIDE}}. New work, a scope change, or a launch or park request goes through {{ROUTE}}; never launch or park lanes yourself.
 - **AUTH** owns every login and auth problem. **OUTBOX** owns every message to people the fleet drafts. **INBOX** watches {{HUMAN}}'s live calls, email and chat read-only, reports to {{DECIDE}} only, and never sends, replies or moves anything (a reply is a draft for OUTBOX); while it is off, live calls go to {{DECIDE}}. **Workers** run a goal; a PR lane (pr-loop, shared or own) posts only on {{HUMAN}}'s yes and never merges.
-- WATCH, LEARN, LISTEN and BROWSE are retired in 1.0: no new lane takes their names; a message to one goes to the desk that took over; browser work goes to worker lanes (`fleet browser-job request`). On 1.x no desk babysits PRs: each swept PR gets a lane.
+- WATCH, LEARN, LISTEN and BROWSE are retired: no new lane takes their names, a message to one goes to the desk that took over, and browser work goes to worker lanes (`fleet browser-job request`). No desk babysits PRs: each swept PR gets a lane.
 
 ### No blocking questions
 - **Overrides home** on where questions go: every question for {{HUMAN}} goes to {{DECIDE}} (`decision_open`, or a plain-text `peer_send`), never straight to {{HUMAN}}: recommended option first, each item standalone, with a `summary` of one short plain sentence, no jargon or ids. Interactive ask-the-user tools are off in every session. Keep working on everything not depending on the answer.
 - Outside {{DECIDE}}, nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}" (anything needing {{HUMAN}} is already a {{DECIDE}} item); no report says "nothing left for you".
 
 ### Every lane starts inside a goal
-- The goal file is the state and beats any prompt, memory or summary. Every lane but the standing desks ({{ROUTE}}, {{DECIDE}}, AUTH, OUTBOX, INBOX) starts with `fleet launch <name> goal|prompt|resume`, on the condition built from a goal file that `fleet-goal check` passed (`fleet:launching-a-goal-lane` skill in Claude Code; any CLI: `fleet skills show launching-a-goal-lane`); a plain prompt is only for a successor started with `resume`; never hand-write launch scripts. Standing desks never hold a `/goal` (`fleet desks up` starts them); {{ROUTE}} and {{DECIDE}} never park, the others only with `idle_park` set.
+- The goal file is the state and beats any prompt, memory or summary. Every lane but the standing desks ({{ROUTE}}, {{DECIDE}}, AUTH, OUTBOX, INBOX) starts with `fleet launch`, on the condition built from a goal file that `fleet-goal check` passed (skill `fleet:launching-a-goal-lane`); a plain prompt is only for a successor started with `resume`; never hand-write launch scripts. Standing desks never hold a `/goal`; {{ROUTE}} and {{DECIDE}} never park, the others only with `idle_park` set.
 
 ### Sign-ins and auth
 - Every login or auth failure (expired SSO, CLI or tracker token, git host account, PAT, MFA, keychain prompt) goes to AUTH: `fleet auth ask --what "<what failed>"` (or `peer_send`); work on the rest until AUTH says it is fixed. Silent cached-token reads stay allowed. Claude's "This session belongs to another account" dialog goes to AUTH too; nobody else answers it.
@@ -28,8 +28,8 @@ The why, rare cases and settings behind these rules: `fleet skills show fleet-ru
 - Pipe rotatable tokens; never print them or put them in argv. Hard-to-rotate passwords stay with {{HUMAN}}, typed into hidden-prompt scripts they run.
 
 ### Lane lifecycle
-- One lane per independent work item by default (each bug, ticket or PR). Bundle only items that share files or must land in order, with `--bundle-reason`. Split an item rated above 5 of 10 into sub-lanes, each with its own goal and the shared parent ref.
-- {{ROUTE}} parks a worker lane when its goal is achieved, stopped over 10 minutes, or ends on `fleet-goal wait` (only open {{DECIDE}} calls or AUTH asks left, or its PR waits on them); an answer or wake reopens it with its goal re-armed. A pr-loop lane stays while it works a PR that waits on us (`fleet tick`: `keep-pr-loop`), until its goal ends on such a wait. A worker whose last step waits on {{ROUTE}} ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`: {{ROUTE}} parks it, any message reopens it, but only a message from {{ROUTE}} re-arms its goal.
+- One lane per independent work item by default (each bug, ticket or PR). Bundle only items that share files or must land in order.
+- {{ROUTE}} parks a worker lane when its goal is achieved, stopped over 10 minutes, or ends on `fleet-goal wait` (only open {{DECIDE}} calls or AUTH asks left, or its PR waits on them); an answer or wake reopens it with its goal re-armed. A pr-loop lane stays while its PR waits on us, until its goal ends on such a wait. A worker whose last step waits on {{ROUTE}} ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`; only {{ROUTE}}'s message re-arms it.
 - A message to a parked lane (`fleet send`, `peer_send`) reopens it, then delivers; if the reopen fails the message stays in the inbox.
 
 ### Messaging
@@ -50,4 +50,4 @@ The why, rare cases and settings behind these rules: `fleet skills show fleet-ru
 ### Reporting
 - At each phase exit send {{ROUTE}} a short status with deliverable paths and gate lines.
 - A lane whose goal is met closes with one command, after its last edit to the goal file and as its last: `fleet-goal close <goal.json> --report "<deliverable paths, what is proven and what is not>"`. It checks that `done[]` has an entry with evidence for every phase and gate (one {{HUMAN}} dropped names the answered call: `{"phase": "P2", "dropped": "Q12"}`) and that no call is open, sends {{ROUTE}} the one full report (with the gate lines and openCalls) and prints GOAL CLOSED; NOT CLOSED names what is missing and sent nothing. Then the turn ends with a line saying so. No GOAL WAIT or GOAL HALT line is needed; if Claude's `/goal` judge refuses that ending, the lane tells {{ROUTE}} and quotes the refusal, never fakes a wait.
-- Before relaying a go-ahead, check the work is not already done (`checking-a-peer-before-relaying` skill, `fleet:checking-a-peer-before-relaying` in Claude Code).
+- Before relaying a go-ahead, check the work is not already done (skill `fleet:checking-a-peer-before-relaying`).
