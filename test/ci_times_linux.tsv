@@ -725,7 +725,7 @@ test_outbox_last_word_kept.py	330.0
 test_claude_background_default.py	40.0
 test_release_gate_github.py	40.0
 test_outbox_backups.py	23.5
-test_outbox_restore.py	136.8
+test_outbox_restore.py	268.6
 test_state_guard.py	60.0
 test_state_guard_update.sh	30.0
 test_roster_one_lock.py	45.0
