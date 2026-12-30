@@ -14,6 +14,7 @@ Python 3.9+ stdlib only.
 import contextlib
 import io
 import json
+import marshal
 import os
 import sys
 import time
@@ -63,12 +64,79 @@ def api_error(r):
     return r.get("apiError") if main_row(r) == "error" and r.get("isApiErrorMessage") else None
 
 
+CHUNK = 1 << 16  # how much of a transcript's end is read before more of it (up to TAIL) is
+_LAST = {}  # transcript path -> mesh._Kept of its last main row: an unchanged transcript is not read again
+
+
+def _end_rows(path, size):
+    """The parsed rows of the transcript's last TAIL bytes, newest first, read from the end a chunk at a time."""
+    floor, end, more, part = max(0, size - TAIL), size, CHUNK, b""
+    with open(path, "rb") as f:
+        while end > floor:
+            start = max(floor, end - more)
+            f.seek(start)
+            lines = (f.read(end - start) + part).split(b"\n")
+            part = lines.pop(0) if start > floor else b""  # the chunk's first row may begin before it
+            for ln in reversed(lines):
+                try:
+                    r = json.loads(ln.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    yield r
+            end, more = start, more * 2
+
+
+FIND_EVERY = 60  # seconds: how long a found transcript's path is used before the project folders are searched again
+_AT = {}  # (Claude's home, session id) -> (its transcript, when found), so a pass does not search every project folder
+
+
+def _transcript(sid):
+    if not isinstance(sid, str):
+        return None
+    key = mesh._claude_home(), sid
+    got = _AT.get(key)
+    if got and time.monotonic() - got[1] < FIND_EVERY and os.path.exists(got[0]):
+        return got[0]
+    p = mesh._claude_transcript(sid)
+    if p:
+        _AT[key] = p, time.monotonic()
+    return p
+
+
+def forget(sid):
+    """Search for the session's transcript again at the next read: what is about to act never reads by a kept path."""
+    if isinstance(sid, str):  # a damaged roster row can hold anything, and nothing was kept for it
+        _AT.pop((mesh._claude_home(), sid), None)
+
+
+def last_main(sid):
+    """The last row of the main conversation in the transcript's last TAIL bytes, or None (issue #1210)."""
+    p = _transcript(sid)
+    if not p:
+        return None
+    kept = _LAST.get(p)
+    got = kept.get(p) if kept else None
+    if got:
+        return marshal.loads(got[0][0][1]) if got[0] else None
+    try:
+        with open(p, "rb") as f:
+            before, began = os.fstat(f.fileno()), time.time_ns()
+        found = next((r for r in _end_rows(p, before.st_size) if main_row(r)), None)
+        after = os.stat(p)
+    except OSError:
+        return None
+    _LAST.setdefault(p, mesh._Kept()).put(p, before, after, began, [("", found)] if found else [])
+    return found
+
+
 def stop(sid, error, rs=None):
     """The transcript row of `error` (an apiError value) the session sits at now, or None."""
-    for r in reversed(rows(sid) if rs is None else rs):
-        if main_row(r):
-            return r if api_error(r) == error else None
-    return None
+    if rs is None:
+        r = last_main(sid)
+    else:
+        r = next((r for r in reversed(rs) if main_row(r)), None)
+    return r if r and api_error(r) == error else None
 
 
 def since(sid, row, error, rs=None):
@@ -105,6 +173,7 @@ def wake(frm, name, entry, sid, pane, error, row, text):
         return True, "inbox line and doorbell"
 
     def still():
+        forget(sid)  # about to type: never by a kept path
         r = stop(sid, error)
         return bool(r) and row_id(r) == row
     why = mesh.not_own_pane(name, dict(entry, pane=pane))  # issue #388
@@ -122,6 +191,7 @@ def _take_signal(name, sid):
     try:
         with open(signal_path(name)) as f:
             d = json.load(f)
+        forget(sid)  # about to hand a message over: never by a kept path
         if not any(r and row_id(r) == d["row"] for r in (stop(sid, e) for e in SETTINGS)):
             return None
         os.unlink(signal_path(name))

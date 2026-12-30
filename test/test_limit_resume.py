@@ -47,6 +47,12 @@ def user(text, **kw):
     return dict({"type": "user", "uuid": "u-" + text[:5], "message": {"role": "user", "content": text}}, **kw)
 
 
+def fake_transcript(rows):
+    """Both readers of a transcript: every row (stopped.rows) and the last main row (stopped.last_main)."""
+    return mock.patch.multiple(stopped, rows=lambda sid: list(rows),
+                               last_main=lambda sid: next((r for r in reversed(rows) if stopped.main_row(r)), None))
+
+
 REPLY = {"type": "assistant", "uuid": "r1", "message": {"model": "claude-x", "content": [{"type": "text", "text": "ok"}]}}
 OTHER_ERROR = {"type": "assistant", "uuid": "e1", "isApiErrorMessage": True, "error": "server_error",
                "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "API Error: 500"}]}}
@@ -110,7 +116,7 @@ class Stopped(unittest.TestCase):
         self.assertIsNone(self.stop(limit(isSidechain=True)))
 
     def outcome(self, *rows):
-        with mock.patch.object(stopped, "rows", lambda sid: list(rows)):
+        with fake_transcript(rows):
             return lim.outcome("s", "L1")
 
     def test_outcome(self):
@@ -227,7 +233,7 @@ class Hook(unittest.TestCase):
 
     def run_hook(self, rows):
         got = []
-        with mock.patch.object(stopped, "rows", lambda sid: list(rows)):
+        with fake_transcript(rows):
             th = threading.Thread(target=lambda: got.append(stopped.hook("DECIDE", {"session_id": "s"})), daemon=True)
             th.start()
             time.sleep(0.4)

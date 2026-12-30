@@ -138,8 +138,9 @@ def after_spawn(pane):
 
 
 def shows(pane):
-    """True when the pane shows the dialog now."""
-    return bool(_look(pane)[0])
+    """True when the pane shows the dialog now. Only the screen: whether a key may go out is pick()'s question."""
+    s = mesh._read_screen(pane)
+    return bool(s and s[0] is not None and mesh.resume_size_dialog_parse(s[0]))
 
 
 def _live_claude():
@@ -177,7 +178,7 @@ def step(name):
     if not got or not ad._seen(got[2]):
         return "none"
     pane = got[2]
-    if not shows(pane) or not ad.still_so(name, got):
+    if not ad.shows_now(pane, mesh.resume_size_dialog_parse, shows) or not ad.still_so(name, got):
         return "none"
     res = pick(pane)
     if res == "none" or res.startswith("busy"):

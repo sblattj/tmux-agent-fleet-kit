@@ -57,7 +57,10 @@ def message(name):
 
 def stop_row(sid, rows=None):
     """The usage-limit stop the session sits at, or None: {"row", "type", "until" (epoch or None), "at", "acct"}."""
-    rows = stopped.rows(sid) if rows is None else rows
+    if rows is None:
+        if not stopped.stop(sid, stopped.LIMIT):  # the cheap look: no stop, no rows to read (issue #1210)
+            return None
+        rows = stopped.rows(sid)
     r = stopped.stop(sid, stopped.LIMIT, rows)
     if not r:
         return None

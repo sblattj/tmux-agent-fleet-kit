@@ -316,7 +316,7 @@ class Pass(Records):
     def test_account_dialog_adoption_needs_the_lane_still_there(self):
         acted = []
         self.account(mode=lambda: "copy", _refused_turn=lambda sid: None, refusal=lambda sid: None,
-                     _pane_claude_session=lambda e, pane: (1, "sid-new"),
+                     _pane_claude_session=lambda e, pane, **kw: (1, "sid-new"),
                      _adopt_copied_session=lambda name, *a: acted.append(name) or True)
         self.patch(mesh, _claude_transcript=lambda sid: "t")
         self.both_ways(ad._watch_lane, (ad, "_pane_claude_session"), acted)

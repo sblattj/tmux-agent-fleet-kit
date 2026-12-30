@@ -773,3 +773,4 @@ test_goal_close.py	12.0
 test_tick_reads.py	175.0
 test_calls_older_faults.py	60.0
 test_joined_call_stays_open.py	13.0
+test_account_dialog_idle_pass.py	12.0
