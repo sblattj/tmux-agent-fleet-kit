@@ -884,6 +884,9 @@ if [ "$run_mode" = 2 ]; then idle_now "$(roster_get "$desk" pane)" "$(roster_get
 
 # ------------------------------------------------------------------ the front end (the caller's pane)
 me=${FLEET_NAME:-}; myrole=${FLEET_ROLE:-}
+# a lane's or a Claude session's compaction window is that session's own, never the desk's; a person's own shell keeps
+# theirs (own_shell in lib/fleet_claude_defaults.py, which the runner can't ask: it runs without the caller's name)
+if [ -n "$me" ] || [ -n "${CLAUDECODE:-}" ]; then unset CLAUDE_CODE_AUTO_COMPACT_WINDOW; fi
 if [ "$move" = 1 ]; then  # issue #660: like fleet move of a worker, a lane lifecycle verb
   case $myrole in ''|route) ;; *) die "role $myrole ($me) can't move $desk: only ROUTE or the human move a desk" ;; esac
 fi
@@ -1027,6 +1030,7 @@ if [ "$wait" = 1 ]; then echo $$ > "$LOCK/pid"; runner; exit $?; fi
 rs=$STATE/launch/desk-restart-$desk.sh
 {
   echo '#!/usr/bin/env bash'
+  echo 'unset CLAUDE_CODE_AUTO_COMPACT_WINDOW'  # the tmux server's own copy, from whoever started it
   while IFS= read -r v; do
     case $v in FLEET_ROLE|FLEET_NAME) continue ;; esac
     printf 'export %s=%q\n' "$v" "${!v}"

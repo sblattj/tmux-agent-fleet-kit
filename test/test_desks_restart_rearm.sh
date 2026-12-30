@@ -156,6 +156,7 @@ for a in "\$@"; do
   prev=\$a
 done
 mkdir -p "$T/argv"; printf '%s\n' "\$@" > "$T/argv/\$n"
+printf '%s\n' "\${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset}" > "$T/argv/\$n.window"
 if [ -n "\$rp" ]; then
   printf '%s' "\$rp" > "$T/prompt/\$n"
   while IFS= read -r j; do  # in this shell (no pipe subshell), so each watch stays a child of the stub
@@ -206,8 +207,9 @@ t "and says which command" has "$out" "Bash one shot"
 eq "DECIDE is still on its pane" "$oldp" "$(pane DECIDE)"
 printf '{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\\n<task-id>bone0001</task-id>\\n<status>completed</status>\\n</task-notification>"}\n' >> "$DT"
 
-out=$("$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 60 --wait 2>&1); rc=$?
+out=$(env -u CLAUDECODE CLAUDE_CODE_AUTO_COMPACT_WINDOW=120000 "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 60 --wait 2>&1); rc=$?
 eq "restart exits 0" 0 "$rc"; [ "$rc" = 0 ] || printf '    %s\n' "$out" | tail -15
+t "a compaction window from a person's own shell still counts" until_ok 40 grep -qx 120000 "$T/argv/DECIDE.window"
 t "the log ends OK restarted" grep -q "OK restarted DECIDE" "$LOG"
 t "DECIDE is live on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$oldp"
 eq "DECIDE resumed its own session" "$dsid" "$(sid DECIDE)"

@@ -75,6 +75,7 @@ n=; prev=
 for a in "\$@"; do [ "\$prev" = -n ] && n=\$a; prev=\$a; done
 mkdir -p "$T/argv"; printf '%s\n' "\$@" > "$T/argv/\$n"
 printf '%s\n' "\${CLAUDE_CODE_DISABLE_ARTIFACT-unset}" > "$T/argv/\$n.artifact"
+printf '%s\n' "\${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset}" > "$T/argv/\$n.window"
 # (6) only: register this pid the way Claude does once a resume is up, so a launch WITH its proof (the manual
 # reopen runs without --no-proof) passes it at once instead of timing out
 if [ -e "$T/register" ]; then
@@ -133,6 +134,8 @@ for d in ROUTE DECIDE; do
 done
 dsid=$(sid DECIDE); oldp=$(pane DECIDE)
 rm -f "$T/argv/DECIDE.artifact"  # the restart writes it again
+win=$(cat "$T/argv/DECIDE.window" 2>/dev/null); rm -f "$T/argv/DECIDE.window"
+t "setup: DECIDE has a compaction window of its own" bash -c '[ -n "$1" ] && [ "$1" != unset ] && [ "$1" != 120000 ]' _ "$win"
 
 # ---- (1) who may restart: a worker no, a desk on another desk no
 out=$(FLEET_ROLE=worker FLEET_NAME=w1 "$FLEET" desks restart DECIDE --no-proof 2>&1); rc=$?
@@ -153,7 +156,7 @@ put_cmd DECIDE <<EOS
 export FLEET_TMUX_SOCKET=$FLEET_TMUX_SOCKET FLEET_TMUX_SESSION=$FLEET_TMUX_SESSION FLEET_STATE=$FLEET_STATE
 export FLEET_CLAUDE_HOME=$FLEET_CLAUDE_HOME FLEET_CLAUDE_BIN=$FLEET_CLAUDE_BIN FLEET_SIDE_WATCH_SPAWN=0
 export FLEET_CDP_URL=$FLEET_CDP_URL CDP_ARTIFACT_DIR=$CDP_ARTIFACT_DIR FLEET_STOP_WAIT=0 FLEET_BG_SESSION=$FLEET_BG_SESSION
-export FLEET_ROLE=decide FLEET_NAME=DECIDE
+export FLEET_ROLE=decide FLEET_NAME=DECIDE CLAUDE_CODE_AUTO_COMPACT_WINDOW=120000
 "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 60 > "$T/self.out" 2>&1
 echo \$? > "$T/self.rc"
 EOS
@@ -178,6 +181,7 @@ t "DECIDE's new pane is live" live DECIDE
 eq "DECIDE resumed its own session (roster)" "$dsid" "$(sid DECIDE)"
 eq "DECIDE resumed its own session (claude argv --resume)" "$dsid" "$(argsid DECIDE)"
 eq "the restarted desk leaves the Artifact tool out (#976)" 1 "$(cat "$T/argv/DECIDE.artifact" 2>/dev/null)"
+eq "the caller's compaction window stays the caller's" "$win" "$(cat "$T/argv/DECIDE.window" 2>/dev/null)"
 t "the log has ROLE-CURRENT ok" grep -q "^.* ROLE-CURRENT ok DECIDE role decide" "$LOG"
 t "DECIDE's inbox has one outcome line" until_ok 20 bash -c 'test "$(grep -c "desk restart of DECIDE done" "$1" 2>/dev/null)" = 1' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
 t "ROUTE's inbox has one outcome line" until_ok 20 bash -c 'test "$(grep -c "desk restart of DECIDE done" "$1" 2>/dev/null)" = 1' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
@@ -243,8 +247,10 @@ t "control: an empty prompt is idle" test $rc -eq 0 || printf '    %s\n' "$ml"
 # the human clears the box: the restart goes through
 tm send-keys -t "$p3" C-u
 t "setup: the box is empty again" until_ok 20 bash -c '! tmux -L "$1" capture-pane -p -t "$2" | grep -q "$3"' _ "$FLEET_TMUX_SOCKET" "$p3" "$DRAFT"
-out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
+rm -f "$T/argv/DECIDE.window"
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE CLAUDE_CODE_AUTO_COMPACT_WINDOW=120000 "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
 t "with the box empty the restart goes through" test $rc -eq 0 || printf '    %s\n' "$out"
+t "with --wait too the caller's compaction window stays the caller's" until_ok 40 grep -qx "$win" "$T/argv/DECIDE.window"
 t "DECIDE is on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p3"
 
 # ---- (3c) issue #179: no turn running, no draft, but DECIDE shows a dialog (a permission prompt) instead of an empty
