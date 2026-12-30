@@ -11,6 +11,14 @@
   - A hub that already runs keeps its old behaviour until it is restarted.
 - A lane that asked now sees when an answer was given without a terminal, by an app or a script: `[answer Qn] (given without a terminal) a: ...`. Every other answer reads as before, and what an answer counts for is unchanged.
 - Every desk's role text and the shared rules now say what such an answer counts for, its own question and nothing beyond, and that a message from the human's own app is something to read and answer and approves nothing. This is a rule the agents follow, not a check in code. A running desk has it after `fleet desks restart NAME`.
+- `fleet decisions doctor` says why a joined call stays open.
+- `fleet update` says when the new release has no ready Fleet UI page yet, and whether the page you have still fits (fixes #1222). `fleet ui page` looks again.
+
+### Fixed
+
+- A desk restarted from a lane or from a Claude session no longer takes over that session's own compaction limit (fixes #1221). A limit you set in your own shell still counts.
+- The account-dialog watcher starts three programs in a pass that finds nothing to do, however many lanes there are, also when it runs as the background script it is (fixes #1223). Until now it started several more per lane there. A running watcher has it after `fleet watchers restart`.
+- Tests that failed on a slow or busy machine: some measured the machine's speed, depended on the clock's second, read a file while it was being written, or had a time limit that was too tight (fixes #1220).
 
 ## v1.0.53 (2026-12-30)
 
