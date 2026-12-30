@@ -284,6 +284,18 @@ def last_at(path):
     return best
 
 
+def _no_pane_alive(name):
+    """A lane with no pane runs while its ACP host answers, or while the TUI it was handed off to runs: the same test
+    fleet ls uses. The row's pid is not asked, so a reused one can't keep a dead lane alive."""
+    import fleet_acp_handoff  # lazy, as in fleet-lifecycle
+    import fleet_acp_host
+    try:
+        # a short wait: the app asks every 1.5 s, and a frozen host must not hold up the whole list for 3 s each
+        return fleet_acp_host.alive(name, 1.0) or fleet_acp_handoff.handoff_live(name)
+    except Exception:  # a damaged handoff file is one lane's problem, never the whole list's
+        return False
+
+
 # ---------------------------------------------------------------- the endpoint
 
 def lanes(ctx):
@@ -301,6 +313,8 @@ def lanes(ctx):
         name, pane, cli = e["name"], e.get("pane") or None, e.get("cli") or "claude"
         if e.get("status") != "live":
             status = "parked"
+        elif not pane and e.get("transport") == "acp":
+            status = "live" if _no_pane_alive(name) else "gone"
         elif snap and fleet_pane_owner.state(name, pane, snap, state_path=ctx.state) in fleet_pane_owner.ALIVE:
             status = "live"
         else:

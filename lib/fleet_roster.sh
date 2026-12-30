@@ -79,6 +79,18 @@ roster_merge() { # name json-patch: shallow-merge the patch into the row (a null
   roster_update --arg n "$1" --argjson p "$2" '.[$n] = ((.[$n] // {}) + $p)'
 }
 
+# A lane an older kit moved out of tmux and back kept transport "acp" beside its new pane: it listed as dead, and stop
+# and wakes went to an ACP host that isn't there. A no-pane launch writes pane null, so a row with both was started in
+# a pane since. (An older kit also left both after a failed start in a pane: that row is healed to tmux too.) Nothing is
+# written when no row is wrong or under FLEET_TICK_READONLY=1 (a paused fleet's tick sets it), and a failed write never
+# fails the command. A paused fleet is repaired too, or stop would fail on such a lane.
+roster_heal() {
+  [ "${FLEET_TICK_READONLY:-}" != 1 ] || return 0
+  local bad='(.value | type) == "object" and .value.transport == "acp" and (.value.pane // "") != ""'
+  [ -s "$ROSTER" ] && jq -e "any(to_entries[]; $bad)" "$ROSTER" >/dev/null 2>&1 || return 0
+  (roster_update "with_entries(if $bad then .value.transport = \"tmux\" else . end)") >/dev/null 2>&1 || true
+}
+
 roster_del() { # name: drop the row
   roster_update --arg n "$1" 'del(.[$n])'
 }

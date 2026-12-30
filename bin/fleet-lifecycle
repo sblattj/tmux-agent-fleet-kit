@@ -2791,6 +2791,7 @@ cmd_tick() {
   fi
   # issue #642: FLEET_TICK_READONLY=1 (fleet overnight) skips the two passes below, which can write the roster
   if [ "${FLEET_TICK_READONLY:-}" != 1 ]; then
+  case " ${rest[*]-} " in *" --dry-run "*) ;; *) roster_heal ;; esac  # issue #1196
   # issue #479: OpenCode lanes launched without finding their session; on stderr, so --json stays JSON
   for a in $(jq -r 'to_entries[] | select((.value|type)=="object") | select(.value.cli=="opencode" and .value.status=="live" and .value.sidSince and (.value.session_id // "")=="") | .key' "$ROSTER" 2>/dev/null); do
     "${FLEET_BIN:-$HERE/fleet}" opencode-sid "$a" >&2 || true
@@ -3970,6 +3971,12 @@ cmd_cleanup() {
 
 [ $# -ge 1 ] || usage
 sub=$1; shift
+# issue #1196: only before a command that writes anyway; tick repairs in cmd_tick, past its own read-only checks
+case $sub in
+  park|reopen|handoff|forget|retire|restore)
+    case " $* " in *" --dry-run "*|*" --native-script "*|*" --check "*|*" --help "*|*" -h "*) ;; *) roster_heal ;; esac ;;
+  cleanup) case " $* " in *" --apply "*) roster_heal ;; esac ;;
+esac
 case $sub in
   tick) cmd_tick "$@" ;;
   park) cmd_park "$@" ;;
