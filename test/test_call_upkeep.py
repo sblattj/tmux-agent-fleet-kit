@@ -287,6 +287,8 @@ class CallUpkeep(TtlBase):
         cid = self.pin_ask("lane-a")
         self.run_ok([TD.DESK, "take", cid])
         self.assertFalse(self.answer(cid, "a")["isError"])
+        # With a logged answer the doctor closes the desk copy. Without the log it reopens, which this test needs.
+        os.remove(os.path.join(os.environ["FLEET_STATE"], "decisions-log.jsonl"))
         self.assertEqual(self.fleet("doctor", "--apply").returncode, 0)
         self.assertEqual(self.rows()[cid]["status"], "open")
         self.assertFalse(self.answer(cid, "b")["isError"])
