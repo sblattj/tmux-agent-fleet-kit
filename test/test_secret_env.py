@@ -55,6 +55,13 @@ class Names(unittest.TestCase):
         self.assertEqual(se.exported_names("export 'A_K=a b'\nexport \"B_K=1\" 'C_K=2'", True, True), ["A_K", "B_K", "C_K"])
         self.assertEqual(sorted(se.exported_names("export A_K B_K=2\nset -gx C_K abc==\n", True, True)), ["A_K", "B_K", "C_K"])
 
+    def test_an_unquoted_value_in_an_env_file_gives_no_name(self):
+        for v in ('{"dsn": "host=x"}', '{"dsn": "HOST=x"}', "my word=x", "my 'word=x'", "Server=h; Database=d; Password=p"):
+            self.assertEqual(se.exported_names("A_K=%s\nB_K=1" % v, True, True), ["A_K", "B_K"], v)
+        for text in ("A_K=1 B_K=2", "A_K=1; B_K=2", "export 'A_K=1' 'B_K=2'", "export A_K=1 b_k=2",
+                     "A_K=1; export b_k=2", "a_k=$(op read x); export \"B_K=$a_k\"", "A_K=1; declare -x b_k=2"):  # a second key still counts
+            self.assertEqual(sorted(n.upper() for n in se.exported_names(text, True, True)), ["A_K", "B_K"], text)
+
     def test_a_substitution_hides_no_later_key(self):
         for sub in ('op read "op://Sam\'s vault/x"', "# it's\n echo x", "cat <<E\nit's ) \"\nE\n", "echo $'it\\'s'", 'echo "$(echo ")\'")"',
                     "echo `echo \\'`", "cat <<<x"):
