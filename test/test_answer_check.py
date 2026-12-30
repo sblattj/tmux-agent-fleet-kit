@@ -230,19 +230,30 @@ class JoinedAndRepeated(Base):
         self.assertTrue([c for c in said.call_args_list if "was changed later, so" in str(c)], said.call_args_list)
         return ids
 
-    def nobody_acts(self, cid):
-        """The account routing and the question about an unclear send do nothing with what the call holds now."""
+    def readers(self, cid):
+        """Whether the account routing and the question about an unclear send act on what the call holds now."""
         import fleet_account_routing as routing
         import fleet_outbox_living as living
         ask = {"call": cid, "state": "open"}
         routing._read_answer(ask)
-        self.assertNotIn("choice", ask)
         waiting = {"try": {}}
         with mock.patch.object(living, "find_question", lambda *a: mesh.get_decision(cid)), \
-                mock.patch.object(living, "undone_at", lambda *a: None), mock.patch.object(living, "settle") as settle:
+                mock.patch.object(living, "undone_at", lambda *a: None), \
+                mock.patch.object(living, "plain_answer", lambda row: "sent"), \
+                mock.patch.object(living, "settle", return_value="settled") as settle:  # any words would do: only the check stops it
             living.apply_answer({}, waiting, "try", {"id": "d1"})
-        settle.assert_not_called()
-        self.assertEqual(list(waiting), ["try"])
+        self.assertEqual(settle.called, not waiting)
+        return "choice" in ask, settle.called
+
+    def nobody_acts(self, cid):
+        self.assertEqual(self.readers(cid), (False, False))
+
+    def test_both_readers_act_on_an_answer_that_was_not_changed(self):
+        ids = self.pair()
+        D.pick(ids[0], option="a")
+        self.assertEqual(mesh.get_decision(ids[1])["via"], "join")
+        for cid in ids:
+            self.assertEqual(self.readers(cid), (True, True))
 
     def test_a_changed_answer_is_given_to_no_joined_call(self):
         for log_only in (False, True):
@@ -348,6 +359,7 @@ class JoinedAndRepeated(Base):
         return [m for m in self.inbox("ORCHESTRATOR") if m["text"].startswith("TASK")]
 
     def test_a_joined_task_goes_out_once(self):
+        mesh.answer_rule_since()  # recorded long before any answer on a running fleet
         ids, at = self.pair(), mesh.now()
         D.register_call(ids[1], "task-candidate", task={"eid": "e1", "ref": "o/r#1", "quote": "x", "url": "u"})
         relog(self.state, [self.line(ids[0], at=at)])
