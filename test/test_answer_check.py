@@ -374,8 +374,8 @@ class TheLogDecides(Base):
         out = io.StringIO()
         opened = D.mesh.t_decision_open
 
-        def opens(args):
-            said = opened(args)
+        def opens(args, **kw):
+            said = opened(args, **kw)
             cid = said.split()[1].strip(";")
             D.pick(cid, option="a")
             answered(cid)
