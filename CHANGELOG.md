@@ -6,6 +6,10 @@
 
 - `fleet update --green-only` takes the newest release newer than yours whose Linux CI passed, instead of simply the highest tag, and installs the commit it checked (refs #1215). While a newer release's CI is still running, or when the results can't be read in full, it refuses and changes nothing. Git checkouts only; not together with `--to`.
 
+### Changed
+
+- When `install/claude.sh` prints the marketplace keys for a settings file it must not write, it now says that the printed path is this machine's checkout, so a file shared between machines needs each one's own path (refs #1215).
+
 ## v1.0.52 (2026-12-29)
 
 ### Changed

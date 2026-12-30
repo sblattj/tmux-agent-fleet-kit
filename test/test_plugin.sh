@@ -104,6 +104,20 @@ has "managed settings: WARN names the file to edit" "$out" "$dots/claude/setting
 keys=$(printf '%s\n' "$out" | sed -n 's/^    \({"extraKnownMarketplaces.*\)$/\1/p' | head -1)
 eq "managed settings: the printed keys point at this kit" "$(printf '%s' "$keys" | jq -r '.extraKnownMarketplaces["fleet-kit"].source.path')" "$SRC"
 eq "managed settings: the printed keys enable fleet@fleet-kit" "$(printf '%s' "$keys" | jq -r '.enabledPlugins["fleet@fleet-kit"]')" true
+hint() { printf '%s\n' "$1" | grep "that path is this machine's kit checkout"; }
+has "managed settings: WARN says the path is this machine's checkout" "$(hint "$out")" "kit checkout ($SRC)"
+has "managed settings: WARN says a shared file needs each machine's own path" "$(hint "$out")" "each one needs the path of its own checkout there"
+# a copy of the kit under HOME, in a directory with a space: the installer's own hint names it ~/..., also when HOME is
+# reached through a link (FC_REPO is the physical path); the keys keep the absolute path
+kit2="$tmp/h2/my kit"; mkdir -p "$kit2"; (cd "$SRC" && tar --exclude .git --exclude __pycache__ -cf - .) | (cd "$kit2" && tar -xf -)
+ln -s "$tmp/h2" "$tmp/h2-link"
+for h in "$tmp/h2" "$tmp/h2-link"; do
+  o2=$(HOME=$h bash "$kit2/install/claude.sh" --prefix "$h/.local" --no-desks 2>&1)
+  has "kit under HOME (${h##*/}): the hint names it ~/my kit" "$(hint "$o2")" "kit checkout (~/my kit)"
+  hasnt "kit under HOME (${h##*/}): the hint line holds no home path" "$(hint "$o2")" "$tmp"
+  has "kit under HOME (${h##*/}): the printed keys keep the absolute path" "$o2" "\"path\":\"$kit2\""
+done
+: > "$STUB_LOG"
 # the user adds the keys by hand in the repo: the install sees the plugin and writes nothing
 jq -s '.[0] * .[1]' "$dots/claude/settings.json" <(printf '%s' "$keys") > "$tmp/s.json" && cat "$tmp/s.json" > "$dots/claude/settings.json"
 g "$dots" commit -qam keys; orig=$(cat "$dots/claude/settings.json"); : > "$STUB_LOG"
