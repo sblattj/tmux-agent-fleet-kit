@@ -535,6 +535,12 @@ def gate(args, saved):
         newest = max(((str(r.get("answeredAt") or ""), i, r["id"]) for i, r in enumerate(every) if rows
                       and r.get("status") in ("answered", mesh().ELSEWHERE) and ref_of(r) in names and any(offers(r, a) for a in SAYS)
                       and not subject_fault(r, head)), default=(None, None, None))[2]
+        # an approval waits while another question about the same PR and commit is open, whichever lane asked it
+        waits = next((r["id"] for r in every if rows and r.get("status") == "open" and ref_of(r) in names
+                      and any(offers(r, a) for a in SAYS) and not subject_fault(r, head)), None)
+        if waits:
+            return None, "%s: %s on this PR and commit is still open. It has to be answered or closed first; then run this " \
+                "again" % (no, waits)
         with used() as (f, states):
             for row in reversed(rows):
                 answer = (row.get("answerDelivery") or {}).get("key")

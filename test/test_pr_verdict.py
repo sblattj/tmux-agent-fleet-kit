@@ -217,6 +217,84 @@ class Verdict(unittest.TestCase):
         self.call("Q2", answeredAt="2026-01-02T00:00:00Z", line_changes={"at": "2026-01-02T00:00:00Z"})
         self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)
 
+    # ---- an approval waits while another question about the same PR and commit is open
+    def open_call(self, did="Q2", act="approve", ref=PR, head=HEAD, **changes):
+        row = {"id": did, "at": THEN, "from": "lane-one", "status": "open", "question": "Post it?", "answer": None,
+               "answeredAt": None, "rev": 1, "subject": {"ref": ref, "headSha": head},
+               "options": [{"letter": "a", "text": "Post it", "action": act}, {"letter": "b", "text": "Leave it"}]}
+        with (self.state / "decisions.jsonl").open("a") as f:
+            f.write(json.dumps(dict(row, **changes)) + "\n")
+
+    def test_it_waits_while_another_question_on_the_pr_is_open(self):
+        for name, changes in (("the same act", {}), ("the other act", dict(act="request-changes")),
+                              ("another lane's", {"from": "lane-two"}), ("a short commit", dict(head=HEAD[:7])),
+                              ("asked before the yes", dict(at="2025-12-31T00:00:00Z"))):
+            with self.subTest(name):
+                self.clear()
+                self.call("Q1")
+                self.open_call(**changes)
+                self.refused(APPROVE, "Q2 on this PR and commit is still open", "answered or closed first")
+        self.clear()
+        self.call("Q1", "request-changes")
+        self.open_call()
+        self.refused(CHANGES, "Q2 on this PR and commit is still open")
+
+    def test_it_waits_under_a_renamed_repos_old_and_new_name(self):
+        new = "example/new-name#1"
+        self.pr(HEAD, new)
+        for name in (PR, new):
+            with self.subTest(name):
+                self.clear()
+                self.call("Q1")
+                self.open_call(ref=name)
+                self.refused(APPROVE, "Q2 on this PR and commit is still open")
+
+    def test_the_yes_posts_once_the_other_question_is_closed(self):
+        self.call("Q1")
+        self.open_call()
+        self.refused(APPROVE, "Q2 on this PR and commit is still open")
+        self.clear()
+        self.call("Q1")
+        self.open_call(status="withdrawn")
+        self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)
+
+    def test_an_open_question_about_something_else_holds_nothing(self):
+        self.call("Q1")
+        self.open_call("Q2", ref="example/one#2")
+        self.open_call("Q3", head=OLD)
+        self.open_call("Q4", act="merge")
+        self.open_call("Q5", subject=None)
+        self.assertEqual(self.gh(*APPROVE), (0, 1), self.said)
+
+    def test_it_waits_for_a_question_the_doctor_left_open(self):
+        text = {"from": "lane-one", "question": "Post the review?", "at": "2026-01-01T12:00:00Z"}
+        later = "2026-01-02T00:00:00Z"
+        options = [{"letter": "a", "text": "Post it", "action": "approve"}, {"letter": "b", "text": "Leave it"}]
+        item = dict(text, id="Q900", short="review (mesh Q2)", options=options, subject={"ref": PR, "headSha": HEAD})
+        for name in ("open in the calls file", "open at the desk"):
+            with self.subTest(name):
+                self.clear()
+                self.call("Q1")
+                if name == "open at the desk":
+                    self.call("Q2", answer="b", answeredAt=later, line_changes={"at": later}, **text)
+                    desk = dict(item, status="open")
+                else:
+                    self.open_call(**text)
+                    desk = dict(item, status="answered", answer="b: Leave it", answeredAt=later)
+                    with (self.state / "decisions-log.jsonl").open("a") as f:
+                        f.write(json.dumps({"id": "Q900", "at": later, "asker": "lane-one", "verbatim": "b: Leave it",
+                                            "by": "DECIDE", "kind": "pick", "caller": "decide"}) + "\n")
+                goal = self.root / "desk.json"
+                goal.write_text(json.dumps({"goal": "desk", "phases": [{"id": "P1"}], "gates": {}, "done": [], "decisions": [],
+                                            "nextAction": "x", "openCalls": [desk]}))
+                env = dict(self.env, FLEET_DESK_GOAL=str(goal), FLEET_GOAL_BIN=str(ROOT / "bin" / "fleet-goal"))
+                del env["FLEET_NAME"]
+                p = subprocess.run([sys.executable, str(ROOT / "lib" / "fleet_decisions_doctor.py"), "--apply"], env=env,
+                                   text=True, capture_output=True, timeout=LIMIT)
+                rows = {r["id"]: r for r in self.lines("state/decisions.jsonl")}
+                self.assertEqual(rows["Q2"]["status"], "open", p.stdout + p.stderr)
+                self.refused(APPROVE, "Q2 on this PR and commit is still open")
+
     # ---- a yes that isn't one
     def test_no_yes_is_refused_without_asking_github(self):
         self.refused(APPROVE, "no recorded yes from the human to approve example/one#1", "decision_open", '"approve"')

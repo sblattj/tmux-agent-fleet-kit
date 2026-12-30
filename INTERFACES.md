@@ -4724,6 +4724,8 @@ the call to open.
   with `gh pr view` (20 s limit). A `commit_id` in the review has to be that head too.
 - Of several answers on the PR at that commit to calls that offer either act, one given elsewhere included, only the human's
   newest counts.
+- While any call that offers either act on the PR at that commit is still open, whichever lane asked it, the review is refused.
+  The refusal names that call; it has to be answered or closed first.
 - One yes covers one post (`pr-verdicts.jsonl`). It stays used when `gh` fails or its end was not seen, since the review can be
   posted all the same: look at the PR, and ask again if the review isn't there.
 - A calls file, answer log or `pr-verdicts.jsonl` that can't be read refuses the review and says so. So does one damaged line
