@@ -10315,7 +10315,11 @@ def _repeated_answer(did, delivery):
     """What the tool says when an answer the call already holds is given again: "answered" only if it is on record."""
     row = get_decision(did)
     check, receipt = check_answer(row), _current_delivery(row)
-    counted = bool(check.line and answer_signed(check.line, row))  # upkeep writes no second line beside this one
+    line, rev = check.line or {}, _revisions().current_rev(row)
+    # Upkeep writes no second line beside this one: the same test as in _recover_answer_logs.
+    counted = bool(line and not isinstance(line.get("deliveryId"), str) and line.get("verbatim") == row["answer"]
+                   and str(line.get("at") or "") >= row["answeredAt"] and line.get("answeredRev", rev) == rev
+                   and answer_signed(line, row))
     owed = check.wait or bool(not counted and receipt and not receipt.get("logged") and receipt_signed(row, receipt))
     sent = "; ".join(delivery.values()) or "no asker to deliver to"
     if check.ok:
@@ -10360,8 +10364,9 @@ def _answer_decision_locked(args, row, answer, caller):
                 if not recorded and asks_was_it_you(caller):  # this repeat is what puts the answer on record
                     queue_was_it_you(current, current, answer)
                 queue_decision_delivery(current, answer_sender(current["answerCaller"]), note, desk_relay=True)
-                if check.ok and check.line.get("id") == current["id"] and isinstance(check.line.get("deliveryId"), str):
-                    current["answerDelivery"]["key"] = check.line["deliveryId"]  # its line is there: write no second one
+                key = check.line.get("deliveryId") if check.ok and check.line.get("id") == current["id"] else None
+                if isinstance(key, str) and key.strip():
+                    current["answerDelivery"]["key"] = key  # its line is there: write no second one
             update_decision(row["id"], adopt)
             delivery = retry_decision_delivery(row["id"], record_log=True, locked=True) or {}
             flush_was_it_you(caller)

@@ -485,6 +485,33 @@ class JoinedAndRepeated(Base):
             self.assertTrue(mesh.get_decision(cid)["answerDelivery"]["logged"], cid)
             self.assertEqual(len([x for x in self.log_lines() if x["id"] == cid]), 1, cid)
 
+    def test_given_again_beside_a_line_that_does_not_fit(self):
+        """The log is busy, and the call has a signed line of something else: upkeep still writes the answer's own."""
+        early = "2026-12-20T10:00:00Z"
+        for name, odd, later in (("other words", {"verbatim": "no: drop"}, True), ("other version", {"answeredRev": 7}, True),
+                                 ("early, other kind", {"at": early, "kind": "own"}, True), ("other kind", {"kind": "own"}, False)):
+            with self.subTest(name):
+                cid, at = self.pair(join=False)[0], mesh.now()
+                relog(self.state, [dict(self.line(cid, at=at, caller="decide"), **odd)])
+                mesh.update_decision(cid, lambda r: (r.update(at="2026-12-19T10:00:00Z"), mesh.set_decision_answer(
+                    r, self.YES, {"via": "doctor", "givenAt": at, "answerKind": "pick", "answeredRev": 1}, stamp=at,
+                    recorded=True)))
+                with mock.patch.object(mesh, "_recover_answer_logs", side_effect=BlockingIOError(35, "busy")):
+                    text = self.repeat(cid)
+                self.assertIn("upkeep tries again" if later else "ask again in a new call", text)
+                self.upkeep()
+                self.assertEqual(self.check(cid).ok, later)
+
+    def test_two_lines_with_an_empty_id_are_two_answers(self):
+        for empty in ("", " "):
+            with self.subTest(repr(empty)):
+                ids, at = [self.pair(join=False)[0] for _ in range(2)], mesh.now()  # one lane asked both
+                relog(self.state, [self.line(cid, at=at, caller="decide", deliveryId=empty) for cid in ids])
+                for cid in ids:
+                    self.close(cid, at, via="doctor", givenAt=at)
+                    self.repeat(cid)
+                self.assertEqual([len(self.told(cid)) for cid in ids], [1, 1])
+
     def test_a_line_whose_id_is_not_text_is_no_key(self):
         cid, at = self.pair(join=False)[0], mesh.now()
         relog(self.state, [self.line(cid, at=at, caller="decide", deliveryId=7)])
