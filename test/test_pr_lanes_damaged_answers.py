@@ -29,6 +29,9 @@ class DamagedAnswers(unittest.TestCase):
                 "\n".join(map(json.dumps, (call, other))) + "\n", encoding="utf-8")
             (state / "decisions-log.jsonl").write_text(json.dumps(amendment) + "\n", encoding="utf-8")
             results = pr_lanes.pending_calls("example/widget#1", registry_row, pr_lanes.decision_rows())
+        for call in results:  # neither has a log line of its own, so a shown answer comes with a doubt
+            doubt = call.pop("doubt", "")
+            self.assertEqual("not on record" in doubt, call["status"] != "answer unavailable", call)
         self.assertEqual(results[1:], [{"id": "Q2", "status": "answered", "answer": "b: Wait"}])
         return results[0]
 
@@ -141,7 +144,7 @@ class AnswerHistory(unittest.TestCase):
                   [{"id": "Q1", "at": 5, "amend": True, "verbatim": "No, withdraw it"}])
 
         def owed(row):
-            row["answeredAt"] = "2026-01-01T00:03:00Z"
+            row.update(answeredAt="2026-01-01T00:03:00Z", answerCaller="decide")
             mesh.queue_decision_delivery(row, "DECIDE")
 
         for cid in ("Q1", "Q2"):

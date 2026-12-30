@@ -582,7 +582,7 @@ fleet decisions topic <id> NAME|-        (#859) sets, changes or clears (`-`) a 
                                          to its TTL; snoozing a snoozed call moves its time
 fleet decisions upkeep                   one pass without WATCH: stale and recheck notices to DECIDE, then answers still owed (#445).
                                          Prints the counts as one JSON line; exit 1 when a step failed (`upkeepErrors`)
-fleet decisions ask "<q>" [--options a,b] [--allow ...] [--wait] [--timeout 30m] [--new]   exit 0 picked, 1 refused/own/changes, 2 no answer
+fleet decisions ask "<q>" [--options a,b] [--allow ...] [--wait] [--timeout 30m] [--new]   exit 0 picked, 1 refused/own/changes, 2 no answer, or none that counts yet
 fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>   confirm needs a prior "choose B"
                                          the request to ROUTE reads "[DECISIONS UI] refresh all (started by: ORIGIN): ...",
                                          ORIGIN the TUI r key, the page's Refresh button, or the command and the lane

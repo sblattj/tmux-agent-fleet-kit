@@ -1154,6 +1154,181 @@ print("LOOKS", looks[0])""", call)
                 if how == "desk copy without a date":
                     self.assertIn("answer of an unknown date,", self.inbox("DECIDE", "NOT-STARTED ")[0])
 
+    def rebuilt(self, call, answer=YES, lost=False):
+        """The call's saved row loses its answer, or is lost, and the doctor takes it from the desk's copy again."""
+        path = self.state / "desk.goal.json"
+        goal = json.loads(path.read_text())
+        for item in goal["openCalls"]:
+            if item["id"] == call:
+                item.update(status="answered", answer=answer, answeredAt="2026-01-02T03:04:05Z")
+        path.write_text(json.dumps(goal))
+        self.edit_store(lambda r: [r.pop(k, None) for k in ("answer", "answeredAt", "answerKind", "answerCaller", "via",
+                        "answerDelivery")] and (False if lost else r.update(status="open")) if r["id"] == call else None)
+        self.later()
+        self.run_(FLEET, "decisions", "doctor", "--apply")
+        row = self.row()
+        self.assertEqual((row["status"], row["answer"], row.get("via")), ("answered", answer, None if lost else "doctor"))
+
+    def lines(self, change):
+        """Edit the decisions log: `change` gets the list of its lines."""
+        path = self.state / "decisions-log.jsonl"
+        rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+        change(rows)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def counts(self, call):
+        return self.py("print(m.check_answer(m.get_decision(sys.argv[1])).ok)", call).strip() == "True"
+
+    def test_a_repaired_yes_is_told_once_and_the_line_is_true(self):
+        for case in ("emptied", "lost", "killed"):
+            with self.subTest(case=case):
+                call, = self.calls(1)
+                self.yes(call)
+                self.rebuilt(call, lost=case == "lost")
+                if case == "killed":
+                    self.killed_after_task(line="NOT-STARTED ")
+                self.forward(3)
+                self.assertEqual((self.sent(), self.not_started(), self.counts(call)), ([], [call], False))
+                line, = self.inbox("DECIDE", "NOT-STARTED ")
+                for words in ("the answer of 2026-01-02,", json.dumps(YES), "is on record as the human's",
+                              "saved copy was repaired", "Nothing was sent or started", "have it answered again"):
+                    self.assertIn(words, line)
+                self.assertNotIn("never reached ROUTE", line)
+                self.assertEqual(json.loads(self.run_(FLEET, "decisions", "forward").stdout), [])
+
+    def test_a_repaired_yes_whose_task_went_is_not_settled_and_a_later_stop_is_heard(self):
+        for how in ("page", "desk", "not marked"):
+            for lost in (False, True):
+                with self.subTest(how=how, lost=lost):
+                    call, = self.calls(1)
+                    if how == "page":
+                        self.pick()
+                    else:
+                        self.yes(call)
+                        self.forward() if how == "desk" else self.killed_after_task()
+                    self.assertEqual(self.sent(), [call])
+                    self.rebuilt(call, lost=lost)
+                    self.forward(2)
+                    self.assertEqual((self.sent(), self.not_started()), ([call], []))
+                    self.assertIn("isn't recorded as the desk's", self.run_(FLEET, "decisions", "forward").stdout)
+                    self.change(call)
+                    self.forward(2)
+                    self.assertEqual((self.sent(), self.not_started()), ([call], []))
+                    self.assertTrue(self.held_calls() or self.inbox("ROUTE", "ANSWER-AMENDED "))
+
+    def test_a_repaired_yes_is_not_settled_when_anything_was_started(self):
+        def joined(call, inbox):
+            self.meta(lambda kept: kept[call].update(probeId="probe-1"))
+
+        def damaged(call, inbox):
+            inbox.write_text('{"id": "task:%s:x", "text": "TASK a' % call + "\n")
+
+        def other_name(call, inbox):
+            inbox.with_name("ROUTE-2.jsonl").write_text(json.dumps({"id": "m1", "text": 'TASK e r "two\nlines" u by human:' + call}))
+
+        def opened_by_a_probe(call, inbox):  # the probe that opened the call is no sign either
+            self.meta(lambda kept: kept[call].update(kind="probe", probeId="probe-1"))
+
+        def longer_id(call, inbox):  # another call's TASK is no sign
+            inbox.write_text(json.dumps({"id": "task:%s9:x" % call, "text": 'TASK e r "x" u by human:%s9' % call}) + "\n")
+
+        for sign in (joined, damaged, other_name, opened_by_a_probe, longer_id):
+            with self.subTest(sign=sign.__name__):
+                calls = self.calls(2 if sign is joined else 1)
+                self.yes(calls[0])
+                self.rebuilt(calls[0])
+                sign(calls[-1], self.state / "inbox/ROUTE.jsonl")
+                self.forward(2)
+                told = self.not_started()
+                self.assertEqual(calls[0] in told, sign in (opened_by_a_probe, longer_id), told)
+
+    def test_a_repaired_probe_that_started_says_nothing_untrue(self):
+        for lost, marked in ((False, True), (True, True), (False, False), (True, False)):
+            with self.subTest(lost=lost, marked=marked):
+                call, = self.calls(1)
+                options = [o if isinstance(o, str) else o["text"] for o in self.row()["options"]]
+                n = next(i for i, o in enumerate(options) if re.sub(r"^[a-z]: ", "", o).startswith("probe"))
+                words = "abcdef"[n] + ": " + re.sub(r"^[a-z]: ", "", options[n])
+                self.py("m.t_decision_answer({'id': sys.argv[1], 'answer': sys.argv[2], 'rev': 1})", call, words)
+                if marked:
+                    self.forward()
+                else:  # the run dies once the probe is started, before anything is marked
+                    self.killed_after_task("start = d._start_probe\ndef dies_after(*a):\n    start(*a)\n    os._exit(9)\n"
+                                           "d._start_probe = dies_after\nd.forward_answered()")
+                self.assertEqual(len(self.inbox("ROUTE", "PROBE-REQUEST ")), 1)
+                self.rebuilt(call, words, lost=lost)
+                self.forward(2)
+                self.assertEqual((self.not_started(), len(self.inbox("ROUTE", "PROBE-REQUEST "))), ([], 1))
+
+    def test_a_repaired_no_is_settled_without_a_word(self):
+        call, = self.calls(1)
+        no = "c: no: drop"
+        self.py("m.t_decision_answer({'id': sys.argv[1], 'answer': sys.argv[2], 'rev': 1})", call, no)
+        self.rebuilt(call, no)
+        self.forward()
+        self.assertEqual((self.sent(), self.not_started()), ([], []))
+        self.assertEqual(json.loads(self.run_(FLEET, "decisions", "forward").stdout), [])
+
+    def test_a_repaired_yes_needs_the_newest_line_signed_and_in_its_words(self):
+        def unsigned(rows):
+            rows[-1].update(by="", caller=None)
+
+        def newer_unsigned(rows):
+            rows.append(dict(rows[-1], by="lane-x", caller=None, deliveryId="another"))
+
+        def other_words(rows):
+            rows[-1]["verbatim"] = "b: yes: something else"
+
+        def another_call(rows):
+            rows[-1]["id"] = "Q999"
+
+        def newer_under_an_old_id(rows):
+            self.edit_store(lambda r: r.update(aliases=["Q77"]))
+            rows.append(dict(rows[-1], id="Q77", verbatim="c: no: drop", deliveryId="another"))  # same second
+
+        for change in (unsigned, newer_unsigned, other_words, another_call, newer_under_an_old_id, None):
+            with self.subTest(change=change.__name__ if change else "asked again since"):
+                call, = self.calls(1)
+                self.yes(call)
+                self.rebuilt(call)
+                if change:
+                    self.lines(change)
+                else:
+                    self.edit_store(lambda r: r.update(earlierAnswers=[
+                        {"answer": YES, "answeredAt": "2026-01-01T00:00:00Z", "reopenedAt": "2099-01-01T00:00:00Z"}]))
+                self.forward()
+                self.assertEqual((self.sent(), self.not_started(), self.counts(call)), ([], [], False))
+                self.assertIn("isn't recorded as the desk's", self.run_(FLEET, "decisions", "forward").stdout)
+
+    def test_a_repaired_yes_starts_nothing_when_things_change_under_it(self):
+        changes = {
+            "call": "m.update_decision(call, lambda r: m.reopen_decision(r))",
+            "call changed": "m.update_decision(call, lambda r: r.update(answer='b: yes: something else'))",
+            "desk copy": "p = m.os.path.join(m.state_dir(), 'desk.goal.json'); t = open(p).read(); "
+                         "open(p, 'w').write(t.replace(sys.argv[2], 'something else'))",
+            "log": "p = m.os.path.join(m.state_dir(), 'decisions-log.jsonl'); r = json.loads(open(p).readlines()[-1]); "
+                   "open(p, 'a').write(json.dumps(dict(r, takenBack=True)) + chr(10))",
+            "log gone": "m.os.unlink(m.os.path.join(m.state_dir(), 'decisions-log.jsonl'))"}
+        for what, change in changes.items():
+            for when in ("_rebuilt_answer", "_mark_settled"):  # after the check; between telling and settling
+                with self.subTest(what=what, when=when):
+                    call, = self.calls(1)
+                    self.yes(call)
+                    self.rebuilt(call)
+                    self.py("call, real, seen = sys.argv[1], d.%s, []\n"
+                            "def wrapped(*a, **k):\n"
+                            "    if seen: return real(*a, **k)\n"
+                            "    seen.append(1)\n"
+                            "    out = real(*a, **k) if %r == '_rebuilt_answer' else None\n"
+                            "    %s\n"
+                            "    return real(*a, **k) if out is None else out\n"
+                            "d.%s = wrapped\n"
+                            "d.forward_answered()\n"
+                            "assert seen" % (when, when, change, when), call, YES)
+                    self.assertEqual((self.sent(), self.not_started()), ([], [call]))
+                    self.forward(3)
+                    self.assertEqual((self.sent(), self.not_started()[:1], self.counts(call)), ([], [call], False))
+
     def test_t19_a_start_dated_ahead_refuses_no_new_yes(self):
         call, = self.calls(1)
         path = self.state / "decide/answer-rule.json"

@@ -580,7 +580,12 @@ class Readers(Base):
         self.assertFalse(mesh.answer_signed(dict(human, kind=KIND), {"answerCaller": "fleet-pane"}))
 
     def test_an_answer_from_the_page_needs_a_known_kind_and_status_too(self):
-        row = {"id": "Q7", "via": "ui", "answerKind": "pick", "status": "answered"}
+        row = {"id": "Q7", "via": "ui", "answerKind": "pick", "status": "answered", "answer": "a", "answeredAt": self.AT,
+               "answerCaller": "decide"}
+        self.assertFalse(watch_repos._authentic(row)[0], "no line in the decisions log")
+        with open(mesh.decisions_log_path(), "w") as f:
+            f.write(json.dumps({"id": "Q7", "at": self.AT, "verbatim": "a", "by": "DECISIONS", "caller": "decide",
+                                "kind": "pick", "via": "ui"}) + "\n")
         self.assertTrue(watch_repos._authentic(row)[0], "control")
         for change in ({"status": KIND}, {"answerKind": KIND}, {"answerKind": "Pick"}, {"status": "open"}):
             with self.subTest(change):

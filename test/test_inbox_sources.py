@@ -1175,6 +1175,27 @@ class AskTest(Base):
         self.assertEqual((self.log()[-1]["by"], self.log()[-1]["how"], self.log()[-1]["callId"]),
                          (self.py("print(mesh.desk_name())").strip(), "call", rows[0]["id"]))
 
+    def test_the_answers_log_line_decides(self):
+        """An answer waits for its line in the decisions log, and without one nothing is read."""
+        from answer_log_tools import relog, unlog
+        cid = self.ask()[0]["id"]
+        self.answer(cid, "a")
+        lines = unlog(self.state, cid, late=True)
+        self.assertEqual(len(self.ask()), 1)
+        self.assertFalse(self.ran())
+        relog(self.state, lines)
+        unlog(self.state, cid)
+        self.assertEqual(len(self.ask()), 2, "asked again")
+        self.assertFalse(self.ran())
+        cid = self.calls()[1]["id"]  # the same for an answer picked on the page
+        self.py("import fleet_decisions as D; D.pick(sys.argv[1], option='a')", cid)
+        unlog(self.state, cid)
+        rows = self.ask()
+        self.assertEqual(len(rows), 3, "asked again")
+        self.assertFalse(self.ran())
+        self.answer(rows[2]["id"], "a")
+        self.assertEqual(len(self.ids(self.poll())), 3)
+
     def test_pick_by_number_uses_the_rows_of_the_call(self):
         rows = self.ask()
         self.assertRegex(rows[0]["question"], r"\+2 [^;]*Bob Example")

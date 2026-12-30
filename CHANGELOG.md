@@ -19,6 +19,7 @@
   - `fleet ls` shows which keys a lane got. `fleet keys` lists the names, `fleet keys need NAME` tells a script's user in one line which key is missing, and `fleet keys ask NAME --why TEXT` asks for one.
   - Without the table, or with `mode = "off"`, nothing changes. A session can still load the keys file by hand, so this makes a leak less likely and is not a wall.
   - Tested with the real Claude Code, Codex and OpenCode. Kiro and agy were tested with stand-ins only.
+- `fleet decisions overtaken Q12 --rule "<rule>" [--option a]`: DECIDE closes a call under a standing rule of yours. The call keeps the rule and the option it went by, never counts as your pick and sends no task. When the rule is one of your earlier answers, name it (`--rule Q8`): it must be on record as yours.
 
 ### Changed
 
@@ -41,6 +42,11 @@
   - On made-up data (26 live Claude lanes, 1,650 roster rows, 200 project folders, 4 MB transcripts) an idle pass takes 0.13 to 0.17 s of CPU instead of 2.9 to 3.2 s, counting the programs it starts, and starts 3 programs instead of 131.
 - `test/test_privacy.sh` says `SKIPPED` when `FLEET_PRIVACY_TERMS` is not set or there is no local term list, where it said `PASS` (refs #1209).
 - The stub CLIs of the tests write down only the variables a test asks for, not the whole environment (refs #1209).
+- Everything in the kit that acts on your answer to a call now uses one check: the answer's own line in the decisions log. That is the watched repos, the PR repos, the inbox sources, the account routing, the task a yes sends to ROUTE, joined calls, `fleet decisions ask` and the two outbox questions about a send.
+  - Every way to answer still counts: at the desk, on the page, in the pane, on the command line, in your own words, changed later, through a joined call, and an older kit's answers when their log line is signed in the desk's name.
+  - An answer whose log line isn't written yet is looked at again at the next run. If the line is missing, nothing is changed or sent, and one line says why. The watched repos, PR repos and inbox sources then ask again.
+  - `decision_find` and a follow-up call say so when the earlier answer isn't on record as yours.
+- `fleet mesh decision append` opens a call and nothing else. A field it doesn't take is refused by name, and nothing is written.
 
 ### Fixed
 

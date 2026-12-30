@@ -662,7 +662,10 @@ def pending_calls(key, row, rows, prs=None, *, include_answers=True):
             out.append({"id": r["id"], "status": "answer unavailable", "answer": None})
             continue
         status = "amended" if current.get("answerAmendment") else current.get("status")
-        out.append({"id": r["id"], "status": status, "answer": current.get("answer")})
+        doubt = _mesh().not_on_record(r)
+        if doubt and not doubt.startswith("not on record yet"):
+            doubt += ", then run fleet pr-lanes settle for this one"
+        out.append({"id": r["id"], "status": status, "answer": current.get("answer"), **({"doubt": doubt} if doubt else {})})
     out += [{"id": c, "status": "not in the decisions store", "answer": None} for c in sorted(listed - seen - settled)]
     return out
 
@@ -1362,6 +1365,9 @@ def row_wait(k, row, calls, prs, held=()):
         unavailable = [c["id"] for c in mine if c["status"] == "answer unavailable"]
         if unavailable:
             return None, "%s of %s: answer log unavailable; recheck before settling" % (", ".join(unavailable), k)
+        doubt = next((c for c in mine if c.get("doubt")), None)
+        if doubt:
+            return None, "%s of %s is closed and %s" % (doubt["id"], k, doubt["doubt"])
         if any(c["status"] == "amended" for c in mine):
             return None, "%s of %s is closed: recheck the current answers before settling" % (", ".join(left), k)
         return None, "%s of %s is closed: recheck it, act on an answer, then run fleet pr-lanes settle" % (", ".join(left), k)
@@ -1521,7 +1527,9 @@ def lines(f):
                                     for x in ("branch", "remoteHead", "unpushed", "uncommitted", "worktree")))
     for c in f["calls"]:
         detail = ": %s" % json.dumps(c["answer"]) if c["status"] in ("answered", "amended") else ""
-        if c["status"] == "answered":
+        if c.get("doubt"):
+            detail += " (%s)" % c["doubt"]
+        elif c["status"] == "answered":
             detail += " (recheck, act, then settle)"
         out.append("  call %s %s%s" % (c["id"], c["status"], detail))
     out.append("  grant: %s" % f["grant"])

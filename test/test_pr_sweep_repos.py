@@ -170,6 +170,28 @@ class TestSuggestAndAsk(Base):
         R.reconcile(self.st, None, seen)
         self.assertEqual(len(self.calls()), 1)  # nothing new to offer
 
+    def test_the_answers_log_line_decides(self):
+        """An answer waits for its line in the decisions log, and without one it changes nothing."""
+        import fleet_mesh as mesh
+        from answer_log_tools import relog, unlog
+        self.write_watch({"hosts": [{"kind": "github"}], "repos": []})
+        os.environ["FLEET_NAME"] = "WATCH"
+        R.reconcile(self.st, None, ["acme/gadget"])
+        cid = self.calls()[0]["id"]
+        self.answer_as(mesh.desk_name(), cid, "a")
+        os.environ["FLEET_NAME"] = "WATCH"
+        lines = unlog(self.st, cid, late=True)
+        R.reconcile(self.st, None, ["acme/gadget"])
+        self.assertEqual((self.block()["repos"], len(self.calls())), ([], 1))
+        relog(self.st, lines)
+        lines = unlog(self.st, cid)
+        self.assertIn("doesn't count", R.reconcile(self.st, None, ["acme/gadget"]))
+        self.assertEqual((self.block()["repos"], len(self.calls())), ([], 2))  # asked again
+        self.answer_as(mesh.desk_name(), self.calls()[1]["id"], "a")
+        os.environ["FLEET_NAME"] = "WATCH"
+        R.reconcile(self.st, None, ["acme/gadget"])
+        self.assertEqual(self.block()["repos"], ["acme/gadget"])
+
     def test_an_answer_not_from_the_desk_writes_nothing(self):
         self.write_watch({"hosts": [{"kind": "github"}], "repos": ["acme/widget"]})
         os.environ["FLEET_NAME"] = "WATCH"

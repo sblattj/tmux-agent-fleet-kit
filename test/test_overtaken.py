@@ -19,6 +19,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "test"))
 from no_host_tick import no_host_tick  # noqa: E402
+from answer_log_tools import relog, unlog  # noqa: E402
 
 
 def _load(name, path):
@@ -313,6 +314,59 @@ class TestNeverApproval(OvertakenBase):
         self.assertNotEqual(self.fleet("learn", "Q2", env=AS_DESK).returncode, 0)
         self.assertEqual(json.loads(self.fleet("forward", env=AS_DESK).stdout), [])
         self.assertNotEqual(self.fleet("retry", "Q2", env=AS_DESK).returncode, 0)
+
+
+class TestUnderARule(OvertakenBase):
+    """DECIDE closes a call under a standing rule of the human's: its own mark, never the human's pick."""
+
+    def under(self, cid, *args, env=None):
+        return self.fleet("overtaken", cid, *args, env=AS_DESK if env is None else env)
+
+    def ids(self):
+        return [k for k, r in self.rows().items() if r["status"] == "open"][:2]
+
+    def test_the_row_keeps_the_rule_and_is_no_answer(self):
+        yes, cid = self.ids()
+        self.assertEqual(self.fleet("pick", yes, "a", env={"FLEET_NAME": "", "FLEET_ROLE": ""}).returncode, 0)
+        before = self.log_lines()
+        p = self.under(cid, "--rule", yes, "--option", "a")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        row = self.rows()[cid]
+        self.assertEqual(row["closedByRule"], {"rule": yes, "answers": [yes], "option": "a"})
+        self.assert_overtaken(cid, why="DECIDE went by a standing rule, %s, option a" % yes)
+        self.assertEqual(self.log_lines(), before)
+        self.assertFalse(mesh.check_answer(row).ok)
+
+    def test_the_answer_it_names_must_be_on_record_however_it_is_written(self):
+        yes, cid = self.ids()
+        self.assertEqual(self.fleet("pick", yes, "a", env={"FLEET_NAME": "", "FLEET_ROLE": ""}).returncode, 0)
+        lines = unlog(self.state, yes)
+        for name in (yes, yes.lower(), "ok_" + yes, "as in #%s." % yes.lower(), yes + "a", yes + "b wins",
+                     "Q " + yes[1:], "Q-" + yes[1:], "Q. " + yes[1:], "Q(%s)" % yes[1:], "7" + yes):
+            with self.subTest(name):
+                p = self.under(cid, "--rule", name)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("nothing was closed", p.stderr)
+                self.assertEqual(self.rows()[cid]["status"], "open")
+        relog(self.state, lines)
+        self.assertEqual(self.under(cid, "--rule", yes.lower()).returncode, 0)
+        self.assertEqual(self.rows()[cid]["closedByRule"]["answers"], [yes])
+
+    def test_a_rule_in_words(self):
+        cid = self.ids()[0]
+        self.assertEqual(self.under(cid, "--rule", "small fixes go ahead").returncode, 0)
+        self.assertEqual(self.rows()[cid]["closedByRule"], {"rule": "small fixes go ahead"})
+
+    def test_refused_and_nothing_closed(self):
+        other, cid = self.ids()
+        for args in (("--rule", other), ("--rule", "Q999"), ("--rule", cid), ("--rule", ""), ("--rule", "ok", "--option", "z"),
+                     ("--option", "a"), ("--rule", "ok", "--reason", "x")):
+            with self.subTest(args):
+                self.assertNotEqual(self.under(cid, *args).returncode, 0)
+                self.assertEqual(self.rows()[cid]["status"], "open")
+        lane = {"FLEET_NAME": "lane-a", "FLEET_ROLE": "worker"}
+        self.assertEqual(self.under(cid, "--rule", "ok", env=lane).returncode, 4)
+        self.assertEqual(self.rows()[cid]["status"], "open")
 
 
 class TestMoreDoors(OvertakenBase):

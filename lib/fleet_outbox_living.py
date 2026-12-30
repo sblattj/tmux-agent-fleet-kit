@@ -1665,6 +1665,12 @@ def apply_answer(st, waiting, this, q):
     elif row is None:
         q["asked"] = False  # the call is gone from the decisions file, or its answer was changed: ask it again
     elif status == "answered":
+        check = mesh().check_answer(row)
+        if not check.ok:
+            if not check.wait:
+                print("WARN %s: its answer doesn't count, %s; %s stays unclear" % (row["id"], check.why, q["id"]))
+                q["done"] = True
+            return
         row = mesh().effective_answer_row(row)
         answer = None if row.get("answerAmendment") else plain_answer(row)
         if answer:

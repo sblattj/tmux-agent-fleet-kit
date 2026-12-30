@@ -401,21 +401,22 @@ class OldId(Base):
             json.dump(rec, f)
         p = self.sh(["/bin/sh", "-c", 'exec "$1" "$2" decision append < "$3"', "sh", sys.executable,
                      os.path.join(ROOT, "lib", "fleet_mesh.py"), path])
-        self.assertEqual(p.returncode, 0, p.stderr)
-        return p.stdout.strip()
+        return p
 
     def test_a_lane_cannot_backdate_a_call_to_before_an_old_answer(self):
         options = self.rows()["Q2"]["options"]
-        for extra in ({}, {"appendedAt": "2026-12-19T10:00:00Z"}):
-            with self.subTest(extra):
-                self.fresh()
-                self.edit_desk("Q2", id="Q900", question="May I tidy the branch? (mesh Q50)", options=options,
-                               status="answered", answer=SAID, answeredAt=AT)
-                self.log(self.line())
-                self.append(id="Q50", question="May I tidy the branch? (mesh Q50)", options=options,
-                            at="2026-12-19T10:00:00Z", **{"from": "lane-a"}, **extra)
-                doctor.apply()
-                self.assertFalse(watch_repos._authentic(mesh.get_decision("Q50"))[0])
+        self.edit_desk("Q2", id="Q900", question="May I tidy the branch? (mesh Q50)", options=options,
+                       status="answered", answer=SAID, answeredAt=AT)
+        self.log(self.line())
+        call = {"id": "Q50", "question": "May I tidy the branch? (mesh Q50)", "options": options,
+                "at": "2026-12-19T10:00:00Z", "from": "lane-a"}
+        refused = self.append(**call, appendedAt="2026-12-19T10:00:00Z")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("appendedAt", refused.stderr)
+        opened = self.append(**call)
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        doctor.apply()
+        self.assertFalse(watch_repos._authentic(mesh.get_decision("Q50"))[0])
 
     def test_a_row_that_does_not_say_when_it_was_added_never_counts(self):
         """An older kit keeps only the time the caller gave."""
@@ -466,11 +467,12 @@ class OldId(Base):
         self.log(self.line(id="Q800"))
         claim = {"from": "lane-a", "question": OTHER, "status": "answered", "answer": SAID, "at": "2026-12-19T10:00:00Z",
                  "answeredAt": AT, "aliases": ["Q800"], "sameCallIds": ["Q800"]}
-        cid = mesh.append_decision(dict(claim))["id"]
+        with self.assertRaises(mesh.Refused):
+            mesh.append_decision(dict(claim))
+        cid = mesh.append_decision({k: v for k, v in claim.items() if k not in ("answer", "answeredAt", "status")})["id"]
+        self.edit_row(cid, status="answered", answer=SAID, answeredAt=AT)
         self.assertFalse(watch_repos._authentic(mesh.get_decision(cid))[0])
         self.assertIsNone(mesh.old_id_answer_line(mesh.get_decision(cid)))
-        self.assertTrue(mesh.old_id_answer_line(dict(claim, id=cid, appendedAt=claim["at"])),
-                        "append must be what refuses it")
 
     def test_a_task_call_answered_under_the_old_id_is_taken_as_the_desks(self):
         self.renamed()

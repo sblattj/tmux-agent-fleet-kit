@@ -369,6 +369,29 @@ class TestCalls(RoutingBase):
         told = [t for t in self.texts(self.a, "ROUTE") if t.startswith("ACCOUNT-ROUTE owner")]
         self.assertEqual((len(told), len(self.questions())), (1, 3))
 
+    def test_the_answers_log_line_decides(self):
+        """An answer waits for its line in the decisions log, and without one ROUTE is told nothing."""
+        from answer_log_tools import relog, unlog
+        told = lambda: [t for t in self.texts(self.a, "ROUTE") if t.startswith("ACCOUNT-ROUTE owner")]  # noqa: E731
+        for late in (True, False):
+            with self.subTest(late=late):
+                self.tearDown()
+                self.setUp()
+                self.claim()
+                self.write_call(NOBODY, live.turn(0, 1, "Who owns this"))
+                self.watch()
+                question, = self.questions()
+                with self.at(self.a):
+                    os.environ.update(FLEET_NAME=mesh.desk_name(), FLEET_ROLE="decide")
+                    mesh.t_decision_answer({"id": question["id"], "answer": "b"})
+                lines = unlog(self.a.state, question["id"], late=late)
+                self.watch()
+                self.assertEqual(told(), [])
+                relog(self.a.state, lines)
+                self.watch()
+                self.watch()
+                self.assertEqual(len(told()), 1 if late else 0)
+
     def routing_cli(self, *args, fleet=None, **env):
         run = subprocess.run([live.COMMAND[0], "inbox", "routing", *args], text=True, capture_output=True, timeout=30,
                              env=dict(self.cli_env(fleet or self.a), **env))
