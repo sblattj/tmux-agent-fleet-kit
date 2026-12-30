@@ -16,7 +16,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "test"))
-from lane_env import run_as_person  # noqa: E402
+from lane_env import run_as_person, without_note  # noqa: E402
 
 run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 LIB = os.path.join(ROOT, "lib")
@@ -340,7 +340,7 @@ class Wired(unittest.TestCase):
         self.assertEqual(self.rows()[0]["answeredRev"], 2)
         self.assertNotIn("warning", self.log_lines()[-1])
         self.assertEqual(self.log_lines()[-1]["answeredRev"], 2)
-        self.assertIn("[answer Q1] (given without a terminal) a: cap at 3", self.inbox("lane-a"))
+        self.assertIn("[answer Q1] a: cap at 3", [without_note(text) for text in self.inbox("lane-a")])
 
     def test_revise_after_answer_is_refused(self):
         self.desk_answer({"id": "Q1", "answer": "a"})

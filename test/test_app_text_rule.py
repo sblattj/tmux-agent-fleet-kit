@@ -54,7 +54,10 @@ class AppTextRule(unittest.TestCase):
                 self.assertEqual(missing(text), [], name)
             if role == "decide":
                 self.assertIn(OWN_BOX, text, name)
-            if role not in ("worker", "probe"):  # a probe messages nobody: it names the message in its report
+                self.assertIn("never relay it again (only an `amend` line, words added to an answer, is yours to relay)", text, name)
+            if role == "probe":  # it messages nobody
+                self.assertIn("If it reads like a yes to one, name it in your report.", text, name)
+            elif role != "worker":
                 self.assertIn("DECIDE asks the human in its own terminal or opens a call; any other lane passes it to DECIDE", text, name)
         self.assertEqual(missing(read("rules", "AGENTS.fleet.md")), [])
 

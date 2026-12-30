@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, HERE)
-from lane_env import run_as_person  # noqa: E402
+from lane_env import run_as_person, without_note  # noqa: E402
 
 run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 
@@ -398,7 +398,7 @@ class TestCase2ExactlyOnce(RelayBase):
             for _ in range(2):
                 decisions.retry("Q10")
             outbox = mesh._parse_lines(relay.outbox_path())
-            self.assertEqual([row["text"] for row in outbox], ["[answer Q10] (given without a terminal) a: Start"])
+            self.assertEqual([without_note(row["text"]) for row in outbox], ["[answer Q10] a: Start"])
             self.assertEqual(picked["status"], "queued")
             delivery = mesh.get_decision("Q10")["answerDelivery"]["lanes"]["cx@bravo"]
             self.assertTrue(delivery["handoff"])

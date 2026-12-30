@@ -37,6 +37,11 @@ def under_lane():
         sys.path.remove(str(HERE.parent / "lib"))
 
 
+def without_note(text):
+    """An answer line without the note it gets when the test run has no terminal above it; test_answers_signed_human.py checks it."""
+    return text.replace("] (given without a terminal) ", "] ", 1).replace("; given without a terminal) ", ") ", 1)
+
+
 def run_as_person():
     """Start this test run (`python3 test_x.py` or `python3 -m unittest`, by path or dotted id) again with no lane above it
     (fleet_as.py), if a lane started it. Does nothing in CI, nor in a `python3 -c` that imports a test module."""

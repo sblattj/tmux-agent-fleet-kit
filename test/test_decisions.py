@@ -17,7 +17,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "test"))
-from lane_env import run_as_person  # noqa: E402
+from lane_env import run_as_person, without_note  # noqa: E402
 
 run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 FLEET = os.path.join(ROOT, "bin", "fleet")
@@ -107,11 +107,6 @@ def _restore_fixture(snap, state):
         os.chmod(p, mode)
     for rel in sorted(snap["dirs"], reverse=True):
         os.chmod(os.path.join(state, rel), snap["dirs"][rel])
-
-
-def without_note(text):
-    """An answer line without the note a pick here gets for having no terminal; test_answers_signed_human.py checks it."""
-    return text.replace("] (given without a terminal) ", "] ", 1).replace("; given without a terminal) ", ") ", 1)
 
 
 class Base(unittest.TestCase):
