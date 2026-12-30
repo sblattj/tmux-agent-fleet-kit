@@ -45,7 +45,9 @@ WARN, not a stop: macsub's own watcher is on (it can swap at its own point, ofte
 Unread accounts: `macsub usage --json` exits 2, with the whole list, when any one account could not be read live (its
 entry carries `error`, and cached numbers if macsub has some); such a reading is used. That account's numbers are
 dropped: it is never a target and never counts as empty or full, and neither is one with no numbers or numbers older
-than the stale bound. With no numbers for the active account nothing starts. An expired sign-in (invalid_grant, or a
+than the stale bound. With no numbers for the active account nothing starts, and a drain waits for them (up to its bound).
+A reading with a passing failure in it is not reused from the cache. A target whose token did not refresh is left out
+until it reads live again. `run` takes the tick's hooks lock. An expired sign-in (invalid_grant, or a
 401 from the usage endpoint) or a target whose token does not refresh is one `fleet auth ask` per account (asked.json),
 asked again only after that account worked in between; dry-run asks nothing. Any other exit code, or output that is not
 the whole JSON, is a failed read (read.json keeps why until a read works).
@@ -253,7 +255,8 @@ def reading(t=None, usage_file=None, fresh=False):
         return (r, "") if r else (None, "%s is not macsub usage JSON" % usage_file)
     cache = os.path.join(_state_dir(), "usage.json")
     c = _read_json(cache, {})
-    if not fresh and c.get("accounts") and t - float(c.get("at") or 0) < READ_EVERY:
+    if not fresh and c.get("accounts") and t - float(c.get("at") or 0) < READ_EVERY and not any(
+            a.get("bad") == "unread" for a in c["accounts"].values()):  # a passing failure: read again
         return c, ""
     rc, out = _macsub(["usage", "--json"])
     r, why = None, ""
@@ -291,25 +294,27 @@ def unusable(a, t):
     return ""
 
 
-def _skipped(r):
-    """"name: why; ..." for every account but the active one that can't be a target because it can't be read."""
+def _skipped(r, stuck=()):
+    """"name: why; ..." for every account but the active one that can't be a target because it can't be used."""
     t = float(r.get("at") or now())
-    rows = [(n, unusable(a, t)) for n, a in sorted(r["accounts"].items()) if n != r.get("active")]
+    rows = [(n, unusable(a, t) or ("its token did not refresh, AUTH was asked" if n in stuck else ""))
+            for n, a in sorted(r["accounts"].items()) if n != r.get("active")]
     return "; ".join("%s: %s" % (n, w) for n, w in rows if w)
 
 
-def no_swap(r, at):
+def no_swap(r, at, stuck=()):
     """One line on what the accounts keep the rollover from doing, or "" when nothing does."""
     if not r or not r.get("active"):
         return "no swap: no active account in the reading" if r else ""
     active = r["accounts"].get(r["active"]) or {}
     why = unusable(active, float(r.get("at") or now()))
+    skipped = _skipped(r, stuck)
     if why:
         return "no swap: no numbers for the active account %s (%s)%s" % (
-            r["active"], why, "; " + _skipped(r) if _skipped(r) else "")
-    if pick(r, at)[0] is None and _skipped(r):
-        return "no spare account is usable: %s" % _skipped(r)
-    return "not a swap target: %s" % _skipped(r) if _skipped(r) else ""
+            r["active"], why, "; " + skipped if skipped else "")
+    if not skipped:
+        return ""
+    return "%s: %s" % ("no spare account is usable" if pick(r, at, stuck)[0] is None else "not a swap target", skipped)
 
 
 # ---- asking AUTH -----------------------------------------------------------------------------------------------
@@ -329,30 +334,54 @@ def _asked(change):
 
 def ask_signin(name, by, what, t):
     """One `fleet auth ask` for account `name` until it has worked again. by "read": its sign-in expired, and a live
-    read ends that; "refresh": its token did not refresh while its usage may still read, so only a refresh ends it."""
+    read after the ask ends that. by "refresh": its token did not refresh; only a refresh that works ends it (a failing
+    one must not ask again every time its usage reads), but it is tried again after a live read ("live")."""
     def change(d):
-        if name in d:
-            if by == "read":
-                d[name]["by"] = by
+        old = d.get(name)
+        if old and by == "refresh":
+            old.update(by=by, at=t, live=False)
             return False
-        if _fleet(["auth", "ask", "--what", what]) != 0:
+        if old and not old.get("worked"):
+            old["by"] = by
+            return False
+        if _fleet(["auth", "ask", "--what", what]) not in (0, 124):
             return False  # not filed: asked again on the next run
         d[name] = {"by": by, "at": t}
         return True
     return _asked(change)
 
 
-def worked(names, by=None):
-    """Forget the asks of accounts that work again (by: only the asks of that kind)."""
+def worked(names):
+    """Forget the asks of accounts whose token just refreshed."""
     def change(d):
         for n in names:
-            if n in d and by in (None, d[n].get("by")):
-                del d[n]
+            d.pop(n, None)
     _asked(change)
 
 
+def read_live(names, at):
+    """These accounts were read live at `at`: an expired sign-in asked about before then is over, and a token that did
+    not refresh before then is worth another try."""
+    def change(d):
+        for n in names:
+            v = d.get(n)
+            if not v:
+                continue
+            if v.get("by") == "read" and at >= float(v.get("at") or 0):
+                del d[n]
+            elif at > float(v.get("at") or 0):
+                v.update(live=True, worked=True)  # live: retry the refresh; worked: a later expiry is a new one
+    _asked(change)
+
+
+def stuck_refresh():
+    """Accounts whose token did not refresh and that were not read live since: not a swap target."""
+    d = _read_json(os.path.join(_state_dir(), "asked.json"), {})
+    return frozenset(n for n, v in d.items() if v.get("by") == "refresh" and not v.get("live"))
+
+
 def ask_expired(r, t, emit):
-    worked([n for n, a in r["accounts"].items() if not a.get("bad")], by="read")
+    read_live([n for n, a in r["accounts"].items() if not a.get("bad")], float(r.get("at") or t))
     for n, a in sorted(r["accounts"].items()):
         if a.get("bad") == "expired" and ask_signin(
                 n, "read", "Claude account %s: its sign-in expired, so the fleet account rollover cannot use it; "
@@ -399,15 +428,15 @@ def trigger(r, at, st, t):
     return True, "%s at %g%% (threshold %g%%)" % (r["active"], a["used"], at)
 
 
-def pick(r, at):
+def pick(r, at, stuck=()):
     """(target or None, why)."""
     if not r:
         return None, "no reading"
     t = float(r.get("at") or now())
     cands = [(n, a) for n, a in r["accounts"].items()
-             if n != r.get("active") and not unusable(a, t) and a["used"] < at and (a.get("left") or 0) >= MIN_LEFT]
+             if n != r.get("active") and n not in stuck and not unusable(a, t) and a["used"] < at and (a.get("left") or 0) >= MIN_LEFT]
     if not cands:
-        skipped = _skipped(r)
+        skipped = _skipped(r, stuck)
         return None, "no other account has headroom (under %g%% with %d%%+ of its week left)%s" % (
             at, MIN_LEFT, "; " + skipped if skipped else "")
     cands.sort(key=lambda na: (na[1].get("resets") or float("inf"), -(na[1].get("left") or 0), na[0]))
@@ -461,7 +490,8 @@ def plan(facts, at=None, usage_file=None, t=None):
     st = load_state()
     r, why = reading(t, usage_file)
     go, twhy = trigger(r, at, st, t) if r else (False, why)
-    target, pwhy = pick(r, at)
+    stuck = stuck_refresh()
+    target, pwhy = pick(r, at, stuck)
     pre = preconditions()
     warn = []
     if macsub_bin() and macsub_watch_on():
@@ -470,7 +500,7 @@ def plan(facts, at=None, usage_file=None, t=None):
     acct = (r or {}).get("accounts", {})
     return {"mode": mode, "at": at, "phase": st.get("phase", "idle"), "active": (r or {}).get("active"),
             "accounts": {n: {k: a.get(k) for k in ("used", "weekly", "session", "left", "bad")} for n, a in acct.items()},
-            "noSwap": no_swap(r, at) if r else "no swap: %s" % why,
+            "noSwap": no_swap(r, at, stuck) if r else "no swap: %s" % why,
             "trigger": go, "why": twhy, "target": target, "targetWhy": pwhy,
             "preconditions": [{"name": n, "ok": ok, "why": w} for n, ok, w in pre],
             "warnings": warn, "lanes": [{"name": n, "group": g} for n, g in order(facts)],
@@ -507,12 +537,18 @@ def _fmt(v):
 # ---- the step --------------------------------------------------------------------------------------------------
 
 def _fleet(args, timeout=60):
+    """The exit code of `fleet ARGS`; 124 when it is still running after `timeout`. It is then left to finish: `fleet auth
+    ask` logs its ask first and may then wait for AUTH to be reopened, so killing it would cut that and file it again."""
     seam = os.environ.get("FLEET_ROLLOVER_FLEET")
     argv = ([seam] if seam else [os.path.join(os.path.dirname(HERE), "bin", "fleet")]) + list(args)
     try:
-        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              timeout=timeout).returncode
-    except (subprocess.TimeoutExpired, OSError):
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    except OSError:
+        return 127
+    try:
+        return p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
         return 124
 
 
@@ -567,8 +603,9 @@ def step(facts, emit, tell, t=None, handle=None):
         if mode == "on":
             ask_expired(r, t, emit)
         go, why = trigger(r, at, st, t)
+        stuck = stuck_refresh()
         if not go:
-            line = no_swap(r, at)
+            line = no_swap(r, at, stuck)
             if line.startswith("not a swap target"):
                 line = ""  # a usable spare is left: nothing to say
             if line != st.get("said", ""):
@@ -581,8 +618,12 @@ def step(facts, emit, tell, t=None, handle=None):
         ep = _episode(r)
         if st.get("episode") != ep:
             st = {"lastSwapAt": st.get("lastSwapAt"), "episode": ep, "told": []}
-        target, pwhy = pick(r, at)
+        target, pwhy = pick(r, at, stuck)
         if not target:
+            line = no_swap(r, at, stuck)
+            if "noroom" in st.get("told", []) and line and line != st.get("said"):
+                emit("ROLLOVER " + line)  # told already, but the reason has changed
+            st["said"] = line
             _once(st, "noroom", "%s; %s. Nothing swapped." % (why, pwhy), tell, emit)
             save_state(st)
             return
@@ -609,7 +650,8 @@ def step(facts, emit, tell, t=None, handle=None):
         r, _ = reading(t, fresh=True)  # not the cache: a swap by someone else during the drain must show
         if r:
             ask_expired(r, t, emit)
-        used = ((r or {}).get("accounts", {}).get((r or {}).get("active")) or {}).get("used") or 0
+        mine = (r or {}).get("accounts", {}).get((r or {}).get("active")) or {}
+        used = mine.get("used") or 0
         moved = (r or {}).get("active")
         if moved and moved != st.get("source"):
             if moved == st.get("target"):  # someone else (macsub's watcher, a person) swapped to it: just move
@@ -620,14 +662,25 @@ def step(facts, emit, tell, t=None, handle=None):
                       "moved" % moved, tell, emit)
                 save_state(st)
             return
+        late = t - float(st.get("drainAt") or t) >= drain_secs()
+        blind = unusable(mine, t) if moved else "no reading"
         goal = (r or {}).get("accounts", {}).get(st.get("target"))
-        if goal is not None and unusable(goal, t):
+        gone = unusable(goal, t) if goal is not None else ""
+        if goal is not None and not gone and (goal["used"] >= at or (goal.get("left") or 0) < MIN_LEFT):
+            gone = "it is at %g%% used" % goal["used"]
+        if blind:  # no swap without the active account's numbers; they may be back on the next run
+            if not late:
+                emit("ROLLOVER drain: waiting on the active account's numbers (%s)" % blind)
+                return
+            gone = "no numbers for the active account: %s" % blind
+        elif goal is not None and goal.get("bad") == "unread" and not late and used < HARD:
+            emit("ROLLOVER drain: waiting on %s (%s)" % (st.get("target"), gone))
+            return
+        if gone:
             st.update(phase="idle")
-            _once(st, "gone", "%s can't be swapped to any more (%s); nothing swapped" % (st.get("target"),
-                                                                                         unusable(goal, t)), tell, emit)
+            _once(st, "gone", "not swapping to %s (%s); nothing swapped" % (st.get("target"), gone), tell, emit)
             save_state(st)
             return
-        late = t - float(st.get("drainAt") or t) >= drain_secs()
         if busy and not late and used < HARD:
             emit("ROLLOVER drain: waiting on %d open turn(s): %s" % (len(busy), " ".join(sorted(busy))))
             return
@@ -761,12 +814,7 @@ def last_no_swap(at):
     if failed.get("why"):
         return "no swap: %s" % failed["why"]
     r = _read_json(os.path.join(_state_dir(), "usage.json"), {})
-    line = no_swap(r, at) if r.get("accounts") else ""
-    stuck = sorted(n for n, v in _read_json(os.path.join(_state_dir(), "asked.json"), {}).items()
-                   if v.get("by") == "refresh")
-    if stuck:
-        line = "; ".join(filter(None, [line, "%s: its token did not refresh, AUTH was asked" % ", ".join(stuck)]))
-    return line
+    return no_swap(r, at, stuck_refresh()) if r.get("accounts") else ""
 
 
 def _mesh_tell(to, text):
@@ -791,7 +839,13 @@ def main(argv):
         print(json.dumps(out, indent=1) if a.json else "\n".join(plan_lines(out)))
         return 0
     if a.cmd == "run":
-        step(tick_facts(), print, _mesh_tell)
+        import fleet_tick_hooks
+        lock = fleet_tick_hooks._lock()  # never beside a tick's step: the older state would win
+        if lock is None:
+            print("ROLLOVER a tick is running the step now; nothing done")
+            return 0
+        with lock:
+            step(tick_facts(), print, _mesh_tell)
         return 0
     if a.cmd in ("status", None):
         mode, at = settings()

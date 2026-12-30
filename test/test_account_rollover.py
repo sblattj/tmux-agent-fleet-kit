@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -526,6 +527,93 @@ class Unread(Steps):
             self.run_step([], fresh=True)
         self.assertEqual((self.swaps(), len(self.asks())), ([], 1))
 
+    def test_a_slow_ask_is_left_running_and_not_filed_again(self):
+        import fleet_account_rollover as ro
+        done = os.path.join(self.tmp, "done")
+        with open(os.path.join(self.tmp, "fleet"), "w") as f:
+            f.write('#!/bin/sh\nsleep 1\n: > "%s"\n' % done)
+        self.assertEqual(ro._fleet(["auth", "ask"], timeout=0.1), 124)
+        deadline = time.time() + 30
+        while not os.path.exists(done) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(done), "the slow call was killed")
+        self.usage([account("alpha", 50, True), unread("beta")])
+        with mock.patch.object(ro, "_fleet", return_value=124) as ask:
+            self.run_step([])
+            self.run_step([], fresh=True)
+        self.assertEqual(ask.call_count, 1)
+
+    def test_a_passing_failure_is_read_again_at_the_next_tick(self):
+        busy = [fact("w1", turn=True)]
+        self.usage([unread("alpha", True, error="usage request failed (HTTP 429)"), account("beta", 10, False)])
+        self.run_step([])
+        self.usage([account("alpha", 99, True), account("beta", 10, False)])
+        self.run_step(busy)
+        self.usage([account("alpha", 99, True), unread("beta", error="usage request failed (HTTP 429)")])
+        self.assertEqual(self.run_step([])["phase"], "drain", "a passing failure of the target ends no drain")
+        self.assertEqual(self.swaps(), [])
+        self.usage([account("alpha", 99, True), account("beta", 10, False)])
+        self.run_step([])
+        self.assertEqual(self.swaps(), ["swap beta"])
+
+    def test_no_swap_in_the_drain_without_the_active_accounts_numbers(self):
+        self.usage([account("alpha", 98, True), account("beta", 10, False)])
+        self.run_step([fact("w1", turn=True)])
+        for accounts in ([unread("alpha", True), account("beta", 10, False)],
+                         [unread("alpha", True, error="usage request failed (HTTP 429)"), account("beta", 10, False)]):
+            self.usage(accounts)
+            self.assertEqual(self.run_step([fact("w1")])["phase"], "drain")
+        with open(os.path.join(self.mac, "usage-rc"), "w") as f:
+            f.write("1")
+        self.assertEqual(self.run_step([fact("w1")])["phase"], "drain")
+        self.assertEqual(self.swaps(), [])
+        self.assertEqual(self.run_step([fact("w1")], t=NOW + 700)["phase"], "idle", "not for ever")
+        self.assertEqual(self.swaps(), [])
+
+    def test_a_target_that_fills_up_during_the_drain_is_not_swapped_to(self):
+        self.usage([account("alpha", 98, True), account("beta", 10, False)])
+        self.run_step([fact("w1", turn=True)])
+        self.usage([account("alpha", 98, True), account("beta", 100, False)])
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), [])
+
+    def test_a_failed_refresh_leaves_the_spare_out_until_it_reads_live_again(self):
+        fails = os.path.join(self.mac, "refresh-fails")
+        open(fails, "w").close()
+        both = [account("alpha", 99, True), account("beta", 10, False, resets=NOW + DAY), account("gamma", 50, False)]
+        self.usage(both[:2])
+        self.run_step([], fresh=True)
+        self.assertEqual(len(self.asks()), 1)
+        os.remove(fails)
+        self.usage(both)
+        self.run_step([], fresh=True)
+        self.assertEqual(self.swaps(), ["swap gamma"], "the good spare is used")
+
+    def test_a_later_expiry_is_asked_about_after_a_failed_refresh(self):
+        fails = os.path.join(self.mac, "refresh-fails")
+        open(fails, "w").close()
+        self.usage([account("alpha", 99, True), account("beta", 10, False)])
+        self.run_step([], fresh=True)
+        self.run_step([], fresh=True, t=NOW + 400)  # read live again: tried again, fails again, no second ask
+        self.run_step([], fresh=True, t=NOW + 500)
+        self.assertEqual(len(self.asks()), 1)
+        self.usage([account("alpha", 99, True), unread("beta")])
+        self.run_step([], fresh=True, t=NOW + 600)
+        self.assertEqual(len(self.asks()), 2, "it read live in between, so this is a new expiry")
+
+    def test_a_changed_reason_is_said_again(self):
+        self.usage([account("alpha", 99, True), account("beta", 100, False)])
+        self.run_step([])
+        self.usage([account("alpha", 99, True), unread("beta")])
+        self.run_step([], fresh=True)
+        self.assertTrue([x for x in self.out if "beta: its sign-in expired" in x and "asked AUTH" not in x], self.out)
+
+    def test_run_does_nothing_while_a_tick_holds_the_hooks_lock(self):
+        import fleet_tick_hooks
+        with fleet_tick_hooks._lock():
+            self.assertIn("nothing done", self.cli("run"))
+        self.assertEqual(self.calls(), [])
+
     def test_dry_run_asks_nothing(self):
         self.setting('account_rollover = "dry-run"\naccount_dialog = "copy"\n')
         self.usage([account("alpha", 99, True), unread("beta")])
@@ -555,13 +643,13 @@ class Unread(Steps):
             rows = [json.loads(x) for x in f]
         self.assertEqual([r["event"] for r in rows], ["requested"], rows)
 
-    def run_step(self, facts, fresh=False):
+    def run_step(self, facts, fresh=False, t=NOW):
         if fresh:
             try:
                 os.remove(os.path.join(self.state, "account-rollover", "usage.json"))
             except OSError:
                 pass
-        return super().run_step(facts)
+        return super().run_step(facts, t=t)
 
     def cli(self, verb):
         buf = io.StringIO()
