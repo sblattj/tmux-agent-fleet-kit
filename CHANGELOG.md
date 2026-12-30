@@ -17,10 +17,11 @@
 - New sessions can start without your secret keys, and a job gets only the ones it names (fixes #1209). Name your keys file under `[secret_env]` in roles.toml. Lanes and desks on all five CLIs, and the shells they open, then start without what it exports.
   - `fleet launch --key NAME` gives a lane one key, and `[secret_env_give]` gives them by role or by folder. A reopen or a move to another CLI gives the same ones again. Only names are stored, never a value. A server in `mcp.json` that uses `${NAME}` gets the key when the server starts, so its value is in no launch file.
   - `fleet ls` shows which keys a lane got. `fleet keys` lists the names, `fleet keys need NAME` tells a script's user in one line which key is missing, and `fleet keys ask NAME --why TEXT` asks for one.
-  - Without the table, or with `mode = "off"`, nothing changes. A session can still load the keys file by hand, so this makes a leak less likely and is not a wall.
+  - Without the table, or with `mode = "off"`, no key is held back. A session can still load the keys file by hand, so this makes a leak less likely and is not a wall.
+  - A `BASH_ENV` of your own written with `$HOME` or `~` now runs in a lane's bash too, as it does in plain bash. This holds with or without the table.
   - Tested with the real Claude Code, Codex and OpenCode. Kiro and agy were tested with stand-ins only.
 - `fleet decisions overtaken Q12 --rule "<rule>" [--option a]`: DECIDE closes a call under a standing rule of yours. The call keeps the rule and the option it went by, never counts as your pick and sends no task. When the rule is one of your earlier answers, name it (`--rule Q8`): it must be on record as yours.
-- `fleet update --green-only` takes the newest release newer than yours whose Linux CI passed, instead of simply the highest tag, and installs the commit it checked (refs #1215). While a newer release's CI is still running, or when the results can't be read in full, it refuses and changes nothing. Git checkouts only; not together with `--to`.
+- `fleet update --green-only` takes the newest release newer than yours whose Linux CI passed, instead of simply the highest tag, and installs the commit it checked (refs #1215). A release with a failed Linux part, or with no Linux CI runs yet, is skipped for an older green one. When a newer release's Linux CI is still running and no part has failed, or the results can't be read in full, it refuses and changes nothing. Git checkouts only; not together with `--to`.
 
 ### Changed
 
