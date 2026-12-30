@@ -745,3 +745,4 @@ test_outbox_answer_one_try.py	85.6
 test_no_pane_lanes.sh	60.0
 test_pr_verdict.py	30.0
 test_pr_resolve_thread.py	55.0
+test_reground_before_rec.py	20.0

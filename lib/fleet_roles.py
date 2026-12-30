@@ -66,6 +66,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
                                                  # in one more doubtful case
   pr_merge_check = "on"                          # issue #1110: off (kit default) | on: a PR lane needs your grant for a PR
                                                  # before it merges it or pushes to its base branch
+  reground_check = "off"                         # issue #1195: on (kit default) | off: INBOX, AUTH and OUTBOX need a
+                                                 # `fleet reground` of the last hour to open a call with a rec
   tmux_mouse = "keep"                            # issue #1071: off (kit default) | on | keep: tmux's mouse option on a
                                                  # fleet tmux server of its own; keep leaves it alone
   claude_fullscreen = "off"                      # issue #1071: on (kit default) | off: Claude lanes and desks start in
@@ -296,7 +298,8 @@ TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_
        "account_rollover_at",
        "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "tmux_ctrl_z", "tmux_rgb", "tmux_mouse",
        "claude_fullscreen", "claude_background_ms", "claude_background_tasks", "info_pane_tint", "info_lane_order",
-       "artifact_tool", "decide_was_this_you", "pr_merge_check", "lean_probe")
+       "artifact_tool", "decide_was_this_you", "pr_merge_check", "reground_check",
+       "lean_probe")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
 # issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
@@ -324,7 +327,7 @@ KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens
             "tmux_rgb": "off", "tmux_mouse": "off", "claude_fullscreen": "on", "claude_background_ms": 2000,
             "claude_background_tasks": "on", "info_pane_tint": "#18202e", "info_lane_order": "working-first",
             "artifact_tool": "off", "decide_was_this_you": "on", "pr_merge_check": "off",
-            "lean_probe": "on"}
+            "reground_check": "on", "lean_probe": "on"}
 # issue #726: info_pane_tint, the colours tmux takes for the info pane's focus background (lowercased; none is off)
 TINT_NAMES = tuple(b + c for b in ("", "bright") for c in ("black", "red", "green", "yellow", "blue", "magenta", "cyan",
                                                             "white"))
@@ -538,7 +541,7 @@ def _validate_night_keys(top, s):
     #796: tmux_ctrl_z; issue #855: tmux_rgb; issue #726: info_pane_tint; issue #898: info_lane_order;
     issue #976: artifact_tool; issue #1093: decide_was_this_you; issue #1071: tmux_mouse, claude_fullscreen;
     issue #1099: claude_background_ms, claude_background_tasks; issue #1110: pr_merge_check;
-    issue #1130: lean_probe."""
+    issue #1195: reground_check; issue #1130: lean_probe."""
     k = "tmux_prefix2"
     if k in top:
         v, n = top[k]
@@ -568,6 +571,13 @@ def _validate_night_keys(top, s):
         v, n = top[k]
         if v not in ("on", "off"):
             raise RolesError(n, k, "on or off (a PR lane needs your grant for a PR before it merges it, or no check)")
+        s[k] = v
+    k = "reground_check"  # issue #1195
+    if k in top:
+        v, n = top[k]
+        if v not in ("on", "off"):
+            raise RolesError(n, k, "on or off (INBOX, AUTH and OUTBOX need a fleet reground of the last hour to open a "
+                                   "call with a rec, or no check)")
         s[k] = v
     k = "tmux_mouse"  # issue #1071
     if k in top:

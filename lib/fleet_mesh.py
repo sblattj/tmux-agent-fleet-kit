@@ -7714,6 +7714,7 @@ def _pr_policy():
 
 _OPT_DOWN = re.compile(r"\s*[\(\[]?\s*downside:\s*(.+?)\s*[\)\]]?\s*$", re.I)
 _OPT_REC = re.compile(r"\(\s*(?:[a-z]\s*,\s*)?rec(?:ommended)?\s*\)|\[\s*(?:[a-z]\s*,\s*)?rec(?:ommended)?\s*\]", re.I)
+_OPT_REC_END = re.compile(r"(?:%s)\s*$" % _OPT_REC.pattern, re.I)  # "keep it (downside: slow) (rec)" (issue #1195)
 _OPT_LETTER = re.compile(r"^\s*\(?([a-z])(?:\s*,\s*rec(?:ommended)?)?\)\s+", re.I)
 
 
@@ -7735,6 +7736,9 @@ def parse_option(o):
                 item["irreversible"] = False  # refresh / close as overtaken post nothing, so a moved PR never refuses them
         return item
     s, down = str(o), None
+    tail = _OPT_REC_END.search(s)
+    if tail:
+        s = s[:tail.start()]
     m = _OPT_DOWN.search(s)
     if m:
         down, s = m.group(1).strip(), s[:m.start()]
@@ -7742,7 +7746,7 @@ def parse_option(o):
     letter = lm.group(1).lower() if lm else None
     if lm:
         s = s[lm.end():]
-    rec = bool(_OPT_REC.search(s)) or bool(lm and "rec" in lm.group(0).lower())
+    rec = bool(tail or _OPT_REC.search(s)) or bool(lm and "rec" in lm.group(0).lower())
     s = " ".join(_OPT_REC.sub(" ", s).split()).strip(" ,;-")
     item = {"letter": letter, "text": s, "rec": rec}
     if down:
@@ -8017,6 +8021,32 @@ def _refuse_refuted(verified, claims=None):
                       "or options, drop or correct the claim, and open again. %s"
                       % (len(bad), "; ".join("REFUTED %s %r (how: %s)" % (r["claim"], claim_text(claims, r["claim"]),
                                                                            r.get("how", "-")) for r in bad)))
+
+
+class NoReground(ValueError):
+    """decision_open refused a desk's rec: `fleet reground` did not run in that lane in the last hour (issue #1195)."""
+
+
+def _need_reground(options, asker):
+    """Refuse a rec from INBOX, AUTH or OUTBOX with no fresh note that `fleet reground` ran in that lane. OPTIONS are the
+    asker's own, before the PR policy can add a rec. The lane and role are this process's; `from` only when it has none."""
+    import fleet_reground_record as record
+    if not any(o["rec"] or _OPT_REC.search(o["text"]) for o in _clean_options(options)):
+        return
+    lane, role = record.here()
+    lane = lane or asker
+    role = role or (load_roster().get(lane) or {}).get("role") or ""
+    if str(role).lower() not in record.ROLES or record.fresh(state_dir(), lane):
+        return
+    try:
+        import fleet_roles
+        if fleet_roles.resolve("reground_check")[0] == "off":
+            return
+    except Exception as e:  # a setting that can't be read is the default
+        log("reground_check: %s" % type(e).__name__)
+    raise NoReground("refused: you marked a rec, and `fleet reground` has not run in this lane in the last 60 minutes; "
+                     "nothing was written. Run `fleet reground --topic \"the question's words\"`, then open the call "
+                     "again. Can't run it: take the (rec) out and open the call without one")
 
 
 def unchecked_claims(row):
@@ -8421,7 +8451,12 @@ def check_question(q):
         raise ValueError("`question` %r looks like a flag, not a question; put the question first, in quotes" % t)
 
 
-def t_decision_open(args):
+def lane_decision_open(args):
+    """decision_open as a lane calls it, by tool or by `fleet decisions ask`. The kit's own calls use t_decision_open."""
+    return t_decision_open(args, by_lane=True)
+
+
+def t_decision_open(args, by_lane=False):
     side_refuse("open")
     q = args.get("question")
     check_question(q)
@@ -8436,6 +8471,8 @@ def t_decision_open(args):
     watch = _clean_watch(args.get("watch"))
     rec = {"at": now(), "from": asker, "question": q, "status": "open", "answer": None, "answeredAt": None}
     _open_fields(args, rec)
+    if by_lane:
+        _need_reground(args.get("options"), asker)
     if allow is not None:
         rec["allow"] = allow
     if watch:
@@ -10448,7 +10485,7 @@ TOOLS = [
                            "items": {"type": "object", "properties": {
                                "claim": _S, "how": _S, "result": {"type": "string", "enum": list(VERIFIED_RESULTS)}},
                                "required": ["claim", "result"]}}}, ["question"]),
-     t_decision_open),
+     lane_decision_open),
     ("decision_refresh", "Your open call still holds after a re-check: restarts its TTL, re-pins its subject "
      "(given, else read now), tells the desk. If anything changed use decision_revise.",
      _schema({"id": _S, "note": _S, "ttl": _S, "recheckAfter": _S,
