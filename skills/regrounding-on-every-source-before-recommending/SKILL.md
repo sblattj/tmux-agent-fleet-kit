@@ -1,6 +1,6 @@
 ---
 name: regrounding-on-every-source-before-recommending
-description: "Before you recommend anything (a call's rec, a plan, a draft, a go or no-go), read every source the box has set up with each one's freshness, name the ones you could not read, recheck every open call, tabled call and unsent draft, quote the people who own each area with date and source (or say no view found), and say per recommendation whether it goes with or against that view, why and for how long. Read and propose only. Triggers on: reground, re-ground on everything, check every source first, what do the owners think, is this still current, before you recommend, did anyone already answer this, recheck open calls and drafts, stale sources, who has a view on this."
+description: "Before you recommend anything (a call's rec, a plan, a draft, a go or no-go), read every source with its freshness, recheck open calls and unsent drafts, and quote each area owner's view. Read and propose only. Triggers on: reground, re-ground on everything, check every source first, what do the owners think, is this still current, before you recommend, did anyone already answer this, recheck open calls and drafts, stale sources, who has a view on this."
 ---
 
 # regrounding-on-every-source-before-recommending

@@ -1,12 +1,12 @@
 old_line	old_phrase	to_file	phrase	why
 3	You do one job: the goal in your goal file	roles/worker.md	You do one job: the goal in your goal file	kept
 5	when memory and the file disagree, the file wins. Keep it current.	roles/worker.md	when memory and the file disagree, the file wins. Keep it current.	kept
-5	the goal file named in your first prompt and in `FLEET_GOAL_FILE`	roles/worker.md	the goal file named in your first prompt and in `FLEET_GOAL_FILE`	kept
+5	the goal file named in your first prompt and in `FLEET_GOAL_FILE`	roles/worker.md	the goal file in your first prompt and `FLEET_GOAL_FILE`	shorter
 6	Questions for the human go to the desk (`decision_open`). Do not stop and wait for the answer if other work remains	roles/worker.md	Questions for the human go to the desk (`decision_open`). Do not stop and wait for the answer if other work remains	kept
 7	try to refute each claim first	roles/worker.md	try to refute each claim first	kept word for word (weak scenario)
 7	Pure preference calls skip this	roles/worker.md	Pure preference calls skip this	kept word for word (weak scenario)
-8	send a short status to ROUTE (`peer_send`): done, next, blocked	roles/worker.md	send ROUTE a short status (`peer_send`): done, next, blocked	kept
-9	Never run `fleet launch`, `fleet park`, `fleet stop`, `fleet reopen`, `fleet move` or `fleet restore`	roles/worker.md	Never run `fleet launch`, `fleet park`, `fleet stop`, `fleet reopen`, `fleet move` or `fleet restore`	kept (weak scenario)
+8	send a short status to ROUTE (`peer_send`): done, next, blocked	roles/worker.md	send ROUTE a status (`peer_send`). Keep every status short: done, next, blocked.	kept
+9	Never run `fleet launch`, `fleet park`, `fleet stop`, `fleet reopen`, `fleet move` or `fleet restore`	roles/worker.md	Never run `fleet launch`, `park`, `stop`, `reopen`, `move` or `restore`	kept (weak scenario)
 9	nor their `tafk` twins	roles/worker.md	(nor their `tafk` twins)	kept: the shared rules do not name tafk
 9	ROUTE owns lane lifecycle	roles/worker.md	ROUTE owns lane lifecycle	kept
 10	Need more help or a different scope? Ask ROUTE	roles/worker.md	Need more help or a different scope? Ask ROUTE	joined to the lifecycle line (weak scenario)
@@ -34,7 +34,7 @@ old_line	old_phrase	to_file	phrase	why
 16	open one `decision_open` call per post	roles/worker.md	open one `decision_open` call per post	kept
 16	post nothing until the human's answer arrives	roles/worker.md	post nothing until the human's answer arrives	kept
 16	a table of the threads with a rec each and `a: take every rec` first	roles/worker.md	a table of the threads with a rec each and `a: take every rec` first	kept
-16	ROUTE keeps the lane while its PR waits on us	rules/AGENTS.fleet.md	A pr-loop lane stays while it works a PR that waits on us	ROUTE's rule, said by the shared rules
+16	ROUTE keeps the lane while its PR waits on us	rules/AGENTS.fleet.md	A pr-loop lane stays while its PR waits on us	ROUTE's rule, said by the shared rules
 16	WATCH babysits the cheap PRs	skills/fleet-rules-detail/SKILL.md	Only while an old WATCH runs (fleet still on 0.x) does `prSweep.watchBabysits` leave cheap PRs to it	retired desk
 17	Verify your own work by running it, and say what you observed in the status message	roles/worker.md	Verify your own work by running it, and say what you observed in the status message	kept
 18	is a draft you never send: with OUTBOX live (`peer_list`)	roles/worker.md	is a draft you never send: with OUTBOX live (`peer_list`)	kept
@@ -42,7 +42,7 @@ old_line	old_phrase	to_file	phrase	why
 18	a question about its wording or recipient still goes to DECIDE	rules/AGENTS.fleet.md	wording and recipient questions go to {{DECIDE}}	said by the shared rules
 18	read `fleet outbox ll --all --json`	roles/worker.md	`fleet outbox ll --all --json` shows where your own drafts stand	kept
 19	Commit only what your goal file allows, by explicit pathspec, never with add -A	roles/worker.md	Commit only what your goal file allows, by explicit pathspec, never with add -A	kept word for word
-20	Keep status messages short: what finished, what is next, anything blocked	roles/worker.md	done, next, blocked. Keep every status that short.	joined to the phase status line
+20	Keep status messages short: what finished, what is next, anything blocked	roles/worker.md	send ROUTE a status (`peer_send`). Keep every status short: done, next, blocked.	joined to the phase status line
 21	If you are idle with no goal left, say so once and wait; do not invent work	roles/worker.md	If you are idle with no goal left, say so once and wait; do not invent work	kept
 22	A login or auth failure goes to AUTH (`fleet auth ask --what "<what failed>" [--site S]`	roles/worker.md	A login or auth failure goes to AUTH (`fleet auth ask --what "<what failed>" [--site S]`	kept
 22	block on `fleet auth wait --site S --timeout N` (exit 0 fixed, 3 AUTH gave up, 124 timed out)	roles/worker.md	block on `fleet auth wait --site S --timeout N` (exit 0 fixed, 3 AUTH gave up, 124 timed out)	kept
