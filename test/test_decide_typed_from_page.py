@@ -23,27 +23,34 @@ class FromPage(base.Base):
         self.shown = (self.number, "d1", self.version)
         self.words = "send " + self.number
 
-    def page(self, how="keys", text="s", submit=True):
-        typing.record(str(self.state), "%3", how, text, submit)
+    def page(self, text="hello", left=False):
+        typing.record(str(self.state), "%3", "input", text, True)
+        if left is not None:
+            typing.done(str(self.state), left)
 
-    def test_the_desk_asks_again_after_keys_from_the_page(self):
-        self.page()
+    def test_the_desk_asks_again_after_text_left_by_the_page(self):
+        self.page(left=True)
+        self.page()  # a later whole message does not make up for it
         out = self.route(self.words, self.shown, rc=None)
         self.assertNotEqual(self.rc, 0)
         self.assertIn("ask", out)
         self.assertIn("terminal", out)
         self.assertEqual(self.approvals(), [])
         self.assertEqual(self.route(self.words, self.shown)["route"], "send")  # typed again: nothing from the page since
-        self.page(how="input", text="se", submit=False)
+        self.page(left=None)  # the hub stopped half way
+        self.assertIn("terminal", self.route(self.words, self.shown, rc=None))
+        self.assertNotEqual(self.rc, 0)
+        self.assertEqual(self.route(self.words, self.shown)["route"], "send")  # control
+        self.page(left=None)
         self.route("send %s send 99" % self.number, self.shown, rc=None)
         self.assertNotEqual(self.rc, 0)
         self.assertEqual(self.approvals(), [])
 
     def test_a_whole_message_from_the_page_costs_nothing(self):
-        self.page(how="input", text="hello")
+        self.page()
         self.assertEqual(self.route(self.words, self.shown)["route"], "send")
 
-    def test_a_record_that_cannot_be_read_counts_as_keys(self):
+    def test_a_record_that_cannot_be_read_counts_as_text_left(self):
         path = self.state / typing.LOG
         path.write_text('{"from": "pa\n')
         self.route(self.words, self.shown, rc=None)
@@ -56,7 +63,7 @@ class FromPage(base.Base):
             self.assertNotEqual(self.rc, 0)
 
     def test_other_lines_are_read_as_before(self):
-        self.page()
+        self.page(left=True)
         self.assertEqual(self.route("hello there")["route"], "decision")
 
     def lines(self):

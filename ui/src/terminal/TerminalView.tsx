@@ -42,6 +42,7 @@ export function TerminalView(p: { lane: string; api: Api; active: boolean }): JS
   const lastRev = useRef<string | null>(null);
   const [gone, setGone] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [refused, setRefused] = useState<string | null>(null); // the last key's error: stays until a key goes through
 
   // Latest props for the long-lived xterm callbacks.
   // Without /keys on the hub the terminal is read-only: keystrokes are dropped, not sent into a 501.
@@ -73,10 +74,10 @@ export function TerminalView(p: { lane: string; api: Api; active: boolean }): JS
       if (keys.length === 0 || !send) return;
       queue = queue.then(() =>
         api.keys(lane, keys).then(
-          () => setError(null),
+          () => setRefused(null),
           (e: unknown) => {
             if (e instanceof ApiError && e.status === 404) setGone(true);
-            else setError(e instanceof ApiError ? e.message : String(e));
+            else setRefused(e instanceof ApiError ? e.detail || e.message : String(e));
           },
         ),
       );
@@ -94,6 +95,7 @@ export function TerminalView(p: { lane: string; api: Api; active: boolean }): JS
     lastRev.current = null;
     setGone(false);
     setError(null);
+    setRefused(null);
     term.current?.reset();
   }, [p.lane]);
 
@@ -130,9 +132,9 @@ export function TerminalView(p: { lane: string; api: Api; active: boolean }): JS
           pane gone
         </div>
       )}
-      {error && !gone && (
+      {(error || refused) && !gone && (
         <div className="terminal-error" role="status">
-          {error}
+          {error || refused}
         </div>
       )}
     </div>

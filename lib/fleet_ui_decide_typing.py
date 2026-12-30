@@ -15,7 +15,8 @@ the page works as before, on or off.
 The page's gate is fleet_ui_input's _Gate; this module answers what it asks:
   is_on(state)             the setting, $FLEET_STATE/ui-decide-typing.json; only {"on": true} is on
   is_decides(ctx, name, pane)   is this DECIDE's pane, or can't that be told?
-  record(state, ...)       one line in $FLEET_STATE/ui-decide-typed.jsonl (0600) for what the page types while it is on
+  record(state, ...)       one line in $FLEET_STATE/ui-decide-typed.jsonl (0600) before the page types while it is on
+  done(state, left)        one more line after it; left: some of the text may still stand in the box
   check_send(state)        used by the desk's queue when a send line comes in: ValueError when the page may have
                            left text in the box since the last time it asked
 Python 3.9+ stdlib only."""
@@ -31,6 +32,7 @@ LOG = "ui-decide-typed.jsonl"
 USAGE = "usage: fleet ui decide-typing on|off|status\n"
 TERMINAL = "Type it in DECIDE's own terminal."
 OFF = "Typing into DECIDE from this page is off, so nothing was typed. " + TERMINAL
+UNSURE = "Typing into %s from this page is off: its pane is DECIDE's, or that can't be told. Nothing was typed. Type it in its own terminal."
 ROLE = re.compile(r"\bFLEET_ROLE=([^\s;]*)")
 KEEP_TEXT = 2000  # characters of one line of the record
 
@@ -44,6 +46,11 @@ def is_on(state):
     except (OSError, ValueError, RecursionError):
         return False
     return isinstance(data, dict) and data.get("on") is True
+
+
+def off(ctx, name):
+    """The sentence for the page when typing into the lane `name` is off."""
+    return OFF if str(name).casefold() in ("decide", ctx.mesh.desk_name().casefold()) else UNSURE % name
 
 
 # ---------------------------------------------------------------- whose pane is it?
@@ -131,14 +138,19 @@ def record(state, pane, how, text, submit):
     _append(state, {"from": "page", "how": how, "pane": pane, "submit": bool(submit), "text": text[:KEEP_TEXT]})
 
 
+def done(state, left):
+    """The typing is over. Without this line it counts as still going on, so a hub that stopped half way is noticed."""
+    _append(state, {"done": True, "left": bool(left)})
+
+
 def _loose(state):
-    """Did the page leave keys in DECIDE's box, or may it have, since check_send last asked?"""
+    """Did the page leave text in DECIDE's box, or may it have, since check_send last asked?"""
     try:
         with open(os.path.join(state, LOG), encoding="utf-8", errors="replace") as f:
             lines = f.read().split("\n")
     except FileNotFoundError:
         return False
-    loose = False
+    loose = going = False
     for line in filter(None, lines):
         try:
             row = json.loads(line)
@@ -147,10 +159,12 @@ def _loose(state):
         if not isinstance(row, dict):
             loose = True
         elif row.get("asked") is True:
-            loose = False
-        elif row.get("how") != "input" or row.get("submit") is not True:
-            loose = True
-    return loose
+            loose = going = False
+        elif row.get("done") is True:
+            loose, going = loose or row.get("left") is not False, False
+        else:
+            going = True
+    return loose or going
 
 
 def check_send(state):

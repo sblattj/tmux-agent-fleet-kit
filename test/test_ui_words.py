@@ -16,11 +16,12 @@ PLAIN = ("yes", "ship it after lunch", "use the second one, but only for 3 days"
          "ask again at 17:30", "the sender was 3 hours late", "Zoë says 5 is fine", "はい、2番目で", "да, вторая", "👍 👩‍💻", "weekend 3 works",
          "resend later", "a < b & c > d", "it's $5, not 50%", "only 2 of 3", "n", "end 3 of the 4 trials", "/tmp/x is fine", "! no",
          "option 2, send it to Ana for review", "after 17:30 send the reminder", "please send that one", "send them 2 reminders, a day apart",
-         "send two reminders", "v2. Send the summary to Ana", "it's end 3 of the list that is wrong", "3: send", "вариант 2", "версия 3", "2 вариант")
+         "send two reminders", "v2. Send the summary to Ana", "it's end 3 of the list that is wrong", "3: send", "send the third", "Send the message first, then close it",
+         "Send this first.", "send the draft first", "Send no one.", "вариант 2", "версия 3", "2 вариант")
 NEVER = ("send 3", "SEND 3b", "Send\t3", "ſend 3", "send３", "s e n d 3", "s.e.n.d 3", "send #3", "send no. 3", "send card 3", "send draft 3",
          "yes, send 3", "ok: send 3 please", "send 3 send 4", "sending 3", "resend 3", "5end 3", "s3nd 3", "$end 3", "ｓｅｎｄ 3", "𝐬𝐞𝐧𝐝 𝟑", "ⓢⓔⓝⓓ ③",
          "ѕеnd 3", "sεnd 3", "śénd 3", "s\u0336end 3", "se\u200bnd 3", "s\u00adend 3", "send\u200b3", "send\u00a03", "send\u20033", "send\u30003",
-         "send ²", "send ٣", "send three", "send the third", "sжnd 3", "send one", "send-3", "send_3", "send(3)", "sEnD nUmBeR 3", "🅂🄴🄽🄳 3",
+         "send ²", "send ٣", "send three", "sжnd 3", "send one", "send-3", "send_3", "send(3)", "sEnD nUmBeR 3", "🅂🄴🄽🄳 3",
          "🅢🅔🅝🅓 3", "🆂🅴🅽🅳 3", "s\u3164end 3", "send3b", "sендd 3".replace("нд", "n"))
 ODD = ("a\nb", "a\rb", "a\x1b[31m", "a\x00", "a\x7f", "a\x85b", "a\x1cb", "a\u2028b", "a\u2029b", "a\u202eb", "a\u2066b", "a\u200fb", "a\ud800")
 JOINS = (" ", "\t", "\u00a0", "\u2003", "\u202f", "\u3000", "\u200b", "\u2060", "-", ".", ": ", " # ", " no. ")
@@ -44,7 +45,7 @@ class TestWords(unittest.TestCase):
         for text in ODD:
             self.assertEqual(words.why_not("Q12: " + text), words.ODD, ascii(text))
 
-    def test_a_line_that_can_run_as_a_command(self):
+    def test_a_line_that_starts_with_an_exclamation_mark(self):
         for text in ("!ls", " !ls", "ok\n!ls", "\uff01ls", "\u200b!ls", "\u00a0!ls", "!"):
             self.assertTrue(words.shell_line(text), ascii(text))
         for text in ("ok!", "no! 2", "a\nb!", "", "\n"):

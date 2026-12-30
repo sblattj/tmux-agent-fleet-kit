@@ -122,6 +122,26 @@ describe("TerminalView", () => {
     await waitFor(() => expect(calls.keys).toEqual([["C-c"]]));
   });
 
+  test("a refused key's reason stays while the screen is polled, until a key goes through", async () => {
+    const { api, calls } = spyApi(async () => colourScreen());
+    let off = true;
+    api.keys = async (_lane, keys) => {
+      calls.keys.push(keys);
+      if (off) throw new ApiError(403, "decide_typing_off", "Typing is off.");
+      return { ok: true };
+    };
+    const { container } = render(<TerminalView lane="DECIDE" api={api} active />);
+    const press = () => act(async () => keydown(textarea(container), { key: "y", code: "KeyY", keyCode: 89 }));
+    await press();
+    await screen.findByText("Typing is off.");
+    const polled = calls.screen;
+    await waitFor(() => expect(calls.screen).toBeGreaterThan(polled + 1), { timeout: 5000 });
+    expect(screen.queryByText("Typing is off.") !== null).toBe(true);
+    off = false;
+    await press();
+    await waitFor(() => expect(screen.queryByText("Typing is off.") === null).toBe(true));
+  }, 10000);
+
   test("Enter, arrows and a typed letter map to the allowlist and a literal", async () => {
     const { api, calls } = spyApi(async () => colourScreen());
     const { container } = render(<TerminalView lane="demo-codex" api={api} active />);

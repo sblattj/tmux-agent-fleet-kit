@@ -3,6 +3,7 @@
 """Typing into the decisions desk from the page is off by default; answers to calls still go through
 (lib/fleet_ui_decide_typing.py, lib/fleet_ui_input.py, docs/ui/api-v1.md "Input").
 Run: python3 -m unittest test.test_ui_decide_typing -v"""
+import contextlib
 import ast
 import glob
 import json
@@ -292,7 +293,7 @@ class TestOn(Base):
 
     def test_what_the_page_types_is_on_record_first(self):
         self.assertEqual(self.post("/lanes/DECIDE/input", {"text": "hello"})[0], 200)
-        self.assertEqual([(r["from"], r["how"], r["text"], r["submit"]) for r in self.log()], [("page", "input", "hello", True)])
+        self.assertEqual([(r.get("from"), r.get("text"), r.get("done"), r.get("left")) for r in self.log()], [("page", "hello", None, None), (None, None, True, False)])
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.state, typing.LOG)).st_mode), 0o600)
         before = self.writes()
         os.unlink(os.path.join(self.state, typing.LOG))
@@ -307,14 +308,26 @@ class TestOn(Base):
 
     def test_what_still_belongs_in_the_terminal(self):
         for path, body in (("input", {"text": "send 3"}), ("input", {"text": "hello", "submit": False}), ("input", {"text": "ok\n\u017fend\u00a03b"}),
-                           ("input", {"text": "!ls"}), ("input", {"text": "ok\n !ls"}), ("input", {"text": "a\x1bb"}),
+                           ("input", {"text": "!ls"}), ("input", {"text": "ok\n !ls"}), ("input", {"text": "a\x1bb"}), ("input", {"text": "a\tb"}),
+                           ("input", {"text": "send three"}), ("input", {"text": "send"}), ("input", {"text": "ok,\nplease send the draft"}),
                            ("keys", {"keys": ["Up"]}), ("keys", {"keys": ["Tab"]}), ("keys", {"keys": ["C-c"]}), ("keys", {"keys": [{"literal": "s"}]}),
                            ("keys", {"keys": ["Enter"]}), ("keys", {"keys": [{"literal": "a"}, "Enter"]}), ("keys", {"keys": [{"literal": "a\r"}]}),
                            ("keys", {"keys": [{"literal": "a\n"}]}), ("keys", {"keys": [{"literal": "\x1b[13u"}]})):
             got = self.post("/lanes/DECIDE/" + path, body)
             self.assertEqual(got[:2], (403, "decide_terminal_only"), body)
-            self.assertIn("DECIDE's own terminal", got[2])
+            self.assertRegex(got[2], "DECIDE's own terminal|in one message")
         self.assertEqual(self.writes(), [])
+
+    def test_a_busy_box_leaves_no_mark(self):
+        with mock.patch.object(self.ctx().mesh, "pane_busy", lambda *a, **k: (True, "text in it")):
+            self.assertEqual(self.post("/lanes/DECIDE/input", {"text": "hello"})[:2], (409, "busy"))
+        self.assertEqual((self.writes(), typing._loose(self.state)), ([], False))
+        gate = ui_input._Gate(self.ctx(), "DECIDE", "%1", "input", "hello", True)
+        for typed in (False, True):  # a fault of any other kind, before and after the first key
+            with self.assertRaises(OSError), gate:
+                ui_input._open.typed = typed
+                raise OSError("x")
+            self.assertEqual(typing._loose(self.state), typed)
 
     def test_text_left_in_the_box_is_said_and_noted(self):
         real = ui_input.fleet_claude_box.send
@@ -322,6 +335,7 @@ class TestOn(Base):
             def stop(*a, **k):
                 self.switch('{"on": false}')
                 self.assertFalse(k["still"]())
+                ui_input._open.typed = True
                 raise ui_input.fleet_claude_box.Skipped("stopped" + (ui_input.fleet_claude_box.LEFT if left else ""))
             self.switch('{"on": true}')
             with mock.patch.object(ui_input.fleet_claude_box, "send", stop):
@@ -329,7 +343,16 @@ class TestOn(Base):
             self.assertEqual(got[:2], OFF)
             self.assertEqual("may still be in" in got[2], left, got)
             self.assertEqual("nothing was typed" in got[2], not left, got)
-            self.assertEqual(self.log()[-1]["submit"], False)  # so the desk asks again at the next send
+            self.assertEqual(typing._loose(self.state), left)  # so the desk asks again at the next send
+            with self.assertRaises(ValueError) if left else contextlib.nullcontext():
+                typing.check_send(self.state)
+
+        def stuck(*a, **k):
+            ui_input._open.typed = True
+            raise ui_input.fleet_claude_box.NotSent("stopped" + ui_input.fleet_claude_box.LEFT)
+        with mock.patch.object(ui_input.fleet_claude_box, "send", stuck):  # an answer, with typing off
+            self.assertEqual(self.post("/calls/Q901/answer", {"letter": "a"})[0], 409)
+        self.assertTrue(typing._loose(self.state))
         self.assertIs(ui_input.fleet_claude_box.send, real)
 
 

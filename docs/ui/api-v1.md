@@ -200,13 +200,14 @@ missing or damaged setting is off. No route changes it, and DECIDE gets one line
 - DECIDE's pane is told by role, by name and by its launch script, and by a tmux window whose panes get the same keys. When
   that can't be told, it counts as DECIDE's.
 - On, `/input` with `"submit": true` types into DECIDE. The rest still belongs in DECIDE's own terminal and is a
-  `403 decide_terminal_only`: anything through `/keys`, text without Enter, `send` with a number after it, a line that starts
-  with `!`, and control characters.
+  `403 decide_terminal_only`: anything through `/keys`, text without Enter, `send NUMBER` however it is spelled, a message
+  that ends in `send`, a line that starts with `!`, tabs and control characters.
 - When typing stops before Enter and the text could not be taken back, the `detail` says that part of it may still be in
   the box.
 - On, what the page types into DECIDE is noted first in `ui-decide-typed.jsonl` (mode 0600; `500 not_recorded` when that fails, with nothing
-  typed).
-- A program running as the human can edit the setting's file itself. Typing into another lane works as before, on or off.
+  typed), and a second line says when it is over. When text may be left in the box, an answer's included, DECIDE asks for the next
+  `send NUMBER` once more.
+- Typing into another lane works as before, on or off.
 
 ## Calls (DECIDE)
 

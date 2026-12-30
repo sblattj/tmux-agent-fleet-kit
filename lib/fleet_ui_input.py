@@ -40,7 +40,7 @@ READBACK_SEC = 2.0  # seconds to wait for the box to read back the typed text
 TRIES = 3  # attempts when the box ends up holding a fragment of our own text (keys eaten)
 _buf_n = [0]
 _buf_lock = threading.Lock()
-_open = threading.local()  # .pane: the pane this thread's gate has opened
+_open = threading.local()  # .pane: the pane this thread's gate has opened; .typed: something was typed into it
 
 
 # ---------------------------------------------------------------- lanes and panes
@@ -72,6 +72,8 @@ def _tmux(ctx, *args):
     import subprocess
     if {"send-keys", "paste-buffer"} & set(args[:1]) and args[args.index("-t") + 1] != getattr(_open, "pane", None):
         raise RuntimeError("typing into a pane that was not checked")
+    if args[:1] in (("send-keys",), ("paste-buffer",)):
+        _open.typed = True
     try:
         p = fleet_rows.run(ctx.mesh._tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
     except (subprocess.TimeoutExpired, OSError) as e:
@@ -128,7 +130,7 @@ class _Gate(object):
         if not self.decides:
             return
         if not decide_typing.is_on(self.ctx.state):
-            raise ApiError(403, "decide_typing_off", decide_typing.OFF)
+            raise ApiError(403, "decide_typing_off", decide_typing.off(self.ctx, self.name))
         if self.how == "keys" or not self.submit:
             raise ApiError(403, "decide_terminal_only", "This page sends DECIDE whole messages, not single keys or text "
                            "without Enter, so nothing was typed. Use the message box, or DECIDE's own terminal.")
@@ -138,7 +140,10 @@ class _Gate(object):
         if fleet_ui_words.send_words(self.text):
             raise ApiError(403, "decide_terminal_only", "This page can't type send with a number into DECIDE, so nothing "
                            "was typed. " + decide_typing.TERMINAL)
-        if fleet_ui_words.odd(self.text.replace("\n", "").replace("\t", "")):
+        if fleet_ui_words.send_words(self.text + " 1"):  # the next message could hold the number
+            raise ApiError(403, "decide_terminal_only", "This page can't type a message that ends in send into DECIDE, so "
+                           "nothing was typed. Put the whole sentence in one message.")
+        if fleet_ui_words.odd(self.text.replace("\n", "")):
             raise ApiError(403, "decide_terminal_only", "Your words hold a character this page can't type into DECIDE, so "
                            "nothing was typed. " + decide_typing.TERMINAL)
 
@@ -154,33 +159,32 @@ class _Gate(object):
     def stopped(self, left):
         """The error to raise after still() said no. left: some of the text may still stand in the box."""
         e = self.why
+        e.left = False
         if left:
             e = ApiError(e.status, e.code, "Typing into %s was stopped before Enter. Part of your text may still be in its "
                          "input box; clear it there." % self.name)
             e.left = True
         return e
 
-    def _note(self, submit):
-        try:
-            decide_typing.record(self.ctx.state, self.pane, self.how, self.text, submit)
-        except OSError as e:
-            raise ApiError(500, "not_recorded", "What this page types into DECIDE could not be written down (%s), so "
-                           "nothing was typed." % (e.strerror or e))
-
     def __enter__(self):
         self.check()
         if self.decides:
-            self._note(self.submit)
-        _open.pane = self.pane
+            try:
+                decide_typing.record(self.ctx.state, self.pane, self.how, self.text, self.submit)
+            except OSError as e:
+                raise ApiError(500, "not_recorded", "What this page types into DECIDE could not be written down (%s), so "
+                               "nothing was typed." % (e.strerror or e))
+        _open.pane, _open.typed = self.pane, False
         return self
 
     def __exit__(self, kind, exc, tb):
-        _open.pane = None
-        if kind and self.decides and self.submit:  # some of it may still stand in the box
+        typed, _open.pane = _open.typed, None
+        left = bool(kind and typed and (exc.left or exc.code in ("tmux_failed", "unsure") if isinstance(exc, ApiError) else True))
+        if self.decides or self.answer and left:
             try:
-                self._note(False)
-            except ApiError as e:
-                self.ctx.mesh.log("ui input %s: %s" % (self.name, e.detail))
+                decide_typing.done(self.ctx.state, left)
+            except OSError as e:  # the record then still says that typing goes on, so the desk asks again
+                self.ctx.mesh.log("ui input %s: %s" % (self.name, e))
 
 
 def _now():

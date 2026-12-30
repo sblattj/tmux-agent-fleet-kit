@@ -30,7 +30,7 @@ LEET = str.maketrans("5$3", "sse")
 
 GAP = r"[^a-z0-9?]*"
 FILL = r"(?:%s(?:the|this|that|number|numbers|num|no|nr|nos|card|cards|draft|drafts|message|msg|version)(?![a-z?]))*" % GAP
-NUMBER = (r"(?:[0-9]|(?:zero|(?<!that )(?<!this )(?<!the )one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|first|second|third)"
+NUMBER = (r"(?:[0-9]|(?:zero|(?<!that )(?<!this )(?<!the )(?<!no )one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
           r"(?=[^a-z0-9?]*$|[.,;:!)]))")  # a number in letters counts when nothing follows: "send two reminders" may go, and "send that one"
 
 
@@ -71,7 +71,7 @@ def send_words(text):
 
 
 def shell_line(text):
-    """Does a line of it start with an exclamation mark? In a CLI's box such a line can run as a shell command."""
+    """Does a line of it start with an exclamation mark? In a CLI's box that is not a message."""
     return any(_flat(line).strip()[:1] == "!" for line in text.splitlines())
 
 
