@@ -76,6 +76,7 @@ DEFAULT_AT = 98
 HARD = 99.5
 MIN_LEFT = 10
 READ_EVERY = 300
+READ_RETRY = 60  # a reading with a passing failure in it is read again after this
 TIMEOUT = 30
 SWAP_TIMEOUT = 120
 CLOSED_PORT = "http://127.0.0.1:9"  # the discard port: nothing listens, so a browser login fails at once
@@ -255,9 +256,10 @@ def reading(t=None, usage_file=None, fresh=False):
         return (r, "") if r else (None, "%s is not macsub usage JSON" % usage_file)
     cache = os.path.join(_state_dir(), "usage.json")
     c = _read_json(cache, {})
-    if not fresh and c.get("accounts") and t - float(c.get("at") or 0) < READ_EVERY and not any(
-            a.get("bad") == "unread" for a in c["accounts"].values()):  # a passing failure: read again
-        return c, ""
+    if not fresh and c.get("accounts"):
+        passing = any(a.get("bad") == "unread" for a in c["accounts"].values())
+        if t - float(c.get("at") or 0) < (READ_RETRY if passing else READ_EVERY):
+            return c, ""
     rc, out = _macsub(["usage", "--json"])
     r, why = None, ""
     if rc == 127:
@@ -374,16 +376,23 @@ def read_live(names, at):
     _asked(change)
 
 
+def failed_refresh():
+    """Accounts whose token did not refresh and has not since: picked only when no other spare is left."""
+    d = _read_json(os.path.join(_state_dir(), "asked.json"), {})
+    return frozenset(n for n, v in d.items() if v.get("by") == "refresh")
+
+
 def stuck_refresh():
     """Accounts whose token did not refresh and that were not read live since: not a swap target."""
     d = _read_json(os.path.join(_state_dir(), "asked.json"), {})
     return frozenset(n for n, v in d.items() if v.get("by") == "refresh" and not v.get("live"))
 
 
-def ask_expired(r, t, emit):
+def ask_expired(r, t, emit, ask=True):
+    """Note what reads live again, in every mode; with `ask`, ask AUTH about each expired sign-in."""
     read_live([n for n, a in r["accounts"].items() if not a.get("bad")], float(r.get("at") or t))
     for n, a in sorted(r["accounts"].items()):
-        if a.get("bad") == "expired" and ask_signin(
+        if ask and a.get("bad") == "expired" and ask_signin(
                 n, "read", "Claude account %s: its sign-in expired, so the fleet account rollover cannot use it; "
                 "sign it in again (macsub)" % n, t):
             emit("ROLLOVER asked AUTH to sign account %s in again (its sign-in expired)" % n)
@@ -428,7 +437,7 @@ def trigger(r, at, st, t):
     return True, "%s at %g%% (threshold %g%%)" % (r["active"], a["used"], at)
 
 
-def pick(r, at, stuck=()):
+def pick(r, at, stuck=(), last=()):
     """(target or None, why)."""
     if not r:
         return None, "no reading"
@@ -439,7 +448,7 @@ def pick(r, at, stuck=()):
         skipped = _skipped(r, stuck)
         return None, "no other account has headroom (under %g%% with %d%%+ of its week left)%s" % (
             at, MIN_LEFT, "; " + skipped if skipped else "")
-    cands.sort(key=lambda na: (na[1].get("resets") or float("inf"), -(na[1].get("left") or 0), na[0]))
+    cands.sort(key=lambda na: (na[0] in last, na[1].get("resets") or float("inf"), -(na[1].get("left") or 0), na[0]))
     n, a = cands[0]
     return n, "%s: %g%% used, its week resets soonest of %d with headroom" % (n, a["used"], len(cands))
 
@@ -491,7 +500,7 @@ def plan(facts, at=None, usage_file=None, t=None):
     r, why = reading(t, usage_file)
     go, twhy = trigger(r, at, st, t) if r else (False, why)
     stuck = stuck_refresh()
-    target, pwhy = pick(r, at, stuck)
+    target, pwhy = pick(r, at, stuck, failed_refresh())
     pre = preconditions()
     warn = []
     if macsub_bin() and macsub_watch_on():
@@ -600,8 +609,7 @@ def step(facts, emit, tell, t=None, handle=None):
         r, why = reading(t)
         if not r:
             return
-        if mode == "on":
-            ask_expired(r, t, emit)
+        ask_expired(r, t, emit, mode == "on")
         go, why = trigger(r, at, st, t)
         stuck = stuck_refresh()
         if not go:
@@ -618,7 +626,7 @@ def step(facts, emit, tell, t=None, handle=None):
         ep = _episode(r)
         if st.get("episode") != ep:
             st = {"lastSwapAt": st.get("lastSwapAt"), "episode": ep, "told": []}
-        target, pwhy = pick(r, at, stuck)
+        target, pwhy = pick(r, at, stuck, failed_refresh())
         if not target:
             line = no_swap(r, at, stuck)
             if "noroom" in st.get("told", []) and line and line != st.get("said"):
@@ -665,7 +673,7 @@ def step(facts, emit, tell, t=None, handle=None):
         late = t - float(st.get("drainAt") or t) >= drain_secs()
         blind = unusable(mine, t) if moved else "no reading"
         goal = (r or {}).get("accounts", {}).get(st.get("target"))
-        gone = unusable(goal, t) if goal is not None else ""
+        gone = unusable(goal, t) if goal is not None else "macsub no longer lists it"
         if goal is not None and not gone and (goal["used"] >= at or (goal.get("left") or 0) < MIN_LEFT):
             gone = "it is at %g%% used" % goal["used"]
         if blind:  # no swap without the active account's numbers; they may be back on the next run
@@ -673,7 +681,8 @@ def step(facts, emit, tell, t=None, handle=None):
                 emit("ROLLOVER drain: waiting on the active account's numbers (%s)" % blind)
                 return
             gone = "no numbers for the active account: %s" % blind
-        elif goal is not None and goal.get("bad") == "unread" and not late and used < HARD:
+        elif (goal is not None and goal.get("bad") == "unread" and not late and used < HARD
+              and not pick(r, at, stuck_refresh() | {st.get("target")})[0]):  # no other spare to go to
             emit("ROLLOVER drain: waiting on %s (%s)" % (st.get("target"), gone))
             return
         if gone:
@@ -697,9 +706,12 @@ def _swap(st, facts, why, busy, emit, tell, t, already=False):
     if rc != 0:
         what = "Claude account %s (fleet account rollover target): macsub refresh failed (rc=%d); its login needs " \
                "renewing before the fleet can move to it" % (target, rc)
-        ask_signin(target, "refresh", what, t)
+        if ask_signin(target, "refresh", what, t):
+            asked = "asked AUTH"
+        else:
+            asked = "AUTH was asked before" if target in failed_refresh() else "AUTH could not be asked"
         st.update(phase="idle")
-        _once(st, "refresh", "swap to %s not done: its token did not refresh (rc=%d); asked AUTH" % (target, rc), tell,
+        _once(st, "refresh", "swap to %s not done: its token did not refresh (rc=%d); %s" % (target, rc, asked), tell,
               emit)
         save_state(st)
         return

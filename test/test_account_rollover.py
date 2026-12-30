@@ -545,16 +545,65 @@ class Unread(Steps):
 
     def test_a_passing_failure_is_read_again_at_the_next_tick(self):
         busy = [fact("w1", turn=True)]
-        self.usage([unread("alpha", True, error="usage request failed (HTTP 429)"), account("beta", 10, False)])
+        limited = unread("alpha", True, error="usage request failed (HTTP 429)")
+        self.usage([limited, account("beta", 10, False)])
         self.run_step([])
         self.usage([account("alpha", 99, True), account("beta", 10, False)])
-        self.run_step(busy)
+        self.run_step([], t=NOW + 30)
+        self.assertEqual(self.calls().count("usage --json"), 1, "not every caller reads again at once")
+        self.run_step(busy, t=NOW + 60)
         self.usage([account("alpha", 99, True), unread("beta", error="usage request failed (HTTP 429)")])
-        self.assertEqual(self.run_step([])["phase"], "drain", "a passing failure of the target ends no drain")
+        self.assertEqual(self.run_step([], t=NOW + 120)["phase"], "drain", "no other spare: the drain waits")
         self.assertEqual(self.swaps(), [])
         self.usage([account("alpha", 99, True), account("beta", 10, False)])
-        self.run_step([])
+        self.run_step([], t=NOW + 180)
         self.assertEqual(self.swaps(), ["swap beta"])
+
+    def test_a_drain_leaves_an_unreadable_target_for_another_spare(self):
+        limited = unread("beta", error="usage request failed (HTTP 429)")
+        gamma = account("gamma", 50, False)
+        self.usage([account("alpha", 98, True), account("beta", 10, False, resets=NOW + DAY), gamma])
+        self.run_step([fact("w1", turn=True)])
+        self.usage([account("alpha", 98, True), limited, gamma])
+        self.run_step([])
+        self.run_step([], t=NOW + 60)
+        self.assertEqual(self.swaps(), ["swap gamma"])
+
+    def test_a_target_macsub_no_longer_lists_is_dropped(self):
+        self.usage([account("alpha", 98, True), account("beta", 10, False)])
+        self.run_step([fact("w1", turn=True)])
+        self.usage([account("alpha", 98, True)])
+        self.assertEqual(self.run_step([])["phase"], "idle")
+        self.assertEqual(([c for c in self.calls() if c.startswith("refresh")], self.asks()), ([], []))
+
+    def test_a_spare_that_keeps_failing_refresh_is_tried_after_the_others(self):
+        fails = os.path.join(self.mac, "refresh-fails")
+        open(fails, "w").close()
+        beta = account("beta", 10, False, resets=NOW + DAY)
+        broken = unread("delta", error="usage request failed (HTTP 403)")
+        self.usage([account("alpha", 99, True), beta, broken])
+        self.run_step([], fresh=True)
+        os.remove(fails)
+        self.usage([account("alpha", 99, True), beta, broken, account("gamma", 50, False)])
+        self.run_step([], fresh=True, t=NOW + 60)
+        self.assertEqual(self.swaps(), ["swap gamma"])
+
+    def test_dry_run_sees_a_spare_that_reads_live_again(self):
+        open(os.path.join(self.mac, "refresh-fails"), "w").close()
+        self.usage([account("alpha", 99, True), account("beta", 10, False)])
+        self.run_step([], fresh=True)
+        self.setting('account_rollover = "dry-run"\naccount_dialog = "copy"\n')
+        self.run_step([], fresh=True, t=NOW + 400)
+        self.assertIn("would swap to beta", self.told[-1][1])
+
+    def test_a_second_failed_refresh_does_not_say_auth_was_asked_again(self):
+        open(os.path.join(self.mac, "refresh-fails"), "w").close()
+        self.usage([account("alpha", 99, True), account("beta", 10, False)])
+        self.run_step([], fresh=True)
+        os.remove(os.path.join(self.state, "account-rollover", "state.json"))  # a later episode
+        self.run_step([], fresh=True, t=NOW + 400)
+        self.assertEqual(len(self.asks()), 1)
+        self.assertIn("AUTH was asked before", self.told[-1][1])
 
     def test_no_swap_in_the_drain_without_the_active_accounts_numbers(self):
         self.usage([account("alpha", 98, True), account("beta", 10, False)])
