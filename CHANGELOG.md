@@ -28,6 +28,8 @@
   - A yes stays used when `gh` ends with an error, since the review can be on the PR all the same. The refusal then says to look there first.
   - A `gh` alias is checked as the command it stands for.
   - Comments, replies, comment-only reviews, other `gh` commands, reviews under a standing grant (`fleet pr-grant`) and your own shell work as before.
+- `fleet outbox restore COPY` also shows what a restore would do with the open drafts in the live list: close them, or ask about one that may have gone out. `--apply` is still off in this version (refs #1140).
+- When more than one send of a draft waits for your answer, `not sent N` answers one of them, and its text stays held until the others are answered too (refs #1140). The line it prints says so.
 
 ### Fixed
 

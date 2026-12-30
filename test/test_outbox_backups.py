@@ -222,7 +222,7 @@ class Copies(LivingBase):
         kept = [n for n in self.copies("ledger") if (self.kept / n).read_bytes() == good]
         self.assertEqual(len(kept), 1)
         self.fleet("restore", kept[0], "--apply", desk="human", **self.restore_on())
-        self.assertEqual(self.row("good-1")["state"], "verified")
+        self.assertEqual(self.row("good-1")["state"], "dropped")  # there again, and closed as every open draft
         self.assertIn("made-up", self.ledger())
 
     def test_a_write_of_the_same_bytes_doesnt_make_the_content_look_new(self):

@@ -886,9 +886,11 @@ def cmd_hold_answer(a):
             # The number names the approved text. The draft was edited before the report and has no card of its own.
             raise ob.Changed("hold-answer: the draft changed after it was shown; show its current card in DECIDE")
         undone, held = False, status(r, m, journal) == HELD
-        for x in rows:  # one answer for everything this draft's text is held for
+        apart = {x["approval"] for x in ob.living.unsettled(journal, a.id)} - {r["attempt"]} if (
+            a.answer == NOT_SENT and r.get("attempt")) else ()  # `not sent N` is about one try; another open one keeps its hold
+        for x in rows:  # one answer for everything else this draft's text is held for
             if (x["id"] == a.id and x.get("sha") == r.get("sha") and same_target(x["places"][0], r["places"][0])
-                    and takes(x) and not (a.answer == NOT_SENT and differs(x, journal))):
+                    and x.get("attempt") not in apart and takes(x) and not (a.answer == NOT_SENT and differs(x, journal))):
                 if m and called_sent(x):  # ended until now: the ledger holds the text if the record can't be written
                     undone = True
                     keep_word(m, {"at": ob.iso(), **{k: x[k] for k in ("sha", "hashes", "keys", "places", "card")}})
@@ -970,9 +972,13 @@ def cmd_hold_answer(a):
     if host:
         print("OK the held text of %s is sent. The other text stays in %s" % (a.id, host["id"]))
         return 0
-    print("OK draft %s %s: %s. The hold on its text is over%s" % (
+    left = any(x["id"] == a.id and x.get("sha") == r.get("sha") and x.get("attempt") in apart and status(x, m, journal) == HELD
+               for x in rows)
+    print("OK draft %s %s: %s. %s%s" % (
         label, a.id, "recorded as sent" if a.answer == SENT else "not sent",
-        "" if a.answer == SENT else "; it needs a new card and a new send"))
+        "Another send of it is still unclear, so its text stays held" if left else "The hold on its text is over",
+        "" if a.answer == SENT else "; nothing else changed, because another try of it is recorded as sent" if sent_by_other(r, m)
+        else "" if left else "; it needs a new card and a new send"))
     return 0
 
 
