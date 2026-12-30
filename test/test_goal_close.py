@@ -387,6 +387,17 @@ class Dropped(Base):
                 self.store(*rows)
                 self.refused(self.close(), "phase P2")
 
+    def test_a_call_with_an_empty_answer_drops_nothing(self):
+        row = {"id": "Q12", "question": "drop P2?"}
+        self.drop({"phase": "P2", "dropped": "Q12"})
+        for status in ("answered", "answered-elsewhere"):
+            for answer in ("", "  ", "\u200b", None):
+                with self.subTest(status=status, answer=answer):
+                    self.store(dict(row, status=status, answer=answer))
+                    self.refused(self.close(), "phase P2", "Q12 has an empty answer")
+        self.store(dict(row, status="answered-elsewhere", answer="leave it out"))
+        self.closed(self.close())
+
 
 class ClosesNothing(Base):
     def test_every_missing_phase_and_gate_is_named(self):

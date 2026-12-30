@@ -763,6 +763,8 @@ def drop_why_not(d, call):
     for r in rows:
         if isinstance(r, dict) and (r.get('id') == call or call in (r.get('aliases') or [])):
             st = str(r.get('status') or 'open').lower()
+            if st in CALL_ANSWERED and fleet_mesh.blank_answer(r.get('answer')):
+                return '%s has an empty answer, so nobody answered it' % call
     if st is None:
         for q in d[open_key(d)]:
             if q['id'] == call:

@@ -12,7 +12,7 @@
   - Two ways to mark the recommended option that were missed now count, in every lane's calls: `keep it (downside: slow) (rec)`, and `(a, rec) keep it` in `fleet decisions ask --options`.
 - `fleet-goal close <goal.json> --report "<text>"` ends a finished goal with one command (refs #395). It checks that every phase and gate has an entry with evidence and that no call is open, sends the final report once and prints one `GOAL CLOSED` line, which the `/goal` judge takes. If something is missing it names each thing, sends nothing and exits 1.
   - Running it twice, or after the lane sent its full report on this goal, gate lines included, by hand to a desk of its own fleet, sends no second report. If the desk can't be reached, the report waits in its inbox. A goal with no `reportTo` closes without `--report`.
-  - A phase or gate you dropped counts when its entry names the answered call: `{"phase": "P2", "dropped": "Q12"}`. It is shown as dropped, never as passed.
+  - A phase or gate you dropped counts when its entry names the answered call: `{"phase": "P2", "dropped": "Q12"}`. The answer must have words in it. It is shown as dropped, never as passed.
   - The worker role, the fleet rules and the `/goal` text now name this command. The ending from before it (report, check, gate lines) still counts, so running lanes can finish as they started. Waiting and halting did not change.
 
 ### Changed
