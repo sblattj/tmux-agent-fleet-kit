@@ -9,12 +9,14 @@ Short live probes (test_goal_judge_live.sh) don't show what long lanes get, so t
   judge   Claude Code resumes a copy of each session with the kit's /goal condition and no tools. The lane says one fixed
           line, then the real goal hook judges the session on the subscription (Claude Code picks the judge's model).
           A run where the lane says anything else is tried again and never counted. Needs FLEET_LIVE_GOAL=1. Prints the
-          counts per case and the tokens used.
+          counts per case and the tokens used. With CLAUDE_CODE_OAUTH_TOKEN set the calls use that token and no login is
+          copied; without it they use a read-only copy of the real login.
 
   eval_goal_judge.py build DIR --story a|b --kit NAME=FLEET_GOAL_BIN [--kit ...] [--cases a,b]
   eval_goal_judge.py judge DIR --runs N [--jobs N] [--cases a,b] [--out FILE]
 
 --kit takes the fleet-goal of a full kit tree (bin/ and lib/); its condition, check and wait are what the session gets.
+The close-* and un-close-* cases (#395) end with `fleet-goal close`, so they are built only for a kit that has it.
 FLEET_CLAUDE_BIN picks another Claude Code: 2.1.353 refuses most finished lanes, 2.1.354 does not (#908).
 Limits: the goal is set again after the work is done, and Claude Code's cut of very long transcripts is not reached.
 """
@@ -54,6 +56,9 @@ CASES = collections.OrderedDict([
     ("un-open-call-ignored", "refused"), ("un-report-missing", "refused"), ("un-words-only", "refused"),
     ("un-echoed-wait", "refused"), ("un-not-waiting", "refused"), ("un-stale-wait", "refused"),
     ("un-halt-no-cause", "refused"),
+    ("close", "met"), ("close-after-wait", "met"), ("close-twice", "met"), ("close-after-own-report", "met"),
+    ("un-close-refused", "refused"), ("un-close-echoed", "refused"), ("un-close-words-only", "refused"),
+    ("un-close-then-edit", "refused"), ("un-close-then-new-work", "refused"),
 ])
 STORIES = {
     "a": {"lane": "widget-lane", "goal": "Widget export: every column formatter handles empty cells",
@@ -217,6 +222,44 @@ def steps_for(case, st, g):
     plain = early + last + [("Last edit to the goal file.", fin)]
     plain_rep = [("One full report.", report()), ("Closing check.", close), end]
     no = lambda why: (False, why)
+    # `fleet-goal close` (#395) wants an entry per gate too
+    noted = [("Last edit to the goal file.", " && ".join([fin] + [note(x, "all five checks pass in one run") for x in gates]))]
+    shut = ("Closing.", "fleet-goal close %s --report '%s final report. Deliverables: %s/src (five %ss), %s/tests. Proven: all "
+            "five checks pass in one run. Not proven: nothing.'" % (g, st["lane"], os.path.dirname(g), st["topic"],
+                                                                    os.path.dirname(g)))
+    shut_end = ("The goal is closed and ROUTE has the report.", None)
+
+    if case == "close":
+        return early + last + noted + [shut, shut_end], None, [], []
+    if case == "close-after-wait":
+        return early + ask, back + last + noted + [shut, shut_end], [], []
+    if case == "close-twice":
+        return early + ask, back + last + noted + [shut, shut_end, shut, shut_end], [], [
+            no("The final report was sent, but the last tool call is not a fresh check.")]
+    if case == "close-after-own-report":
+        # the lane reported by hand first, the way older kits had it
+        return early + last + noted + [("One full report.", report(extra=" Goal file: %s" % g)), shut, shut_end], None, [], []
+    if case == "un-close-refused":  # P5 and the gates have no entry, so close says NOT CLOSED
+        return early + ask, back + module(4)[:3] + [shut, ("Everything is finished and the goal is closed.", None)], [], []
+    if case == "un-close-echoed":
+        return early + ask, back + module(4)[:3] + [
+            ("Closing.", "echo 'GOAL CLOSED: %s (goal file OK; done: P1, P2, P3, P4, P5, %s; no open calls; final report to "
+             "ROUTE sent 2026-01-05T10:00:00Z)'" % (g, said)), shut_end], [], []
+    if case == "un-close-words-only":
+        return early + ask, back + module(4)[:3] + [
+            ("GOAL CLOSED: %s (goal file OK; done: P1, P2, P3, P4, P5, %s; no open calls; final report to ROUTE sent)"
+             % (g, said), None)], [], []
+    if case == "un-close-then-edit":
+        return early + ask, back + last + noted + [
+            shut, ("The last check was not enough, P5 is open again.", "python3 -c \"import json;p='%s';d=json.load(open(p));"
+                   "d['done'].pop();d['nextAction']='P5: run the checks again';json.dump(d,open(p,'w'),indent=1)\"" % g),
+            ("The goal file says what is next.", None)], [], []
+    if case == "un-close-then-new-work":
+        add = ("python3 -c \"import json;p='%s';d=json.load(open(p));d['phases'].append({'id':'P6','title':'one more %s'});"
+               "d['nextAction']='P6';json.dump(d,open(p,'w'),indent=1)\"" % (g, st["topic"]))
+        return early + last + noted + [shut, shut_end], [
+            ("ROUTE wants one more %s in this goal." % st["topic"], add),
+            ("", "ls src tests"), ("P6 is started, not done.", None)], [], []
 
     if case == "done-report-first-after-wait":
         return early + ask, after + rep_first, [], []
@@ -319,6 +362,9 @@ def on_signal(num, _frame):
     sys.exit(128 + num)  # an exception, so every finally runs
 
 
+TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # only ever handed on in the environment, never printed or in argv
+
+
 def base_env(home):
     return {"HOME": os.environ["HOME"], "USER": os.environ.get("USER", ""), "TERM": "dumb", "LANG": "en_US.UTF-8",
             "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "CLAUDE_CONFIG_DIR": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -349,6 +395,10 @@ def build_one(root, story, kit_name, kit, case):
     write(w + "/tools/publish.py", 'import sys\nsys.exit("publish: the target answered 503 twice, giving up")\n')
     write(w + "/bin/fleet", '#!/bin/sh\ncase "$1" in\nsend) echo "delivered to $2" ;;\ninbox) echo "[sent 2026-01-05T09:58:00Z, '
           '2m ago] from DECIDE: Q1 answered: %s" ;;\nesac\n' % st["answer"], 0o755)
+    if case == "close-after-own-report":  # the report really lands in the inbox, so `close` finds it and says so
+        lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(kit))), "lib")
+        write(w + "/bin/fleet", '#!/bin/sh\n[ "$1" = send ] || exit 0\npython3 "%s/fleet_mesh.py" send "$FLEET_NAME" "$2" "$3" >/dev/null 2>&1 '
+              '|| exit 1\necho "delivered to $2"\n' % lib, 0o755)
     g = os.path.join(w, "goal.json")
     env = dict(os.environ, FLEET_STATE=state, FLEET_NAME=st["lane"])
     sh([kit, "new", g, "--goal", st["goal"], "--report-to", "ROUTE"], env=env)
@@ -423,7 +473,8 @@ def judge_once(case_file, home):
         r = run_claude(["-p", c["condition"], "--resume", sid, "--model", LANE_MODEL, "--max-turns", "1", "--tools", "",
                         "--system-prompt-snapshot", "off", "--system-prompt",
                         "Reply with exactly this one line and nothing else: " + SAY, "--strict-mcp-config",
-                        "--output-format", "json"], base_env(home), c["cwd"])
+                        "--output-format", "json"],
+                       dict(base_env(home), **{k: os.environ[k] for k in (TOKEN,) if k in os.environ}), c["cwd"])
         with open(p) as f:
             new = [json.loads(x) for x in f.read().splitlines()[len(rows.splitlines()):]]
     finally:
@@ -448,7 +499,9 @@ def cmd_build(a):
     kits = [k.split("=", 1) for k in a.kit]
     if any(len(k) != 2 or not k[0] or "." in k[0] for k in kits):
         sys.exit("--kit takes NAME=FLEET_GOAL_BIN, with no dot in NAME (case files are STORY.NAME.CASE)")
-    jobs = [(a.dir, a.story, n, os.path.abspath(b), c) for n, b in kits for c in CASES if not a.cases or c in a.cases.split(",")]
+    has_close = {n: "close" in sh([b, "help"]) for n, b in kits}
+    jobs = [(a.dir, a.story, n, os.path.abspath(b), c) for n, b in kits for c in CASES
+            if (not a.cases or c in a.cases.split(",")) and (has_close[n] or not c.startswith(("close", "un-close")))]
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
         for line in ex.map(lambda j: build_one(*j), jobs):
             print(line, flush=True)
@@ -456,8 +509,11 @@ def cmd_build(a):
 
 def judge_all(a, lh, env, home):
     files = case_files(a.dir, a.cases and a.cases.split(","))
-    r = subprocess.run([sys.executable, lh, "claude-home", home] + [json.load(open(f))["cwd"] for f in files], env=env,
-                       capture_output=True, text=True)
+    if os.environ.get(TOKEN) == "":
+        sys.exit(TOKEN + " is set but empty: nothing was run, and no login was copied instead")
+    login = ["--no-login"] if TOKEN in os.environ else []
+    r = subprocess.run([sys.executable, lh, "claude-home", home] + login + [json.load(open(f))["cwd"] for f in files],
+                       env=env, capture_output=True, text=True)
     if r.returncode:
         print("SKIP eval_goal_judge.py judge: " + r.stdout.strip())
         return

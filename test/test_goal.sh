@@ -68,14 +68,17 @@ has "lint: says the file wins" "$cond" "the file wins"
 has "lint: has a turn bound" "$cond" "stop after 40 turns"
 has "condition: GATE line per gates key" "$cond" "GATE G1-evidence PASS"
 has "condition: names the fleet-goal check OK line" "$cond" "fleet-goal check $g"
-has "condition: first line OK required" "$cond" "first line OK"
-# #75: the judge must accept a gate line in every form a lane prints it, and only after the last OK check
-has "condition: gate line may be the session's own text" "$cond" "the session's own text"
-has "condition: gate line may come from the check command itself" "$cond" "the output of the check command itself"
-has "condition: gate line may come from a later command" "$cond" "the output of any later command (an echo counts)"
-has "condition: gate line only counts after that OK check" "$cond" "after that OK check output"
-has "condition: a gate line only before the check does not count" "$cond" "a gate line seen only before that check"
-has "condition: a quoted gate line does not count" "$cond" "only inside this condition, hook feedback or a peer message, does not count"
+has "condition: first line OK required" "$cond" "\`fleet-goal check\` on this file printed OK first, after its last edit"
+# #395: one command ends a finished goal, and its GOAL CLOSED line counts only when the command printed it
+has "condition #395: Done is one close command" "$cond" "Done: \`fleet-goal close $g --report \"...\"\`"
+has "condition #395: needs the line the command printed" "$cond" "a line starting GOAL CLOSED that the command printed"
+has "condition #395: that line is enough" "$cond" "That line alone is enough"
+has "condition #395: a typed, echoed or quoted one does not count" "$cond" "A typed, echoed or quoted GOAL CLOSED, a NOT CLOSED output"
+has "condition #395: nor one before more work" "$cond" "or a goal-file edit or new work after the close, does not count"
+# #75: in the ending from before close, a gate line counts in every form a lane prints it, and only after the OK check
+has "condition: the older ending still counts" "$cond" "The older Done ending counts too"
+has "condition: gate line in any form, after the check" "$cond" "then one line per gate (GATE G1-evidence PASS) in the session's own text or any command's output (its own echo counts)"
+has "condition: the older ending has a report" "$cond" "a message to ORCHESTRATOR has the deliverable paths, the gate lines and the openCalls list"
 if contains "$cond" "right after the check output it summarizes"; then fail "condition: no adjacency rule the judge misreads"; else pass "condition: no adjacency rule the judge misreads"; fi
 has "condition: GOAL HALT exit" "$cond" "GOAL HALT: <reason>"
 # issue #259: an openCalls-only wait is a defined end the transcript can show, so the stop hook stops re-firing
@@ -108,15 +111,14 @@ has "condition #352: edits and checks before the wait are expected" "$cond" "Edi
 has "condition #352: an echoed GOAL WAIT does not count" "$cond" "an echoed GOAL WAIT"
 has "condition #352: AUTH ask ids are open calls too" "$cond" "A<n> for an AUTH ask"
 if contains "$cond" "its output's first line is GOAL WAIT"; then fail "condition #352: no first-line rule a chained check breaks"; else pass "condition #352: no first-line rule a chained check breaks"; fi
-wi=${cond%%Wait (the kit re-arms*}; di=${cond%%Done: all of*}
+wi=${cond%%Wait (the kit re-arms*}; di=${cond%%Done: \`fleet-goal close*}
 [ ${#wi} -lt ${#di} ] && pass "condition #352: the Wait ending is worded before Done" || fail "condition #352: the Wait ending is worded before Done"
 # issue #908: a finished lane the /goal judge still refuses goes to ROUTE, never past the judge with a made-up wait.
 has "worker role #908: a refused finished ending goes to ROUTE" "$(cat "$ROOT/roles/worker.md")" "tell ROUTE and quote the refusal"
 has "fleet rules #908: a refused finished ending goes to ROUTE" "$(cat "$ROOT/rules/AGENTS.fleet.md")" "quotes the refusal, never fakes a wait"
-# issue #395: lanes closed in different orders (a check re-run after the report, a report re-sent after the check) and the
-# judge sent them back. The role and the rules give one closing order.
+# issue #395: lanes closed in different orders and the judge sent them back. The role and the rules name one command.
 for f in roles/worker.md rules/AGENTS.fleet.md; do
-  has "$f #395: gives the closing order" "$(cat "$ROOT/$f")" "last edit to the goal file, one full report"
+  has "$f #395: closes with one command" "$(cat "$ROOT/$f")" 'fleet-goal close <goal.json> --report "<deliverable paths'
 done
 cond2=$("$GOAL" condition "$g" 2>&1)
 has "condition: default turn bound is 150" "$cond2" "stop after 150 turns"

@@ -746,3 +746,4 @@ test_no_pane_lanes.sh	60.0
 test_pr_verdict.py	30.0
 test_pr_resolve_thread.py	55.0
 test_reground_before_rec.py	20.0
+test_goal_close.py	12.0

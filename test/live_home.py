@@ -16,6 +16,10 @@
                                            token expires within LIVE_HOME_MIN_TOKEN_MIN minutes, default 45: a refresh
                                            in the scratch copy would rotate the refresh token and strand the real login).
                                            With --dead-refresh the copy holds a made-up refresh token, as below
+  live_home.py claude-home DIR --no-login TRUSTED...
+                                           the same dir without a login: nothing is copied from the real login and the
+                                           account fields are left out, for a caller that hands claude its token in
+                                           CLAUDE_CODE_OAUTH_TOKEN (#395)
   live_home.py codex-home DIR [--dead-refresh]
                                            same for a scratch CODEX_HOME: a copy of the real auth.json; exit 2 when codex
                                            would refresh it during the run (last_refresh older than 7 days). With
@@ -247,10 +251,12 @@ def left_min(o):
     return (exp / 1000 - time.time()) / 60 if isinstance(exp, (int, float)) else None
 
 
-def claude_home(d, trusted, dead=False):
+def claude_home(d, trusted, dead=False, login=True):
     """The file's login when it is fresh, else the keychain's (#311: on macOS claude refreshes only the keychain item,
     so the file goes stale); a login due for a refresh within LIVE_HOME_MIN_TOKEN_MIN is never carried."""
     root = real_root()
+    if not login:
+        return claude_seed(root, d, trusted, ())
     cred = os.path.join(root, ".claude", ".credentials.json")
     need = int(os.environ.get("LIVE_HOME_MIN_TOKEN_MIN") or 45)
     body = None
@@ -290,20 +296,26 @@ def claude_home(d, trusted, dead=False):
     os.makedirs(d, exist_ok=True)
     dst = os.path.join(d, ".credentials.json")
     write_ro(dst, body)
+    claude_seed(root, d, trusted, ("oauthAccount", "userID"))
+    record_copy(dst, os.environ.get("LIVE_HOME_SNAPDIR"))
+    return 0
+
+
+def claude_seed(root, d, trusted, account):
+    os.makedirs(d, exist_ok=True)
     try:
         with open(os.path.join(root, ".claude.json")) as f:
             real = json.load(f)
     except (OSError, ValueError):
         real = {}
     seed = {k: real[k] for k in ("hasCompletedOnboarding", "lastOnboardingVersion", "lastReleaseNotesSeen",
-                                 "groveChoiceSeenAt", "oauthAccount", "userID") if k in real}
+                                 "groveChoiceSeenAt") + account if k in real}
     seed.setdefault("hasCompletedOnboarding", True)
     seed["projects"] = {os.path.realpath(t): {"hasTrustDialogAccepted": True} for t in trusted}
     with open(os.path.join(d, ".claude.json"), "w") as f:
         json.dump(seed, f)
     with open(os.path.join(d, "settings.json"), "w") as f:
         json.dump({"theme": "dark", "skipDangerousModePermissionPrompt": True}, f)
-    record_copy(dst, os.environ.get("LIVE_HOME_SNAPDIR"))
     return 0
 
 
@@ -350,6 +362,8 @@ def main(a):
         return snapshot(a[1], a[2])
     if a[:1] == ["check"] and len(a) == 2:
         return check(a[1])
+    if a[:1] == ["claude-home"] and a[2:3] == ["--no-login"]:
+        return claude_home(a[1], a[3:], login=False)
     if a[:1] == ["claude-home"] and len(a) >= 2:
         dead = a[2:3] == ["--dead-refresh"]
         return claude_home(a[1], a[2 + dead:], dead)

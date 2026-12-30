@@ -86,5 +86,5 @@ old_line	old_phrase	to_file	phrase
 50	a lane's `$TMUX` is a decoy	skills/fleet-rules-detail/SKILL.md	a lane's `$TMUX` is a decoy
 50	Put this rule in every seat brief you write too	rules/AGENTS.fleet.md	Put this rule in every seat brief you write too
 53	At each phase exit send {{ROUTE}} a short status	rules/AGENTS.fleet.md	At each phase exit send {{ROUTE}} a short status with deliverable paths and gate lines
-54	closes in this order	rules/AGENTS.fleet.md	A lane whose goal is met closes in this order: last edit to the goal file, one full report to {{ROUTE}}
+54	closes in this order	rules/AGENTS.fleet.md	A lane whose goal is met closes with one command, after its last edit to the goal file and as its last
 55	check the work is not already done	rules/AGENTS.fleet.md	Before relaying a go-ahead, check the work is not already done
