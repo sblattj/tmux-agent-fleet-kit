@@ -176,6 +176,56 @@ t "a secret saved with --env: comes back by name, from the person's shell" eval 
 t "a secret saved with --env: its value is out of the record and the script" eval '! grep -qF saved-1209 "$FLEET_STATE/launch/SECSAVED.launch.json" "$FLEET_STATE/launch/SECSAVED.sh" && grep -q SECTEST_PLAIN "$FLEET_STATE/launch/SECSAVED.sh"'
 end SECSAVED
 
+# a desk that moves to another CLI (the step fleet desks move takes)
+on
+t "a desk to move: starts" eval 'G=$FLEET_STATE/got.DECIDE; rm -f "$G"; "$FLEET" launch --no-proof --dir "$T/plain" --key SECTEST_A --role decide DECIDE desk "You are DECIDE." && waitgot'
+"$FLEET" stop DECIDE >/dev/null 2>&1; rm -f "$G"
+OUT=$(FLEET_NO_DESKS=0 "$FLEET" desks up --moving DECIDE --only DECIDE --cli codex --no-proof --dir "$T/plain" 2>&1); waitgot || echo "$OUT" | tail -5
+t "a desk on another CLI: the same key and no other" eval 'val self SECTEST_A "$VA" && ! hasany SECTEST_C && [ "$(jq -r .DECIDE.cli "$FLEET_STATE/roster.json")" = codex ]'
+end DECIDE
+
+# ---- (4c) a server in mcp.json that uses a key: no value in a launch file, also from a launcher that holds them all
+cat > "$T/server" <<'S'
+#!/usr/bin/env bash
+printf '%s|%s|%s' "$(printf %s "${ACME-unset}" | cksum)" "${PLAIN-}" "$*" > "$SRVOUT"
+S
+chmod +x "$T/server"
+printf '{"servers":{"acme":{"command":"%s","args":["go"],"env":{"ACME":"${SECTEST_B}","PLAIN":"$SECTEST_CTL"}}},"roles":{"worker":["acme"]}}' "$T/server" > "$FLEET_CONFIG_DIR/mcp.json"
+srv() { # env args...: start the claude lane's server as its CLI would; what it saw
+  rm -f "$T/srv"; local a=(); while IFS= read -r -d '' x; do a+=("$x"); done < <(jq -j '.mcpServers.acme | [.command] + .args | map(. + "\u0000") | add' "$FLEET_STATE/launch/SECMCP.mcp.json")
+  env SRVOUT="$T/srv" "$(jq -r '.mcpServers.acme.env | to_entries[] | "\(.key)=\(.value)"' "$FLEET_STATE/launch/SECMCP.mcp.json")" "$@" "${a[@]}" 2>"$T/srv.err"; cat "$T/srv"
+}
+sum() { printf %s "$1" | cksum; }
+t "mcp.json: a lane given the key starts, its launcher holding every key" eval '( . "$T/keys.sh"; run SECMCP --cli claude --key SECTEST_B )'
+t "mcp.json: the server gets the value from the lane" eval '[ "$(srv SECTEST_B="$VB")" = "$(sum "$VB")|1|go" ]'
+t "mcp.json: and from the person's shell when its CLI passes none on" eval '[ "$(srv)" = "$(sum "$VB")|1|go" ]'
+end SECMCP
+t "mcp.json: a lane not given it is told" eval '( . "$T/keys.sh"; run SECMCP --cli claude; grep -q "MCP server acme uses key SECTEST_B" <<< "$OUT" )'
+t "mcp.json: then the server starts without" eval '[ "$(srv)" = "$(sum unset)|1|go" ] && grep -q "without key SECTEST_B" "$T/srv.err"'
+end SECMCP
+for c in codex opencode agy; do
+  t "mcp.json: no value in the $c lane's script" eval 'o=$( . "$T/keys.sh"; "$FLEET" launch --dry-run --cli $c --key SECTEST_B --dir "$T/plain" SECDRY prompt "$T/p.txt" 2>&1 ) && ! grep -qF "$VB" <<< "$o"'
+  t "mcp.json: no value in a file of the $c lane" eval '( . "$T/keys.sh"; run SECMCP --cli $c --key SECTEST_B ) && [ -z "$(leaks)" ]'
+  end SECMCP
+done
+rm -f "$FLEET_CONFIG_DIR/mcp.json"
+
+# ---- (4d) startup files that get in the way; the shells as a lane has them
+K=(env FLEET_SECRET_DROP="SECTEST_A SECTEST_B" "ZDOTDIR=$ROOT/lib/pr-shim/zdotdir" "BASH_ENV=$ROOT/lib/pr-shim/bash-env.sh")
+names='for k in SECTEST_A SECTEST_B SECTEST_KEEP; do eval "[ -z \"\${$k+x}\" ] || printf \"%s \" $k"; done'
+for f in .zshrc .bash_profile; do cp "$HOME/$f" "$T/$f.was"; printf 'IFS=$'"'\\n'"'\n' >> "$HOME/$f"; done
+t "a startup file that sets IFS: bash" eval '[ "$("${K[@]}" bash -lc "$names")" = "SECTEST_KEEP " ]'
+[ -z "$ZSH" ] || t "a startup file that sets IFS: zsh" eval '[ "$("${K[@]}" zsh -ic "$names" 2>/dev/null)" = "SECTEST_KEEP " ]'
+for f in .zshrc .bash_profile; do cp "$T/$f.was" "$HOME/$f"; done
+if [ -n "$ZSH" ]; then
+  printf 'export BASH_ENV=%s\n' "$HOME/.bashrc" > "$HOME/.zshenv"
+  t "a .zshenv that sets BASH_ENV: a bash below it, and that file still runs" eval '[ "$("${K[@]}" names="$names" zsh -c '"'"'bash -c "$names"'"'"')" = "SECTEST_KEEP " ]'
+  rm -f "$HOME/.zshenv"
+fi
+for s in bash ${ZSH:+zsh}; do
+  t "$s -x: runs, and prints no given value" eval 'o=$("${K[@]}" SECTEST_B=traced-1209 $s -xc "echo ran; : after" 2>&1); grep -q "^ran" <<< "$o" && grep -q "after" <<< "$o" && ! grep -q traced-1209 <<< "$o"'
+done
+
 # ---- (5) said in one plain line
 on
 dry() { "$FLEET" launch --dry-run --cli codex --dir "$T/plain" "$@" SECDRY prompt "$T/p.txt" 2>&1; }

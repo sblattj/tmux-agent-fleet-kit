@@ -5,9 +5,10 @@
 ### Added
 
 - New sessions can start without your secret keys, and a job gets only the ones it names (fixes #1209). Name your keys file under `[secret_env]` in roles.toml. Lanes and desks on all five CLIs, and the shells they open, then start without what it exports.
-  - `fleet launch --key NAME` gives a lane one key, and `[secret_env_give]` gives them by role or by folder. A reopen or a move to another CLI gives the same ones again. Only names are stored, never a value.
+  - `fleet launch --key NAME` gives a lane one key, and `[secret_env_give]` gives them by role or by folder. A reopen or a move to another CLI gives the same ones again. Only names are stored, never a value. A server in `mcp.json` that uses `${NAME}` gets the key when the server starts, so its value is in no launch file.
   - `fleet ls` shows which keys a lane got. `fleet keys` lists the names, `fleet keys need NAME` tells a script's user in one line which key is missing, and `fleet keys ask NAME --why TEXT` asks for one.
-  - Without the table, or with `mode = "off"`, nothing changes. A session can still read the keys file itself, so this makes a leak less likely and is not a wall.
+  - Without the table, or with `mode = "off"`, nothing changes. A session can still load the keys file by hand, so this makes a leak less likely and is not a wall.
+  - Tested with the real Claude Code, Codex and OpenCode. Kiro and agy were tested with stand-ins only.
 
 ### Changed
 

@@ -352,6 +352,7 @@
 #                                 Artifact keeps the Artifact tool, which every claude lane and desk starts without
 #                                 (about 8k tokens, fleet artifact-tool, #976); "all" does not cover it. A desk keeps
 #                                 it with --env CLAUDE_CODE_DISABLE_ARTIFACT=0
+#   --saved-keys                  take the --key names stored by the lane's last launch (fleet desks move passes this)
 #   --saved-env                   take the --env set stored by the lane's last launch (fleet reopen passes this, so no value
 #                                 is on a command line); an --env on the same call replaces the whole set
 #   --env KEY=VALUE               repeatable: an export line in the window script (VALUE shell-quoted, KEY an env
@@ -748,6 +749,7 @@ secret_keys_plan() { # issue #1209, cmd_launch's locals: keysheld and keysgiven 
     fi
     keyson=1
     keysheld=$(jq -r '.drop | join(" ")' <<< "$js"); keysgiven=$(jq -r '.given | join(" ")' <<< "$js")
+    FLEET_PLAN_GIVEN=$keysgiven FLEET_PLAN_HELD=$keysheld
     if [ -n "$keysgiven" ]; then  # names only come back
       if msg=$(python3 "$ROOT/lib/fleet_secret_env.py" unset $keysgiven); then
         for k in $msg; do printf 'WARN %s: key %s: your shell does not set it, so the lane starts without it\n' "$name" "$k" >&2; done
@@ -1575,7 +1577,8 @@ cmd_launch() {
   local tools= toolsset=0 toolssaved= toolsunanswered= browsersaved= browserwhy= browserdropped= toolsgiven=0 toolsonly= toolsrec= toolsset_json= probeset= toolscut= toolsline= toolssrc= mcpstrict= targs=()
   local clisrcflag= clireason=
   local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0 savedenv=0
-  local keysin=() keysgiven= keysheld= keyson=0 keysclear=0
+  local keysin=() keysgiven= keysheld= keyson=0 keysclear=0 savedkeys=0
+  local -x FLEET_PLAN_GIVEN= FLEET_PLAN_HELD=  # issue #1209: the same names, for lib/fleet_mcp_direct.py
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] && [ -n "$2" ] || die "--cli needs a value"; cli=$2; shift 2 ;;
@@ -1608,6 +1611,7 @@ cmd_launch() {
       --no-proof) noproof=1; shift ;;
       --no-desks) nodesks=1; shift ;;
       --saved-env) savedenv=1; shift ;;  # fleet reopen: take the lane's stored --env set, off the command line (#1024)
+      --saved-keys) savedkeys=1; shift ;;  # fleet desks move: the --key names of the desk's last launch, nothing else (#1209)
       --reuse-settings) reuse_settings=1; shift ;;  # desks up replacing an existing desk session
       --resume-prompt) [ $# -ge 2 ] || usage; rpin=$2; shift 2 ;;  # issue #246
       --transport) [ $# -ge 2 ] || usage; transport=$2; shift 2 ;;  # issue #291
@@ -2151,7 +2155,7 @@ cmd_launch() {
   for e in ${envs[@]+"${envs[@]}"}; do env_add "$e" "--env"; done
   # issue #1209: which of the person's secret keys this lane starts without, and which it is given: by name at launch
   # (kept for a resume, a reopen, a desk that starts over and a move, like --env), by role or by folder (roles.toml)
-  if { [ "$resume" = 1 ] || [ "$reuse_settings" = 1 ] || [ "$savedenv" = 1 ] || [ -n "$move_stage" ]; } && [ "$keysclear" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
+  if { [ "$resume" = 1 ] || [ "$reuse_settings" = 1 ] || [ "$savedenv" = 1 ] || [ "$savedkeys" = 1 ] || [ -n "$move_stage" ]; } && [ "$keysclear" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
     while IFS= read -r k; do ! valid_env_name "$k" || keysin+=("$k"); done < <(jq -r '.keysAsked // [] | .[]' "$STATE/launch/$name.launch.json" 2>/dev/null)
   fi
   secret_keys_plan
@@ -2364,6 +2368,11 @@ cmd_launch() {
     fi
     # agy attaches them through a per-lane agent (issue #666, the agy branch below); kiro has no per-launch way
     case $cli in kiro) [ -z "$mcpnames" ] || printf 'warn: direct MCP servers (%s) are not attached on --cli %s: add them to its own MCP config\n' "$mcpnames" "$cli" >&2; mcpnames= ;; esac
+    if [ -n "$mcpnames" ] && [ -n "$keysheld" ]; then  # issue #1209
+      while read -r k v; do
+        [ -z "$k" ] || printf 'WARN %s: MCP server %s uses key %s, which this lane is not given: start it with --key %s\n' "$name" "$k" "$v" "$v" >&2
+      done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" keys-held "${mcpargs[@]}")
+    fi
   fi
   # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
   local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"

@@ -33,7 +33,6 @@ import os
 import pwd
 import re
 import select
-import shlex
 import signal
 import subprocess
 import sys
@@ -50,7 +49,6 @@ NEVER = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "SHLVL", "
          "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"}
 _EXPORT = re.compile(r"^\s*(export|declare|typeset)\s+((?:-\S+\s+)*)(.*)$")
 _FIRST = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
-_WORD = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:=|$)")
 _ASSIGN = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=")
 _FISH = re.compile(r"^\s*set\s+(?:-\S+\s+)*-\S*x\S*\s+(?:-\S+\s+)*([A-Za-z_][A-Za-z0-9_]*)\b")
 _ALLEXPORT = re.compile(r"^\s*(?:set\s+-a\b|set\s+-o\s+allexport\b|setopt\s+all_?export\b)", re.I | re.M)
@@ -65,8 +63,141 @@ def usable(name):
     return bool(NAME.match(name)) and name not in NEVER and not name.startswith(("FLEET_", "TMUX", "LC_"))
 
 
+def _skip_sub(text, i):
+    """The index after the $(...) or `...` that starts at I."""
+    if text[i] == "`":
+        j = i + 1
+        while j < len(text) and text[j] != "`":
+            j += 2 if text[j] == "\\" else 1
+        return j + 1
+    depth, j = 0, i + 1
+    while j < len(text):
+        c = text[j]
+        if c == "\\":
+            j += 1
+        elif c == "'":
+            j = text.find("'", j + 1)
+            if j < 0:
+                return len(text)
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return j + 1
+        j += 1
+    return j
+
+
+def commands(text):
+    """The simple commands of a shell file, each a list of words: quotes taken off, a $ or a substitution left in place.
+    Good enough to find names; what it can't follow is cut wrong, never an error."""
+    text = text.replace("\\\r\n", "").replace("\\\n", "")
+    out, words, word, docs, i = [], [], None, [], 0
+
+    def end_word():
+        nonlocal word
+        if word is not None:
+            words.append(word)
+            word = None
+
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            word, i = (word or "") + text[i + 1:i + 2], i + 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            j = len(text) if j < 0 else j
+            word, i = (word or "") + text[i + 1:j], j + 1
+        elif c == '"':
+            word, i = word or "", i + 1
+            while i < len(text) and text[i] != '"':
+                if text[i] == "\\":
+                    word, i = word + text[i + 1:i + 2], i + 2
+                elif text[i] == "`" or text.startswith("$(", i):
+                    j = _skip_sub(text, i)
+                    word, i = word + text[i:j], j
+                else:
+                    word, i = word + text[i], i + 1
+            i += 1
+        elif c == "`" or text.startswith("$(", i):
+            j = _skip_sub(text, i)
+            word, i = (word or "") + text[i:j], j
+        elif c == "#" and word is None:
+            j = text.find("\n", i)
+            i = len(text) if j < 0 else j
+        elif text.startswith("<<", i) and not text.startswith("<<<", i):
+            m = re.compile(r"<<-?[ \t]*(['\"]?)([^\s'\";|&<>()]+)\1").match(text, i)
+            if m:
+                docs.append(m.group(2))
+            end_word()
+            i = m.end() if m else i + 2
+        elif c in " \t\r":
+            end_word()
+            i += 1
+        elif c in ";&|()\n":
+            end_word()
+            if words:
+                out.append(words)
+                words = []
+            i += 1
+            while c == "\n" and docs:  # a here-document's text is no command
+                d = docs.pop(0)
+                m = re.compile(r"^\t*%s\r?$" % re.escape(d), re.M).search(text, i)
+                i = m.end() if m else i
+        else:
+            word, i = (word or "") + c, i + 1
+    end_word()
+    return out + ([words] if words else [])
+
+
+_LEAD = {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "time", "builtin", "command", "noglob"}
+_ASSIGNED = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=")
+
+
+def read_shell(text, every=False):
+    """(names TEXT exports, files it loads, whether it exports what only a run could tell)."""
+    every = every or bool(_ALLEXPORT.search(text))
+    names, loads, unknown = [], [], False
+    for words in commands(text):
+        assigned = []
+        while words and (words[0] in _LEAD or _ASSIGNED.match(words[0])):
+            m = _ASSIGNED.match(words[0])
+            if m:
+                assigned.append(m.group(1))
+            words = words[1:]
+        if not words:
+            if every:
+                names += assigned
+            continue
+        if words[0] in ("export", "declare", "typeset"):
+            opts = []
+            args = words[1:]
+            while args and re.match(r"^[-+]\w", args[0]):
+                opts.append(args.pop(0))
+            flags = "".join(o[1:] for o in opts if o[0] == "-")
+            if (words[0] == "export" and "n" in flags) or (words[0] != "export" and "x" not in flags and not every):
+                continue
+            for w in args:
+                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=|$)", w)
+                if m:
+                    names.append(m.group(1))
+                elif "$" in w or "`" in w:
+                    unknown = True
+        elif words[0] in (".", "source") and words[1:]:
+            loads.append(words[1])
+        elif words[0] == "eval":
+            unknown = True
+    return list(dict.fromkeys(names)), loads, unknown
+
+
 def exported_names(text, every=False):
-    """The variable names TEXT (a shell file) exports, in order. EVERY: plain NAME=... lines count too (a .env file)."""
+    """The variable names TEXT (a shell file) exports. EVERY: plain NAME=... lines count too (a .env file). Two readings,
+    by command and by line, joined: a file one of them cuts wrong still gives its names."""
+    return list(dict.fromkeys(read_shell(text, every)[0] + _names_by_line(text, every)))
+
+
+def _names_by_line(text, every=False):
     every = every or bool(_ALLEXPORT.search(text))
     out = []
     for line in text.splitlines():
@@ -78,17 +209,6 @@ def exported_names(text, every=False):
             first = _FIRST.match(rest)
             if first:
                 out.append(first.group(1))
-            try:
-                words = shlex.split(rest, comments=True)
-            except ValueError:  # a quote that ends on a later line
-                continue
-            for w in words:
-                one = _WORD.match(w)
-                if not one:
-                    break  # past the names: `export A=1; other command`
-                out.append(one.group(1))
-                if w.endswith(";"):
-                    break
             continue
         m = _FISH.match(line) or (every and _ASSIGN.match(line))
         if m:
@@ -129,8 +249,49 @@ def _remember(path, names):
         pass
 
 
+def _loaded_file(word, base):
+    """The path a `source WORD` line means, or None when only a run could tell. A bare or ./ path: next to the file, else
+    in the home folder, where the login shell starts."""
+    word = re.sub(r"^\$(HOME\b|\{HOME\})", "~", word)
+    if "$" in word or "`" in word or re.search(r"[*?\[]", word):
+        return None
+    word = os.path.expanduser(word)
+    for d in ("",) if os.path.isabs(word) else (os.path.dirname(base), os.path.expanduser("~")):
+        p = os.path.realpath(os.path.join(d, word))
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _names_and_loaded(text, real, every, seen, unread):
+    """The names TEXT exports, with those of the files it loads. UNREAD gets each file that also loads what can't be read."""
+    _, loads, unknown = read_shell(text, every)
+    names = exported_names(text, every)
+    inside = every or bool(_ALLEXPORT.search(text))
+    for w in loads:
+        p = _loaded_file(w, real)
+        if p in seen:
+            continue
+        got = None
+        if p and len(seen) < 20:
+            seen.add(p)
+            try:
+                with open(p, "rb") as f:
+                    raw = f.read()
+                got = None if b"\0" in raw[:64] else raw.decode("utf-8", "replace")
+            except OSError:
+                pass
+        if got is None:
+            unknown = True
+        else:
+            names += _names_and_loaded(got, p, inside or p.endswith(".env"), seen, unread)
+    if unknown:
+        unread.append(real)
+    return list(dict.fromkeys(names))
+
+
 def names_in(path, warn, remember=True):
-    """The names the file PATH exports. When it can't be read, those of the last good read."""
+    """The names the file PATH exports, and the files it loads. When it can't be read, those of the last good read."""
     real = os.path.expanduser(path)
     base = os.path.basename(real)
     try:
@@ -146,7 +307,12 @@ def names_in(path, warn, remember=True):
             return []
         warn("[secret_env] can't read %s (%s): holding back the names it had last time (%d)" % (path, why, len(got)))
         return [n for n in got if isinstance(n, str) and usable(n)]
-    got = exported_names(raw.decode("utf-8", "replace"), every=base.endswith(".env") or base.startswith(".env"))
+    unread = []
+    got = _names_and_loaded(raw.decode("utf-8", "replace"), os.path.realpath(real), base.endswith(".env") or base.startswith(".env"),
+                            {os.path.realpath(real)}, unread)
+    if unread:  # one line, also when a file it loads is the one that can't be read ahead
+        warn("[secret_env] %s also loads something the kit can't read ahead (eval, or a file it can't find): put any key "
+             "that comes from there in names" % path)
     if not got:
         warn("[secret_env] %s exports no variable" % path)
     if remember:
@@ -232,6 +398,9 @@ def _ask(shell, me, script, until):
     """What SHELL prints for SCRIPT as a login, interactive shell in a clean environment, over a pipe; None: no answer."""
     env = {"HOME": os.environ.get("HOME") or me.pw_dir, "USER": me.pw_name, "LOGNAME": me.pw_name, "SHELL": shell,
            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "dumb"}
+    zd = os.environ.get("FLEET_USER_ZDOTDIR") or os.environ.get("ZDOTDIR") or ""
+    if zd and not zd.rstrip("/").endswith("/lib/pr-shim/zdotdir"):  # where their zsh files are, when that is set outside them
+        env["ZDOTDIR"] = zd
     try:
         p = subprocess.Popen([shell, "-l", "-i", "-c", script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, env=env, cwd=env["HOME"], start_new_session=True)
@@ -260,48 +429,52 @@ def _ask(shell, me, script, until):
     return out if ended else None
 
 
-def _shell_answers(names, one):
-    """What the shell prints for the format ONE per name, between two markers, or None when no shell answered."""
+def _shell_answers(names, one, read):
+    """READ's {name: ...} of what the shell prints for the format ONE per name, between two markers; None: no shell answered.
+    A name the first shell does not set is asked of the next one: $SHELL and the account's shell can differ."""
     from fleet_login_node import shells_to_ask
     me = pwd.getpwuid(os.getuid())
     mark = "fleet-secret-env-" + uuid.uuid4().hex
-    script = "; ".join(["printf '%%s\\n' %s" % mark] + [one % {"n": n} for n in names] + ["printf '%%s\\n' %s-end" % mark])
     try:
         limit = float(os.environ.get("FLEET_SECRET_ENV_TIMEOUT") or TIMEOUT)
     except ValueError:
         limit = TIMEOUT
     until = time.monotonic() + limit
-    for shell in shells_to_ask(os.environ.get("SHELL"), os.environ.get("FLEET_ACCOUNT_SHELL") or me.pw_shell):
-        raw = _ask(shell, me, script, until)
+    out = None
+    shells = shells_to_ask(os.environ.get("SHELL"), os.environ.get("FLEET_ACCOUNT_SHELL") or me.pw_shell)
+    for i, shell in enumerate(shells):
+        left = [n for n in names if n not in (out or {})]
+        if not left:
+            break
+        script = "; ".join(["printf '%%s\\n' %s" % mark] + [one % {"n": n} for n in left] + ["printf '%%s\\n' %s-end" % mark])
+        # a first shell that hangs leaves the next one a share of the time
+        raw = _ask(shell, me, script, until - (limit / 3 if i + 1 < len(shells) else 0))
         if raw is None:
             continue
         _, found, body = raw.partition((mark + "\n").encode())
         end = body.rfind((mark + "-end").encode())
         if found and end >= 0:
-            return body[:end]
-    return None
+            out = {**(out or {}), **read(body[:end])}
+    return out
 
 
 def missing(names):
     """The NAMES the person's shell does not set, or None when no shell answered. No value leaves the shell."""
-    raw = _shell_answers(names, "if [ -n \"${%(n)s:-}\" ]; then printf '%%s\\n' %(n)s; fi")
-    if raw is None:
-        return None
-    have = set(raw.decode("utf-8", "replace").split())
-    return [n for n in names if n not in have]
+    have = _shell_answers(names, "if [ -n \"${%(n)s:-}\" ]; then printf '%%s\\n' %(n)s; fi",
+                          lambda b: dict.fromkeys(b.decode("utf-8", "replace").split(), True))
+    return None if have is None else [n for n in names if n not in have]
 
 
 def fetch(names):
     """{name: value (bytes)} from the person's shell; None when no shell answered."""
-    raw = _shell_answers(names, "if [ -n \"${%(n)s:-}\" ]; then printf '%%s=%%s\\0' %(n)s \"$%(n)s\"; fi")
-    if raw is None:
-        return None
-    out = {}
-    for row in raw.split(b"\0"):
-        k, eq, v = row.partition(b"=")
-        if eq and k.decode("ascii", "replace") in names:
-            out[k.decode()] = v
-    return out
+    def read(raw):
+        out = {}
+        for row in raw.split(b"\0"):
+            k, eq, v = row.partition(b"=")
+            if eq and k.decode("ascii", "replace") in names:
+                out[k.decode()] = v
+        return out
+    return _shell_answers(names, "if [ -n \"${%(n)s:-}\" ]; then printf '%%s=%%s\\0' %(n)s \"$%(n)s\"; fi", read)
 
 
 # ---- in a lane ----------------------------------------------------------------------------------------------------

@@ -816,7 +816,7 @@ If your shell files export API keys, every session you start holds all of them, 
 
 ```toml
 [secret_env]
-files = ["~/.config/acme/keys.sh"]     # every variable this file exports counts, one you add later too
+files = ["~/.config/acme/keys.sh"]     # every variable this file exports counts, one you add later too, and those of a file it loads
 names = ["ACME_API_KEY"]               # more names
 keep = ["ACME_WORD_LIST"]              # exported there, but not secret
 
@@ -827,13 +827,13 @@ auth = ["ACME_LOGIN_SEED"]             # a role, or default
 
 - **What it covers:** lanes, desks and probes on all five CLIs, in tmux and over ACP, and the shells they open later: `zsh -c`, `zsh -lc`, `bash -lc`, an interactive zsh, Claude's and Codex's shell snapshot, a tmux server of the lane's own. Your startup files still run there; the held-back names are taken out again after them. The kit's own background watchers start without them too.
 - **Give a job a key:** `fleet launch --key ACME_API_KEY ...` (repeatable). It adds to what the role and the folder give. Only the name is stored, so a reopen, a resume, a desk restart and a move to another CLI give the same one again; `--key none` forgets the stored names. `fleet reopen NAME --key ACME_API_KEY` adds one to a stopped or parked lane.
-- **Where the value comes from:** the lane asks your own login shell for it when it starts, so your shell files must set it. It goes over a pipe and is in no launch file, log, roster row or command line. `--env` refuses one of these names, because `--env` values are stored. Codex keeps its shell's variables in a file (`shell_snapshots`), so that is off for a Codex lane that was given a key.
+- **Where the value comes from:** the lane asks your own login shell for it when it starts, so your shell files must set it. It goes over a pipe and is in no launch file, log, roster row or command line. `--env` refuses one of these names, because `--env` values are stored. A server in `mcp.json` that uses `${ACME_API_KEY}` gets it when the server starts, if the lane was given that key; the launch says so when it was not. Use it under `env`: in `args` it would be on the server's own command line. Codex keeps its shell's variables in a file (`shell_snapshots`), so that is off for a Codex lane that was given a key.
 - **See it:** `fleet ls` and the launch line show `keys=NAME,...` for a lane that got some. `fleet keys` lists the names a session has and the ones held back. A misspelled name, or one your shell does not set, is said in one line at launch.
 - **When a tool misses one:** `fleet keys need NAME...` prints one line per missing key and exits 1, for a script to call first. A Claude lane also gets that line when a command's output names a held-back key. `fleet keys ask NAME --why TEXT` asks ROUTE.
-- **Turn it off:** `mode = "off"` under `[secret_env]`, or no table. A mistake in either table stops a start with the line to fix, so a typo never hands every key out. A file that can't be read (locked, say) counts with the names it had last time.
+- **Turn it off:** `mode = "off"` under `[secret_env]`, or no table. A mistake in either table stops a start with the line to fix, so a typo never hands every key out. A keys file that runs `eval`, or loads a file the kit can't find, is said at launch: put the names that come from there in `names`. A file that can't be read (locked, say) counts with the names it had last time.
 - **Your own terminal keeps every key,** and so does a pane you open on the fleet's tmux server.
 
-This makes a leak less likely. It is not a wall: a session runs as you, so it can still read the file the keys come from. Not covered either: `bash -i`, `/bin/sh -l`, `env -i`, a command that sources your keys file itself, and a pane a lane opens on the fleet's own tmux server by naming its socket. For an interactive bash, end your `~/.bashrc` with `for k in $FLEET_SECRET_DROP; do unset "$k"; done`. An MCP server or CLI setup of yours that reads a key from the environment needs it named too.
+This makes a leak less likely. It is not a wall: a session runs as you, so it can still read the file the keys come from. Not covered either: an interactive bash (`bash -i`, and with bash as your shell a pane on a tmux server of the lane's own), a `~/.bash_profile` that sets `BASH_ENV`, a variable your files make read-only, `/bin/sh -l`, `env -i`, a command that sources your keys file itself, and a pane a lane opens on the fleet's own tmux server by naming its socket. For an interactive bash, end both your `~/.bashrc` and your `~/.bash_profile` with `for k in $FLEET_SECRET_DROP; do unset "$k"; done`. An MCP server or CLI setup of yours that reads a key from the environment needs it named too.
 
 ### Claude account dialog
 

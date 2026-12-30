@@ -24,6 +24,15 @@ class Names(unittest.TestCase):
         self.assertEqual(se.exported_names(text), ["A_ONE", "B_TWO", "C_THREE", "D_FOUR", "E_FIVE", "F_SIX", "G_SEVEN",
                                                    "H_EIGHT", "I_NINE", "J_TEN"])
 
+    def test_more_than_one_command(self):
+        for text, want in (("export A_K=1; export B_K=2", "A_K B_K"), ("export A_K=1 && export B_K=2", "A_K B_K"),
+                           ("A_K=1; export A_K", "A_K"), ("[ -n x ] && export A_K=1", "A_K"),
+                           ("if true; then export A_K=1; fi", "A_K"), ("export A_K=1 \\\nB_K=2", "A_K B_K"),
+                           ("f() { export A_K=1; }", "A_K"), ("export A_K='x\ny' B_K=\"$(echo ')' \"a b\")\" C_K=1", "A_K B_K C_K"),
+                           ("cat <<E\nit's\nE\nexport A_K=1", "A_K"), ("export A_K=`echo NOT_1 NOT_2`", "A_K"),
+                           ("echo 'x; y' export NOT_1=1", ""), ("NOT_1=1 make", ""), ("set -a; A_K=1; set +a", "A_K")):
+            self.assertEqual(" ".join(se.exported_names(text)), want, text)
+
     def test_plain_lines_count_in_an_env_file(self):
         self.assertEqual(se.exported_names("A_ONE=1\n", every=True), ["A_ONE"])
         self.assertEqual(se.exported_names("set -a\nA_ONE=1\n"), ["A_ONE"])
@@ -67,6 +76,35 @@ class Setting(unittest.TestCase):
         self.table('names = ["ACME_C", "ACME_A"]', 'keep = ["ACME_B"]')
         p = se.plan("worker", "/", ["ACME_C"])
         self.assertEqual((p["drop"], p["given"], p["warn"]), (["ACME_A"], ["ACME_C"], []))
+
+    def test_a_file_it_loads(self):
+        self.table()
+        self.write(os.path.join(self.d, "more.sh"), "export ACME_M=1\n. '%s'\n" % self.keys)  # and back: no endless loop
+        self.write(os.path.join(self.d, "x.env"), "ACME_X=1\n")
+        self.write(self.keys, "export ACME_A=1\n. %s/more.sh\nset -a; source ./x.env; set +a\n" % self.d)
+        p = se.plan("worker", "/", [])
+        self.assertEqual((sorted(p["drop"]), p["warn"]), (["ACME_A", "ACME_M", "ACME_X"], []))
+        for line in ('eval "$(acme-tool value-9)"', ". $SOMEWHERE/value-9.sh", "source /no/such/value-9", "export $(cat x)"):
+            self.write(self.keys, "export ACME_A=1\n%s\n" % line)
+            p = se.plan("worker", "/", [])
+            self.assertEqual((p["drop"], len(p["warn"])), (["ACME_A"], 1), line)
+            self.assertNotIn("value-9", p["warn"][0])
+
+    def test_the_next_shell_is_asked_for_what_the_first_does_not_set(self):
+        one, two = os.path.join(self.d, "one"), os.path.join(self.d, "two")
+        for p, k in ((one, "ACME_A"), (two, "ACME_B")):
+            self.write(p, '#!/bin/sh\n%s=from-%s; while [ "$1" != -c ]; do shift; done; eval "$2"\n' % (k, os.path.basename(p)))
+            os.chmod(p, 0o755)
+        old = os.environ.get("SHELL")
+        self.addCleanup(lambda: os.environ.update(SHELL=old) if old else os.environ.pop("SHELL", None))
+        self.addCleanup(os.environ.pop, "FLEET_ACCOUNT_SHELL", None)
+        os.environ.update(SHELL=one, FLEET_ACCOUNT_SHELL=two)
+        self.assertEqual(se.missing(["ACME_A", "ACME_B", "ACME_C"]), ["ACME_C"])
+        self.assertEqual(se.fetch(["ACME_A", "ACME_B", "ACME_C"]), {"ACME_A": b"from-one", "ACME_B": b"from-two"})
+        self.write(one, "#!/bin/sh\nsleep 60\n")  # one that hangs leaves the other its share
+        os.environ["FLEET_SECRET_ENV_TIMEOUT"] = "6"
+        self.addCleanup(os.environ.pop, "FLEET_SECRET_ENV_TIMEOUT", None)
+        self.assertEqual(se.missing(["ACME_B"]), [])
 
     def test_a_folder_is_that_folder(self):
         for n in ("shop", "shop/sub", "shopping"):
