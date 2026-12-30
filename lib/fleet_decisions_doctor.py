@@ -20,8 +20,9 @@ working copy under the same id. The doctor reads both and lists what breaks that
                                      (origin "desk"); ghost -> the row takes the desk answer (with none there,
                                      the desk item opens again); blank -> open again in both; stale -> the desk item
                                      closes when the row's answer is in the answers log (nothing changes when that
-                                     line can't be checked); with no logged answer the row reopens (its answer kept
-                                     in earlierAnswers[]), so no open call is lost. A row closed as overtaken
+                                     line can't be checked). The row reopens (its answer kept in earlierAnswers[])
+                                     with no logged answer, or when the newest line under the row's own id is not
+                                     a signed answer, so no open call is lost. A row closed as overtaken
                                      (#384) closes the desk item too;
                                      dropped -> taken verbatim onto the desk. A joined twin whose row is not
                                      answered yet stays open (the desk's words are kept in keptAnswers[]).
@@ -138,7 +139,11 @@ def _standing(row, rec):
 def _logged(row, copy, rows):
     """The newest answers-log line about the call under any id it or its desk copy has, or None."""
     others = {i for r in rows if r is not row for i in mesh._decision_identities(r)}
-    ids = set(mesh._decision_identities(row)) | set(mesh._decision_identities(copy)) - others
+    return _newest(row, set(mesh._decision_identities(row)) | set(mesh._decision_identities(copy)) - others)
+
+
+def _newest(row, ids):
+    """The newest answers-log line under one of `ids` that still stands for the call, or None."""
     return next((rec for rec in reversed(mesh.answer_log().rows)
                  if rec.get("id") in ids and not rec.get("action") and not rec.get("retry") and _standing(row, rec)),
                 None)
@@ -451,13 +456,17 @@ def apply():
                     and copy.get("question") != row.get("question"):
                 actions.append("stale %s left as it is: its desk copy asks something else" % sl["id"])
                 continue
-            if line:
-                own = line.get("id") == row["id"]  # under any other id it only says not to reopen
-                if own and mesh.answer_signed(line, row) and line.get("verbatim") == row.get("answer"):
+            own = _newest(row, {row["id"]}) if line else None
+            # A line with the row's words has to carry the row's signature too.
+            unsigned = own and not mesh.answer_signed(own, row if own.get("verbatim") == row.get("answer") else None)
+            if line and not unsigned:  # an unsigned newest line under its own id means: ask again
+                if line.get("id") == row["id"] and mesh.answer_signed(line, row) \
+                        and line.get("verbatim") == row.get("answer"):
                     desk[sl["desk"]].update({k: row[k] for k in ("status", "answer", "answeredAt") if row.get(k)})
                     actions.append("stale %s closed on the desk with its logged answer" % sl["id"])
-                else:
-                    actions.append("stale %s left as it is: its logged answer can't be checked" % sl["id"])
+                else:  # under any other id a line only says not to reopen
+                    actions.append("stale %s left as it is: its logged answer can't be checked; "
+                                   "add words to that answer to close it" % sl["id"])
                 continue
             mesh.reopen_decision(row, stamp, why="the desk still had it open, so your answer was not recorded there",
                                  by="doctor")

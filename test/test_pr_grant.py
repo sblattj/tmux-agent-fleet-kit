@@ -626,6 +626,8 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
             for name in ("answer", "answeredAt"):
                 row.pop(name, None)
             goal.write_text(json.dumps(desk))
+            # With its answer in the log the call would stay closed, so the log loses it too.
+            (self.state / "decisions-log.jsonl").write_text("")
             self.assertIn("stale Q1 reopened", self.decisions("doctor", "--apply"))
             reopened = json.loads(path.read_text())
             self.assertEqual(reopened["status"], "open")

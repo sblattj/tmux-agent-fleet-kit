@@ -272,11 +272,30 @@ class Rows(Base):
         self.upkeep()
         self.assertEqual((self.rows()["Q2"]["status"], self.lines()), (KIND, []))
 
-    def rename_answered_call(self):
+    def report_under_the_desk_id(self):
+        """The desk has the call under another id, and the report is put in under that one."""
         self.edit_goal(lambda items: [i.update(id="Q900", short="mesh Q2 alone or bundle") for i in items if i["id"] == "Q2"])
         self.elsewhere("Q900")
+
+    def rename_answered_call(self):
+        """The call as an older doctor left it: the renamed desk copy joined to its row, and the call closed. It is
+        built by hand, because today's doctor joins the two and leaves the call open."""
+        self.report_under_the_desk_id()
+        copy = self.item("Q900")
         doctor.apply()
-        self.assertEqual(mesh.get_decision("Q2")["status"], KIND)
+        self.assertEqual(mesh.get_decision("Q2")["status"], "open")
+        line = copy["elsewhereLine"]
+
+        def closed(row):
+            row.pop("sameCallIds", None)
+            row.update(status=KIND, answer=copy["answer"], answeredAt=copy["answeredAt"], givenAt=copy["answeredAt"],
+                       via="doctor", aliases=["Q900"], answerElsewhere=dict(
+                           {k: line[k] for k in ("where", "how", "reportedBy")}, loggedAs="Q900"))
+
+        mesh.update_decision("Q2", closed)
+        joined = dict(copy, id="Q2", aliases=["Q900"], options=self.rows()["Q2"]["options"])
+        self.edit_goal(lambda items: items.__setitem__(
+            next(n for n, i in enumerate(items) if i["id"] == "Q2"), joined))
 
     def test_words_added_to_a_renamed_call_carry_only_the_row_fields(self):
         self.rename_answered_call()
@@ -298,16 +317,29 @@ class Rows(Base):
         mesh.amend_decision("Q2", "and today")  # the rebuilt row is whole, so it can still be changed
 
     def test_an_answer_taken_back_after_the_doctor_renamed_the_call(self):
-        self.edit_goal(lambda items: [i.update(id="Q900", short="mesh Q2 alone or bundle") for i in items if i["id"] == "Q2"])
-        self.elsewhere("Q900")
-        doctor.apply()
+        self.rename_answered_call()
         self.edit_goal(lambda items: [i.update(status="open") for i in items if i["id"] == "Q2"])
         doctor.apply()
+        self.assertEqual(mesh.get_decision("Q2")["status"], KIND)  # its report is logged, so the doctor leaves it
+        mesh.update_decision("Q2", mesh.reopen_decision)
         self.upkeep()
         self.assertEqual((mesh.get_decision("Q2")["status"], mesh.get_decision("Q2")["aliases"]), ("open", ["Q900"]))
         for latest in (decisions.latest_log(), glance.answers()):
             self.assertFalse({"Q2", "Q900"} & set(latest), latest)
         self.assertEqual([bool(r.get("takenBack")) for r in self.lines("Q900")], [False, True])
+
+    def test_a_renamed_call_left_open_closes_on_the_same_report_under_the_id_it_has_now(self):
+        self.report_under_the_desk_id()
+        doctor.apply()
+        self.assertEqual((mesh.get_decision("Q2")["status"], self.item("Q2")["status"]), ("open", "open"))
+        self.assertIn("Q2", [c["id"] for c in decisions.open_cards()[0]])
+        self.elsewhere("Q2")
+        self.upkeep()
+        for run in range(3):  # as the report left it, then after each of two doctor runs
+            if run:
+                doctor.apply()
+            self.assertEqual((mesh.get_decision("Q2")["status"], self.item("Q2")["status"]), (KIND, KIND))
+            self.assertNotIn("Q2", [c["id"] for c in decisions.open_cards()[0]])
 
     def test_an_amended_answer_from_before_there_were_rows_is_taken_back(self):
         mesh.update_decision("Q2", lambda r: r.update(status=KIND, answer="a: alone", answeredAt=mesh.now()))

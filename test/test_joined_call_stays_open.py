@@ -51,10 +51,10 @@ class Base(TD.Base):
         if logged:
             self.logged(OLD, given)
 
-    def logged(self, did, given, words=WORDS, by=None):
+    def logged(self, did, given, words=WORDS, by=None, **more):
         with open(mesh.decisions_log_path(), "a") as f:
             f.write(json.dumps({"id": did, "at": given, "asker": "lane-a", "verbatim": words, "relayedTo": [],
-                                "by": by or mesh.desk_name(), "caller": "decide"}) + "\n")
+                                "by": by or mesh.desk_name(), "caller": "decide", **more}) + "\n")
 
     def desk_file(self, change):
         with open(self.goal) as f:
@@ -429,9 +429,28 @@ class DeskStillOpen(Base):
         self.answered_row(mesh.desk_name())
         self.assert_two_runs("answered", "answered", "stale Q2 closed on the desk")
 
+    def assert_closes(self):
+        for run in (1, 2):
+            out = self.doctor()
+            self.assertEqual(self.states(), ("answered", ["answered"]), (run, out))
+        self.assertNotIn("stale Q2", out)
+
+    def assert_added_words_close_it(self):
+        self.assertIn("add words to that answer to close it", self.doctor())
+        mesh.amend_decision("Q2", "and today")
+        self.assert_closes()
+
+    def assert_reopens_and_his_answer_closes_it(self):
+        self.assert_two_runs("open", "open", "stale Q2 reopened")
+        self.assertNotIn("stale Q2", self.doctor())
+        self.assertEqual([e["answer"] for e in mesh.get_decision("Q2")["earlierAnswers"]], [WORDS])
+        p = self.fleet("pick", "Q2", "b")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assert_closes()
+
     def test_desk_case_2(self):
         self.answered_row("lane-a")
-        self.assert_two_runs("answered", "open", "stale Q2 left as it is")
+        self.assert_reopens_and_his_answer_closes_it()
 
     def test_desk_case_3(self):
         self.answered_row(None)
@@ -442,6 +461,7 @@ class DeskStillOpen(Base):
         given = self.answered_row(mesh.desk_name())
         self.logged("Q2", given, words="b")
         self.assert_two_runs("answered", "open", "stale Q2 left as it is")
+        self.assert_added_words_close_it()
 
     def test_desk_case_5(self):
         """The logged line is under an id that only the desk item lists."""
@@ -449,6 +469,36 @@ class DeskStillOpen(Base):
         self.logged("Q901", given)
         self.desk_file(lambda items: [i.update(aliases=["Q901"]) for i in items if i["id"] == "Q2"])
         self.assert_two_runs("answered", "open", "stale Q2 left as it is")
+        self.assert_added_words_close_it()
+
+    def test_desk_case_6(self):
+        given = self.answered_row(None)
+        self.logged("Q2", given, by=mesh.ELSEWHERE, kind=mesh.ELSEWHERE)
+        self.assert_reopens_and_his_answer_closes_it()
+
+    def test_desk_case_7(self):
+        given = self.answered_row(None)
+        self.logged("Q2", given, kind="made-up")
+        self.assert_reopens_and_his_answer_closes_it()
+
+    def test_desk_case_8(self):
+        given = self.answered_row(None)
+        mesh.update_decision("Q2", lambda row: row.update(status=mesh.ELSEWHERE))
+        self.logged("Q2", given, by=mesh.ELSEWHERE, kind=mesh.ELSEWHERE)
+        self.assert_reopens_and_his_answer_closes_it()
+
+    def test_desk_case_9(self):
+        """The line that decides is the newest one under the row's own id, not the newest of all."""
+        given = self.answered_row("lane-a")
+        self.logged("Q901", given)
+        self.desk_file(lambda items: [i.update(aliases=["Q901"]) for i in items if i["id"] == "Q2"])
+        self.assert_reopens_and_his_answer_closes_it()
+
+    def test_desk_case_10(self):
+        """The same words, with a label the row does not hold."""
+        given = self.answered_row(None)
+        self.logged("Q2", given, by=mesh.HUMAN, caller="info-pane")
+        self.assert_reopens_and_his_answer_closes_it()
 
 
 if __name__ == "__main__":
