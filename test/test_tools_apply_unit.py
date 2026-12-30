@@ -1936,15 +1936,15 @@ class GoalLoop(Served):
                 self.runs()
 
     def cannot_send(self, times=99):
-        """The stop fails before it is out: here nobody listens on the lane's port any more."""
+        """The stop fails before it is out: the connection is refused, as when nobody listens on the lane's port any more.
+        The refusal is made here: what a machine does with a port nobody listens on differs (issue #1206)."""
         real, left = ap.oc._ask, [1] * times
 
         def ask(port, path, *a, **k):
             if path.endswith("/command") and left:
                 left.pop()
-                with socket.socket() as s:
-                    s.bind(("127.0.0.1", 0))  # bound and not listening: the connection is refused
-                    return real(s.getsockname()[1], path, *a, **k)
+                with mock.patch.object(ap.oc.socket, "create_connection", side_effect=ConnectionRefusedError):
+                    return real(port, path, *a, **k)
             return real(port, path, *a, **k)
         return mock.patch.object(ap.oc, "_ask", ask)
 
