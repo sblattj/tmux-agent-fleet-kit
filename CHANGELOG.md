@@ -10,6 +10,11 @@
   - A refused report changes nothing and may be sent again. A probe that found nothing needs no quotes and no fixes.
   - `fleet probe report` now needs `--summary`.
 - Some role texts and skills are a little shorter (refs #1197), about 270 tokens in all. Most of it is in text a session reads only when it needs it. In made-up situations played with the old and the new text, no desk and no worker lane did worse.
+- A lane can approve a GitHub PR, or request changes on it, only on your recorded yes (fixes #1192). The yes is an answered call for that PR and that act, at the PR's current commit, and it covers one review. Of several such calls you answered for that PR at that commit, your newest answer counts. Otherwise the lane's `gh` refuses and says why and how to ask.
+  - It also refuses when the record of your answers can't be read, or has a damaged line, and says so.
+  - A yes stays used when `gh` ends with an error, since the review can be on the PR all the same. The refusal then says to look there first.
+  - A `gh` alias is checked as the command it stands for.
+  - Comments, replies, comment-only reviews, other `gh` commands, reviews under a standing grant (`fleet pr-grant`) and your own shell work as before.
 
 ### Fixed
 

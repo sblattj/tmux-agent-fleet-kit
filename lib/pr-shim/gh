@@ -17,6 +17,9 @@
 # - A lane's write to a PR another lane owns is refused with exit 3 while prSweep.lanes is on (issue #496). A lane that
 #   lost an open PR may run only what is known to read or clearly goes somewhere else. Off, two greps find neither
 #   setting nor mark and nothing else runs. FLEET_PR_SHIM=0 does not turn it off.
+# - A lane's approval or request for changes on a GitHub PR needs the human's recorded yes for it (issue #1192), whatever
+#   the PR lanes setting says; without one, exit 3. Only a command that can post a review starts that check. What gh
+#   would read from stdin is saved first when the review can be in it, and gh then reads the same bytes.
 # - On exit 0 the PR URL gh printed is recorded by `fleet_pr_ledger.py shim`, silently; a recording failure never
 #   changes the output or the exit code.
 # - Nothing here prints or logs an argument, a token or the environment; the ledger row holds the PR URL, lane,
@@ -58,6 +61,78 @@ if [ "$name" = gh ] && [ -n "${FLEET_NAME:-}" ] && [ -n "${FLEET_STATE:-}" ] && 
         rc=$?
         [ "$rc" = 0 ] || [ "$rc" = 3 ] || printf 'gh: refused by fleet pr-lanes: its check did not run\n' >&2
         [ "$rc" = 0 ] || exit 3
+      fi
+      # one look at each argument, so a long comment costs nothing
+      review=0 w_api=0 w_pr=0 w_review=0 says=0 graph=0 input=0
+      for a in "$@"; do
+        case $a in api) w_api=1 ;; pr) w_pr=1 ;; review) w_review=1 ;; esac
+        case $a in *[Rr][Ee][Vv][Ii][Ee][Ww]*|*%*) says=1 ;; *[Gg][Rr][Aa][Pp][Hh][Qq][Ll]*) graph=1 ;; esac
+        case $a in --input*|*=@*) input=1 ;; esac
+      done
+      case ${1:-}:$sub1 in
+        -*|*:api|*:pr)
+          [ "$w_pr$w_review" != 11 ] || review=1
+          [ "$w_api$says" != 11 ] || review=1
+          [ "$w_api$graph$input" != 111 ] || review=1 ;;
+      esac
+      case ${1:-}:$sub1 in  # an alias can hold a review: a first word that is no gh command is looked up in gh's own config
+        *:|[!-]*:agent-task|[!-]*:alias|[!-]*:api|[!-]*:attestation|[!-]*:auth|[!-]*:browse|[!-]*:cache|[!-]*:codespace) ;;
+        [!-]*:completion|[!-]*:config|[!-]*:extension|[!-]*:gist|[!-]*:gpg-key|[!-]*:issue|[!-]*:label|[!-]*:org|[!-]*:pr) ;;
+        [!-]*:project|[!-]*:release|[!-]*:repo|[!-]*:ruleset|[!-]*:run|[!-]*:search|[!-]*:secret|[!-]*:ssh-key) ;;
+        [!-]*:status|[!-]*:variable|[!-]*:workflow) ;;
+        *)
+          conf=${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/config.yml
+          if [ "$says$graph" != 00 ] && [ -f "$conf" ]; then review=1
+          else grep -qsiE '^[^#].*(review|graphql)' "$conf" && review=1; fi ;;
+      esac
+      if [ "$review" = 1 ] && [ -f "$here/../fleet_pr_verdict.py" ]; then
+        verdict() { yes=$(python3 "$here/../fleet_pr_verdict.py" gate "$in" "${look[@]}" </dev/null); }
+        save() { # -> $saved, a private copy of stdin
+          saved=$(umask 077; mktemp "${TMPDIR:-/tmp}/fleet-pr-shim.XXXXXX" 2>/dev/null || mktemp /tmp/fleet-pr-shim.XXXXXX 2>/dev/null) \
+            && tmps[${#tmps[@]}]=$saved && cat > "$saved" && return 0
+          printf 'gh: refused by fleet: the input could not be saved for the check of this review\n' >&2
+          exit 3
+        }
+        yes= in= prev= fd=20 look=() send=() tmps=()
+        trap 'rm -f ${tmps[@]+"${tmps[@]}"}' EXIT
+        for a in "$@"; do  # an input that can be read only once, <(...), is copied: the check and gh both read it
+          file= key=
+          case $prev:$a in
+            --input:*) file=$a ;;
+            *:--input=*) key=--input= file=${a#--input=} ;;
+            -F:*=@*|-iF:*=@*|--field:*=@*|*:-F*=@*|*:-iF*=@*|*:--field=*=@*) key=${a%%=@*}=@ file=${a#*=@} ;;
+          esac
+          prev=$a
+          case $file in ""|-|/dev/stdin|/dev/fd/0) ;; *)
+            if [ -e "$file" ] && [ ! -f "$file" ] && [ ! -d "$file" ]; then
+              save < "$file"
+              eval "exec $fd< \"\$saved\""
+              look[${#look[@]}]=$key$saved send[${#send[@]}]=$key/dev/fd/$fd fd=$((fd+1))
+              continue
+            fi ;;
+          esac
+          look[${#look[@]}]=$a send[${#send[@]}]=$a
+        done
+        verdict
+        rc=$?
+        if [ "$rc" = 4 ]; then  # the review is in what gh would read from stdin
+          save; in=$saved
+          verdict
+          rc=$?
+          exec < "$in"
+        fi
+        [ "$rc" = 0 ] || [ "$rc" = 3 ] || printf 'gh: refused by fleet: the check for the recorded yes did not run\n' >&2
+        [ "$rc" = 0 ] || exit 3
+        rm -f ${tmps[@]+"${tmps[@]}"}  # what gh reads is open already
+        trap - EXIT
+        set -- "${send[@]}"
+        if [ -n "$yes" ]; then
+          "$real" "$@"
+          rc=$?
+          trap '' HUP INT TERM  # the review is posted: its yes must not be left open
+          python3 "$here/../fleet_pr_verdict.py" end "$yes" "$rc" </dev/null
+          exit "$rc"
+        fi
       fi ;;
   esac
 fi
