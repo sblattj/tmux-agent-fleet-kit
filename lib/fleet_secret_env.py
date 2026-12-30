@@ -65,30 +65,88 @@ def usable(name):
     return bool(NAME.match(name)) and name not in NEVER and not name.startswith(("FLEET_", "TMUX", "LC_"))
 
 
-def _skip_sub(text, i):
+_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([^\s'\";|&<>()]+)\1")
+
+
+_CASE = re.compile(r"(case[ \t]+\S+[ \t]+in\b)|esac\b")
+
+
+def _skip_docs(text, i, docs):
+    """The index after the here-documents DOCS, whose text starts at I."""
+    while docs:
+        m = re.compile(r"^\t*%s\r?$" % re.escape(docs.pop(0)), re.M).search(text, i)
+        i = m.end() if m else i
+    return i
+
+
+def _skip_quoted(text, i, unclosed):
+    """The index after the '...', $'...' or "..." that starts at I."""
+    quote = '"' if text[i] == '"' else "'"
+    escapes, j = text[i] != "'", i + (2 if text[i] == "$" else 1)
+    while j < len(text):
+        if text[j] == quote:
+            return j + 1
+        if quote == '"' and (text[j] == "`" or text.startswith("$(", j)):
+            j = _skip_sub(text, j, unclosed)
+        else:
+            j += 2 if escapes and text[j] == "\\" else 1
+    unclosed.append(True)
+    return j
+
+
+def _skip_sub(text, i, unclosed):
     """The index after the $(...) or `...` that starts at I."""
     if text[i] == "`":
         j = i + 1
         while j < len(text) and text[j] != "`":
             j += 2 if text[j] == "\\" else 1
+        if j >= len(text):
+            unclosed.append(True)
         return j + 1
-    depth, j = 0, i + 1
+    depth, j, docs, cases = 0, i + 1, [], []
     while j < len(text):
         c = text[j]
+        if c in "'\"" or text.startswith("$'", j):
+            j = _skip_quoted(text, j, unclosed)
+            continue
+        if c == "`":
+            j = _skip_sub(text, j, unclosed)
+            continue
+        if c == "#" and text[j - 1] in " \t\n;&|(":
+            j = text.find("\n", j)
+            if j < 0:
+                break
+            continue
+        if text.startswith("<<<", j):
+            j += 3
+            continue
+        m = _CASE.match(text, j)
+        if m and text[j - 1] in " \t\n;&|(":
+            if m.group(1):
+                cases.append(depth)
+            elif cases:
+                cases.pop()
+            j = m.end()
+            continue
+        m = _HEREDOC.match(text, j)
+        if m:
+            docs.append(m.group(2))
+            j = m.end()
+            continue
         if c == "\\":
             j += 1
-        elif c == "'":
-            j = text.find("'", j + 1)
-            if j < 0:
-                return len(text)
+        elif c == "\n":
+            j = _skip_docs(text, j + 1, docs)
+            continue
         elif c == "(":
             depth += 1
-        elif c == ")":
+        elif c == ")" and cases[-1:] != [depth]:  # that one ends a pattern of a case
             depth -= 1
             if not depth:
                 return j + 1
         j += 1
-    return j
+    unclosed.append(True)
+    return len(text)
 
 
 def commands(text, unclosed=None):
@@ -128,7 +186,7 @@ def commands(text, unclosed=None):
                 if text[i] == "\\":
                     word, i = word + text[i + 1:i + 2], i + 2
                 elif text[i] == "`" or text.startswith("$(", i):
-                    j = _skip_sub(text, i)
+                    j = _skip_sub(text, i, unclosed)
                     word, i = word + text[i:j], j
                 else:
                     word, i = word + text[i], i + 1
@@ -136,13 +194,13 @@ def commands(text, unclosed=None):
                 unclosed.append(True)
             i += 1
         elif c == "`" or text.startswith("$(", i):
-            j = _skip_sub(text, i)
+            j = _skip_sub(text, i, unclosed)
             word, i = (word or "") + text[i:j], j
         elif c == "#" and word is None:
             j = text.find("\n", i)
             i = len(text) if j < 0 else j
         elif text.startswith("<<", i) and not text.startswith("<<<", i):
-            m = re.compile(r"<<-?[ \t]*(['\"]?)([^\s'\";|&<>()]+)\1").match(text, i)
+            m = _HEREDOC.match(text, i)
             if m:
                 docs.append(m.group(2))
             end_word()
@@ -156,10 +214,8 @@ def commands(text, unclosed=None):
                 out.append(words)
                 words = []
             i += 1
-            while c == "\n" and docs:  # a here-document's text is no command
-                d = docs.pop(0)
-                m = re.compile(r"^\t*%s\r?$" % re.escape(d), re.M).search(text, i)
-                i = m.end() if m else i
+            if c == "\n":  # a here-document's text is no command
+                i = _skip_docs(text, i, docs)
         else:
             word, i = (word or "") + c, i + 1
     end_word()
@@ -180,7 +236,7 @@ def read_shell(text, every=False, unclosed=None):
             words = words[2:]
         while words and (words[0] in _LEAD or _ASSIGNED.match(words[0])):
             m = _ASSIGNED.match(words[0])
-            if m:
+            if m and words[0][m.end():].strip("="):  # NAME= sets nothing worth hiding, and a base64 key can end like that
                 assigned.append(m.group(1))
             words = words[1:]
         if not words:
@@ -212,14 +268,14 @@ def read_shell(text, every=False, unclosed=None):
 
 def exported_names(text, every=False, dotenv=False):
     """The variable names TEXT (a shell file) exports. EVERY: plain NAME=... lines count too. A .env file, where a lone ' is
-    plain text, and a file with a quote that never ends are read by line too. Not every file: a line inside a quoted value
+    plain text, is read by line; a file with a quote that never ends both ways. Not every file: a line inside a quoted value
     can look like a name, and no part of a value may be kept."""
     unclosed = []
-    names = read_shell(text, every, unclosed)[0]
-    return [n for n in dict.fromkeys(names + (_names_by_line(text, every) if dotenv or unclosed else [])) if NAME.match(n)]
+    names = [] if dotenv else read_shell(text, every, unclosed)[0]
+    return [n for n in dict.fromkeys(names + (_names_by_line(text, every, dotenv) if dotenv or unclosed else [])) if NAME.match(n)]
 
 
-def _names_by_line(text, every=False):
+def _names_by_line(text, every=False, dotenv=False):
     every = every or bool(_ALLEXPORT.search(text))
     out, end, lines = [], -1, text.splitlines()
 
@@ -232,6 +288,9 @@ def _names_by_line(text, every=False):
         if q and not closes(q[1], q[2]):  # one that never ends hides nothing
             end = next((j for j in range(i + 1, len(lines)) if closes(q[1], lines[j])), -1)
         if re.match(r"^\s*[\w+/]*=+\s*$", line):  # the end of a key in base64, or nothing worth holding back
+            continue
+        if dotenv and "=" in line:  # it may be a shell file too: export A=1 B=2, or A=1; B=2
+            out += [n for n in read_shell(line, every)[0] if n + "=" in line]
             continue
         m = _EXPORT.match(line)
         if m:
@@ -351,19 +410,20 @@ def names_in(path, warn, remember=True):
             return []
         warn("[secret_env] can't read %s (%s): holding back the names it had last time (%d)" % (path, why, len(got)))
         return [n for n in got if isinstance(n, str) and usable(n)]
-    unread, locked = [], []
+    unread, locked, old = [], [], None
     got = _names_and_loaded(text, os.path.realpath(real), _dotenv(real), {os.path.realpath(real)}, unread, locked)
     if locked:
         old = _cache().get(real)
         got = list(dict.fromkeys(got + [n for n in (old if isinstance(old, list) else []) if isinstance(n, str)]))
-        warn("[secret_env] %s loads %s, which can't be read now: holding back the names known from last time" % (
-            path, ", ".join(map(os.path.basename, locked))))
+        warn("[secret_env] %s loads %s, which can't be read now: %s" % (
+            path, ", ".join(map(os.path.basename, locked)), "holding back the names known from last time"
+            if isinstance(old, list) else "the keys in there are not held back"))
     if unread:  # one line, also when a file it loads is the one that can't be read ahead
         warn("[secret_env] %s also loads something the kit can't read ahead (eval, or a file it can't find): put any key "
              "that comes from there in names" % path)
     if not got:
         warn("[secret_env] %s exports no variable" % path)
-    if remember:
+    if remember and not (locked and not isinstance(old, list)):  # never a list that is known to miss some
         _remember(real, got)
     return [n for n in got if usable(n)]
 
@@ -393,14 +453,20 @@ def setting():
             "give": s.get("secret_env_give", {})}
 
 
-def every_secret():
-    """All secret names, for the kit's own background processes, which need none; [] when the setting can't be read."""
+def every_secret(strict=False):
+    """All secret names, for the kit's own background processes, which need none; [] when the setting can't be read. STRICT:
+    an error then, and when a keys file can't be read, for a caller that would show a value."""
+    def said(w):
+        if strict and "not held back" in w:
+            raise SecretEnvError(w)
     try:
         st = setting()
         if st is None:
             return []
-        names = st["names"] + [n for p in st["files"] for n in names_in(p, lambda _w: None, remember=False)]
+        names = st["names"] + [n for p in st["files"] for n in names_in(p, said, remember=False)]
     except Exception:  # noqa: BLE001  a watcher starts whatever the setting says
+        if strict:
+            raise
         return []
     return [n for n in dict.fromkeys(names) if n not in st["keep"] and usable(n)]
 

@@ -216,6 +216,7 @@ for c in codex opencode agy; do
   end SECMCP
 done
 t "mcp.json: fleet mcp resolve shows the key's name, not its value" eval 'o=$( . "$T/keys.sh"; "$FLEET" mcp resolve --role worker ) && grep -q "@@SECTEST_B@@" <<< "$o" && ! grep -qF "$VB" <<< "$o"'
+t "mcp.json: and refuses when roles.toml has a mistake in the table" eval '( . "$T/keys.sh"; cp "$FLEET_CONFIG_DIR/roles.toml" "$T/roles.was"; toml "[secret_env]" "moode = \"on\""; ! o=$("$FLEET" mcp resolve --role worker 2>&1); r=$?; cp "$T/roles.was" "$FLEET_CONFIG_DIR/roles.toml"; [ $r = 0 ] && grep -q "which values are secret" <<< "$o" && ! grep -qF "$VB" <<< "$o" )'
 mcp1() { printf '{"servers":{"acme":{"command":"%s","args":["%s"]}},"roles":{"worker":["acme"]}}' "$1" "$2" > "$FLEET_CONFIG_DIR/mcp.json"; "$FLEET" launch --dry-run --cli codex --key SECTEST_B --dir "$T/plain" SECDRY prompt "$T/p.txt" 2>&1; }
 t "mcp.json: a server's own --given argument is left alone" eval 'o=$(mcp1 "$T/server" --given) && grep -q "mcp_servers.acme" <<< "$o" && ! grep -q env_vars <<< "$o"'
 t "mcp.json: a key in command is refused in plain words" eval 'o=$(mcp1 "/x/\${SECTEST_B}/server" go); grep -q "command can.t use SECTEST_B, one of your secret keys" <<< "$o"'
@@ -240,6 +241,10 @@ if [ -n "$ZSH" ]; then
   cp "$T/.zshrc.was" "$HOME/.zshrc"
   printf 'export BASH_ENV='"'"'$HOME/ub.sh'"'"'\n' >> "$HOME/.zshenv"; echo 'UB=ran' > "$HOME/ub.sh"
   t "a BASH_ENV written with \$HOME still runs" eval '[ "$("${K[@]}" zsh -c '"'"'bash -c "echo \$UB"'"'"')" = ran ]'
+  for v in '${HOME@P}/ub.sh' '${NOPE:?x}'; do
+    { echo skip_global_compinit=1; printf "export BASH_ENV='%s'\n" "$v"; } > "$HOME/.zshenv"
+    t "a BASH_ENV zsh can't expand ($v): the keys still go, in zsh and the bash below it" eval '[ "$("${K[@]}" names="$names" zsh -lc '"'"'eval "$names"; bash -c "$names"'"'"')" = "SECTEST_KEEP SECTEST_KEEP " ]'
+  done
   echo 'skip_global_compinit=1' > "$HOME/.zshenv"
 fi
 for s in bash ${ZSH:+zsh}; do

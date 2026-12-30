@@ -501,7 +501,10 @@ def main(argv):
             env_file = _opt(argv, "--env-file", None)
             if verb == "resolve" and "FLEET_PLAN_HELD" not in os.environ:  # typed by a person: a key shows as @@NAME@@
                 import fleet_secret_env
-                os.environ["FLEET_PLAN_HELD"] = " ".join(fleet_secret_env.every_secret())
+                try:
+                    os.environ["FLEET_PLAN_HELD"] = " ".join(fleet_secret_env.every_secret(strict=True))
+                except fleet_secret_env.SecretEnvError as e:
+                    raise ConfigError("can't tell which values are secret: %s" % e)
             servers = resolve(cfg, role, add, only)
             if verb == "resolve":
                 print(json.dumps(servers, indent=2))

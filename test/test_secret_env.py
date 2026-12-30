@@ -43,6 +43,21 @@ class Names(unittest.TestCase):
                 ("export A_K='x\nexport NOT_1=2\n'\nexport B_K=1", False, "A_K B_K")):
             self.assertEqual(" ".join(se.exported_names(text, every, every)), want, text)
 
+        for text, want in (("QQab==\nA_K=1", "A_K"), ("A_K=abc;c2VjcmV0=\nB_K=1", "A_K B_K"), ("export A_K=a tail\nB_K=1", "A_K B_K"),
+                           ("B_K=it's\nA_K='-----BEGIN\nMII/x\nQQab==\n'\nC_K=1", "B_K A_K C_K"),
+                           ("export A_K=1 B_K=2\nC_K=1; D_K=2\nif x; then export E_K=1; fi", "A_K B_K C_K D_K E_K")):
+            self.assertEqual(" ".join(se.exported_names(text, True, True)), want, text)
+
+    def test_a_substitution_hides_no_later_key(self):
+        for sub in ('op read "op://Sam\'s vault/x"', "# it's\n echo x", "cat <<E\nit's ) \"\nE\n", "echo $'it\\'s'", 'echo "$(echo ")\'")"',
+                    "echo `echo \\'`", "cat <<<x"):
+            for form in ("export A_K=$(%s)", 'export A_K="$(%s)"'):
+                a = form % sub
+                text = a + "\nexport B_K=1\n" + a.replace("A_K", "C_K") + "\nexport D_K=1"
+                self.assertEqual(" ".join(se.exported_names(text)), "A_K B_K C_K D_K", text)
+        self.assertEqual(se.exported_names("export A_K=$(case x in x) echo ;; esac)\nexport B_K=1"), ["A_K", "B_K"])
+        self.assertEqual(se.exported_names("export A_K=$(echo\nexport B_K=1"), ["A_K", "B_K"])  # one that never ends
+
     def test_other_spellings(self):
         self.assertEqual(se.exported_names("function f { export A_K=1; }\nfunction g() {\nexport B_K=1\n}"), ["A_K", "B_K"])
         self.assertEqual(se.exported_names("export A_K=it's\nexport B_K=1"), ["A_K", "B_K"])  # a quote that never ends
@@ -169,7 +184,12 @@ class Setting(unittest.TestCase):
         for _ in range(2):  # the second start must not have forgotten them either
             p = se.plan("worker", "/", [])
             self.assertEqual((sorted(p["drop"]), len(p["warn"])), (["ACME_A", "ACME_M"], 1))
-            self.assertIn("more.sh, which can't be read now", p["warn"][0])
+            self.assertIn("more.sh, which can't be read now: holding back", p["warn"][0])
+        os.unlink(os.path.join(self.d, "secret-env-names.json"))
+        self.assertIn("are not held back", se.plan("worker", "/", [])["warn"][0])
+        with self.assertRaises(se.SecretEnvError):
+            se.every_secret(strict=True)
+        self.assertEqual(se.every_secret(), ["ACME_A"])
 
     def test_a_pipe_as_keys_file_does_not_hang(self):
         self.table()
