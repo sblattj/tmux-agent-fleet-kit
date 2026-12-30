@@ -8,6 +8,7 @@
 # since it would print the value of a key that was put there on purpose.
 _fleet_secret_mark() {
   if [ -n "${FLEET_SECRET_DROP:-}" ] && [ -z "${_fleet_secret_had:-}" ]; then
+    local _fleet_x= _fleet_k= _fleet_l=
     case $- in *x*) { set +x; } 2>/dev/null; _fleet_x=1 ;; *) _fleet_x= ;; esac
     _fleet_secret_had=" "
     _fleet_l="$FLEET_SECRET_DROP "
@@ -19,23 +20,24 @@ _fleet_secret_mark() {
         eval "_fleet_secret_v_$_fleet_k=\$$_fleet_k"
       fi
     done
-    unset _fleet_k _fleet_l
-    if [ -n "$_fleet_x" ]; then unset _fleet_x; set -x; else unset _fleet_x; fi
+    if [ -n "$_fleet_x" ]; then set -x; fi
   fi
 }
 _fleet_secret_drop() {
   if [ -n "${FLEET_SECRET_DROP:-}" ]; then
+    local _fleet_x= _fleet_k= _fleet_l=
     case $- in *x*) { set +x; } 2>/dev/null; _fleet_x=1 ;; *) _fleet_x= ;; esac
     _fleet_l="$FLEET_SECRET_DROP "
     while [ -n "$_fleet_l" ]; do
       _fleet_k=${_fleet_l%% *}; _fleet_l=${_fleet_l#* }
       case $_fleet_k in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+      # zsh stops the whole function at a read-only variable; there it can be made writable again, in bash it can't
+      if [ -n "${ZSH_VERSION:-}" ] && eval "[ -n \"\${$_fleet_k+x}\" ]"; then typeset -g +r "$_fleet_k" 2>/dev/null || :; fi
       case ${_fleet_secret_had:-} in
         *" $_fleet_k "*) eval "export $_fleet_k=\"\$_fleet_secret_v_$_fleet_k\"" 2>/dev/null || : ;;
         *) unset "$_fleet_k" 2>/dev/null || : ;;
       esac
     done
-    unset _fleet_k _fleet_l
-    if [ -n "$_fleet_x" ]; then unset _fleet_x; set -x; else unset _fleet_x; fi
+    if [ -n "$_fleet_x" ]; then set -x; fi
   fi
 }

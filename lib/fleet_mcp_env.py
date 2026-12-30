@@ -12,11 +12,12 @@ codex's stdio and signals and no extra process stays. A file that is missing, no
 NAME stops the start: one "FAIL fleet_mcp_env: ..." line on stderr, which never holds a value, and exit 2 (127 when COMMAND
 can't be started).
 
-  fleet_mcp_env.py --keys A,B --given A [--env KEY=TEXT ...] -- COMMAND [ARG ...]
+  fleet_mcp_env.py --keys A,B --given A --fill KEY,... -- COMMAND [ARG ...]
 
 The other form (issue #1209), for every CLI: a server that uses one of the person's secret keys. fleet launch writes
 @@NAME@@ where mcp.json has ${NAME}, so no launch file holds the value. The keys this lane was given are filled in here, from
-the environment, or from the person's own shell when the CLI starts its servers without it. A key the lane was not given
+the environment, or from the person's own shell when the CLI starts its servers without it. --fill names the env entries
+with a key in them: each waits as FLEET_MCP_FILL_<KEY>, so its text is on no command line. A key the lane was not given
 is left out: a KEY that would be empty is not set, and one line on stderr names it.
 """
 import json
@@ -26,6 +27,9 @@ import stat
 import sys
 sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
 import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
+
+
+FILL = "FLEET_MCP_FILL_"  # the same in fleet_mcp_direct.py
 
 
 def die(msg, rc=2):
@@ -56,15 +60,12 @@ def read_env(path, server):
 
 def fill(argv):
     """The second form: the environment changes and the command, with the keys filled in."""
-    opt, env, i = {}, [], 0
-    while i + 1 < len(argv) and argv[i] in ("--keys", "--given", "--env"):
-        if argv[i] == "--env":
-            env.append(argv[i + 1].partition("="))
-        else:
-            opt[argv[i]] = [n for n in argv[i + 1].split(",") if n]
+    opt, i = {}, 0
+    while i + 1 < len(argv) and argv[i] in ("--keys", "--given", "--fill"):
+        opt[argv[i]] = [n for n in argv[i + 1].split(",") if n]
         i += 2
     if "--keys" not in opt or argv[i:i + 1] != ["--"] or not argv[i + 1:]:
-        die("usage: fleet_mcp_env.py --keys A,B --given A [--env KEY=TEXT ...] -- COMMAND [ARG ...]")
+        die("usage: fleet_mcp_env.py --keys A,B --given A --fill KEY,... -- COMMAND [ARG ...]")
     keys, given = opt["--keys"], opt.get("--given", [])
     have = {n: os.environ[n] for n in keys if os.environ.get(n)}
     ask = [n for n in given if n not in have]
@@ -77,9 +78,10 @@ def fill(argv):
 
     def text(t):
         return re.sub(r"@@(%s)@@" % "|".join(map(re.escape, keys)), lambda m: have.get(m[1], ""), t)
-    for k, _, v in env:
-        if text(v):
-            os.environ[k] = text(v)
+    for k in opt.get("--fill", []):
+        v = text(os.environ.pop(FILL + k, ""))
+        if v:
+            os.environ[k] = v
         else:
             os.environ.pop(k, None)
     return [text(a) for a in argv[i + 1:]]

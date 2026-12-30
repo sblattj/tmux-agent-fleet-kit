@@ -191,26 +191,34 @@ end DECIDE
 cat > "$T/server" <<'S'
 #!/usr/bin/env bash
 printf '%s|%s|%s' "$(printf %s "${ACME-unset}" | cksum)" "${PLAIN-}" "$*" > "$SRVOUT"
+printf '%s|%s' "${DSN-unset}" "$(compgen -e | grep -c FLEET_MCP_FILL_)" > "$SRVOUT.dsn"
 S
 chmod +x "$T/server"
-printf '{"servers":{"acme":{"command":"%s","args":["go"],"env":{"ACME":"${SECTEST_B}","PLAIN":"$SECTEST_CTL"}}},"roles":{"worker":["acme"]}}' "$T/server" > "$FLEET_CONFIG_DIR/mcp.json"
+printf '{"servers":{"acme":{"command":"%s","args":["go"],"env":{"ACME":"${SECTEST_B}","PLAIN":"$SECTEST_CTL","DSN":"db://literal-1209:${SECTEST_B}@h"}}},"roles":{"worker":["acme"]}}' "$T/server" > "$FLEET_CONFIG_DIR/mcp.json"
 srv() { # env args...: start the claude lane's server as its CLI would; what it saw
   rm -f "$T/srv"; local a=(); while IFS= read -r -d '' x; do a+=("$x"); done < <(jq -j '.mcpServers.acme | [.command] + .args | map(. + "\u0000") | add' "$FLEET_STATE/launch/SECMCP.mcp.json")
-  env SRVOUT="$T/srv" "$(jq -r '.mcpServers.acme.env | to_entries[] | "\(.key)=\(.value)"' "$FLEET_STATE/launch/SECMCP.mcp.json")" "$@" "${a[@]}" 2>"$T/srv.err"; cat "$T/srv"
+  local e=(); while IFS= read -r x; do e+=("$x"); done < <(jq -r '.mcpServers.acme.env | to_entries[] | "\(.key)=\(.value)"' "$FLEET_STATE/launch/SECMCP.mcp.json")
+  env SRVOUT="$T/srv" "${e[@]}" "$@" "${a[@]}" 2>"$T/srv.err"; cat "$T/srv"
 }
 sum() { printf %s "$1" | cksum; }
 t "mcp.json: a lane given the key starts, its launcher holding every key" eval '( . "$T/keys.sh"; run SECMCP --cli claude --key SECTEST_B )'
 t "mcp.json: the server gets the value from the lane" eval '[ "$(srv SECTEST_B="$VB")" = "$(sum "$VB")|1|go" ]'
+t "mcp.json: a key inside a longer text is filled in, nothing of the kit's is left" eval '[ "$(cat "$T/srv.dsn")" = "db://literal-1209:$VB@h|0" ]'
+t "mcp.json: that text is in env, not in the server's arguments" eval 'f=$FLEET_STATE/launch/SECMCP.mcp.json; jq -e ".mcpServers.acme.env | tostring | contains(\"literal-1209\")" "$f" && ! jq -c .mcpServers.acme.args "$f" | grep -q literal-1209'
 t "mcp.json: and from the person's shell when its CLI passes none on" eval '[ "$(srv)" = "$(sum "$VB")|1|go" ]'
 end SECMCP
 t "mcp.json: a lane not given it is told" eval '( . "$T/keys.sh"; run SECMCP --cli claude; grep -q "MCP server acme uses key SECTEST_B" <<< "$OUT" )'
 t "mcp.json: then the server starts without" eval '[ "$(srv)" = "$(sum unset)|1|go" ] && grep -q "without key SECTEST_B" "$T/srv.err"'
 end SECMCP
 for c in codex opencode agy; do
-  t "mcp.json: no value in the $c lane's script" eval 'o=$( . "$T/keys.sh"; "$FLEET" launch --dry-run --cli $c --key SECTEST_B --dir "$T/plain" SECDRY prompt "$T/p.txt" 2>&1 ) && ! grep -qF "$VB" <<< "$o"'
+  t "mcp.json: no value in the $c lane's script" eval 'o=$( . "$T/keys.sh"; "$FLEET" launch --dry-run --cli $c --key SECTEST_B --dir "$T/plain" SECDRY prompt "$T/p.txt" 2>&1 ) && ! grep -qF "$VB" <<< "$o" && { [ $c != codex ] || { grep -q "env_vars=" <<< "$o" && ! grep -q literal-1209 <<< "$o"; }; }'
   t "mcp.json: no value in a file of the $c lane" eval '( . "$T/keys.sh"; run SECMCP --cli $c --key SECTEST_B ) && [ -z "$(leaks)" ]'
   end SECMCP
 done
+t "mcp.json: fleet mcp resolve shows the key's name, not its value" eval 'o=$( . "$T/keys.sh"; "$FLEET" mcp resolve --role worker ) && grep -q "@@SECTEST_B@@" <<< "$o" && ! grep -qF "$VB" <<< "$o"'
+mcp1() { printf '{"servers":{"acme":{"command":"%s","args":["%s"]}},"roles":{"worker":["acme"]}}' "$1" "$2" > "$FLEET_CONFIG_DIR/mcp.json"; "$FLEET" launch --dry-run --cli codex --key SECTEST_B --dir "$T/plain" SECDRY prompt "$T/p.txt" 2>&1; }
+t "mcp.json: a server's own --given argument is left alone" eval 'o=$(mcp1 "$T/server" --given) && grep -q "mcp_servers.acme" <<< "$o" && ! grep -q env_vars <<< "$o"'
+t "mcp.json: a key in command is refused in plain words" eval 'o=$(mcp1 "/x/\${SECTEST_B}/server" go); grep -q "command can.t use SECTEST_B, one of your secret keys" <<< "$o"'
 rm -f "$FLEET_CONFIG_DIR/mcp.json"
 
 # ---- (4d) startup files that get in the way; the shells as a lane has them
@@ -223,6 +231,15 @@ for f in .zshrc .bash_profile; do cp "$T/$f.was" "$HOME/$f"; done
 if [ -n "$ZSH" ]; then
   printf 'export BASH_ENV=%s\n' "$HOME/.bashrc" >> "$HOME/.zshenv"
   t "a .zshenv that sets BASH_ENV: a bash below it, and that file still runs" eval '[ "$("${K[@]}" names="$names" zsh -c '"'"'bash -c "$names"'"'"')" = "SECTEST_KEEP " ]'
+  echo 'skip_global_compinit=1' > "$HOME/.zshenv"
+fi
+if [ -n "$ZSH" ]; then
+  printf 'typeset -r SECTEST_A\nsetopt warn_create_global\n' >> "$HOME/.zshrc"
+  t "a read-only key in zsh: it goes, and so do the ones after it" eval '[ "$("${K[@]}" zsh -ic "$names" 2>"$T/zerr")" = "SECTEST_KEEP " ]'
+  t "warn_create_global: nothing said of the fleet's names" no grep -q _fleet "$T/zerr"
+  cp "$T/.zshrc.was" "$HOME/.zshrc"
+  printf 'export BASH_ENV='"'"'$HOME/ub.sh'"'"'\n' >> "$HOME/.zshenv"; echo 'UB=ran' > "$HOME/ub.sh"
+  t "a BASH_ENV written with \$HOME still runs" eval '[ "$("${K[@]}" zsh -c '"'"'bash -c "echo \$UB"'"'"')" = ran ]'
   echo 'skip_global_compinit=1' > "$HOME/.zshenv"
 fi
 for s in bash ${ZSH:+zsh}; do

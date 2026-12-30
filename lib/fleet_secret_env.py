@@ -34,6 +34,7 @@ import pwd
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -90,9 +91,10 @@ def _skip_sub(text, i):
     return j
 
 
-def commands(text):
+def commands(text, unclosed=None):
     """The simple commands of a shell file, each a list of words: quotes taken off, a $ or a substitution left in place.
-    Good enough to find names; what it can't follow is cut wrong, never an error."""
+    Good enough to find names; what it can't follow is cut wrong, never an error. UNCLOSED gets a True for a quote that never ends."""
+    unclosed = [] if unclosed is None else unclosed
     text = text.replace("\\\r\n", "").replace("\\\n", "")
     out, words, word, docs, i = [], [], None, [], 0
 
@@ -106,9 +108,19 @@ def commands(text):
         c = text[i]
         if c == "\\":
             word, i = (word or "") + text[i + 1:i + 2], i + 2
+        elif text.startswith("$'", i):  # here a \' does not end the quote
+            word, i = word or "", i + 2
+            while i < len(text) and text[i] != "'":
+                n = 2 if text[i] == "\\" else 1
+                word, i = word + text[i:i + n], i + n
+            if i >= len(text):
+                unclosed.append(True)
+            i += 1
         elif c == "'":
             j = text.find("'", i + 1)
-            j = len(text) if j < 0 else j
+            if j < 0:
+                unclosed.append(True)
+                j = len(text)
             word, i = (word or "") + text[i + 1:j], j + 1
         elif c == '"':
             word, i = word or "", i + 1
@@ -120,6 +132,8 @@ def commands(text):
                     word, i = word + text[i:j], j
                 else:
                     word, i = word + text[i], i + 1
+            if i >= len(text):
+                unclosed.append(True)
             i += 1
         elif c == "`" or text.startswith("$(", i):
             j = _skip_sub(text, i)
@@ -156,12 +170,14 @@ _LEAD = {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "time",
 _ASSIGNED = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=")
 
 
-def read_shell(text, every=False):
+def read_shell(text, every=False, unclosed=None):
     """(names TEXT exports, files it loads, whether it exports what only a run could tell)."""
     every = every or bool(_ALLEXPORT.search(text))
     names, loads, unknown = [], [], False
-    for words in commands(text):
+    for words in commands(text, unclosed):
         assigned = []
+        if words[0] == "function":
+            words = words[2:]
         while words and (words[0] in _LEAD or _ASSIGNED.match(words[0])):
             m = _ASSIGNED.match(words[0])
             if m:
@@ -187,21 +203,36 @@ def read_shell(text, every=False):
                     unknown = True
         elif words[0] in (".", "source") and words[1:]:
             loads.append(words[1])
+        elif words[0] == "set" and any(re.match(r"-\w*x|--export$", w) for w in words[1:]):  # fish
+            names += [w for w in words[1:] if not w.startswith("-")][:1]
         elif words[0] == "eval":
             unknown = True
     return list(dict.fromkeys(names)), loads, unknown
 
 
-def exported_names(text, every=False):
-    """The variable names TEXT (a shell file) exports. EVERY: plain NAME=... lines count too (a .env file). Two readings,
-    by command and by line, joined: a file one of them cuts wrong still gives its names."""
-    return list(dict.fromkeys(read_shell(text, every)[0] + _names_by_line(text, every)))
+def exported_names(text, every=False, dotenv=False):
+    """The variable names TEXT (a shell file) exports. EVERY: plain NAME=... lines count too. A .env file, where a lone ' is
+    plain text, and a file with a quote that never ends are read by line too. Not every file: a line inside a quoted value
+    can look like a name, and no part of a value may be kept."""
+    unclosed = []
+    names = read_shell(text, every, unclosed)[0]
+    return [n for n in dict.fromkeys(names + (_names_by_line(text, every) if dotenv or unclosed else [])) if NAME.match(n)]
 
 
 def _names_by_line(text, every=False):
     every = every or bool(_ALLEXPORT.search(text))
-    out = []
-    for line in text.splitlines():
+    out, end, lines = [], -1, text.splitlines()
+
+    def closes(quote, part):
+        return quote in (re.sub(r"\\.", "", part) if quote == '"' else part)
+    for i, line in enumerate(lines):
+        if i <= end:  # inside a quoted value that began on a line above
+            continue
+        q = re.match(r"^[^=]*=(['\"])(.*)$", line)
+        if q and not closes(q[1], q[2]):  # one that never ends hides nothing
+            end = next((j for j in range(i + 1, len(lines)) if closes(q[1], lines[j])), -1)
+        if re.match(r"^\s*[\w+/]*=+\s*$", line):  # the end of a key in base64, or nothing worth holding back
+            continue
         m = _EXPORT.match(line)
         if m:
             word, opts, rest = m.groups()
@@ -264,10 +295,27 @@ def _loaded_file(word, base):
     return None
 
 
-def _names_and_loaded(text, real, every, seen, unread):
-    """The names TEXT exports, with those of the files it loads. UNREAD gets each file that also loads what can't be read."""
+def _read(path):
+    """The text of PATH. An error when it is locked, not text, or no plain file (a pipe would block the launch)."""
+    with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("it is not a plain file")
+        raw = f.read()
+    if b"\0" in raw[:64]:
+        raise ValueError("it is locked, or not text")
+    return raw.decode("utf-8", "replace")
+
+
+def _dotenv(path):
+    base = os.path.basename(path)
+    return base.endswith(".env") or base.startswith(".env")
+
+
+def _names_and_loaded(text, real, every, seen, unread, locked):
+    """The names TEXT exports, with those of the files it loads. UNREAD gets each file that also loads what can't be read
+    ahead, LOCKED each loaded file that is there and can't be read now."""
     _, loads, unknown = read_shell(text, every)
-    names = exported_names(text, every)
+    names = exported_names(text, every, _dotenv(real))
     inside = every or bool(_ALLEXPORT.search(text))
     for w in loads:
         p = _loaded_file(w, real)
@@ -277,15 +325,14 @@ def _names_and_loaded(text, real, every, seen, unread):
         if p and len(seen) < 20:
             seen.add(p)
             try:
-                with open(p, "rb") as f:
-                    raw = f.read()
-                got = None if b"\0" in raw[:64] else raw.decode("utf-8", "replace")
-            except OSError:
-                pass
+                got = _read(p)
+            except (OSError, ValueError):
+                locked.append(p)
+                continue
         if got is None:
             unknown = True
         else:
-            names += _names_and_loaded(got, p, inside or p.endswith(".env"), seen, unread)
+            names += _names_and_loaded(got, p, inside or _dotenv(p), seen, unread, locked)
     if unknown:
         unread.append(real)
     return list(dict.fromkeys(names))
@@ -294,12 +341,8 @@ def _names_and_loaded(text, real, every, seen, unread):
 def names_in(path, warn, remember=True):
     """The names the file PATH exports, and the files it loads. When it can't be read, those of the last good read."""
     real = os.path.expanduser(path)
-    base = os.path.basename(real)
     try:
-        with open(real, "rb") as f:
-            raw = f.read()
-        if b"\0" in raw[:64]:
-            raise ValueError("it is locked, or not text")
+        text = _read(real)
     except (OSError, ValueError) as e:
         why = getattr(e, "strerror", None) or str(e)
         got = _cache().get(real)
@@ -308,9 +351,13 @@ def names_in(path, warn, remember=True):
             return []
         warn("[secret_env] can't read %s (%s): holding back the names it had last time (%d)" % (path, why, len(got)))
         return [n for n in got if isinstance(n, str) and usable(n)]
-    unread = []
-    got = _names_and_loaded(raw.decode("utf-8", "replace"), os.path.realpath(real), base.endswith(".env") or base.startswith(".env"),
-                            {os.path.realpath(real)}, unread)
+    unread, locked = [], []
+    got = _names_and_loaded(text, os.path.realpath(real), _dotenv(real), {os.path.realpath(real)}, unread, locked)
+    if locked:
+        old = _cache().get(real)
+        got = list(dict.fromkeys(got + [n for n in (old if isinstance(old, list) else []) if isinstance(n, str)]))
+        warn("[secret_env] %s loads %s, which can't be read now: holding back the names known from last time" % (
+            path, ", ".join(map(os.path.basename, locked))))
     if unread:  # one line, also when a file it loads is the one that can't be read ahead
         warn("[secret_env] %s also loads something the kit can't read ahead (eval, or a file it can't find): put any key "
              "that comes from there in names" % path)

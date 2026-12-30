@@ -2,6 +2,7 @@
 """Issue #1209: lib/fleet_secret_env.py on its own: which names a keys file exports, the settings and their mistakes, the
 names kept for a file that can't be read, and that the kit's background processes drop them. Made-up names and values."""
 import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -32,6 +33,19 @@ class Names(unittest.TestCase):
                            ("cat <<E\nit's\nE\nexport A_K=1", "A_K"), ("export A_K=`echo NOT_1 NOT_2`", "A_K"),
                            ("echo 'x; y' export NOT_1=1", ""), ("NOT_1=1 make", ""), ("set -a; A_K=1; set +a", "A_K")):
             self.assertEqual(" ".join(se.exported_names(text)), want, text)
+
+    def test_no_part_of_a_value_is_a_name(self):
+        for text, every, want in (
+                ("export A_K=$'it\\'s hunter2 tail'\nexport B_K=1", False, "A_K B_K"),
+                ("set -a\nA_K='-----BEGIN\nMIIabc=\nQQ/x+y==\nexport NOT_1=2\n'\nB_K=1", False, "A_K B_K"),
+                ('A_K="one\nMIIabc=\nNOT_1=x\n"\nB_K=it\'s\nC_K=1\n', True, "A_K B_K C_K"),
+                ('A_K="{\\"k\\":\nNOT_1=2\n}"\nB_K=1', True, "A_K B_K"),
+                ("export A_K='x\nexport NOT_1=2\n'\nexport B_K=1", False, "A_K B_K")):
+            self.assertEqual(" ".join(se.exported_names(text, every, every)), want, text)
+
+    def test_other_spellings(self):
+        self.assertEqual(se.exported_names("function f { export A_K=1; }\nfunction g() {\nexport B_K=1\n}"), ["A_K", "B_K"])
+        self.assertEqual(se.exported_names("export A_K=it's\nexport B_K=1"), ["A_K", "B_K"])  # a quote that never ends
 
     def test_plain_lines_count_in_an_env_file(self):
         self.assertEqual(se.exported_names("A_ONE=1\n", every=True), ["A_ONE"])
@@ -144,6 +158,29 @@ class Setting(unittest.TestCase):
         self.assertIn("last time", p["warn"][0])
         os.unlink(self.keys)
         self.assertEqual(se.plan("worker", "/", [])["drop"], ["ACME_A", "ACME_B"])
+
+    def test_a_loaded_file_that_is_locked_keeps_its_names(self):
+        more = os.path.join(self.d, "more.sh")
+        self.write(more, "export ACME_M=1\n")
+        self.write(self.keys, "export ACME_A=1\n. %s\n" % more)
+        self.table()
+        se.plan("worker", "/", [])
+        self.write(more, "\0GITCRYPT\0locked")
+        for _ in range(2):  # the second start must not have forgotten them either
+            p = se.plan("worker", "/", [])
+            self.assertEqual((sorted(p["drop"]), len(p["warn"])), (["ACME_A", "ACME_M"], 1))
+            self.assertIn("more.sh, which can't be read now", p["warn"][0])
+
+    def test_a_pipe_as_keys_file_does_not_hang(self):
+        self.table()
+        se.plan("worker", "/", [])
+        os.unlink(self.keys)
+        os.mkfifo(self.keys)
+        signal.alarm(20)
+        self.addCleanup(signal.alarm, 0)
+        p = se.plan("worker", "/", [])
+        self.assertEqual(p["drop"], ["ACME_A", "ACME_B"])
+        self.assertIn("not a plain file", p["warn"][0])
 
     def test_background_processes(self):
         self.table("[secret_env_give]", 'default = ["ACME_A"]')

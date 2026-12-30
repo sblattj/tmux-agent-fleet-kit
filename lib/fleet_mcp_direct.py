@@ -156,20 +156,24 @@ def _refs(spec):
 
 
 def wrap_keys(written, spec):
-    """SPEC, started through fleet_mcp_env.py when WRITTEN uses a secret key: @@NAME@@ stands for it until then."""
+    """SPEC, started through fleet_mcp_env.py when WRITTEN uses a secret key: @@NAME@@ stands for it until then. An env text
+    with a key in it waits under another name in env, which is never on a command line; only the names go there."""
     given, held = launch_keys()
     used = [n for n in _refs(written) if n in given or n in held]
     if not used:
         return spec
-    env = dict(spec.get("env") or {})
-    late = [k for k, v in env.items() if any("@@%s@@" % n in v for n in used)]
-    args = [ENVWRAP, "--keys", ",".join(used), "--given", ",".join(n for n in used if n in given)]
-    for k in late:
-        args += ["--env", "%s=%s" % (k, env.pop(k))]
+    late = [k for k, v in (spec.get("env") or {}).items() if any("@@%s@@" % n in v for n in used)]
+    env = {FILL + k if k in late else k: v for k, v in (spec.get("env") or {}).items()}
+    args = [ENVWRAP, "--keys", ",".join(used), "--given", ",".join(n for n in used if n in given), "--fill", ",".join(late)]
     out = {"command": "python3", "args": args + ["--", spec["command"]] + spec["args"]}
     if env:
         out["env"] = env
     return out
+
+
+def _given(args):
+    """The keys a server that wrap_keys wrapped is given; [] for any other, whatever its own arguments are."""
+    return _split(args[4]) if args[:2] == [ENVWRAP, "--keys"] and args[3:4] == ["--given"] else []
 
 
 def _expand(v):
@@ -191,6 +195,7 @@ def expand_spec(spec):
 
 FILTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_mcp_filter.py")
 ENVWRAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_mcp_env.py")
+FILL = "FLEET_MCP_FILL_"  # the same in fleet_mcp_env.py
 
 
 def wrap_filter(name, spec, tools):
@@ -227,6 +232,10 @@ def resolve(cfg, role, add="", only=None):
     for n in names:
         if n not in cfg["servers"]:
             raise ConfigError("server %s is not defined in %s" % (n, config_path()))
+        key = [k for k in _refs({"command": cfg["servers"][n]["command"]}) if k in sum(launch_keys(), [])]
+        if key:
+            raise ConfigError("server %s: command can't use %s, one of your secret keys; if it is not secret, put it under keep in "
+                              "[secret_env]" % (n, key[0]))
         spec = expand_spec(cfg["servers"][n])
         cmd = spec["command"]
         if os.sep in cmd:
@@ -285,9 +294,8 @@ def render(cli, servers, base=None, env_file=None):
                 cmd, args = "python3", [ENVWRAP, "--file", env_file, "--server", n, "--", cmd] + args
             items += ["-c", "mcp_servers.%s.command=%s" % (n, _toml_str(cmd))]
             items += ["-c", "mcp_servers.%s.args=[%s]" % (n, ",".join(_toml_str(a) for a in args))]
-            if "--given" in args and args[args.index("--given") + 1]:  # codex starts a server without its own variables
-                items += ["-c", "mcp_servers.%s.env_vars=[%s]" % (n, ",".join(
-                    _toml_str(k) for k in args[args.index("--given") + 1].split(",")))]
+            if _given(s["args"]):  # codex starts a server without its own variables
+                items += ["-c", "mcp_servers.%s.env_vars=[%s]" % (n, ",".join(map(_toml_str, _given(s["args"]))))]
             if s.get("env"):  # as before, a same-named server's env in config.toml does not mix in
                 items += ["-c", "mcp_servers.%s.env={}" % n]
         return "\0".join(items)
@@ -491,6 +499,9 @@ def main(argv):
             cli = _opt(argv, "--cli", None)
             base = _opt(argv, "--base", None)
             env_file = _opt(argv, "--env-file", None)
+            if verb == "resolve" and "FLEET_PLAN_HELD" not in os.environ:  # typed by a person: a key shows as @@NAME@@
+                import fleet_secret_env
+                os.environ["FLEET_PLAN_HELD"] = " ".join(fleet_secret_env.every_secret())
             servers = resolve(cfg, role, add, only)
             if verb == "resolve":
                 print(json.dumps(servers, indent=2))

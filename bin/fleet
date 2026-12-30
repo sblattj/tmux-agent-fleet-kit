@@ -1252,7 +1252,7 @@ server_cred_clear() { # issue #875: drop SERVER_CRED_STRIP from the fleet tmux s
   # panes the kit does not start (a split the human opens, a hand-run tmux) stop inheriting a pinned account too. Runs
   # on a real tmux launch only, after the server is up; never prints a value. A var the server does not hold is a no-op.
   local k
-  for k in $SERVER_CRED_STRIP FLEET_SECRET_DROP FLEET_SECRET_GIVEN FLEET_SECRET_DROP_SH; do  # the last three: #1209, a server a lane started
+  for k in $SERVER_CRED_STRIP FLEET_SECRET_DROP FLEET_SECRET_GIVEN FLEET_SECRET_DROP_SH FLEET_PLAN_GIVEN FLEET_PLAN_HELD; do  # the last five: #1209, a server a lane started
     if tm show-environment -g "$k" 2>/dev/null | grep -q "^$k="; then
       tm set-environment -gu "$k" 2>/dev/null && flog "fleet tmux server: removed $k from the global env (issue #875)"
     fi
@@ -2375,7 +2375,7 @@ cmd_launch() {
     fi
   fi
   # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
-  local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"
+  local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME FLEET_PLAN_GIVEN FLEET_PLAN_HELD"
   # issue #920: a desk's settings env (its short skills listing, its advisor switch) is in the env of the commands it runs,
   # and an ACP lane starts from its launcher's env, so a lane a desk launches or reopens would inherit that desk's trim.
   # FLEET_DESK_TRIM, in the same settings env, names what came from there (a reopen has cleared FLEET_ROLE by now), so
