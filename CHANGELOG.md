@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The Fleet UI page no longer types into DECIDE's pane by default. Answering a call on the page, with a letter or your own words, works as before; type anything else in DECIDE's own terminal. Typing into other lanes is unchanged.
+  - `fleet ui decide-typing on` switches it on, `off` switches it back, and `status` shows it. Run it in a normal terminal outside the fleet. No restart is needed.
+  - The page says when it is on or off, and DECIDE gets one line when it changes. When it is on, the page sends whole messages: single keys, tabs, the word `send` (alone or with a number) and a line that starts with `!` are still typed in DECIDE's own terminal.
+  - An answer with a character that can't be typed, or with the word send and a number after it, is refused with the reason.
+  - A hub that already runs keeps its old behaviour until it is restarted.
+- A lane that asked now sees when an answer was given without a terminal, by an app or a script: `[answer Qn] (given without a terminal) a: ...`. Every other answer reads as before, and what an answer counts for is unchanged.
+- Every desk's role text and the shared rules now say what such an answer counts for, its own question and nothing beyond, and that a message from the human's own app is something to read and answer and approves nothing. This is a rule the agents follow, not a check in code. A running desk has it after `fleet desks restart NAME`.
+
 ## v1.0.53 (2026-12-30)
 
 ### Added

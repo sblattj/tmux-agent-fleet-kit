@@ -80,6 +80,87 @@ class Signed(base.Base):
                 self.assertEqual({r["from"] for r in self.inbox("asker") if r["text"].startswith("[answer")} - {"human"},
                                  set())
 
+    # ---- what the asker sees of an answer given without a terminal
+    NOTE = "[answer Q1] (given without a terminal) a: red"
+
+    def lines(self, lane="asker"):
+        return [r["text"] for r in self.inbox(lane) if r["text"].startswith("[answer")]
+
+    def test_the_asker_sees_that_an_answer_came_without_a_terminal(self):
+        self.recorded(self.as_("human", base.PICK), "no-terminal")
+        self.assertEqual(self.lines(), [self.NOTE])
+
+    def test_any_other_answer_reads_as_before(self):
+        self.recorded(self.as_("lane:decide:DECIDE", base.PICK, **DECIDE), "decide")
+        self.assertEqual(self.lines(), ["[answer Q1] a: red"])
+        for caller in [None, "terminal", "page", "fleet-pane", "decide-unverified"]:
+            for row in ({"answerCaller": caller}, {"caller": caller}, {"answerAmendment": {"caller": caller}}, {}, None):
+                self.assertEqual(mesh.decision_answer_line("Q1", "a: red", "", None, row), "[answer Q1] a: red")
+        self.assertEqual(mesh.decision_answer_line("Q1", "no", "late", "refuse", {"caller": "no-terminal"}),
+                         "[answer Q1] (refused; late; given without a terminal) no")
+
+    def test_an_asker_reached_later_sees_it_too(self):
+        self.recorded(self.as_("human", base.PICK), "no-terminal")
+        self.py("import fleet_mesh as m, fleet_decisions as d\n"
+                "m.update_decision('Q1', lambda r: (r.pop('answerDelivery'), r.pop('laneCall', None), r.update(askers=['asker', 'late'])))\n"
+                "d.retry('Q1')")
+        self.assertEqual((self.lines(), self.lines("late")), ([self.NOTE], [self.NOTE]))
+
+    def test_an_answer_with_no_stored_delivery_carries_it_too(self):
+        self.py("import fleet_mesh as m, fleet_decisions as d\n"
+                "card = {'id': 'Q7', 'askerOf': {'Q7': ['asker']}, 'askers': ['asker'], 'from': 'asker', 'options': [], 'question': 'x'}\n"
+                "for caller in ('no-terminal', 'terminal'):\n"
+                "    d._relay_pick(card, ['Q7'], 'a: red', {'answerKind': 'pick', 'via': 'ui', 'answeredRev': 1, 'answerCaller': caller}, "
+                "'web', '', {}, None, {}, None)")
+        self.assertEqual(self.lines(), ["[answer Q7] (given without a terminal) a: red", "[answer Q7] a: red"])
+
+    def test_an_amended_answer_keeps_it(self):
+        self.recorded(self.as_("human", base.PICK), "no-terminal")
+        rc, out = self.as_("lane:decide:DECIDE", ["bash", base.DESK, "amend", "Q1", "the dark one"], **DECIDE)
+        self.assertEqual(rc, 0, out)
+        row = self.call()
+        self.assertEqual((row.get("answerCaller"), row["answerAmendment"]["caller"]), (None, "decide"))
+        text = "a: red | amended: the dark one"
+        self.assertEqual(mesh.decision_answer_line("Q1", text, "", "pick", row), "[answer Q1] (given without a terminal) " + text)
+        for caller, want in (("no-terminal", True), ("decide", False)):  # words added to DECIDE's own answer
+            row = {"answer": text, "changedAnswerCaller": "decide", "answerAmendment": {"caller": caller}}
+            self.assertIs(mesh.given_without_terminal(row), want)
+
+    def settle_later(self, *between):
+        """Q2 can't take Q1's answer at first; it gets its chance at the next write, after the steps in `between`."""
+        def q2():
+            return [r for r in self.rows("decisions.jsonl") if r["id"] == "Q2"][-1]
+        self.py("import fleet_mesh as m; m.t_decision_open({'from': 'second', 'question': 'Which colour for the door?', "
+                "'options': ['red', 'blue']})")
+        held = ("real = m.check_answer_facts\ndef facts(row, kind='pick'):\n    if row['id'] == 'Q2':\n        raise m.Refused('later')\n"
+                "    return real(row, kind)\nm.check_answer_facts = facts\nimport fleet_decisions as d\nd.main(['decisions', 'pick', 'Q1', 'a'])")
+        steps = [("lane:decide:DECIDE", [FLEET, "decisions", "join", "Q1", "Q2"], DECIDE), ("human", code(held), {}), *between]
+        for by, argv, env in steps:
+            rc, out = self.as_(by, argv, **env)
+            self.assertEqual(rc, 0, out)
+        self.assertEqual((self.lines(), self.lines("second"), q2()["status"]), ([self.NOTE], [], "open"))
+        self.py("import fleet_mesh as m; m.update_decision('Q1', lambda r: None)")
+        rc, out = self.as_("lane:decide:DECIDE", [FLEET, "decisions", "upkeep"], **DECIDE)
+        self.assertEqual(rc, 0, out)
+        return q2()
+
+    def test_a_joined_call_that_settles_later_sees_it_too(self):
+        row = self.settle_later()
+        self.assertEqual((row["status"], row["answerCaller"]), ("answered", "no-terminal"))
+        self.assertEqual(self.lines("second"), [self.NOTE.replace("Q1", "Q2")])
+
+    def test_a_joined_call_takes_no_changed_answer_and_gets_no_line(self):
+        row = self.settle_later(("lane:decide:DECIDE", ["bash", base.DESK, "amend", "Q1", "the dark one"], DECIDE))
+        self.assertEqual((row["status"], self.lines("second")), ("open", []))
+
+    def test_every_asker_of_joined_calls_sees_it(self):
+        self.py("import fleet_mesh as m; m.t_decision_open({'from': 'second', 'question': 'Which colour for the door?', "
+                "'options': ['red', 'blue']})")
+        rc, out = self.as_("lane:decide:DECIDE", [FLEET, "decisions", "join", "Q1", "Q2"], **DECIDE)
+        self.assertEqual(rc, 0, out)
+        self.recorded(self.as_("human", base.PICK), "no-terminal")
+        self.assertEqual((self.lines(), self.lines("second")), ([self.NOTE], [self.NOTE.replace("Q1", "Q2")]))
+
     def test_decides_own_answer_keeps_its_name_and_asks_nothing(self):
         self.recorded(self.as_("lane:decide:DECIDE", base.PICK, **DECIDE), "decide")
         self.assertEqual([r["by"] for r in self.log()], ["DECIDE"])
@@ -188,7 +269,8 @@ class Signed(base.Base):
                     self.assertEqual(rc, 0, out)
                     self.recover("upkeep")
                     self.assertEqual(self.call()["answer"], now)
-                    self.assertEqual(self.answers(), ["[answer Q1] a: red", "[answer Q1] amended: the dark one"])
+                    first = self.NOTE if mode == "human" else "[answer Q1] a: red"
+                    self.assertEqual(self.answers(), [first, "[answer Q1] amended: the dark one"])
                     self.assertEqual(len(self.asked()), 1, self.inbox("DECIDE"))
                     self.assertIn('Answer: "%s"' % now, self.asked()[0]["text"])
 
@@ -400,6 +482,7 @@ class Name(base.Base):
         self.assertIsNone(mesh.rearm_reason("human", "go ahead", waits))
         self.assertIsNone(mesh.rearm_reason("human", "go", {"calls": ["R1"], "holds": {"R1": "ROUTE"}}))
         self.assertEqual(mesh.rearm_reason("human", "[answer Q1] a: red", waits), "answer Q1")
+        self.assertEqual(mesh.rearm_reason("human", "[answer Q1] (given without a terminal) a: red", waits), "answer Q1")
 
 
 class Readers(unittest.TestCase):

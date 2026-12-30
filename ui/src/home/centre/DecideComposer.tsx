@@ -12,6 +12,8 @@ export interface DecideComposerProps {
   onText: (text: string) => void;
   onSend: (text: string, images?: InputImage[]) => Promise<InputResult>;
   disabled?: boolean;
+  /** CallsState.decideTyping. false: the box takes only an answer to the open call, and Enter gives it */
+  typing?: boolean;
   /** the call that is open above the box (#1078): its own-words answer goes from a button of its own, with Undo */
   answer?: { id: string; run(text: string): Promise<string | null> } | null;
 }
@@ -59,6 +61,7 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
   const [answering, setAnswering] = useState(false);
   const [refused, setRefused] = useState<{ id: string; no: string } | null>(null);
   const words = p.answer && !off && !pictures.pics.length ? wordsFor(p.answer.id, text) : null;
+  const onlyAnswers = p.typing === false;
   const asAnswer = async () => {
     if (!p.answer || !words || answering) return;
     const { id } = p.answer;
@@ -73,6 +76,15 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
   };
   const unsure = s.unsure !== null && s.unsure === messageKey(text, pictures.pics);
 
+  const hint = off
+    ? `${desk} is not live`
+    : onlyAnswers
+      ? p.answer
+        ? `Write your own answer to ${p.answer.id}`
+        : `Open a call to answer it. Anything else: ${desk}'s own terminal`
+      : p.answer
+        ? `Ask ${desk} about ${p.answer.id}, or write your own answer`
+        : `Message ${desk}, or type a fleet command`;
   return (
     <div className="dc-composer">
       {s.note && (
@@ -99,14 +111,16 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
           disabled={off}
           aria-label={`Message ${desk}`}
           aria-busy={s.sending}
-          placeholder={off ? `${desk} is not live` : p.answer ? `Ask ${desk} about ${p.answer.id}, or write your own answer` : `Message ${desk}, or type a fleet command`}
+          placeholder={hint}
           onChange={(e) => change(e.target.value)}
           onPaste={pictures.onPaste}
           onKeyDown={(e) => {
             // Enter while an IME is composing confirms the composition; a held Enter must not send over and over.
             if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
             e.preventDefault();
-            if (!e.repeat) send();
+            if (e.repeat) return;
+            if (onlyAnswers && words) void asAnswer();
+            else send();
           }}
         />
         <span className="dc-cmd" aria-hidden="true">
@@ -118,11 +132,21 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
           <button type="button" className="dc-quiet" disabled={!words || answering} onClick={() => void asAnswer()}>
             {answering ? "Answering..." : `Answer ${p.answer.id}`}
           </button>
-          <button type="button" className="dc-quiet" disabled={off || s.sending || !text.trim()} onClick={() => send()}>
+          <button type="button" className="dc-quiet" disabled={off || onlyAnswers || s.sending || !text.trim()} onClick={() => send()}>
             Ask {desk}
           </button>
-          <span className="muted">Enter sends the words to {desk} as they are.</span>
+          <span className="muted">{onlyAnswers ? `Enter answers ${p.answer.id} with these words.` : `Enter sends the words to ${desk} as they are.`}</span>
         </div>
+      )}
+      {p.typing === false && (
+        <p className="dc-typing muted">
+          Typing into {desk} from this page is off; answers to its calls still go. Type anything else in {desk}'s own terminal.
+        </p>
+      )}
+      {p.typing === true && (
+        <p className="dc-typing muted">
+          Typing into {desk} from this page is on. To turn it off, run <code>fleet ui decide-typing off</code> in a terminal.
+        </p>
       )}
     </div>
   );

@@ -3,7 +3,7 @@
 
 calls lists the open rows of decisions.jsonl, oldest first, with their options parsed into cards, and what the
 Snooze, Retry and Notify buttons need (#985). answer types the human's short answer into the decide desk's pane through
-fleet_ui_input.type_input, the same path as /input. This module never writes decisions.jsonl or decisions-log.jsonl:
+fleet_ui_input.type_answer, which types an answer to a call and nothing else. This module never writes decisions.jsonl or decisions-log.jsonl:
 DECIDE records the answer as it does for anything the human types (Q339), and the buttons post to the older page's own
 routes (/decide/api/*, lib/fleet_decisions.py). Python 3.9+ stdlib only. Reads state through ctx (ctx.state, ctx.mesh),
 except tools(), which asks fleet_decisions and so needs ctx.state to be this process's FLEET_STATE, as in the hub."""
@@ -255,7 +255,8 @@ def _labelled(ctx, rows):
 def calls(ctx):
     """(200, {"decide", "calls": [...]} and what tools() gives) per api-v1.md "Calls (DECIDE)". A store that tools() can't
     read costs the buttons, never the cards."""
-    out = {"decide": decide_desk(ctx), "calls": _labelled(ctx, open_rows(ctx))}
+    import fleet_ui_decide_typing
+    out = {"decide": decide_desk(ctx), "decideTyping": fleet_ui_decide_typing.is_on(ctx.state), "calls": _labelled(ctx, open_rows(ctx))}
     try:
         cards, extra = tools(ctx)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
@@ -269,7 +270,7 @@ def calls(ctx):
 
 
 def answer(ctx, cid, letter, text, version=None):
-    """Type <num><letter> or '<id>: <text>' into the decide desk's pane via fleet_ui_input.type_input.
+    """Type <num><letter> or '<id>: <text>' into the decide desk's pane via fleet_ui_input.type_answer.
 
     version is the one on the card the human clicked (#989). A call that changed or closed since is a 409 stale_version
     and nothing is typed. The check and the typing run under the store's lock, so no writer can change the call between
@@ -293,10 +294,21 @@ def answer(ctx, cid, letter, text, version=None):
         booked = fleet_ui_hold.claim(ctx, cid, ctx.mesh.decision_version(row), typed, (letter or "").strip().lower(),
                                      _clean(text), row.get("joinedWith"))
         status, out = fleet_ui_hold.type_booked(
-            ctx, booked, lambda: fleet_ui_input.type_input(ctx, decide_desk(ctx), typed, True))
+            ctx, booked, lambda: fleet_ui_input.type_answer(ctx, decide_desk(ctx), typed))
         return status, dict(out or {}, typed=typed)
 
     return ctx.mesh._with_decisions(type_now, write=False, path=path)
+
+
+def _check_words(api, cid, text):
+    """400 bad_text for own words that can't go in as they are. Line breaks and tabs become blanks; nothing else is
+    changed or taken out."""
+    import fleet_ui_words
+    if fleet_ui_words.odd(text.replace("\r", " ").replace("\n", " ").replace("\t", " ")):
+        raise api.ApiError(400, "bad_text", "Your words for %s hold a character that can't be typed. Nothing was sent."
+                           % cid)
+    if fleet_ui_words.send_words(text):
+        raise api.ApiError(400, "bad_text", fleet_ui_words.SEND)
 
 
 def _typed(api, ctx, row, cid, letter, text, version):
@@ -307,8 +319,13 @@ def _typed(api, ctx, row, cid, letter, text, version):
                            % (cid, "changed" if is_open else "was closed"))
     if not is_open:
         raise api.ApiError(404, "no_call", "%s is not an open call" % cid)
+    if ctx.mesh.is_send_call(row):
+        raise api.ApiError(409, "send_call", "%s sends a draft. In DECIDE's own terminal, type send NUMBER for the card it "
+                           "shows. Nothing was sent." % cid)
     card = _card(row)
     letter = (letter or "").strip().lower()
+    if not letter:
+        _check_words(api, cid, text or "")
     text = " ".join((text or "").split())
     if letter:
         if letter not in [o["letter"] for o in card["options"]]:

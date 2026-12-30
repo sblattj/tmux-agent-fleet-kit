@@ -9060,7 +9060,7 @@ def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_t
     known = set(_desk_answer_lines(row, recipients, relayed_to)) if desk_relay else set()
     row["answerDelivery"] = {
         "key": uuid.uuid4().hex, "identity": answer_delivery_identity(row), "from": sender, "note": note,
-        "text": decision_answer_line(row["id"], answer_with_text(row, row["answer"]), note, row.get("answerKind")),
+        "text": decision_answer_line(row["id"], answer_with_text(row, row["answer"]), note, row.get("answerKind"), row),
         "lanes": {lane: {"inbox": lane in known, "wake": lane in known,
                          "result": "delivered %s (desk relay recorded)" % lane if lane in known else ""}
                   for lane in recipients},
@@ -10248,8 +10248,18 @@ def reports_path():
     return os.path.join(state_dir(), "decisions-reports.jsonl")
 
 
-def decision_answer_line(cid, answer, note="", kind=None):
+def given_without_terminal(row):
+    """Did the answer, or words added to it, come from the human outside any terminal (the caller label no-terminal)?
+    row: a store row, the fields an answer is saved with, or a line of the decisions log. It only informs the asker."""
+    added = row.get("answerAmendment")
+    return "no-terminal" in (row.get("answerCaller"), row.get("changedAnswerCaller"), row.get("caller"),
+                             added.get("caller") if isinstance(added, dict) else None)
+
+
+def decision_answer_line(cid, answer, note="", kind=None, row=None):
+    """The line an asker gets. row: what the answer was saved in, for given_without_terminal."""
     labels = (["refused"] if kind == "refuse" else []) + ([note] if note else [])
+    labels += ["given without a terminal"] if row and given_without_terminal(row) else []
     suffix = " (%s)" % "; ".join(labels) if labels else ""
     return "[answer %s]%s %s" % (cid, suffix, answer)
 

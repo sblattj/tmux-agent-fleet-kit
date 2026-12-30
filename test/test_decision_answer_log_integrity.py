@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
-from lane_env import run_as_person  # noqa: E402
+from lane_env import run_as_person, without_note  # noqa: E402
 
 run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 sys.path.insert(0, str(ROOT / "lib"))
@@ -180,7 +180,7 @@ class AnswerLogIntegrity(unittest.TestCase):
         mesh.t_decision_answer({"id": "Q1", "answer": "b"})
         desk.retry("Q1")
         mesh.retry_pending_decision_deliveries()
-        self.assertEqual(self.inbox(), ["[answer Q1] " + NO])
+        self.assertEqual([without_note(text) for text in self.inbox()], ["[answer Q1] " + NO])
         self.assertEqual(mesh.latest_decision_answers()["Q1"]["verbatim"], NO)
         # A brand-new tear after the replacement is a new hold, even with identical bytes.
         with self.log.open("ab") as stream:
@@ -227,7 +227,7 @@ class AnswerLogIntegrity(unittest.TestCase):
         mesh.t_decision_answer({"id": "Q1", "answer": "a"})
         mesh.retry_pending_decision_deliveries()
         desk.retry("Q1")
-        self.assertEqual(self.inbox(), ["[answer Q1] " + YES])
+        self.assertEqual([without_note(text) for text in self.inbox()], ["[answer Q1] " + YES])
 
     def test_cli_find_withholds_a_store_answer_instead_of_using_the_desk_copy(self):
         self.seed(logs=record(id="Q1", verbatim=YES, at=ANSWERED) +

@@ -13,7 +13,10 @@ import { CHANGED_MS } from "./centre/OpenCall";
 import { resetSends } from "./centre/sends";
 import { STILL_MS, useStillClicks } from "./stillClicks";
 
+/** What the hub says about typing into DECIDE: off (the default), on, or nothing at all, as an older hub does. */
+let typing: boolean | undefined;
 beforeEach(() => {
+  typing = false;
   resetAnswers();
   resetSends();
 });
@@ -35,7 +38,7 @@ const key = (k: string) => fireEvent.keyDown(document.body, { key: k });
 
 /** The app on a made-up hub that holds answers. `edit` changes the first call, Q901. */
 async function start(edit: Partial<Call> = {}, more: Partial<Api> = {}, plain = false) {
-  const first: CallsState = await createMockApi().calls();
+  const first: CallsState = { ...(await createMockApi().calls()), decideTyping: typing };
   const fence = (n: number): Call => ({
     ...first.calls[0]!, id: `Q${n}`, num: String(n), version: `v${n}`, topic: "zoo", question: `Paint fence ${n}?`, summary: `Paint fence ${n}?`,
     callLabel: undefined, policy: undefined, subject: undefined, stale: false, allow: ["pick", "snooze", "own"], facts: facts(),
@@ -268,6 +271,7 @@ describe("the review of a batch", () => {
 });
 
 test("words typed for DECIDE while a call covers the chat: the foot of the page says they went, and the call stays open", async () => {
+  typing = true;
   const t = await start({}, { input: async () => ({ ok: true, typed: "x" }) });
   await openIt();
   type("What does it cost?");
@@ -370,6 +374,7 @@ describe("a call of the chat that another view covers", () => {
 });
 
 test("words to DECIDE whose reply comes after an answer do not take its Undo off the foot: one u still takes it back", async () => {
+  typing = true;
   let typed = () => {};
   const t = await start({}, { input: () => new Promise((ok) => (typed = () => ok({ ok: true, typed: "x" } as never))) });
   await openIt();

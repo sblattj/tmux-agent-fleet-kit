@@ -122,7 +122,7 @@ export function Drafts(p: DraftsProps): JSX.Element {
       </ul>
       {more}
       {away && <span className="right-hint">{away}</span>}
-      {all.some((d) => sendText(d.number) && !byHand(d)) && <span className="right-hint">type send N to send</span>}
+      {all.some((d) => sendText(d.number) && !byHand(d)) && <span className="right-hint">type send N in DECIDE's own terminal to send</span>}
     </RightPanel>
   );
 }

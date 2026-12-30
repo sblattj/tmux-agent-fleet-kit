@@ -185,7 +185,7 @@ describe("Drafts", () => {
     expect(screen.getByText("copy").textContent).toBe("copy"); // and nothing about a card, not even for a screen reader
     expect(document.querySelector(".right-hint")).toBeNull();
     r.rerender(<Drafts {...ok(outbox([copy, draft(2, { number: "6", rec: "ready: the human's send N" })]))} onOpen={noOpen} />);
-    expect(document.querySelector(".right-hint")?.textContent).toBe("type send N to send");
+    expect(document.querySelector(".right-hint")?.textContent).toBe("type send N in DECIDE's own terminal to send");
   });
   test("a copy draft without a number says where to paste it, never that it waits for a card", () => {
     const words = (o: Partial<DraftRow>) => {

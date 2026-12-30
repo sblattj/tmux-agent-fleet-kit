@@ -102,3 +102,4 @@
 .home-last .btn-link { flex: 0 0 auto; }
 @media (max-width: 1179px) { .home-last { padding-inline: 1rem; } }
 @media (max-width: 759px) { .dc-composer { padding-block: .625rem; } .dc-actions .muted { display: none; } }
+.dc-typing { margin: .375rem 0 0; font-size: var(--text-sm); }

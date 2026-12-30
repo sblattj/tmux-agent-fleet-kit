@@ -77,11 +77,15 @@ class TestInput(Base):
             self.assertEqual((code, body["error"]), (400, "empty"))
         self.assertEqual(self.writes(), [])
 
-    def test_decide_is_typed_with_the_default_no_type_roles(self):
+    def test_decide_is_typed_when_that_is_on_with_the_default_no_type_roles(self):
         self.assertNotIn("FLEET_NO_TYPE_ROLES", self.env)
         import fleet_mesh
         self.assertTrue(fleet_mesh.no_type({"role": "decide"}))  # the default would refuse a wake
         with self.hub() as h:
+            code, body, _ = h.post("/api/v1/lanes/DECIDE/input", {"text": "901a", "submit": True})
+            self.assertEqual((code, body["error"]), (403, "decide_typing_off"))  # test_ui_decide_typing.py has the rest
+            with open(os.path.join(self.state, "ui-decide-typing.json"), "w") as f:
+                f.write('{"on": true}')
             code, body, _ = h.post("/api/v1/lanes/DECIDE/input", {"text": "901a", "submit": True})
         self.assertEqual(code, 200, body)
         self.assertIn("> 901a", self.panes()["%3"]["lines"])

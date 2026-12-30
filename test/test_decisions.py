@@ -17,7 +17,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "test"))
-from lane_env import run_as_person  # noqa: E402
+from lane_env import run_as_person, without_note  # noqa: E402
 
 run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 FLEET = os.path.join(ROOT, "bin", "fleet")
@@ -225,7 +225,7 @@ class Base(unittest.TestCase):
             return [json.loads(x) for x in f if x.strip()]
 
     def answers_in(self, name):
-        return [m["text"] for m in self.inbox(name) if m["text"].startswith("[answer ")]
+        return [without_note(m["text"]) for m in self.inbox(name) if m["text"].startswith("[answer ")]
 
     def log_lines(self):
         p = os.path.join(self.state, "decisions-log.jsonl")
@@ -577,7 +577,7 @@ class TestSameStateAsDesk(Base):
         latest = {}
         for ln in self.log_lines():
             latest[ln["id"]] = {f: ln.get(f) for f in ("id", "asker", "verbatim", "relayedTo")}
-        inboxes = {n: [m["text"] for m in self.inbox(n)] for n in ("lane-a", "lane-b", "lane-c")}
+        inboxes = {n: [without_note(m["text"]) for m in self.inbox(n)] for n in ("lane-a", "lane-b", "lane-c")}
         return {"rows": rows, "openCalls": ofh, "decisions": decs, "log": latest, "inboxes": inboxes}
 
     def test_ui_pick_and_desk_pane_answer_end_in_the_same_state(self):

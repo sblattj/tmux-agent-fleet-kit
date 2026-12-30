@@ -42,7 +42,7 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
 | Column | What is in it |
 |---|---|
 | Left | **Decisions**, the open calls. **Needs you now** is on top: calls marked urgent by the asker, calls a sign-in waits on, and calls about to go out of date; a line on each says which. The rest stand by area. Each has its question in two lines at most, a tick box, and the recommended answer. |
-| Centre | The open call in full, or the chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below types into DECIDE. Enter sends the words to DECIDE as they are, also while a call is open; Shift+Enter adds a line. |
+| Centre | The open call in full, or the chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below answers the open call: Enter gives your words as the answer. With typing into DECIDE switched on, Enter sends the words to DECIDE as they are, also while a call is open. Shift+Enter adds a line. |
 | Right | **Answered**, with what became of each answer. **Snoozed**, under the day each call comes back. Then the rest of the fleet: **Drafts** by topic, with the number to type after `send` in front (`5`, or `5b` once its text changed; one without a number can't be sent yet, and says why on hover; a `copy` one says where to paste it, and you type `sent 5` after), **Desks**, **Lanes**, **Tokens**, the **Wire** (messages with other fleets), and **Call tools**: Refresh all, Results, Notify and Retry. |
 
 The bar on top has the counts and the filter: words, one area, or one kind of call. The line at the foot says the last
@@ -71,11 +71,17 @@ thing you did, with **Undo** while there is something to take back. The screen i
 - While the mouse is on a list its rows stand still: a call that went stays greyed out, and new ones wait behind a line
   that counts them.
 - **In your own words**: with a call open, type them in the box and press **Answer Q217**: that waits and has Undo like
-  any answer. Enter, or **Ask DECIDE**, sends the box to DECIDE as you typed it, at once and without Undo; that is how a
-  question or a command such as `217a 218b` or `snooze Q217 2d` goes.
+  any answer.
+- **Typing into DECIDE** is off by default: this page and every other one here only answer calls. Type a question, or a
+  command such as `217a 218b` or `snooze Q217 2d`, in DECIDE's own terminal. `fleet ui decide-typing on`, in a normal
+  terminal outside the fleet, switches it on; `off` switches it back and `status` shows it. Nothing restarts, and a line
+  under the box says which it is. On, Enter or **Ask DECIDE** sends the box to DECIDE as you typed it, at once and without
+  Undo; single keys, tabs, the word `send` (alone or with a number) and a line that starts with `!` still
+  go in DECIDE's own terminal.
 - **A click you did not mean** does nothing: a button that moved or came up under the mouse a moment ago does not answer,
   and the foot of the page says so. In the chat, a card whose pick posts something, or that is out of date, opens the call.
-- Nothing on this screen sends a draft. A click on one only puts `send N` in the box, for you to read and press Enter on.
+- Nothing on this screen sends a draft. `send N` is typed in DECIDE's own terminal, also when typing into
+  DECIDE is on.
 - **Keys**: `?` lists them. `j` and `k` go through the calls, a letter picks that option of the open call, `u` undoes.
 - **Desks** in the bar, or Cmd/Ctrl+2, shows AUTH, ROUTE and DECIDE with their terminals. Cmd/Ctrl+1 comes back. An answer
   on a call card there goes to DECIDE at once.
@@ -125,7 +131,8 @@ The composer under a lane's chat types into its tmux pane, as you would. Enter s
   characters arrive as one message, as you typed them.
 - A message that was not sent stays in the composer, and the line above it says why. Your text is taken back out of the
   lane's own input box, so you can send again. If the line says part of it may still be there, clear that box first.
-- Paste a picture and it shows small above the box, with a button to remove it. This works in the box to DECIDE and in
+- Paste a picture and it shows small above the box, with a button to remove it. This works in the box to DECIDE
+  (when typing into it is on) and in
   every lane's box. Send it with text or alone, up to 5 at once (PNG, JPEG, GIF or WebP, 10 MB each). A message that was
   not sent keeps its pictures too. It works for Claude and Codex lanes; for another lane the line says so, and
   `fleet send LANE --image FILE` in a terminal hands it over as a file to open. An unsent picture is gone after a reload.

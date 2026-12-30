@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lane_env import run_as_person  # noqa: E402
+from lane_env import run_as_person, without_note  # noqa: E402
 
 run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 import loopback_httpd  # noqa: E402
@@ -968,7 +968,7 @@ class TestDecisions(MeshBase):
         os.environ.update(FLEET_NAME="DECISIONS", FLEET_ROLE="decide")
         a = mesh.call_tool("decision_answer", {"id": "Q1", "answer": "yes"})
         self.assertFalse(a["isError"], a)
-        self.assertEqual(self.inbox_lines("cx")[-1]["text"], "[answer Q1] yes")
+        self.assertEqual(without_note(self.inbox_lines("cx")[-1]["text"]), "[answer Q1] yes")
         self.assertFalse(os.path.exists(os.path.join(self.state, "inbox", "ORCHESTRATOR.jsonl")),
                          "answer must go only to the asker")
         rows = self.decision_rows()
@@ -981,7 +981,7 @@ class TestDecisions(MeshBase):
         # Q994 (#698): the codex wake is the inbox pointer; the answer itself is in the inbox row
         self.assertTrue(any(c[-1].startswith("[fleet] message from human: run peer_inbox") for c in calls(self.codex)),
                         calls(self.codex))
-        self.assertNotIn("[answer Q1] yes", " ".join(c[-1] for c in calls(self.codex)), "no raw text in a codex wake")
+        self.assertNotIn("[answer Q1]", " ".join(c[-1] for c in calls(self.codex)), "no raw text in a codex wake")
         listed = mesh.call_tool("decision_list", {"status": "open"})["content"][0]["text"]
         self.assertIn("Q2", listed)
         self.assertNotIn("Q1", listed)

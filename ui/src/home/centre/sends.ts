@@ -64,7 +64,8 @@ export async function sendOnce(
   } catch (e) {
     const sure = surelyFailed(e);
     const kept = keptNote(text, pics.length);
-    const where = /^\s*send\b/i.test(text) ? ` Type it in the ${desk} pane itself.` : "";
+    const told = e instanceof ApiError && e.error.startsWith("decide_"); // the hub's words say where to type it
+    const where = !told && /^\s*send\b/i.test(text) ? ` Type it in the ${desk} pane itself.` : "";
     put(desk, {
       sending: false,
       unsure: sure ? null : message,

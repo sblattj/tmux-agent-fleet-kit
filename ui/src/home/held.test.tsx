@@ -12,7 +12,10 @@ import { resetSends } from "./centre/sends";
 import { MOVED_MS } from "./left/Decisions";
 import { LEAVE_MS, REST_MS } from "./usePeek";
 
+/** What the hub says about typing into DECIDE: off (the default), on, or nothing at all, as an older hub does. */
+let typing: boolean | undefined;
 beforeEach(() => {
+  typing = false;
   resetAnswers();
   resetSends();
 });
@@ -42,7 +45,7 @@ const away = async () => {
 };
 
 async function start(more: Partial<Api> = {}) {
-  let calls: CallsState = await createMockApi().calls();
+  let calls: CallsState = { ...(await createMockApi().calls()), decideTyping: typing };
   const { api, seen } = recordingApi({ calls: async () => calls, ...more });
   render(<App api={api} />);
   await waitFor(() => expect(["call:Q901", "draft:draft-demo-1", "call:Q900"].filter((k) => !row(k))).toEqual([]));
@@ -277,6 +280,7 @@ describe("kept open", () => {
   });
 
   test("no click in a draft sends it: the button only writes send N, and not over the human's words", async () => {
+    typing = undefined;
     const t = await start();
     fireEvent.click(opener("draft:draft-demo-1"), { detail: 1 });
     type("my words");
@@ -322,6 +326,7 @@ describe("kept open", () => {
   });
 
   describe("the whole draft", () => {
+    beforeEach(() => void (typing = undefined));
     const text = (o: object) => ({ id: "draft-demo-1", state: "staged", text: "first line\n\nlast line", maskedCount: 0, number: "4", way: "send", cardWhy: null, withheld: null, ...o }) as never;
     const openDraft = async (draftText: Api["draftText"]) => {
       await start({ draftText });

@@ -1,6 +1,7 @@
 {
  "rev": "77ab01",
  "decide": "DECIDE",
+ "decideTyping": false,
  "calls": [
   {
    "id": "Q901",
