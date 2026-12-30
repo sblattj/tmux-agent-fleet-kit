@@ -315,7 +315,7 @@ class TestOn(Base):
     def test_what_still_belongs_in_the_terminal(self):
         for path, body in (("input", {"text": "send 3"}), ("input", {"text": "hello", "submit": False}), ("input", {"text": "ok\n\u017fend\u00a03b"}),
                            ("input", {"text": "!ls"}), ("input", {"text": "ok\n !ls"}), ("input", {"text": "a\x1bb"}), ("input", {"text": "a\tb"}),
-                           ("input", {"text": "send three"}), ("input", {"text": "send"}), ("input", {"text": "ok,\nSend the draft.\n"}),
+                           ("input", {"text": "send three"}), ("input", {"text": "send"}), ("input", {"text": "ok,\nSend.\n"}),
                            ("keys", {"keys": ["Up"]}), ("keys", {"keys": ["Tab"]}), ("keys", {"keys": ["C-c"]}), ("keys", {"keys": [{"literal": "s"}]}),
                            ("keys", {"keys": ["Enter"]}), ("keys", {"keys": [{"literal": "a"}, "Enter"]}), ("keys", {"keys": [{"literal": "a\r"}]}),
                            ("keys", {"keys": [{"literal": "a\n"}]}), ("keys", {"keys": [{"literal": "\x1b[13u"}]})):
@@ -323,7 +323,7 @@ class TestOn(Base):
             self.assertEqual(got[:2], (403, "decide_terminal_only"), body)
             self.assertRegex(got[2], "DECIDE's own terminal")
         self.assertEqual(self.writes(), [])
-        for text in ("Tell me what to send.", "please send the draft", "send\nit to the other lane"):
+        for text in ("Tell me what to send.", "Send the draft.", "send\nit to the other lane"):
             self.assertEqual(self.post("/lanes/DECIDE/input", {"text": text})[0], 200, text)
 
     def test_a_busy_box_leaves_no_mark(self):

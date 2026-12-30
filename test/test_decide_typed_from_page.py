@@ -46,10 +46,10 @@ class FromPage(base.Base):
         self.page(left=None)  # the hub stopped half way
         self.page()  # and a whole message of another request does not make up for it
         for _ in range(2):  # it may still be typing, so one question is not enough yet
-            self.assertIn("terminal", self.route(self.words, self.shown, rc=None))
+            self.assertIn("wait two minutes", self.route(self.words, self.shown, rc=None))
             self.assertNotEqual(self.rc, 0)
         self.later()
-        self.assertIn("terminal", self.route(self.words, self.shown, rc=None))
+        self.assertNotIn("two minutes", self.route(self.words, self.shown, rc=None))
         self.assertNotEqual(self.rc, 0)
         self.assertEqual(self.route(self.words, self.shown)["route"], "send")  # control
         self.page(left=None)

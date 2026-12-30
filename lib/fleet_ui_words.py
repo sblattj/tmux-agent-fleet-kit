@@ -43,9 +43,9 @@ def _words():
     yield r"(?<![a-z?])" + r"[^a-z0-9?]+".join("send")
 
 
-HEAD = r"(?:%s)(?:s|ing)?%s%s" % ("|".join(_words()), FILL, GAP)
-AFTER = re.compile(HEAD + NUMBER)
-ALONE = re.compile(GAP + HEAD)
+WORD = "(?:%s)" % "|".join(_words())
+AFTER = re.compile(WORD + "(?:s|ing)?" + FILL + GAP + NUMBER)
+ALONE = re.compile(GAP + WORD + GAP)
 
 
 def _flat(text):

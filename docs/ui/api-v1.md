@@ -206,7 +206,7 @@ missing or damaged setting is off. No route changes it, and DECIDE gets one line
   the box.
 - What the page types into DECIDE, answers too, is noted first in `ui-decide-typed.jsonl` (mode 0600; when that fails an answer still goes in, and anything else is `500 not_recorded`, with nothing
   typed), and a second line says when it is over. When text may be left in the box, an answer's included, DECIDE asks for the next
-  `send NUMBER` once more.
+  `send NUMBER` once more, and until 2 minutes after the first line when the second is missing.
 - Typing into another lane works as before, on or off.
 
 ## Calls (DECIDE)

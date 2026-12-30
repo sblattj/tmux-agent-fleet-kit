@@ -185,12 +185,13 @@ def check_send(state):
         if not busy:  # else what it is typing could still be left there after this question
             _append(state, {"asked": True})
     except OSError as e:
-        raise ValueError("What the fleet UI page typed here can't be read (%s: %s), so it can't be told who typed this "
+        raise ValueError("What the fleet UI page typed here can't be read or noted (%s: %s), so it can't be told who typed this "
                          "line. Nothing was approved. Move that file away, then ask for the line again."
                          % (LOG, e.strerror or e))
     raise ValueError("The fleet UI page may have left text in this pane's input since the last send, so this line may not be "
                      "all the human's own. Nothing was approved. Show the card again and ask them to type send NUMBER here, in "
-                     "DECIDE's own terminal.")
+                     "DECIDE's own terminal.%s" % (" The page may still be typing: if this comes again, wait two minutes first."
+                                                   if busy else ""))
 
 
 # ---------------------------------------------------------------- the command
