@@ -18,6 +18,9 @@ from test.test_ui_words import NEVER, ODD, PLAIN
 class FromPage(base.Base):
     def setUp(self):
         super().setUp()
+        env = mock.patch.dict(os.environ, FLEET_STATE=str(self.state), FLEET_CONFIG_DIR=str(self.config))
+        env.start()  # lines() runs the kit's code in this process too
+        self.addCleanup(env.stop)
         self.draft()
         self.number, self.version, _ = self.card()
         self.shown = (self.number, "d1", self.version)
