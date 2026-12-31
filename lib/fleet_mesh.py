@@ -10654,7 +10654,7 @@ OPTIONS_SCHEMA = {"type": "array", "items": {"anyOf": [_S, {
                                      "impact": {"type": "string", "description":
                                                 "one plain sentence: what happens if this option is picked"},
                                      "action": {"type": "string", "enum": _PR_ACTIONS, "description":
-                                                "PR calls: the PR action this pick posts"}},
+                                                "PR calls: the PR action this pick posts; the policy prefills the rec by it"}},
     "required": ["text"]}]}}
 PR_FACTS_SCHEMA = {"type": "object", "description": "PR calls: the PR facts you know (leave out the rest), so the "
                    "human's PR action policy can prefill the rec. Suggestion only: nothing posts until the human picks",
@@ -10694,7 +10694,7 @@ TOOLS = [
               "ttl": {"type": "string", "description": "30m, 4h, 2d. Default 2h when a pick acts outside the "
                       "fleet, else 24h. Past it the call shows STALE and you are pinged to decision_refresh"},
               "external": {"type": "boolean", "description": "true when a pick acts outside the fleet; "
-                           "default inferred"},
+                           "default inferred from subject, claim refs and option wording"},
               "urgent": {"type": "boolean", "description": "true only for a breakage (broken now, can't wait): "
                          "shows at once even while the calendar says busy. Other calls wait for the busy block's "
                          "end, except AUTH asks and outside-the-fleet calls due before it ends"},
@@ -10766,9 +10766,10 @@ TOOLS = [
 ]
 TOOL_MAP = {t[0]: t for t in TOOLS}
 # issue #1217: decision_revise lists the parameters it shares with decision_open without their descriptions, which are on
-# decision_open. Names, types and allowed values stay. A call is checked against TOOL_MAP as before.
+# decision_open, but for KEPT_FIELDS. Names, types and allowed values stay. A call is checked against TOOL_MAP as before.
 SHARED_PARAMS = {"decision_revise": {"options": "as in decision_open",
                                      "pr": "as in decision_open. Suggestion only: nothing posts until the human picks"}}
+KEPT_FIELDS = ("findings", "severe", "processOnly")  # PR facts whose name alone doesn't say what counts
 
 
 def no_descriptions(schema):
@@ -10782,6 +10783,9 @@ def no_descriptions(schema):
 def listed_schema(name, schema):
     short = {p: {**no_descriptions(schema["properties"][p]), "description": d}
              for p, d in SHARED_PARAMS.get(name, {}).items()}
+    if "pr" in short:
+        facts = schema["properties"]["pr"]["properties"]
+        short["pr"]["properties"] = {**short["pr"]["properties"], **{k: facts[k] for k in KEPT_FIELDS}}
     return {**schema, "properties": {**schema["properties"], **short}} if short else schema
 
 

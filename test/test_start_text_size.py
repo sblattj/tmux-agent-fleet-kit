@@ -84,6 +84,18 @@ class StartTextSize(unittest.TestCase):
         for n, size in sizes().items():
             self.assertGreater(size, 40, n)
 
+    def test_the_tool_list_keeps_the_hints_a_lane_acts_on(self):
+        import fleet_mesh
+        tools = {t["name"]: t["inputSchema"]["properties"] for t in fleet_mesh.listed_tools()}
+        opened, revised = tools["decision_open"], tools["decision_revise"]
+        self.assertIn("prefills the rec", json.dumps(opened["options"]))
+        self.assertIn("inferred from subject, claim refs and option wording", opened["external"]["description"])
+        for k in ("findings", "severe", "processOnly"):
+            with self.subTest(k):
+                self.assertTrue(revised["pr"]["properties"][k].get("description"))
+                self.assertEqual(revised["pr"]["properties"][k], opened["pr"]["properties"][k])
+        self.assertNotIn("description", revised["pr"]["properties"]["openThreads"])  # control: the rest is on decision_open
+
     def test_control_a_text_that_grew_is_named_with_its_growth(self):
         now = sizes()
         limits = {n: room(s) for n, s in now.items()}
