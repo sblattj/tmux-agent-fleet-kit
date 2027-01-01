@@ -1127,9 +1127,8 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   fi
   # Q844, #700: the compaction threshold rides in CODEX_CONFIG too (no -c passthrough here): always set, with scope
   # "total"; the user's codex config (or the role profile already in CODEX_CONFIG) ranks as theirs, capped at 200000
-  ccfg=$(python3 "$ROOT/lib/fleet_compact_codex.py" merge-json --codex-home "$codex_home" --profile "fleet-$role" --desk-limit "$desklim" <<< "$ccfg") \
+  ccfg=$(python3 "$ROOT/lib/fleet_compact_codex.py" merge-json --codex-home "$codex_home" --profile "fleet-$role" <<< "$ccfg") \
     || die "--transport acp --cli codex: compact threshold"
-  desk_compact_used "$(jq -r '.model_auto_compact_token_limit' <<< "$ccfg")"
   if [ -n "$toolscut" ]; then # issue #1135: last, so an --env CODEX_CONFIG can't bring back what the lane is started without
     ccfg=$({ printf '%s\n' "$toolscut"; printf '%s' "$ccfg"; } | python3 "$ROOT/lib/fleet_tools_other_clis.py" codex-config) \
       || die "$name not started: its tool answer could not be put in its CODEX_CONFIG"

@@ -101,7 +101,7 @@ def codex_key(home, role, key):
 
 def codex_window(model, home, own=None):
     """The window of MODEL in tokens, or None. OWN, the config's model_context_window, goes before the model's own, up to
-    its max_context_window (codex-rs/models-manager/src/model_info.rs)."""
+    its max_context_window (codex-rs/models-manager/src/model_info.rs; CODEX_USUAL for a model it has no entry for)."""
     home = home or os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
     try:
         with open(os.path.join(home, "models_cache.json"), encoding="utf-8") as f:
@@ -112,7 +112,7 @@ def codex_window(model, home, own=None):
     n, top = [v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
               for v in (row.get("context_window"), row.get("max_context_window"))]
     if own:
-        return min(own, top or n or own)
+        return min(own, top or n or CODEX_USUAL)
     return n
 
 

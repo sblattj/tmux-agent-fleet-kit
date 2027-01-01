@@ -145,6 +145,7 @@ printf 'model_context_window = 200_000\n' > "$CODEX_HOME/config.toml"
 dry codex --role route --model big ROUTE desk; eq "a smaller window in the codex config counts" 175000 "$(num codex)"
 printf 'model_context_window = 1000000\n' > "$CODEX_HOME/config.toml"
 dry codex --role route --model small ROUTE desk; eq "a larger one there does not make the model larger" 175000 "$(num codex)"
+dry codex --role route --model new ROUTE desk; eq "nor a model codex's list does not have" 175000 "$(num codex)"
 printf 'model_auto_compact_token_limit = 190000\n' > "$CODEX_HOME/config.toml"
 dry codex --role route --model big ROUTE desk; eq "the desk's entry beats the person's codex-wide limit" 250000 "$(num codex)"
 dry codex --role route --model small ROUTE desk; eq "a fallback goes to the person's limit, as any lane does" 190000 "$(num codex)"
@@ -159,6 +160,17 @@ for n in 175000 200000; do  # the installer's number now, and the one it wrote u
 done
 printf '{"plugin":[[%s,{"limit":120000}]]}\n' "$ocref" > "$T/oc/opencode.json"
 FLEET_OC_CONFIG_DIR=$T/oc dry opencode --role decide DECIDE desk; eq "opencode: a limit of your own does" 120000 "$(num opencode)"
+for c in claude codex agy; do  # no second transport to cover: a desk never runs over ACP
+  dry $c --transport acp --role route ROUTE desk "$T/prompt.txt"; has "a $c desk over ACP is refused" "$ERR" "desks stay on tmux"
+done
+dry claude --transport acp wrk prompt "$T/prompt.txt"; eq "a claude worker over ACP: 233000" 233000 "$(num claude)"
+put '[model]' 'route = "opus"' 'decide = "opus"' '' '[compact]' 'threshold = 200000' 'route = 250000' 'decide = 250000'
+for d in route:ROUTE:283000 decide:DECIDE:283000 auth:AUTH:233000; do  # a box whose lanes are all at 200000, its desks on opus
+  IFS=: read -r r n w <<< "$d"
+  dry claude --role "$r" "$n" desk; eq "two lines under a 200000 threshold: $n" "$w" "$(num claude)"
+  hasnt "and $n has no fallback line" "$ERR" "own limit of"
+done
+dry claude wrk prompt "$T/prompt.txt"; eq "and a worker" 233000 "$(num claude)"
 put '[compact]' 'route = 90000'
 dry claude --role route ROUTE desk; eq "a desk's limit can be lower than the others' too" 123000 "$(num claude)"
 put '[compact]' 'threshold = 150000' 'route = 250000' '' '[compact.claude]' 'threshold = 160000'
@@ -313,7 +325,7 @@ eq "and the record has the real number" 160000 "$(jq -r .used "$T/rec.json")"
 kapply 1000000 --desk-limit 267000 --desk-record "$T/rec.json"; eq "267000: whole percents only, and the record says what that is" "260000 kiro takes whole percents of the window" "$(jq -r '"\(.used) \(.why)"' "$T/rec.json")"
 kapply 1000000 --desk-limit 250000 --desk-record "$T/rec.json"; mkdir -p "$T/khro"; : > "$T/khro/settings"
 python3 "$KC" apply --home "$T/khro" --bin "$FLEET_KIRO_BIN" --desk-limit 250000 --desk-record "$T/rec.json" >/dev/null 2>&1
-has "settings it can't write: the record has kiro's own 80%" "$(jq -r '"\(.used) \(.why)"' "$T/rec.json")" "00000 its kiro settings could not be written"
+has "settings it can't write: the record has kiro's own 80%" "$(jq -r '"\(.used) \(.why)"' "$T/rec.json")" "800000 its kiro settings could not be written"
 kapply 1000000; eq "without one: 175000, 17%" 17 "$(pct "$T/kh")"
 put "${TWO[@]}"
 "$FLEET" stop ROUTE >/dev/null 2>&1
