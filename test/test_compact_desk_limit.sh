@@ -14,7 +14,7 @@ set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 unset CLAUDE_CODE_AUTO_COMPACT_WINDOW CLAUDE_AUTOCOMPACT_PCT_OVERRIDE AGY_CLI_AUTO_COMPACT_OVERRIDE OPENCODE_CONFIG_CONTENT \
   CLAUDE_CODE_DISABLE_1M_CONTEXT CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDECODE \
-  CLAUDE_CONFIG_DIR TMUX TMUX_PANE CODEX_CONFIG STUB_KIRO_WINDOW STUB_KIRO_LIST_FAIL
+  CLAUDE_CONFIG_DIR ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL TMUX TMUX_PANE CODEX_CONFIG STUB_KIRO_WINDOW STUB_KIRO_LIST_FAIL
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=${COMPACT_DESK_TEST_FLEET:-$ROOT/bin/fleet}  # an older tree's, for a red run
@@ -129,17 +129,32 @@ dry claude --role route --model 'claude-opus-4-6[1m]' ROUTE desk; eq "the same m
 dry claude --role route --model claude-haiku-4-5-20251001 ROUTE desk; eq "a dated 200000 model is known too" 233000 "$(num claude)"
 dry claude --role route --model claude-opus-5-6 ROUTE desk; eq "a 1M model holds it" 283000 "$(num claude)"
 dry claude --role route --env CLAUDE_CODE_DISABLE_1M_CONTEXT=1 ROUTE desk; eq "1M switched off: the normal limit" 233000 "$(num claude)"
+mkdir -p "$T/conf2" "$T/managed"; printf '{"env":{"CLAUDE_CODE_DISABLE_1M_CONTEXT":"1"}}\n' | tee "$T/conf2/settings.json" > "$T/managed/managed-settings.json"
+dry claude --role route --env CLAUDE_CONFIG_DIR="$T/conf2" ROUTE desk; eq "the same in the settings of --env CLAUDE_CONFIG_DIR" 233000 "$(num claude)"
+FLEET_CLAUDE_MANAGED_DIRS=$T/managed dry claude --role route ROUTE desk; eq "and in managed settings" 233000 "$(num claude)"
+dry claude --role route --model opus --env ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6 ROUTE desk; eq "an alias pointed at a 200000 model" 233000 "$(num claude)"
 dry codex --role route --model big ROUTE desk; eq "codex with a 500000 window: 250000" 250000 "$(num codex)"
 dry codex --role route --model small ROUTE desk; eq "codex with a 272000 window: the normal 175000" 175000 "$(num codex)"
 has "and it says what codex can do" "$ERR" "codex compacts small at 244800 at the latest, 90% of its window of 272000"
 dry codex --role route --model new ROUTE desk; eq "codex with a window the kit can't read: the normal limit" 175000 "$(num codex)"
 has "and it says so" "$ERR" "the window of new is not known here"
+put '[compact]' 'route = 100000'
+dry codex --role route --model new ROUTE desk; eq "a low limit is used there all the same" 100000 "$(num codex)"
+put "${TWO[@]}"
+printf 'model_context_window = 200_000\n' > "$CODEX_HOME/config.toml"
+dry codex --role route --model big ROUTE desk; eq "a smaller window in the codex config counts" 175000 "$(num codex)"
 printf 'model_auto_compact_token_limit = 190000\n' > "$CODEX_HOME/config.toml"
 dry codex --role route --model big ROUTE desk; eq "the desk's entry beats the person's codex-wide limit" 250000 "$(num codex)"
 dry codex --role route --model small ROUTE desk; eq "a fallback goes to the person's limit, as any lane does" 190000 "$(num codex)"
 rm -f "$CODEX_HOME/config.toml"
 dry agy --role route ROUTE desk "$T/prompt.txt"; eq "agy: 250000" 250000 "$(num agy)"
 dry opencode --role decide DECIDE desk; eq "opencode: 250000" 250000 "$(num opencode)"
+ocref=$(printf '%s\n' "$(last_export OPENCODE_CONFIG_CONTENT)" | jq -c '[.plugin[]? | arrays | select(.[1].limit?)] | last | .[0]')
+mkdir -p "$T/oc"
+printf '{"plugin":[[%s,{"limit":175000}]]}\n' "$ocref" > "$T/oc/opencode.json"
+FLEET_OC_CONFIG_DIR=$T/oc dry opencode --role decide DECIDE desk; eq "opencode: the 175000 the installer wrote does not lower it" 250000 "$(num opencode)"
+printf '{"plugin":[[%s,{"limit":120000}]]}\n' "$ocref" > "$T/oc/opencode.json"
+FLEET_OC_CONFIG_DIR=$T/oc dry opencode --role decide DECIDE desk; eq "opencode: a limit of your own does" 120000 "$(num opencode)"
 put '[compact]' 'route = 90000'
 dry claude --role route ROUTE desk; eq "a desk's limit can be lower than the others' too" 123000 "$(num claude)"
 put '[compact]' 'threshold = 150000' 'route = 250000' '' '[compact.claude]' 'threshold = 160000'
@@ -169,12 +184,22 @@ same "a desk renamed" claude --role decide DESK2 desk
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW=283000 FLEET_NAME=ROUTE FLEET_ROLE=route CLAUDECODE=1
 same "a worker started from ROUTE's own shell" claude wrk prompt "$T/prompt.txt"
 unset CLAUDE_CODE_AUTO_COMPACT_WINDOW FLEET_NAME FLEET_ROLE CLAUDECODE
+for w in 090000 150k 50000; do  # what the kit takes from --env today, each as it was
+  dry claude --env "CLAUDE_CODE_AUTO_COMPACT_WINDOW=$w" wrk prompt "$T/prompt.txt"; eq "a worker's --env $w still goes through" "$w" "$(num claude)"
+done
+put '[compact]' 'threshold = "x"' 'route = 250000'; dry claude --role inbox INBOX desk; a=$(printf '%s\n' "$ERR" | grep -c 'bad key ignored')
+eq "a bad key is not reported once more for a desk (2 before #1230)" 2 "$a"
 
 echo "== (4) planted ways round the cap"
 put "${TWO[@]}"
 dry claude --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=283000 wrk prompt "$T/prompt.txt"; eq "a worker's --env 283000 is still lowered" 233000 "$(num claude)"
 dry claude --role route --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=900000 ROUTE desk; eq "--env on the desk can't lift it past the cap either" 233000 "$(num claude)"
 dry claude --role route --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000 ROUTE desk; eq "--env can lower the desk" 150000 "$(num claude)"
+printf '{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"283000"}}\n' > "$T/managed/managed-settings.json"
+for l in "ROUTE desk --role route" "wrk prompt $T/prompt.txt"; do
+  # shellcheck disable=SC2086  # the words are the arguments
+  FLEET_CLAUDE_MANAGED_DIRS=$T/managed dry claude $l; has "managed settings of 283000 are refused for ${l%% *}" "$ERR" "lifts this lane's 200000-token compaction cap"
+done
 dry agy --env AGY_CLI_AUTO_COMPACT_OVERRIDE=250000 wrk prompt "$T/prompt.txt"; eq "the same on agy" 200000 "$(num agy)"
 for c in claude codex agy opencode; do
   put '[compact]' 'threshold = 250000' 'route = 250000' '' "[compact.$c]" 'threshold = 260000'
@@ -256,6 +281,20 @@ run "a start with the entry gone" "$FLEET" launch --no-proof --cli claude --dir 
 t "its record is gone too" test ! -e "$FLEET_STATE/launch/ROUTE.compact.json"
 eq "and ROUTE is back on today's number" 233000 "$(win ROUTE)"
 
+rec() { # WHAT...: the number and the reason a record ends on
+  printf '{"asked":250000,"used":250000,"why":"","top":null,"cli":"claude","model":"","at":"x"}' > "$T/rec.json"
+  python3 "$LIB/fleet_compact_desk.py" used --record "$T/rec.json" "$@"; jq -r '"\(.used) \(.why)"' "$T/rec.json"; }
+eq "a window of 283000 is 250000, no reason needed" "250000 " "$(rec --window 283000)"
+eq "150k is 117000" "117000 a lower limit of your own, or an --env value, applies" "$(rec --window 150k)"
+eq "50000: Claude makes it 100000" "67000 a lower limit of your own, or an --env value, applies" "$(rec --window 50000)"
+printf '{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"183000"}}\n' > "$T/managed/managed-settings.json"
+eq "managed settings rank above the desk's" "150000 Claude's managed settings set a window of 183000" "$(FLEET_CLAUDE_MANAGED_DIRS=$T/managed rec --window 283000)"
+put "${TWO[@]}"
+eq "a local model: no limit, and one line" "fleet compact: this desk's own limit of 250000 can't be used: a local model has a limit of its own. It starts on the normal limit (#1230)" \
+  "$(python3 "$LIB/fleet_compact_desk.py" limit --name ROUTE --role route --cli opencode --local m --record "$FLEET_STATE/launch/ROUTE.compact.json" 2>&1)"
+has "and roles show says so" "$(show)" "compact limit of ROUTE: 250000 (file); not in use: a local model has a limit of its own"
+rm -f "$FLEET_STATE/launch/ROUTE.compact.json"
+
 echo "== (7) kiro: a percent of the window"
 KC=$LIB/fleet_kiro_compact.py
 pct() { jq -r '."compaction.autoCompactionThreshold" // "unset"' "$1/settings/cli.json" 2>/dev/null; }
@@ -265,6 +304,7 @@ kapply 1000000 --desk-limit 250000 --desk-record "$T/rec.json"; eq "250000 of 10
 kapply 200000 --desk-limit 250000 --desk-record "$T/rec.json"; eq "a 200000 window can't hold it: the normal limit, at kiro's own top" 80 "$(pct "$T/kh")"
 has "and it says so" "$ERR" "this desk's own limit of 250000 can't be used"
 eq "and the record has the real number" 160000 "$(jq -r .used "$T/rec.json")"
+kapply 1000000 --desk-limit 267000 --desk-record "$T/rec.json"; eq "267000: whole percents only, and the record says what that is" "260000 kiro takes whole percents of the window" "$(jq -r '"\(.used) \(.why)"' "$T/rec.json")"
 kapply 1000000; eq "without one: 175000, 17%" 17 "$(pct "$T/kh")"
 put "${TWO[@]}"
 "$FLEET" stop ROUTE >/dev/null 2>&1

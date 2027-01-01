@@ -2,10 +2,12 @@
 """A standing desk's own compaction limit (issue #1230): roles.toml [compact] route, decide, auth, outbox, inbox.
 
   fleet_compact_desk.py limit --name NAME --role ROLE --cli CLI [--model M] [--codex-home H] [--dir D] [--record FILE]
+                              [--local 1]
       prints the tokens NAME compacts at by its own entry, or nothing: no entry, or one its model can't hold (one
       `fleet compact:` line on stderr then says why, and the desk starts on the normal limit).
-  fleet_compact_desk.py used --record FILE --tokens N [--why TEXT]
-      notes what the start really got, when something else lowered it.
+  fleet_compact_desk.py used --record FILE (--tokens N | --window W) [--why TEXT]
+      notes what the start really got, when something else lowered it. W is a Claude window, 183000 or 150k: Claude raises
+      one under 100000, puts its managed settings' own above it, and compacts 33000 tokens under what it ends up with.
 
 The launcher (bin/fleet cmd_launch) asks once per launch, with the name and role of the launch itself, and hands the
 answer to each CLI's helper as --desk-limit N. Nothing reads it from the environment, so no --env, stored launch env or
@@ -16,10 +18,11 @@ normal limit. So does a desk renamed with FLEET_ROUTE or FLEET_DECIDE.
 Does it fit? Only a window known to be too small falls back; every CLI caps its limit at the model's window by itself.
   claude    needs the limit plus Claude's 33000 buffer. Models up to Opus 4.6, Sonnet 4.6 and Haiku 4.5 have 200000
             without the [1m] suffix, and CLAUDE_CODE_DISABLE_1M_CONTEXT gives every model 200000.
-  codex     compacts at 90% of the model's window at the latest; the window is in <codex home>/models_cache.json. A
-            window the kit can't read counts as too small, since the usual one (272000) is.
+  codex     compacts at 90% of the model's window at the latest; the window is in <codex home>/models_cache.json, and a
+            model_context_window in the codex config goes before it. One the kit can't read counts as the usual 272000.
   kiro      compacts at 80% of the window at the latest (lib/fleet_kiro_compact.py asks the CLI, and decides there).
   opencode, agy   the kit does not know their windows; a smaller model compacts earlier by itself.
+  a local model (--local 1) has a limit of its own, so the desk's is not used.
 
 The record ($FLEET_STATE/launch/<DESK>.compact.json: asked, used, why, top, cli, model, at) is what the desk's last start
 really got. `fleet roles show` prints it.
@@ -37,6 +40,7 @@ import fleet_roles  # noqa: E402
 
 SMALL_CLAUDE = 200000
 CODEX_PERCENT = 90
+CODEX_USUAL = 272000
 NO_1M = "CLAUDE_CODE_DISABLE_1M_CONTEXT"
 _CLAUDE_ID = re.compile(r"claude-(?:(opus|sonnet|haiku)-)?(\d)(?:[-.](\d{1,2}))?(?!\d)")
 
@@ -49,13 +53,24 @@ def truthy(v):
     return str(v or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def managed_docs():
+    """Claude's managed settings files, strongest first. Nothing the kit writes ranks above them."""
+    import fleet_compact_cap
+    docs = [read(f) for f in fleet_compact_cap.managed_files()]
+    return docs[::-1]
+
+
 def claude_window(model, env, cwd=None):
     """200000 for a model known to have no more, else None (1000000, or not known: Claude caps it itself)."""
     import fleet_claude_defaults  # a settings file's env block beats the process environment in Claude Code
-    blocks = [d["env"] for d in fleet_claude_defaults.settings_docs(cwd or os.getcwd(), env) if isinstance(d.get("env"), dict)]
-    if truthy(next((b[NO_1M] for b in blocks if NO_1M in b), env.get(NO_1M))):
+    docs = managed_docs() + fleet_claude_defaults.settings_docs(cwd or os.getcwd(), env)
+    blocks = [d["env"] for d in docs if isinstance(d.get("env"), dict)] + [env]
+    if truthy(next((b[NO_1M] for b in blocks if b.get(NO_1M) not in (None, "")), "")):
         return SMALL_CLAUDE
     m = (model or "").strip().lower()
+    alias = "ANTHROPIC_DEFAULT_%s_MODEL" % m.replace("[1m]", "").upper()
+    if m.replace("[1m]", "") in ("opus", "sonnet", "haiku"):  # the person can point an alias at another model
+        m = str(next((b[alias] for b in blocks if b.get(alias)), m)).strip().lower() + ("[1m]" if m.endswith("[1m]") else "")
     if m.endswith("[1m]"):
         return None
     if m == "haiku" and any(truthy(env.get("CLAUDE_CODE_USE_" + p)) for p in ("BEDROCK", "VERTEX", "FOUNDRY")):
@@ -67,8 +82,8 @@ def claude_window(model, env, cwd=None):
     return SMALL_CLAUDE if major < 4 or (major == 4 and not (family == "opus" and minor >= 7)) else None
 
 
-def codex_model(home, role):
-    """The model a codex start without --model runs: the role profile's, else the user's config.toml, else None."""
+def codex_key(home, role, key):
+    """A top-level key of the codex config this start reads: the role profile's, else the user's config.toml's, else None."""
     import fleet_compact_codex
     for path in fleet_compact_codex.user_layers(home, "fleet-%s" % role):
         try:
@@ -76,7 +91,7 @@ def codex_model(home, role):
                 for line in f:
                     if line.lstrip().startswith("["):
                         break  # top-level keys only
-                    got = re.match(r"""\s*model\s*=\s*["']([^"']+)["']""", line)
+                    got = re.match(r"""\s*%s\s*=\s*["']?([^"'#\s]+)""" % key, line)
                     if got:
                         return got.group(1)
         except OSError:
@@ -104,11 +119,13 @@ def too_small(limit, cli, model, role, home, env, cwd=None):
             return ("%s has a window of %d and this needs %d" % (model or "its model", win, need),
                     win - fleet_roles.CLAUDE_AUTOCOMPACT_BUFFER)
     elif cli == "codex":
-        model = model or codex_model(home, role)
-        win = codex_window(model, home)
-        if win is None:
-            return "the window of %s is not known here" % (model or "codex's own default model"), None
-        top = win * CODEX_PERCENT // 100
+        model = model or codex_key(home, role, "model")
+        own = (codex_key(home, role, "model_context_window") or "").replace("_", "")
+        win = int(own) if own.isdigit() and int(own) else codex_window(model, home)
+        top = (win or CODEX_USUAL) * CODEX_PERCENT // 100
+        if top < limit and win is None:
+            return ("the window of %s is not known here, and the usual codex window is %d"
+                    % (model or "codex's own default model", CODEX_USUAL), None)
         if top < limit:
             return ("codex compacts %s at %d at the latest, %d%% of its window of %d" % (model, top, CODEX_PERCENT, win),
                     top)
@@ -143,6 +160,20 @@ def write(path, row):
         warn("could not write %s (%s); only fleet roles show misses it" % (path, e))
 
 
+def window_tokens(text):
+    """(the tokens Claude compacts at for the window TEXT the kit gives it, why it is another one or None)."""
+    from fleet_compact_cap import CLAUDE_KEY, agy_tokens
+    n, why = agy_tokens(str(text)), None
+    docs = managed_docs()
+    for v in [d["env"].get(CLAUDE_KEY) for d in docs if isinstance(d.get("env"), dict)] + [d.get("autoCompactWindow") for d in docs]:
+        m = agy_tokens(str(v)) if v is not None else None
+        if m:
+            if m != n:
+                n, why = m, "Claude's managed settings set a window of %d" % m
+            break
+    return (max(n, fleet_roles.CLAUDE_WINDOW_MIN) - fleet_roles.CLAUDE_AUTOCOMPACT_BUFFER if n else None), why
+
+
 def used(path, tokens, why=None):
     """What the start really got. WHY None keeps the reason already there."""
     row = read(path) if path else {}
@@ -157,14 +188,14 @@ def used(path, tokens, why=None):
         write(path, row)
 
 
-def limit(name, role, cli, model=None, home=None, path=None, env=None, cwd=None):
-    """The tokens, or None for the normal limit."""
-    asked = fleet_roles.desk_compact(role) if role and name == role.upper() else None
+def limit(name, role, cli, model=None, home=None, path=None, env=None, cwd=None, local=False):
+    """The tokens, or None for the normal limit. A bad line in roles.toml is the launcher's to report, not ours."""
+    asked = fleet_roles.desk_compact(role, fleet_roles.load(warn=False)[0]) if role and name == role.upper() else None
     if asked is None:
         if path and os.path.exists(path):
             os.unlink(path)  # its entry left roles.toml: this start has none
         return None
-    why, top = too_small(asked, cli, model, role, home, os.environ if env is None else env, cwd)
+    why, top = ("a local model has a limit of its own", None) if local else too_small(asked, cli, model, role, home, os.environ if env is None else env, cwd)
     write(path, {"asked": asked, "used": None if why else asked, "why": why or "", "top": top, "cli": cli, "model": model or "",
                  "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
     if why:
@@ -188,24 +219,26 @@ def status(role, asked, state):
 def status_line(role, s):
     head = "compact limit of %s: %d (file)" % (role.upper(), s["value"])
     if s["used"] is None:
-        return "%s; not in use yet: %s" % (head, s["why"])
+        return "%s; not in use%s: %s" % (head, "" if s["at"] else " yet", s["why"])
     on = " ".join(x for x in (s["cli"], s["model"]) if x)
     return "%s; in use: %s on %s since %s%s" % (head, s["used"], on, s["at"], "; " + s["why"] if s["why"] else "")
 
 
 def main(argv):
     a = argv[1:]
-    takes = {"limit": ("--name", "--role", "--cli", "--model", "--codex-home", "--record", "--dir"),
-             "used": ("--record", "--tokens", "--why")}.get(a[0] if a else "", ())
+    takes = {"limit": ("--name", "--role", "--cli", "--model", "--codex-home", "--record", "--dir", "--local"),
+             "used": ("--record", "--tokens", "--window", "--why")}.get(a[0] if a else "", ())
     if not takes or len(a) % 2 != 1 or any(k not in takes for k in a[1::2]):
         sys.stderr.write(__doc__)
         return 2
     o = dict(zip(a[1::2], a[2::2]))
     if a[0] == "used":
-        used(o.get("--record"), o["--tokens"], o.get("--why"))
+        tokens, why = window_tokens(o["--window"]) if "--window" in o else (o.get("--tokens"), None)
+        if tokens is not None:
+            used(o.get("--record"), tokens, o.get("--why") or why)
         return 0
     n = limit(o.get("--name"), o.get("--role"), o.get("--cli"), o.get("--model"), o.get("--codex-home"), o.get("--record"),
-              cwd=o.get("--dir"))
+              cwd=o.get("--dir"), local=bool(o.get("--local")))
     if n is not None:
         print(n)
     return 0

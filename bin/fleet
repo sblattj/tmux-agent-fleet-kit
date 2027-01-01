@@ -1275,18 +1275,19 @@ desk_compact_limit() { # issue #1230, cmd_launch locals: sets desklim, this desk
   case $role in route|decide|auth|outbox|inbox) ;; *) return 0 ;; esac
   local k; local -a e=()
   [ "$dry" = 1 ] || { mkdir -p "$STATE/launch"; deskrec=$STATE/launch/$name.compact.json; }
-  [ -z "$localm" ] || { [ -z "$deskrec" ] || rm -f "${deskrec:?}"; deskrec=; return 0; }  # a local model has its own cap
-  for k in CLAUDE_CODE_DISABLE_1M_CONTEXT CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY; do
+  for k in CLAUDE_CODE_DISABLE_1M_CONTEXT CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
+    CLAUDE_CONFIG_DIR ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL; do
     [ "$cli" != claude ] || e+=("$k=$(launch_config_env "$k")")
   done
+  k=$(env_given CLAUDE_CONFIG_DIR ""); [ -z "$k" ] || e+=("FLEET_CLAUDE_HOME=$k")  # as lib/fleet_claude_defaults.py reads it
   desklim=$(env ${e[@]+"${e[@]}"} python3 "$ROOT/lib/fleet_compact_desk.py" limit --name "$name" --role "$role" --cli "$cli" \
-    --model "$model" --codex-home "$codex_home" --dir "$dir" --record "$deskrec") || desklim=
+    --model "$model" --codex-home "$codex_home" --dir "$dir" --record "$deskrec" --local "$localm") || desklim=
   case $desklim in *[!0-9]*) desklim= ;; esac
-  [ -n "$deskrec" ] && [ -f "$deskrec" ] || deskrec=
+  [ -n "$deskrec" ] && [ -f "$deskrec" ] && [ -z "$localm" ] || deskrec=  # a local model's own limit is set elsewhere
 }
 
-desk_compact_used() { # tokens: what this start of a desk with its own limit really got, for fleet roles show (#1230)
-  [ -z "$deskrec" ] || [ -z "$1" ] || python3 "$ROOT/lib/fleet_compact_desk.py" used --record "$deskrec" --tokens "$1" || true
+desk_compact_used() { # tokens [--window]: what this start of a desk with its own limit really got, for fleet roles show (#1230)
+  [ -z "$deskrec" ] || [ -z "$1" ] || python3 "$ROOT/lib/fleet_compact_desk.py" used --record "$deskrec" "${2:---tokens}" "$1" || true
 }
 
 env_given() { # key default: what this launch's own environment (--env, stored, the hook) gives KEY, else the default
@@ -2530,7 +2531,7 @@ cmd_launch() {
       done
       local lanewin=$ctok
       for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CODE_AUTO_COMPACT_WINDOW ] || lanewin=${ENVV[$i]}; done
-      case $lanewin in ''|*[!0-9]*) ;; *) desk_compact_used $((lanewin - 33000)) ;; esac
+      desk_compact_used "$lanewin" --window
       # issue #850: the prompt-cache TTL goes in the settings env too (it beats the process env), and a --env value wins
       local lanettl=$cacheeff; [ "$lanettl" != auto ] || lanettl=
       for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CODE_PROMPT_CACHE_TTL ] || lanettl=${ENVV[$i]}; done

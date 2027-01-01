@@ -132,6 +132,8 @@ def apply(home, kbin, model="", desk=None, record=None):
         why = f"kiro compacts {name} at {win * KIRO_MAX_PERCENT // 100} at the latest, {KIRO_MAX_PERCENT}% of its window of {win}"
         fleet_compact_desk.warn(fleet_compact_desk.fallback_line(desk, why))
         desk = None
+    elif desk and wsrc:
+        why = f"the window of {name} is not known, {win} is assumed; a smaller one compacts earlier"
     tokens, src = (desk, "the desk's own limit") if desk else threshold()
     p, note = percent(tokens, win)
     if note:
@@ -154,7 +156,10 @@ def apply(home, kbin, model="", desk=None, record=None):
         warn(f"NOT APPLIED, the lane keeps kiro's default {KIRO_MAX_PERCENT}%: {e}")
         return 1
     if record:
-        fleet_compact_desk.used(record, tokens if p == kit and not note else int(win * p // 100), why)
+        real = int(win * p // 100)
+        if why is None and p == kit and real != desk:
+            why = "kiro takes whole percents of the window"
+        fleet_compact_desk.used(record, real, why)
     print(f"kiro compact: threshold={tokens} ({src}) window={win}{wsrc} model={name} percent={p}{psrc} file={cfg}")
     return 0
 
