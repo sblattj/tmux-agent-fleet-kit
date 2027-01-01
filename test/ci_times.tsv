@@ -290,7 +290,7 @@ test_mcp_direct.sh	10.6
 test_mcp_env_argv.sh	47.3
 test_mesh.py	14.1
 test_mesh_stale.py	8.1
-test_messages_send.py	245.7
+test_messages_send.py	353.2
 test_migration_desks_queued.py	147.8
 test_migration_dryrun_plan.py	1.7
 test_migration_engine.py	58.7

@@ -1109,6 +1109,23 @@ class FirstMessage(Scratch):
         rows["m1"]["state"] = "sent"
         replies.first_alone(rows, FIRST, "m2")
 
+    def test_a_first_message_that_starts_after_the_chat_was_read_stops_the_send(self):
+        """The order two sends at once can't be made to take: the first is marked as started right after the second looked."""
+        for mid in ("m1", "m2"):
+            self.ready(mid, text="Dinner %s?" % mid, thread=NEW)
+            self.approve(mid)
+        self.mode(makes=[], rows=0)
+        self.send("m1", rc=None)
+        self.assertEqual((self.state_of("m1"), len(self.presses())), ("delivery-unclear", 1))
+        path = KIT / "lib" / "fleet_outbox_replies.py"
+        code, look = path.read_text(encoding="utf-8"), "        first_alone(ob.load_ledger(), chat, mid)\n"
+        self.assertEqual(code.count(look), 1)
+        self.addCleanup(path.write_text, code, encoding="utf-8")
+        path.write_text(code.replace(look, "        pass  # looked before m1 started\n"), encoding="utf-8")
+        out = self.send("m2", rc=1)
+        self.assertIn("settle it first; nothing was sent and the approval still counts", out)
+        self.assertEqual((self.state_of("m2"), len(self.presses())), ("verified", 1))
+
     def test_an_unreadable_database_is_refused_before_the_press(self):
         self.ready("m1", thread=NEW)
         self.approve("m1")
