@@ -9,6 +9,7 @@ Run: python3 -m unittest test/test_info_recs.py
 import os
 import re
 import sys
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,7 +38,9 @@ class Recs(tw.WaitingOnYou):
         return m
 
     def open_call(self, cid, options, ttl="30d", **kw):
-        self.call(cid, "demo-asker", "question of " + cid, options=options, ttl=ttl, **kw)
+        # opened on the real clock: the pane reads STALE from it, not from the fixed NOW the frames are drawn at
+        self.call(cid, "demo-asker", "question of " + cid, options=options, ttl=ttl,
+                  at=tw.tb.iso(time.time() - 9000), **kw)
 
     def recs(self, width=100):
         """The lines from RECS to the next blank line, the heading included."""

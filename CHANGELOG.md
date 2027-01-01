@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Two test files failed in every run from 31 December 2026 on: their made-up calls had expired (fixes #1226). The tests only; the kit itself is unchanged.
+
 ## v1.0.54 (2026-12-31)
 
 ### Changed
