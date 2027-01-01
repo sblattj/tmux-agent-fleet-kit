@@ -756,6 +756,8 @@ def chat_kind(chat):
     """"one person" or "a group" for a chat id of the kit's own sender. Another sender's ids say nothing about that."""
     if isinstance(chat, str) and chat.startswith("gmail:"):  # issue #1003: To and Cc are on the card
         return None
+    if messages.first_number(chat):  # issue #1228
+        return "one person, as the first message to %s, by iMessage only" % messages.first_number(chat)
     where = messages.target(chat)
     return (where and {"person": "one person", "group": "a group"}[where[0]]) or outlook.kind(chat) or jira.kind(chat)
 
@@ -791,6 +793,11 @@ def why_not_sent(command, out, text="", err=""):
     if not isinstance(error, str) or not ob.flat(error):
         error = err if isinstance(err, str) else ""
     return ob.stderr_tail(error, text) or NOT_SENT_WHY
+
+
+def why_unclear(command, out):
+    """What the kit's own Messages sender saw behind an unclear send, or None (issue #1228)."""
+    return messages.unclear_of(out) if own_sender(command) is messages else None
 
 
 def refused_every_time(why):
@@ -992,7 +999,7 @@ def way(cfg, app, m=None):
         if why:
             return "copy", why
         return "send", "the switch is on and the kit sends it through Messages%s" % (
-            ", to " + chat_kind(m["threadId"]) if m is not None else "")
+            ", to " + chat_kind(messages.chat_of(m["threadId"]) or m["threadId"]) if m is not None else "")
     missing = missing_settings(cfg)
     if missing:
         return "copy", "the send adapter isn't ready for approved snapshots: %s in %s" % (", ".join(missing), path)

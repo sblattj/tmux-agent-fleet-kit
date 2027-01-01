@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Messages on a Mac: an approved draft to a full `+` number that has no chat yet now goes out on `send N`, as the first message to that number (fixes #1228). Until now it could only be copied. The card says `New chat:` and shows the number.
+  - It goes by iMessage only. If Messages shows an error, the send is unclear, the error is named, and DECIDE asks; it is never tried again by itself and never goes out as SMS.
+  - If a chat with the number turns up before the send, nothing goes out and the draft needs a new card. The same holds for a second draft to that number.
+  - Drafts to existing chats work as before. A draft to a new number from before the update needs a new card. No restart is needed.
+
 ### Fixed
 
 - Two test files failed in every run from 31 December 2026 on: their made-up calls had expired. A third, the browser tab tests, would have failed the same way from 15 January 2027 (fixes #1226). The tests only; the kit itself is unchanged.

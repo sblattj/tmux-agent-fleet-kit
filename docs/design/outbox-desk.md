@@ -210,6 +210,33 @@ loads later doesn't. A chat with no message at all stays refused, and so does a 
 | Email with `--account` and `--to`, email in `send.builtin` (#1003) | OUTBOX, through Gmail, once | the kit doesn't read the mailbox; the card says so |
 | Any other email, Slack, anything else | the human copies and sends | no: the kit sends nothing, and the human sees the chat when they paste |
 
+**A first message to a new number** (#1228). Only for a thread that is a full number with `+` and country code, and only when
+this Mac's Messages has no chat with it. The card says so and has nothing to read; what the check does instead is look that
+there still is no chat, for the card, at the approval, before the send and right before the press. What counts as a chat:
+
+| On this Mac the number is | A send to it is |
+|---|---|
+| in no chat, or only in a group | a first message |
+| only known by an email address of the same person | a first message (the kit doesn't read contacts) |
+| in an SMS or RCS chat only | the usual send, into that chat |
+| in a chat whose messages were all deleted | the usual send, into that chat; not sent when Messages itself no longer knows the chat |
+| in a chat under a shorter form (no country code) | refused; use that chat's id as the thread |
+| in several chats | refused, as before |
+
+| What goes wrong | What happens |
+|---|---|
+| the number is somebody else's | nothing can tell; the card shows the full number |
+| no iMessage account, or Messages can't find the number | not sent, and proven so |
+| the number has no iMessage | Messages makes a row with an error: unclear, and the error is named. It never goes out as SMS by itself |
+| osascript fails or hangs at the press | the row decides; no row is unclear |
+| the chat or the row comes late | 20 seconds of waiting, then unclear |
+| two rows, two chats, or an SMS row | unclear |
+| a chat turns up after the card | not sent; a new card into that chat |
+| another first message to the number runs or is unclear | no approval and no send until it is settled |
+
+Unclear is never tried again and never called sent. Sending by SMS when there is no iMessage is left out: it would be a second
+send after one that may have arrived, so it would need its own card.
+
 **The setting.** `replies.APP` in `outbox.json` has `command`, an argv list with `{thread}` and optionally `{since}` (UTC
 ISO time). For Teams through whosaid, add this line at the top level:
 

@@ -4,6 +4,9 @@ The outbox's send verb starts it with the private snapshot of an approval that i
 presses send once and looks for proof in the Messages database, read-only. The text and the recipient reach osascript as
 files, and nothing osascript prints is passed on.
 
+A full + number that has no chat yet gets its first message (issue #1228): the card says so, and the press goes to that
+participant of the Mac's iMessage account, as openclaw/imsg does it. iMessage only: an SMS after it would be a second send.
+
   exit 0  sent, proven: {"ok": true, "messageId": GUID}
   exit 3  nothing was sent, proven, because it stopped before the press: {"ok": false, "sent": false, "reason": CODE}
   exit 4  unclear: the press started and there is no proof
@@ -28,7 +31,7 @@ import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the rea
 BUILTIN = "builtin:messages"  # stands for this file in the settings an approval is bound to, so a moved kit changes nothing
 OSASCRIPT = "/usr/bin/osascript"  # never from PATH; the tests run a copy of the kit with another path here
 NOT_SENT, UNCLEAR = 3, 4
-ANSWER_TIMEOUT, PRESS_TIMEOUT, PROOF_WAIT = 25, 30, 20  # seconds; together below the outbox's 120
+ANSWER_TIMEOUT, PRESS_TIMEOUT, PROOF_WAIT = 25, 30, 20  # seconds; together (a first message asks twice) below the outbox's 120
 EPOCH_2001 = 978307200
 
 REASONS = {
@@ -37,6 +40,10 @@ REASONS = {
     "target": "the thread id isn't a Messages chat id, a phone number or an email address",
     "no-chat": "Messages has no chat with exactly that id",
     "several-chats": "that number or address has more than one chat; use the chat id",
+    "has-chat": "Messages has a chat with this number now, or one with another form of it; show a new card, or give the draft "
+                "that chat's id as its thread",
+    "no-imessage": "Messages has no iMessage account on this Mac, and a first message goes by iMessage only",
+    "no-person": "Messages can't find that number for iMessage",
     "no-automation": "macOS doesn't let the fleet control Messages (System Settings, Privacy & Security, Automation)",
     "no-database": "the fleet can't read the Messages database, so it couldn't tell whether a message arrived; give the app "
                    "that runs the fleet Full Disk Access (System Settings, Privacy & Security)",
@@ -47,6 +54,9 @@ REASONS = {
 SERVICES = ("any", "iMessage", "SMS", "RCS")
 HANDLE = r"(?:\+?[0-9]{3,15}|[^\s;@\"\\]+@[^\s;@\"\\]+)"
 CHAT = re.compile(r"(?:%s);(?:-;(?P<person>%s)|\+;(?P<group>(?![0-9]+\Z)[A-Za-z0-9]{1,100}))" % ("|".join(SERVICES), HANDLE))
+
+FULL = re.compile(r"\+[1-9][0-9]{7,14}")  # E.164
+FIRST = "first;-;"  # FIRST + number stands for the chat id on a card for a first message. No thread id looks like it.
 
 READ = "(read (POSIX file (item %d of argv)) as «class utf8»)"
 # Prints 1 for each id in the file that is a chat with exactly that id, else 0. It changes nothing.
@@ -78,6 +88,36 @@ PRESS_SCRIPT = """on run argv
 	tell application "Messages" to send messageText to chat id chatId
 end run
 """
+# Resolves what the first message goes to, before the press, so that a failure there is proven not sent. It changes nothing.
+CHECK_SCRIPT = """on run argv
+	set handleId to """ + READ % 1 + """
+	tell application "Messages"
+		try
+			set service1 to 1st account whose service type = iMessage
+			set accountId to id of service1
+		on error number n
+			if n is -1728 or n is -1719 then return "account"
+			error number n
+		end try
+		try
+			set person to participant handleId of service1
+		on error number n
+			if n is -1728 then return "participant"
+			error number n
+		end try
+	end tell
+	return "ready"
+end run
+"""
+FIRST_SCRIPT = """on run argv
+	set messageText to """ + READ % 1 + """
+	set handleId to """ + READ % 2 + """
+	tell application "Messages"
+		set service1 to 1st account whose service type = iMessage
+		send messageText to participant handleId of service1
+	end tell
+end run
+"""
 
 
 class NotSent(Exception):
@@ -96,6 +136,17 @@ def target(thread):
     return None
 
 
+def first_id(thread):
+    """What stands for the chat on the card of a first message to this thread id, or None when it is no full + number."""
+    return FIRST + thread if isinstance(thread, str) and FULL.fullmatch(thread) else None
+
+
+def first_number(chat):
+    """The number of a first message, or None for the id of a real chat."""
+    number = chat[len(FIRST):] if isinstance(chat, str) and chat.startswith(FIRST) else None
+    return number if first_id(number) else None
+
+
 def refusal(m=None):
     """Why this Mac or this draft can't use the sender, or None. Starts no process; reads the Messages database."""
     if sys.platform != "darwin":
@@ -111,7 +162,7 @@ def refusal(m=None):
     where = target(m.get("threadId"))
     if not where:
         return "%s; add the draft with the exact --thread" % REASONS["target"]
-    return REASONS.get(seen(where[2])[1])
+    return REASONS.get(lookup(m["threadId"], where)[1])
 
 
 def reason_of(out):
@@ -173,7 +224,7 @@ def load(path):
     if not text.strip() or any(unicodedata.category(c) == "Cc" and c not in "\n\r\t" for c in text):
         raise NotSent("text")
     where = target(ap["threadId"])
-    if not where or ap["chatId"] not in where[2]:
+    if not where or ap["chatId"] not in where[2] + [first_id(ap["threadId"])]:
         raise NotSent("target")
     return folder, text, ap["chatId"], held
 
@@ -190,18 +241,37 @@ def write(folder, name, text):
     return path
 
 
-def find_chat(folder, chat, lease):
-    """Asks Messages itself for the approved chat, which also shows that the fleet may control it."""
+def ask(script, path, lease):
+    """What Messages answers to a script that changes nothing."""
     try:
-        p = osascript(FIND_SCRIPT, [write(folder, "chat", chat)], ANSWER_TIMEOUT, lease)
+        p = osascript(script, [path], ANSWER_TIMEOUT, lease)
     except subprocess.TimeoutExpired:
         raise NotSent("no-answer")
     if p.returncode:
         code = re.search(rb"\((-?[0-9]+)\)\s*\Z", p.stderr)
         raise NotSent("no-automation" if code and code[1] == b"-1743" else "no-answer")
-    found = p.stdout.strip()
+    return p.stdout.strip()
+
+
+def find_chat(folder, chat, lease):
+    """Asks Messages itself for the approved chat, which also shows that the fleet may control it."""
+    number = first_number(chat)
+    if number:
+        return find_nobody(folder, number, lease)
+    found = ask(FIND_SCRIPT, write(folder, "chat", chat), lease)
     if found != b"1":
         raise NotSent("no-chat" if found == b"0" else "no-answer")
+
+
+def find_nobody(folder, number, lease):
+    """A first message: Messages must know no chat with the number, have an iMessage account and find the number there."""
+    ids = target(number)[2]
+    found = ask(FIND_SCRIPT, write(folder, "chats", "\n".join(ids)), lease)
+    if found != b"0" * len(ids):
+        raise NotSent("has-chat" if re.fullmatch(b"[01]{%d}" % len(ids), found) else "no-answer")
+    found = ask(CHECK_SCRIPT, write(folder, "chat", number), lease)
+    if found != b"ready":
+        raise NotSent({b"account": "no-imessage", b"participant": "no-person"}.get(found, "no-answer"))
 
 
 # ---- proof ----------------------------------------------------------------------------------------------------
@@ -240,11 +310,15 @@ def newest():
 def new_rows(mark, since, chat):
     """Outgoing messages in exactly this chat after the mark, or None when the database can't be read.
 
-    An old message that syncs in late gets a new row too, so its own date counts as well (nanoseconds since 2001)."""
-    return query("SELECT DISTINCT m.guid, m.text, m.attributedBody, m.is_sent, m.error FROM message m "
+    An old message that syncs in late gets a new row too, so its own date counts as well (nanoseconds since 2001).
+    After a first message it is any chat of that number, with the service and the chat in each row."""
+    number = first_number(chat)
+    ids = target(number)[2] if number else [chat]
+    return query("SELECT DISTINCT m.guid, m.text, m.attributedBody, m.is_sent, m.error%s FROM message m "
                  "JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id "
-                 "WHERE m.ROWID > ? AND m.date >= ? AND m.is_from_me = 1 AND c.guid = ?",
-                 (mark, int((since - 1 - EPOCH_2001) * 10 ** 9), chat))
+                 "WHERE m.ROWID > ? AND m.date >= ? AND m.is_from_me = 1 AND c.guid IN (%s)"
+                 % (", m.service, c.guid" if number else "", ",".join("?" * len(ids))),
+                 [mark, int((since - 1 - EPOCH_2001) * 10 ** 9)] + ids)
 
 
 def look(ids):
@@ -259,7 +333,31 @@ def look(ids):
     return chats[0][0], mark
 
 
+def look_first(number):
+    """The newest message row, when no chat in the database can be this number's. Read-only and starts no process.
+
+    A chat made from a number without its country code has those shorter digits as its id, so they count too."""
+    mark = newest()
+    chats = None if mark is None else query("SELECT guid, chat_identifier FROM chat")
+    if chats is None or new_rows(mark, time.time(), FIRST + number) is None:
+        raise NotSent("no-database")
+    for guid, name in chats:
+        kind, _, rest = (guid or "").partition(";")[2].partition(";")
+        for have in (rest, name or "") if kind != "+" else ():
+            digits = re.sub(r"[^0-9]", "", have).lstrip("0")
+            if "@" not in have and len(digits) >= 7 and number.endswith(digits):
+                raise NotSent("has-chat")
+    return mark
+
+
 SEEN = {}
+
+
+def lookup(thread, where):
+    """(the chat a send to this thread id goes to now, or what stands for a first message; None), or (None, why not)."""
+    chat, why = seen(where[2])
+    first = first_id(thread)
+    return seen([first]) if first and why == "no-chat" else (chat, why)
 
 
 def seen(ids):
@@ -270,7 +368,10 @@ def seen(ids):
         try:
             if (None, "no-database") in SEEN.values():
                 raise NotSent("no-database")
-            SEEN[key] = look(ids)[0], None
+            number = first_number(ids[0])
+            if number:
+                look_first(number)
+            SEEN[key] = ids[0] if number else look(ids)[0], None
         except NotSent as e:
             SEEN[key] = None, str(e)
     return SEEN[key]
@@ -279,7 +380,7 @@ def seen(ids):
 def chat_of(thread):
     """The chat a send to this thread id goes to now, or None."""
     where = target(thread)
-    return seen(where[2])[0] if where else None
+    return lookup(thread, where)[0] if where else None
 
 
 def proof(mark, since, chat, text):
@@ -287,9 +388,25 @@ def proof(mark, since, chat, text):
     # Whether Messages keeps the newline at the end of a text isn't known, so it doesn't count.
     same = [r for r in new_rows(mark, since, chat) or []
             if (r[1] or blob_text(r[2]) or "").rstrip("\n") == text.rstrip("\n")]
-    if len(same) == 1 and same[0][3] == 1 and same[0][4] == 0:
+    if len(same) == 1 and same[0][3] == 1 and same[0][4] == 0 and (
+            not first_number(chat) or (same[0][5] or "").lower() in ("imessage", "imessagelite")):
         return same[0][0]
     return None
+
+
+def row_error(mark, since, chat, text):
+    """The error Messages put on the row of a first message, or None. It proves nothing: only the words get better."""
+    return next((r[4] for r in new_rows(mark, since, chat) or []
+                 if r[4] and (r[1] or blob_text(r[2]) or "").rstrip("\n") == text.rstrip("\n")), None)
+
+
+def unclear_of(out):
+    """What the human reads with an unclear first message, from the sender's own line; None when it says nothing."""
+    try:
+        error = json.loads(out).get("error")
+    except (ValueError, AttributeError, RecursionError):
+        return None
+    return "Messages shows an error (%d); the number may have no iMessage" % error if type(error) is int else None
 
 
 def proof_wait():
@@ -306,10 +423,11 @@ def press(folder, chat, text, lease):
     The approved body file stays as it is, so its hash still matches the approval."""
     text = text.rstrip()
     message = write(folder, "message", text)
-    mark, since = look([chat])[1], time.time()
+    number = first_number(chat)
+    mark, since = look_first(number) if number else look([chat])[1], time.time()
     try:
         with contextlib.suppress(subprocess.TimeoutExpired):
-            osascript(PRESS_SCRIPT, [message, os.path.join(folder, "chat")], PRESS_TIMEOUT, lease)
+            osascript(FIRST_SCRIPT if number else PRESS_SCRIPT, [message, os.path.join(folder, "chat")], PRESS_TIMEOUT, lease)
         due = time.monotonic() + proof_wait()
         while True:
             guid = proof(mark, since, chat, text)
@@ -319,6 +437,9 @@ def press(folder, chat, text, lease):
             if time.monotonic() >= due:
                 break
             time.sleep(.25)
+        error = row_error(mark, since, chat, text) if number else None
+        if error:
+            print(json.dumps({"ok": False, "error": error}))
     except Exception:
         pass
     return UNCLEAR

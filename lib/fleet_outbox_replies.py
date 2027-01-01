@@ -293,6 +293,27 @@ def from_messages(chat, since):
                       for r in rows], len(rows)
 
 
+def from_nobody(chat, mid):
+    """Issue #1228: a first message. There is no chat to read, so all that counts is that there still is none. A first
+    message to the number that is unclear may have made the chat and may show up late, so it comes first."""
+    try:
+        messages.look_first(messages.first_number(chat))
+    except messages.NotSent as e:
+        raise Unread(messages.REASONS[str(e)])
+    with ob.Locked():
+        first_alone(ob.load_ledger(), chat, mid)
+    return ob.iso(), [], 0
+
+
+def first_alone(d, chat, mid):
+    """Raises Unread while another draft to the number of this first message is being sent or is unclear."""
+    for o in d.values() if messages.first_number(chat) else ():
+        if o["id"] != mid and o["state"] == ob.UNCLEAR and living.app_of(o) == "messages" \
+                and messages.first_id(o.get("threadId")) == chat:
+            raise Unread("the send of %s to this number is running or delivery-unclear, so it may make the chat; settle it "
+                         "first" % o["id"])
+
+
 def issue_rows(cfg, key, since, mid):
     """The issue's comments through the box's replies.jira command, as it printed them (#979, #980)."""
     spec = cfg["replies"].get("jira")
@@ -415,7 +436,8 @@ def _read(cfg, app, binding, mid, since, allow_old=False):
                 since, as_of, rows, total = from_newest_held(spec, thread, mid)
         age = spec["max_age"]
     else:
-        as_of, rows, total = from_messages(chat, since) if how == "messages" else from_jira(cfg, thread)
+        as_of, rows, total = (from_nobody(chat, mid) if messages.first_number(chat) else from_messages(chat, since)) \
+            if how == "messages" else from_jira(cfg, thread)
         age = MAX_AGE["fleet"]
     seen = when(as_of)
     if seen is None or seen > ob.now() + 60:
@@ -599,6 +621,9 @@ def card_line(result):
     if result.get("base") and result["base"].get("source") == NEW_CHAT:
         return ("New chat with %s; nothing to read yet. The send makes it; a chat with exactly these members found "
                 "first stops the send." % names(result["base"].get("members") or []))
+    if result.get("base") and messages.first_number(result["base"].get("chat")) and not result.get("why"):
+        return ("New chat: Messages on this Mac has no chat with this number, so there is nothing to read yet. A number without "
+                "iMessage won't get it, and it doesn't go out as SMS. A chat with the number before the send stops it.")
     if result.get("base"):
         base = result["base"]
         newest = base["ids"][0] if base["ids"] else None
