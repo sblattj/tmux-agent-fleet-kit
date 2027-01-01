@@ -143,6 +143,8 @@ dry codex --role route --model new ROUTE desk; eq "a low limit is used there all
 put "${TWO[@]}"
 printf 'model_context_window = 200_000\n' > "$CODEX_HOME/config.toml"
 dry codex --role route --model big ROUTE desk; eq "a smaller window in the codex config counts" 175000 "$(num codex)"
+printf 'model_context_window = 1000000\n' > "$CODEX_HOME/config.toml"
+dry codex --role route --model small ROUTE desk; eq "a larger one there does not make the model larger" 175000 "$(num codex)"
 printf 'model_auto_compact_token_limit = 190000\n' > "$CODEX_HOME/config.toml"
 dry codex --role route --model big ROUTE desk; eq "the desk's entry beats the person's codex-wide limit" 250000 "$(num codex)"
 dry codex --role route --model small ROUTE desk; eq "a fallback goes to the person's limit, as any lane does" 190000 "$(num codex)"
@@ -151,8 +153,10 @@ dry agy --role route ROUTE desk "$T/prompt.txt"; eq "agy: 250000" 250000 "$(num 
 dry opencode --role decide DECIDE desk; eq "opencode: 250000" 250000 "$(num opencode)"
 ocref=$(printf '%s\n' "$(last_export OPENCODE_CONFIG_CONTENT)" | jq -c '[.plugin[]? | arrays | select(.[1].limit?)] | last | .[0]')
 mkdir -p "$T/oc"
-printf '{"plugin":[[%s,{"limit":175000}]]}\n' "$ocref" > "$T/oc/opencode.json"
-FLEET_OC_CONFIG_DIR=$T/oc dry opencode --role decide DECIDE desk; eq "opencode: the 175000 the installer wrote does not lower it" 250000 "$(num opencode)"
+for n in 175000 200000; do  # the installer's number now, and the one it wrote up to v1.0.14
+  printf '{"plugin":[[%s,{"limit":%s}]]}\n' "$ocref" "$n" > "$T/oc/opencode.json"
+  FLEET_OC_CONFIG_DIR=$T/oc dry opencode --role decide DECIDE desk; eq "opencode: the $n the installer wrote does not lower it" 250000 "$(num opencode)"
+done
 printf '{"plugin":[[%s,{"limit":120000}]]}\n' "$ocref" > "$T/oc/opencode.json"
 FLEET_OC_CONFIG_DIR=$T/oc dry opencode --role decide DECIDE desk; eq "opencode: a limit of your own does" 120000 "$(num opencode)"
 put '[compact]' 'route = 90000'
@@ -289,6 +293,8 @@ eq "150k is 117000" "117000 a lower limit of your own, or an --env value, applie
 eq "50000: Claude makes it 100000" "67000 a lower limit of your own, or an --env value, applies" "$(rec --window 50000)"
 printf '{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"183000"}}\n' > "$T/managed/managed-settings.json"
 eq "managed settings rank above the desk's" "150000 Claude's managed settings set a window of 183000" "$(FLEET_CLAUDE_MANAGED_DIRS=$T/managed rec --window 283000)"
+printf '{"autoCompactWindow":183000}\n' > "$T/managed/managed-settings.json"
+eq "their autoCompactWindow does not: Claude reads the variable first" "250000 " "$(FLEET_CLAUDE_MANAGED_DIRS=$T/managed rec --window 283000)"
 put "${TWO[@]}"
 eq "a local model: no limit, and one line" "fleet compact: this desk's own limit of 250000 can't be used: a local model has a limit of its own. It starts on the normal limit (#1230)" \
   "$(python3 "$LIB/fleet_compact_desk.py" limit --name ROUTE --role route --cli opencode --local m --record "$FLEET_STATE/launch/ROUTE.compact.json" 2>&1)"
@@ -305,6 +311,9 @@ kapply 200000 --desk-limit 250000 --desk-record "$T/rec.json"; eq "a 200000 wind
 has "and it says so" "$ERR" "this desk's own limit of 250000 can't be used"
 eq "and the record has the real number" 160000 "$(jq -r .used "$T/rec.json")"
 kapply 1000000 --desk-limit 267000 --desk-record "$T/rec.json"; eq "267000: whole percents only, and the record says what that is" "260000 kiro takes whole percents of the window" "$(jq -r '"\(.used) \(.why)"' "$T/rec.json")"
+kapply 1000000 --desk-limit 250000 --desk-record "$T/rec.json"; mkdir -p "$T/khro"; : > "$T/khro/settings"
+python3 "$KC" apply --home "$T/khro" --bin "$FLEET_KIRO_BIN" --desk-limit 250000 --desk-record "$T/rec.json" >/dev/null 2>&1
+has "settings it can't write: the record has kiro's own 80%" "$(jq -r '"\(.used) \(.why)"' "$T/rec.json")" "00000 its kiro settings could not be written"
 kapply 1000000; eq "without one: 175000, 17%" 17 "$(pct "$T/kh")"
 put "${TWO[@]}"
 "$FLEET" stop ROUTE >/dev/null 2>&1

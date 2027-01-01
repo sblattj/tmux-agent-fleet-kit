@@ -29,7 +29,8 @@ ${FLEET_OC_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/opencode}/opencode.json). I
 number (or 150k / 1.5m text) below the kit value; 0 (no forced compaction), a missing or unparsable file, or a
 higher value is ignored. The user's file is only read, never written. `threshold` prints the effective number.
 `merge --desk-limit N` (issue #1230, lib/fleet_compact_desk.py): a standing desk's own limit takes the kit value's place and
-may be above CAP; the user's own limits still lower it, other than the 175000 the installer writes there.
+may be above CAP; the user's own limits still lower it, other than a number the installer
+wrote there (INSTALLED).
 Env: FLEET_OC_COMPACT_PLUGIN_DIR overrides the plugin dir (tests, a non-default install).
 """
 import json
@@ -87,6 +88,9 @@ def user_config_path():
     return os.path.join(d, "opencode.json")
 
 
+INSTALLED = (KIT_DEFAULT, 200000)  # what install/opencode.sh writes as the plugin's limit: now, and up to v1.0.14
+
+
 def user_limit(ref):
     """(limit, file) of the user's own plugin entry for ref in their global opencode.json, or (None, file)."""
     path = user_config_path()
@@ -112,7 +116,7 @@ def threshold(ref=None, desk=None):
         d, want = plugin_dir()
         ref = "file://" + (d or want)
     u, path = user_limit(ref)
-    if desk and u == KIT_DEFAULT:
+    if desk and u in INSTALLED:
         u = None  # issue #1230: install/opencode.sh wrote that number, not the person
     if u is not None and u < v:
         sys.stderr.write("note: using the opencode compact limit %d from %s (lower than the kit's %d)\n" % (u, path, v))

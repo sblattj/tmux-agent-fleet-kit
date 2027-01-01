@@ -7,7 +7,7 @@
       `fleet compact:` line on stderr then says why, and the desk starts on the normal limit).
   fleet_compact_desk.py used --record FILE (--tokens N | --window W) [--why TEXT]
       notes what the start really got, when something else lowered it. W is a Claude window, 183000 or 150k: Claude raises
-      one under 100000, puts its managed settings' own above it, and compacts 33000 tokens under what it ends up with.
+      one under 100000, puts the variable of its managed settings above it, and compacts 33000 tokens under what it ends up with.
 
 The launcher (bin/fleet cmd_launch) asks once per launch, with the name and role of the launch itself, and hands the
 answer to each CLI's helper as --desk-limit N. Nothing reads it from the environment, so no --env, stored launch env or
@@ -19,7 +19,7 @@ Does it fit? Only a window known to be too small falls back; every CLI caps its 
   claude    needs the limit plus Claude's 33000 buffer. Models up to Opus 4.6, Sonnet 4.6 and Haiku 4.5 have 200000
             without the [1m] suffix, and CLAUDE_CODE_DISABLE_1M_CONTEXT gives every model 200000.
   codex     compacts at 90% of the model's window at the latest; the window is in <codex home>/models_cache.json, and a
-            model_context_window in the codex config goes before it. One the kit can't read counts as the usual 272000.
+            model_context_window in the codex config goes before it, up to the model's maximum. One the kit can't read counts as the usual 272000.
   kiro      compacts at 80% of the window at the latest (lib/fleet_kiro_compact.py asks the CLI, and decides there).
   opencode, agy   the kit does not know their windows; a smaller model compacts earlier by itself.
   a local model (--local 1) has a limit of its own, so the desk's is not used.
@@ -99,15 +99,21 @@ def codex_key(home, role, key):
     return None
 
 
-def codex_window(model, home):
+def codex_window(model, home, own=None):
+    """The window of MODEL in tokens, or None. OWN, the config's model_context_window, goes before the model's own, up to
+    its max_context_window (codex-rs/models-manager/src/model_info.rs)."""
     home = home or os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
     try:
         with open(os.path.join(home, "models_cache.json"), encoding="utf-8") as f:
             models = json.load(f).get("models")
-        n = next((m.get("context_window") for m in models if isinstance(m, dict) and m.get("slug") == model), None)
+        row = next((m for m in models if isinstance(m, dict) and m.get("slug") == model), {})
     except (OSError, ValueError, AttributeError, TypeError):
-        return None
-    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+        row = {}
+    n, top = [v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+              for v in (row.get("context_window"), row.get("max_context_window"))]
+    if own:
+        return min(own, top or n or own)
+    return n
 
 
 def too_small(limit, cli, model, role, home, env, cwd=None):
@@ -121,7 +127,7 @@ def too_small(limit, cli, model, role, home, env, cwd=None):
     elif cli == "codex":
         model = model or codex_key(home, role, "model")
         own = (codex_key(home, role, "model_context_window") or "").replace("_", "")
-        win = int(own) if own.isdigit() and int(own) else codex_window(model, home)
+        win = codex_window(model, home, int(own) if own.isdigit() else None)
         top = (win or CODEX_USUAL) * CODEX_PERCENT // 100
         if top < limit and win is None:
             return ("the window of %s is not known here, and the usual codex window is %d"
@@ -164,8 +170,7 @@ def window_tokens(text):
     """(the tokens Claude compacts at for the window TEXT the kit gives it, why it is another one or None)."""
     from fleet_compact_cap import CLAUDE_KEY, agy_tokens
     n, why = agy_tokens(str(text)), None
-    docs = managed_docs()
-    for v in [d["env"].get(CLAUDE_KEY) for d in docs if isinstance(d.get("env"), dict)] + [d.get("autoCompactWindow") for d in docs]:
+    for v in [d["env"].get(CLAUDE_KEY) for d in managed_docs() if isinstance(d.get("env"), dict)]:
         m = agy_tokens(str(v)) if v is not None else None
         if m:
             if m != n:

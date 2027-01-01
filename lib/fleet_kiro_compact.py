@@ -154,6 +154,8 @@ def apply(home, kbin, model="", desk=None, record=None):
             f.write(str(p) if not psrc else "")
     except OSError as e:
         warn(f"NOT APPLIED, the lane keeps kiro's default {KIRO_MAX_PERCENT}%: {e}")
+        if record:
+            fleet_compact_desk.used(record, win * KIRO_MAX_PERCENT // 100, "its kiro settings could not be written")
         return 1
     if record:
         real = int(win * p // 100)
