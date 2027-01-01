@@ -1,0 +1,601 @@
+"""The box check and `fleet test-slot run-many` (bin/fleet-test-slot, test/run_all.py, bin/fleet-release-gate; issue
+#1232): nothing new starts while the box is short of memory or too busy, one test always goes on, a gate that runs is
+left alone, and many commands side by side stay inside one slot.
+
+Every box here is made up: FLEET_TEST_BOX_READING names a file with its numbers, so no case needs or makes a full one.
+"""
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+SLOT = os.path.join(ROOT, "bin", "fleet-test-slot")
+GATE = os.path.join(ROOT, "bin", "fleet-release-gate")
+ROOM = {"free_gb": 60, "total_gb": 128, "load": 3, "cores": 18}
+NO_MEMORY = dict(ROOM, free_gb=5)
+NO_CPU = dict(ROOM, load=80)
+
+
+def wait_for(pred, secs=30):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith("Z")
+
+
+def load_slot():
+    """The tool as a module of its own, so each test has a fresh cache and a fresh list of what was said."""
+    loader = importlib.machinery.SourceFileLoader("slot_under_test", SLOT)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("slot_under_test", loader))
+    with mock.patch.object(sys, "dont_write_bytecode", True):
+        loader.exec_module(mod)
+    return mod
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="test_slot_box."))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.state = os.path.join(self.tmp, "state")
+        self.reading = os.path.join(self.tmp, "box.json")
+        self.box(ROOM)
+
+    def box(self, numbers):
+        text = numbers if isinstance(numbers, str) else json.dumps(numbers)
+        Path(self.reading + ".new").write_text(text)
+        os.replace(self.reading + ".new", self.reading)
+
+    def env(self, **extra):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("FLEET_", "TMUX", "STUB_", "TAFK_GATE_")) and k != "GITHUB_ACTIONS"}
+        env.update(FLEET_STATE=self.state, FLEET_TEST_BOX_READING=self.reading, FLEET_TEST_SLOTS="1", HOME=self.tmp,
+                   XDG_CACHE_HOME=os.path.join(self.tmp, "cache"), FLEET_TMUX_SOCKET="slot-box-none-%d" % os.getpid())
+        env.update(extra)
+        return env
+
+    def slot(self, *args, stdin="", timeout=90, **extra):
+        return subprocess.run([sys.executable, SLOT, *args], env=self.env(**extra), capture_output=True, text=True,
+                              timeout=timeout, input=stdin, cwd=self.tmp)
+
+    def start(self, name, *argv, cwd=None, **extra):
+        """-> (process, a function that reads what it has said so far)."""
+        log = Path(self.tmp, name + ".out")
+        with log.open("w") as f:
+            p = subprocess.Popen([sys.executable, *argv], env=self.env(**extra), stdin=subprocess.DEVNULL, stdout=f,
+                                 stderr=f, cwd=cwd or self.tmp)
+
+        def stop():
+            if p.poll() is None:
+                p.terminate()
+            p.wait(timeout=60)
+        self.addCleanup(stop)
+        return p, log.read_text
+
+    def held(self):
+        return json.loads(self.slot("status", "--json").stdout)["held"]
+
+
+class BoxCheck(Case):
+    def test_a_full_box_waits_and_a_freed_one_goes_on(self):
+        for name, full, said in (("memory", NO_MEMORY, "waiting for room on this box: 5.0 GB of memory free, the limit is 20.5 GB"),
+                                 ("load", NO_CPU, "waiting for room on this box: load 80.0, the limit is 36")):
+            with self.subTest(name):
+                self.box(full)
+                ran = os.path.join(self.tmp, "ran-" + name)
+                p, out = self.start(name, SLOT, "run", "--wait", "60", "--", "touch", ran)
+                self.assertTrue(wait_for(lambda: said in out()), out())
+                time.sleep(1.5)  # three more tries
+                self.assertEqual((self.held(), os.path.exists(ran), p.poll()), ({}, False, None), out())
+                self.box(ROOM)
+                self.assertEqual(p.wait(timeout=30), 0, out())
+                self.assertTrue(os.path.exists(ran))
+                self.assertEqual(out().count("waiting for"), 1, out())
+
+    def test_the_bound_ends_it_plainly(self):
+        self.box(NO_MEMORY)
+        t0 = time.monotonic()
+        p = self.slot("run", "--wait", "2", "--", "touch", os.path.join(self.tmp, "ran"))
+        self.assertGreaterEqual(time.monotonic() - t0, 2)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("BUSY: the box is full: 5.0 GB of memory free, the limit is 20.5 GB after 2s", p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "ran")))
+        p = self.slot("take", "--holder", "a", "--wait", "0")
+        self.assertEqual((p.returncode, p.stdout.splitlines()[0]),
+                         (3, "BUSY: the box is full: 5.0 GB of memory free, the limit is 20.5 GB"))
+        self.assertEqual(self.held(), {})
+
+    def test_what_is_held_or_no_slot_is_never_checked(self):
+        me = str(os.getpid())
+        self.assertEqual(self.slot("take", "--holder", "a", "--pid", me).returncode, 0)
+        self.box(dict(NO_MEMORY, load=80))
+        again = self.slot("take", "--holder", "a", "--pid", me)
+        self.assertEqual(again.returncode, 0, again.stdout)
+        inside = self.slot("run", "--wait", "0", "--holder", "a", "--", "echo", "inside", FLEET_TEST_SLOT="1")
+        self.assertIn("inside", inside.stdout, inside.stderr)
+        lock = self.slot("run", "--no-slot", "--lock", "one", "--wait", "0", "--", "echo", "locked")
+        self.assertIn("locked", lock.stdout, lock.stderr)
+        other = self.slot("take", "--holder", "b", "--pid", me)
+        self.assertIn("BUSY: all 1 slots held", other.stdout, "who holds them matters more than the box")
+
+    def test_a_run_that_has_its_slot_goes_on_when_the_box_fills(self):
+        go = os.path.join(self.tmp, "go")
+        p, out = self.start("one", SLOT, "run", "--", "sh", "-c", f"until [ -e {go} ]; do sleep 0.05; done; echo finished")
+        self.assertTrue(wait_for(lambda: "SLOT 1/1" in out()), out())
+        self.box(NO_MEMORY)
+        time.sleep(1)
+        Path(go).touch()
+        self.assertEqual(p.wait(timeout=30), 0, out())
+        self.assertIn("finished", out())
+
+    def test_a_reading_that_fails_or_makes_no_sense_is_as_before_plus_one_line(self):
+        memory, load = "free memory can't be read, going on without that check", "the load can't be read, going on without that check"
+        for bad, lines in (("{not json", [memory, load]), (dict(ROOM, free_gb="x"), [memory]), (dict(ROOM, free_gb=-1), [memory]),
+                           (dict(ROOM, free_gb=500), [memory]), ('{"free_gb": NaN, "total_gb": 128, "load": Infinity}', [memory, load]),
+                           (dict(ROOM, total_gb=None), [memory]), (dict(ROOM, load=None), [load])):
+            with self.subTest(bad=bad):
+                self.box(bad)
+                p = self.slot("run", "--wait", "0", "--", "echo", "ran")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("ran", p.stdout)
+                self.assertEqual(p.stderr.splitlines(), ["test-slot: " + x for x in lines])
+        self.box(dict(NO_CPU, free_gb=None))
+        self.assertEqual(self.slot("take", "--holder", "a").returncode, 3, "one bad number doesn't switch the other check off")
+
+    def test_the_limits_and_the_way_back(self):
+        slot = load_slot()
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
+        for total, cores, free, load in ((128, 18, 20.48, 36), (8, 4, 1.28, 8), (4, 2, 1, 4), (512, 64, 24, 128)):
+            with self.subTest(total=total), mock.patch.dict(os.environ, clean, clear=True), \
+                    mock.patch.object(slot, "read_box", lambda: {"free_gb": total / 2, "total_gb": total, "load": 0, "cores": cores}):
+                b = slot.look_at_box()
+                self.assertAlmostEqual(b["min_free_gb"], free)
+                self.assertEqual((b["max_load"], b["memory"], b["load"]), (load, "", ""))
+        for full, extra, rc in ((NO_MEMORY, {"FLEET_TEST_MIN_FREE_GB": "4"}, 0), (NO_MEMORY, {"FLEET_TEST_MIN_FREE_GB": "0"}, 0),
+                                (ROOM, {"FLEET_TEST_MIN_FREE_GB": "70"}, 3), (NO_CPU, {"FLEET_TEST_MAX_LOAD": "90"}, 0),
+                                (NO_CPU, {"FLEET_TEST_MAX_LOAD": "0"}, 0), (ROOM, {"FLEET_TEST_MAX_LOAD": "2"}, 3),
+                                (dict(NO_MEMORY, load=80), {"FLEET_TEST_BOX_CHECK": "off"}, 0),
+                                (NO_MEMORY, {"FLEET_TEST_MIN_FREE_GB": "lots"}, 3)):
+            with self.subTest(extra=extra):
+                self.box(full)
+                p = self.slot("run", "--wait", "0", "--", "true", **extra)
+                self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+        self.assertIn("FLEET_TEST_MIN_FREE_GB='lots' is not a number of 0 or more, using the default", p.stderr)
+
+    def test_a_second_slot_comes_two_seconds_after_the_first(self):
+        me, t0 = str(os.getpid()), time.monotonic()
+        self.assertEqual(self.slot("take", "--holder", "a", "--pid", me, "--slots", "2").returncode, 0)
+        p = self.slot("take", "--holder", "b", "--pid", me, "--slots", "2")  # no --wait, and still no BUSY
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        started = sorted(r["started"] for r in self.held().values())
+        self.assertGreaterEqual(started[1] - started[0], 2)
+        self.assertLess(time.monotonic() - t0, 30)
+
+    def test_waiters_keep_their_order_on_a_full_box(self):
+        self.box(NO_MEMORY)
+        order = os.path.join(self.tmp, "order")
+        runs = []
+        for who in ("first", "second"):
+            p, out = self.start(who, SLOT, "run", "--holder", who, "--wait", "60", "--", "sh", "-c", f"echo {who} >> {order}")
+            self.assertTrue(wait_for(lambda: "waiting for room" in out()), out())
+            runs.append(p)
+        self.box(ROOM)
+        self.assertEqual([p.wait(timeout=60) for p in runs], [0, 0])
+        self.assertEqual(Path(order).read_text().split(), ["first", "second"])
+
+    def test_status_shows_the_box(self):
+        self.box(NO_MEMORY)
+        self.assertIn("box: full, 5.0 GB of memory free (limit 20.5 GB), load 3.0 (limit 36)", self.slot("status").stdout)
+        self.assertEqual(json.loads(self.slot("status", "--json").stdout)["box"]["free_gb"], 5)
+        self.assertIn("box: not checked", self.slot("status", FLEET_TEST_BOX_CHECK="off").stdout)
+
+    def test_file_cache_counts_as_free_on_macos(self):
+        slot = load_slot()
+        text = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:    65536.\nPages active:   900000.\n"
+                "Pages inactive:   800000.\nPages speculative:   1000.\nFile-backed pages:   131072.\nAnonymous pages:   99.\n")
+        done = subprocess.CompletedProcess([], 0, stdout=text)
+        real = open
+
+        def no_proc(path, *a, **k):
+            if path == "/proc/meminfo":
+                raise FileNotFoundError(path)
+            return real(path, *a, **k)
+        with mock.patch.object(slot, "open", no_proc, create=True), mock.patch.object(slot.subprocess, "run", return_value=done):
+            self.assertEqual(slot.avail_mem_gb(), 3.0)
+            done.stdout = "Pages free: 1."
+            self.assertIsNone(slot.avail_mem_gb())
+
+    def test_memavailable_on_linux(self):
+        slot = load_slot()
+        text = io.StringIO("MemTotal:  16000000 kB\nMemFree:  100 kB\nMemAvailable:  3145728 kB\n")
+        with mock.patch.object(slot, "open", return_value=text, create=True):
+            self.assertEqual(slot.avail_mem_gb(), 3.0)
+
+    def test_this_box_can_be_read(self):
+        slot = load_slot()
+        with mock.patch.dict(os.environ):
+            os.environ.pop("FLEET_TEST_BOX_READING", None)
+            r = slot.read_box()
+        self.assertTrue(0 < r["free_gb"] < r["total_gb"], r)
+        self.assertGreaterEqual(r["load"], 0)
+
+
+class RunAll(Case):
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, HERE)
+        self.addCleanup(sys.path.remove, HERE)
+        import run_all
+        self.run_all = run_all
+
+    def test_short_memory_means_one_at_a_time_never_none(self):
+        low = ["5 GB free"]
+        w = self.run_all.Width(8, cores=18, load=lambda: 3, short=lambda: low[0])
+        self.assertEqual((w.allowed(), w.quiet(1), w.why), (1, False, "5 GB free"))
+        low[0] = ""
+        self.assertEqual((w.allowed(), w.quiet(8)), (8, True))
+
+    def test_narrow_and_named_runs_look_at_the_memory_too(self):
+        with mock.patch.dict(os.environ, FLEET_TEST_BOX_READING=self.reading, FLEET_TEST_BOX_CHECK=""):
+            os.environ.pop("GITHUB_ACTIONS", None)
+            self.box(NO_MEMORY)
+            self.assertEqual([self.run_all.load_width(n).allowed() for n in (2, 4, 8)], [1, 1, 1])
+            self.assertIsNone(self.run_all.load_width(1))
+            self.box(NO_CPU)
+            with mock.patch.object(os, "getloadavg", lambda: (80, 80, 80)):
+                self.assertEqual([self.run_all.load_width(n).allowed() for n in (2, 4, 8)], [2, 4, 4], "the load keeps its own floor")
+            os.environ["FLEET_TEST_BOX_CHECK"] = "off"
+            self.box(NO_MEMORY)
+            self.assertIsNone(self.run_all.load_width(4))
+            self.assertEqual(self.run_all.load_width(8).short(), "")
+
+    def test_a_named_run_goes_on_one_by_one_and_widens_when_memory_comes_back(self):
+        root = Path(self.tmp, "kit")
+        for d in ("test", "bin", "lib", "up"):
+            (root / d).mkdir(parents=True)
+        shutil.copy(SLOT, root / "bin")
+        shutil.copy(os.path.join(ROOT, "lib", "fleet_state_guard.py"), root / "lib")
+        shutil.copy(os.path.join(HERE, "run_all.py"), root / "test")
+        names = [f"test_p{i}.sh" for i in range(6)]
+        for i, n in enumerate(names):
+            (root / "test" / n).write_text(f'touch "$UP/{i}"\nuntil [ -e "$UP/go" ] || [ -e "$UP/go{i}" ]; do [ "$SECONDS" -lt 60 ] || '
+                                           f'exit 1; sleep 0.05; done\nrm "$UP/{i}"\n')
+        up = lambda: sorted(p.name for p in (root / "up").iterdir() if p.name.isdigit())  # noqa: E731
+        p, out = self.start("named", SLOT, "run", "--", sys.executable, str(root / "test" / "run_all.py"), "-j", "3",
+                            "-o", str(root / "out"), *names, UP=str(root / "up"), FLEET_TEST_MAX_LOAD="0")
+        self.addCleanup((root / "up" / "go").touch)
+        self.assertTrue(wait_for(lambda: len(up()) == min(3, os.cpu_count())), out())
+        self.box(NO_MEMORY)
+        time.sleep(1.2)  # the cache of a second
+        first = up()
+        for i in first:
+            (root / "up" / ("go" + i)).touch()
+        self.assertTrue(wait_for(lambda: len(up()) == 1 and up()[0] not in first), out())
+        time.sleep(1)
+        self.assertEqual(len(up()), 1, "one goes on, a second one waits")
+        self.box(ROOM)
+        self.assertTrue(wait_for(lambda: len(up()) == min(3, os.cpu_count())), out())
+        (root / "up" / "go").touch()
+        self.assertEqual(p.wait(timeout=60), 0, out())
+        self.assertIn("run_all: 1 at once now (5.0 GB of memory free, the limit is 20.5 GB)", out())
+
+
+class Gate(Case):
+    LEG = """#!/bin/bash
+printf '%s' "$FLEET_TEST_BOX_CHECK" > "$STUB_OUT/LEG.check"
+: > "$STUB_OUT/LEG.started"
+i=0; while [ ! -e "$STUB_OUT/go" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
+"$STUB_PY" "$STUB_SLOT" run --holder leg-LEG --slots 9 --wait 0 -- true || exit 1
+echo "GATE-LEG LEG PASS $1 1s"
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.repo, self.out = os.path.join(self.tmp, "repo"), os.path.join(self.tmp, "out")
+        os.makedirs(self.repo)
+        os.makedirs(self.out)
+        Path(self.repo, "README").write_text("scratch\n")
+        for args in (["init", "-q", "-b", "main"], ["add", "README"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "one"]):
+            subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True)
+        self.legs = {"STUB_OUT": self.out, "STUB_PY": sys.executable, "STUB_SLOT": SLOT}
+        for leg in ("mac", "linux"):
+            p = Path(self.tmp, leg + ".sh")
+            p.write_text(self.LEG.replace("LEG.", leg + ".").replace("leg-LEG", "leg-" + leg).replace("GATE-LEG LEG", "GATE-LEG " + leg))
+            p.chmod(0o755)
+            self.legs[f"FLEET_RELEASE_GATE_{leg.upper()}_LEG"] = str(p)
+
+    def started(self, leg):
+        return os.path.exists(os.path.join(self.out, leg + ".started"))
+
+    def test_a_running_gate_is_neither_stopped_nor_held_up(self):
+        p, out = self.start("gate", GATE, "run", cwd=self.repo, **self.legs)
+        self.assertTrue(wait_for(lambda: self.started("mac") and self.started("linux")), out())
+        self.box(dict(NO_MEMORY, load=200))
+        time.sleep(1.5)
+        self.assertIsNone(p.poll(), out())
+        Path(self.out, "go").touch()  # each leg now takes a slot of its own on the full box, without any wait
+        self.assertEqual(p.wait(timeout=60), 0, out())
+        self.assertRegex(out(), r"(?m)^GATE PASS ")
+        self.assertEqual([Path(self.out, leg + ".check").read_text() for leg in ("mac", "linux")], ["off", "off"])
+
+    def test_a_gate_that_has_not_started_waits_for_room_and_goes_first(self):
+        self.box(NO_MEMORY)
+        Path(self.out, "go").touch()
+        p, out = self.start("gate", GATE, "run", cwd=self.repo, **self.legs)
+        self.assertTrue(wait_for(lambda: "waiting for room on this box: 5.0 GB" in out()), out())
+        self.assertFalse(self.started("mac"))
+        late, late_out = self.start("late", SLOT, "run", "--holder", "late", "--wait", "90", "--", "true")
+        self.assertTrue(wait_for(lambda: "waiting for room" in late_out()), late_out())
+        self.box(ROOM)
+        self.assertEqual(p.wait(timeout=90), 0, out())
+        self.assertEqual(late.wait(timeout=90), 0, late_out())
+        self.assertLess(os.path.getmtime(os.path.join(self.out, "mac.started")), os.path.getmtime(os.path.join(self.tmp, "late.out")))
+
+    def test_a_gate_that_gets_no_room_says_so(self):
+        self.box(NO_MEMORY)
+        p, out = self.start("gate", GATE, "run", "--timeout", "2", cwd=self.repo, **self.legs)
+        self.assertNotEqual(p.wait(timeout=60), 0, out())
+        self.assertIn("test-slot: BUSY: the box is full: 5.0 GB of memory free, the limit is 20.5 GB", out())
+        self.assertFalse(self.started("mac"))
+
+
+class RunMany(Case):
+    # touches up/<name>, lives until up/go or up/go<name>, and notes how many lived at once
+    WORK = """import os, sys, time
+up, me = sys.argv[1], sys.argv[2]
+open(os.path.join(up, "on-" + me), "w").close()
+with open(os.path.join(up, "log"), "a") as f:
+    f.write("%s %s %f\\n" % (me, os.environ.get("FLEET_TEST_SLOT_JOBS"), time.time()))
+end = time.time() + 60
+while time.time() < end and not any(os.path.exists(os.path.join(up, n)) for n in ("go", "go" + me)):
+    time.sleep(0.02)
+os.remove(os.path.join(up, "on-" + me))
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.up = os.path.join(self.tmp, "up")
+        os.makedirs(self.up)
+        self.work = os.path.join(self.tmp, "work.py")
+        Path(self.work).write_text(self.WORK)
+        self.out = os.path.join(self.tmp, "results")
+        self.addCleanup(self.go)
+
+    def go(self, which=""):
+        Path(self.up, "go" + which).touch()
+
+    def live(self):
+        return sorted(n[3:] for n in os.listdir(self.up) if n.startswith("on-"))
+
+    def started(self):
+        log = Path(self.up, "log")
+        return [l.split() for l in log.read_text().splitlines()] if log.exists() else []
+
+    def list(self, *lines):
+        Path(self.tmp, "list").write_text("\n".join(lines) + "\n")
+        return os.path.join(self.tmp, "list")
+
+    def workers(self, n):
+        return self.list(*(f"{sys.executable} {self.work} {self.up} w{i}" for i in range(n)))
+
+    def many(self, *args, outer=(), **extra):
+        """run-many inside a slot of 8, whatever the cores of this box."""
+        d = os.path.join(self.state, "test-slots")
+        os.makedirs(d, exist_ok=True)
+        now = time.time()
+        Path(d, "slot-1.json").write_text(json.dumps({"holder": "me", "pid": os.getpid(), "ttl": 600, "started": now,
+                                                      "renewed": now, "note": "", "jobs": 8, "slots": 1}))
+        return ["run-many", "--holder", "me", "--out", self.out, *args], dict(
+            {"FLEET_TEST_SLOT": "1", "FLEET_TEST_SLOT_JOBS": "8"}, **extra)
+
+    def begin(self, name, *args, **extra):
+        argv, env = self.many(*args, **extra)
+        return self.start(name, SLOT, *argv, **env)
+
+    def finish(self, *args, stdin="", **extra):
+        argv, env = self.many(*args, **extra)
+        return self.slot(*argv, stdin=stdin, **env)
+
+    def most_at_once(self, p, out):
+        most = 0
+        while p.poll() is None:
+            live = self.live()
+            most = max(most, len(live))
+            if live:
+                self.go(live[0])
+            time.sleep(0.02)
+        self.assertEqual(p.returncode, 0, out())
+        return most
+
+    def test_never_more_than_j_nor_the_share(self):
+        for name, args, extra, want, share in (("j", ["-j", "3"], {}, 3, "2"), ("share", ["-j", "20"], {"FLEET_TEST_SLOT_JOBS": "2"}, 2, "1")):
+            with self.subTest(name):
+                shutil.rmtree(self.out, True)
+                shutil.rmtree(self.up)
+                os.makedirs(self.up)
+                p, out = self.begin(name, *args, self.workers(9), **extra)
+                self.assertTrue(wait_for(lambda: len(self.live()) == want), out())
+                time.sleep(0.5)
+                self.assertEqual(self.most_at_once(p, out), want)
+                self.assertEqual({j for _, j, _ in self.started()}, {share}, "what one command may run itself")
+                self.assertIn("run-many: PASS 9/9 passed, 0 failed, 0 timed out", out())
+
+    def test_it_takes_one_slot_and_frees_it(self):
+        p, out = self.start("own", SLOT, "run-many", "--holder", "x", "--out", self.out, self.workers(2))
+        self.assertTrue(wait_for(self.live), out())
+        self.assertEqual([r["holder"] for r in self.held().values()], ["x"])
+        self.go()
+        self.assertEqual(p.wait(timeout=30), 0, out())
+        self.assertEqual(self.held(), {})
+        self.box(NO_MEMORY)
+        p = self.slot("run-many", "--wait", "1", self.workers(2))
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertIn("test-slot run-many: BUSY: the box is full: 5.0 GB", p.stdout)
+
+    def test_a_full_box_runs_one_at_a_time_and_a_freed_one_more(self):
+        self.box(NO_MEMORY)
+        p, out = self.begin("full", "-j", "3", self.workers(6))
+        for _ in range(2):
+            self.assertTrue(wait_for(lambda: len(self.live()) == 1), out())
+            time.sleep(1.2)
+            self.assertEqual(len(self.live()), 1, out())
+            n, me = len(self.started()), self.live()[0]
+            self.go(me)
+            self.assertTrue(wait_for(lambda: len(self.started()) == n + 1), "one always goes on")
+        self.assertIn("run-many: the box is full: 5.0 GB of memory free, the limit is 20.5 GB. No new command starts while "
+                      "one runs (1 running, 5 to go)", out())
+        self.box(ROOM)
+        self.assertTrue(wait_for(lambda: len(self.live()) == 3), out())
+        self.go()
+        self.assertEqual(p.wait(timeout=30), 0, out())
+
+    def test_four_start_at_once_and_each_wider_step_waits_two_seconds(self):
+        p, out = self.begin("ramp", "-j", "6", self.workers(7))
+        self.assertTrue(wait_for(lambda: len(self.live()) == 6), out())
+        at = [float(t) for _, _, t in self.started()]
+        self.assertLess(at[3] - at[0], 1.9)
+        self.assertGreater(at[4] - at[3], 1.5)
+        self.assertGreater(at[5] - at[4], 1.5)
+        t0 = time.time()
+        self.go(self.live()[0])
+        self.assertTrue(wait_for(lambda: len(self.started()) == 7), out())
+        self.assertLess(time.time() - t0, 1.5, "one that takes a finished one's place waits for nothing")
+        self.go()
+        self.assertEqual(p.wait(timeout=30), 0, out())
+
+    def test_its_own_fresh_starts_count_as_load(self):
+        self.box(dict(ROOM, load=33.5))  # the limit is 36, and the average shows nothing of what starts now
+        p, out = self.begin("fresh", "-j", "6", self.workers(6))
+        self.assertTrue(wait_for(lambda: "the box is full: load" in out()), out())
+        self.assertIn("(3 running, 3 to go)", out())
+        self.box(ROOM)
+        self.go()
+        self.assertEqual(p.wait(timeout=60), 0, out())
+
+    def test_words_arrive_as_written_and_no_shell_runs_them(self):
+        show = os.path.join(self.tmp, "show.py")
+        Path(show).write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        p = self.finish("-", stdin=f"# a comment\n\n{sys.executable} {show} 'a b' \"c; d\" e\\ f '$HOME' '*' x=1 a#b é\n"
+                        f"  sh -c 'echo one | tr a-z A-Z; exit 0'\n")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        logs = [Path(self.out, n).read_text() for n in sorted(os.listdir(self.out)) if n.endswith(".log")]
+        self.assertEqual(json.loads(logs[0]), ["a b", "c; d", "e f", "$HOME", "*", "x=1", "a#b", "é"])
+        self.assertEqual(logs[1], "ONE\n")
+        self.assertRegex(p.stdout, r"(?m)^PASS    line 3 \(rc=0, [\d.]+s\): ")
+
+    def test_what_only_a_shell_understands_is_refused_before_anything_starts(self):
+        ran = os.path.join(self.tmp, "ran")
+        for bad in ("echo $HOME", 'echo "$HOME"', "echo `id`", "echo a | cat", "echo a; echo b", "echo a && echo b", "echo a > f",
+                    "cat < f", "(echo a)", "ls *.py", "ls a?", "~/bin/x", "echo ~/x", "A=1 echo a", "echo a # note", "echo 'open",
+                    'echo "\\$HOME"'):
+            with self.subTest(bad):
+                p = self.finish("-", stdin=f"touch {ran}\n{bad}\n")
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertIn("run-many: line 2: ", p.stdout)
+                self.assertFalse(os.path.exists(ran))
+        self.assertEqual(self.finish("-", stdin="# nothing\n").returncode, 2)
+        self.assertEqual(self.finish(os.path.join(self.tmp, "gone")).returncode, 2)
+
+    def test_verdicts_and_a_rerun_that_skips_what_is_finished(self):
+        count = os.path.join(self.tmp, "count")
+        lines = [f"sh -c 'echo {n} >> {count}; {cmd}'" for n, cmd in (("good", "exit 0"), ("bad", "exit 7"), ("twin", "true"), ("twin", "true"))]
+        p = self.finish("-j", "1", self.list(*lines, "no-such-command-here x"))
+        self.assertEqual(p.returncode, 1, p.stdout)
+        for want in (r"^PASS    line 1 \(rc=0", r"^FAIL    line 2 \(rc=7", r"^PASS    line 3 ", r"^PASS    line 4 ", r"^FAIL    line 5 \(rc=127",
+                     r"^run-many: FAIL 3/5 passed, 2 failed, 0 timed out"):
+            self.assertRegex(p.stdout, "(?m)" + want)
+        runs = lambda: Path(count).read_text().split()  # noqa: E731
+        self.assertEqual(runs(), ["good", "bad", "twin", "twin"])
+        p = self.finish(self.list("no-such-command-here x", *reversed(lines), f"sh -c 'echo new >> {count}'"))  # moved and one more
+        self.assertEqual(p.returncode, 1, "an earlier failure still counts\n" + p.stdout)
+        self.assertEqual(runs()[4:], ["new"])
+        self.assertRegex(p.stdout, r"(?m)^FAIL    line 4 \(rc=7, [\d.]+s, from the earlier run\)")
+        self.assertIn("5 from the earlier run", p.stdout)
+        p = self.finish("--failed-too", self.list(*lines))
+        self.assertEqual(runs()[5:], ["bad"], p.stdout)
+
+    def test_a_time_limit_stops_the_whole_group_and_nothing_else(self):
+        bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True)
+        self.addCleanup(bystander.wait)
+        self.addCleanup(bystander.kill)
+        pids = os.path.join(self.tmp, "pids")
+        stubborn = f"sh -c 'trap \"\" TERM; (trap \"\" TERM; echo $(exec sh -c \"echo \\$PPID\") >> {pids}; while :; do sleep 0.1; done) & echo $$ >> {pids}; while :; do sleep 0.1; done'"
+        left = f"sh -c 'sleep 300 & echo $! >> {pids}'"
+        p = self.finish("--timeout", "2", "--grace", "1", "-j", "3", self.list(stubborn, left, "sh -c 'sleep 3; true'", "true"))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"(?m)^TIMEOUT line 1 \(rc=-9")
+        self.assertRegex(p.stdout, r"(?m)^PASS    line 2 ")
+        self.assertRegex(p.stdout, r"(?m)^TIMEOUT line 3 ")
+        self.assertIn("run-many: FAIL 2/4 passed, 0 failed, 2 timed out", p.stdout)
+        got = Path(pids).read_text().split()
+        self.assertEqual(len(got), 3)
+        self.assertEqual([x for x in got if alive(x)], [])
+        self.assertIsNone(bystander.poll())
+
+    def test_a_stop_ends_its_own_children_and_the_rerun_does_the_rest(self):
+        bystander = subprocess.Popen([sys.executable, self.work, self.up, "other"])
+        self.addCleanup(bystander.wait)
+        argv = ["run-many", "--holder", "x", "-j", "2", "--out", self.out, self.workers(5)]
+        p, out = self.start("stop", SLOT, *argv)
+        want = min(2, os.cpu_count())
+        self.assertTrue(wait_for(lambda: len(self.live()) == want + 1), out())
+        self.go("w0")
+        self.assertTrue(wait_for(lambda: "PASS    line 1" in out() and len(self.live()) == want + 1), out())
+        kids = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
+        self.assertEqual(len(kids), want)
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=30), 143, out())
+        self.assertEqual([k for k in kids if alive(k)], [])
+        self.assertIsNone(bystander.poll())
+        self.assertEqual(self.held(), {})
+        self.assertEqual(out().count("STOPPED line"), want, out())
+        self.assertIn("4 not finished", out())
+        self.assertIn(f"--out {self.out} runs what is not finished", out())
+        self.go()
+        again = self.slot(*argv)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual([who for who, _, _ in self.started()].count("w0"), 1)
+        self.assertIn("run-many: PASS 5/5 passed, 0 failed, 0 timed out, 1 from the earlier run", again.stdout)
+
+    def test_one_folder_serves_one_run_and_damage_is_said(self):
+        p, out = self.begin("a", self.workers(1))
+        self.assertTrue(wait_for(self.live), out())
+        second = self.finish(self.workers(1))
+        self.assertEqual(second.returncode, 2, second.stdout)
+        self.assertIn("another run-many works in", second.stdout)
+        self.go()
+        self.assertEqual(p.wait(timeout=30), 0, out())
+        for bad in ("{", "[]", "{}", '{"x": 1}', '{"x": {"verdict": "?", "rc": 0, "secs": 1, "log": "x"}}'):
+            with self.subTest(bad):
+                Path(self.out, "results.json").write_text(bad)
+                p2 = self.finish(self.workers(1))
+                self.assertEqual(p2.returncode, 2, p2.stdout + p2.stderr)
+                self.assertIn("is damaged", p2.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

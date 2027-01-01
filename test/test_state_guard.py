@@ -93,7 +93,7 @@ class Base(unittest.TestCase):
         keep = {k: v for k, v in os.environ.items()
                 if k in ("PATH", "LANG", "LC_ALL", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "FLEET_ROLES_FILE")}
         no_host_tick(keep, self.tmp)  # the tick here is refused; if it ever were not, it reads nothing of the host
-        keep.update(HOME=self.home, FLEET_LOGIN_HOME=self.home, FLEET_SCHEDULE_SPAWN="0", FLEET_UI_PAGES="off",
+        keep.update(HOME=self.home, FLEET_LOGIN_HOME=self.home, FLEET_SCHEDULE_SPAWN="0", FLEET_UI_PAGES="off", FLEET_TEST_BOX_CHECK="off",
                     FLEET_TMUX_SOCKET="fleet-state-guard-none", TMUX_TMPDIR=self.tmp, PYTHONDONTWRITEBYTECODE="1")
         keep.update(more)
         return {k: v for k, v in keep.items() if v is not None}

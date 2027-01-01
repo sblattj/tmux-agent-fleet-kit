@@ -11,6 +11,13 @@ A worker's role text (`roles/worker.md`) and the fleet rules hold the rules. Thi
 - `Added:` counts over the `Left out here` line you read first. Still not there after a try: tell ROUTE.
 - A skill listed without a description is there: load it by name. One a rule names that isn't listed: read its SKILL.md.
 
+## Many test commands side by side
+
+- `fleet test-slot run-many -j 4 --out DIR LIST` runs the commands in LIST, one per line, inside one test slot: no more at once than the box has room for, a log, a time limit and a verdict each. No shell reads the list; for a pipe or a variable write `sh -c '...'`.
+- The same command again skips what is finished. After a change to the code take a new DIR.
+- `run_all.py` and `fleet release-gate` take their slot themselves. A script that starts tests on its own is not seen by other runs.
+- A `BUSY: the box is full` or a long wait says what is short; `fleet test-slot status` shows it. Wait, or do other work.
+
 ## Waking a hidden tab
 
 - `fleet browse wake-tab` wakes the page quietly; only if the page still says hidden does it come to the front, for at most 5 seconds, once nobody has typed for 2 seconds, and then the human's tab and app come back.

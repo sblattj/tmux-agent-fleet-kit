@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Test runs wait while the box is full (fixes #1232). A new test slot is given only with 16% of the memory free (at least 1 GB, at most 24 GB) and a one-minute load under 2 per core. Until then `fleet test-slot run`, `take --wait`, `run_all.py` and a release gate that has not started wait their turn, say what for, and end with a plain BUSY when their time is up. What already runs goes on; while memory is short `run_all.py` runs one test at a time. A test command started in any other way is not seen.
+  - `FLEET_TEST_MIN_FREE_GB` and `FLEET_TEST_MAX_LOAD` change the limits, `0` switches one off, and `FLEET_TEST_BOX_CHECK=off` brings the old behaviour back. `fleet test-slot status` shows both.
+- `fleet test-slot run-many FILE` runs a list of commands side by side inside one test slot: a limit on how many at once, a log, a time limit and a verdict for each, a stop that ends only its own, and a rerun that skips what is finished.
+
 ### Fixed
 
 - Two test files failed in every run from 31 December 2026 on: their made-up calls had expired. A third, the browser tab tests, would have failed the same way from 15 January 2027 (fixes #1226). The tests only; the kit itself is unchanged.

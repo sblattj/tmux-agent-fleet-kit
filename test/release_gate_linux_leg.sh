@@ -268,11 +268,13 @@ got=$(orb -m "$MACHINE" bash -c 'mkdir -p "$HOME/$1" && cd "$HOME/$1" && cat > u
 [ -n "$want" ] && [ "$got" = "$want" ] || fail "upload of the bundle did not arrive intact (want $want, got '$got')"
 say "uploaded $(wc -c < "$TMP/up.tar" | tr -d ' ') bytes into ~/$RUNREL"
 
-# 4. the suite, under env -i so no Mac variable (BROWSER, TERM_PROGRAM, ...) leaks in
+# 4. the suite, under env -i so no Mac variable (BROWSER, TERM_PROGRAM, ...) leaks in; its run_all takes slots in the
+#    machine, and a gate that runs waits for no room there (#1232)
 if [ -n "$TESTS" ]; then say "running the subset: $TESTS"; else say "running $PARTS part(s) at -j $JOBS, $CONC at a time"; fi
 # shellcheck disable=SC2086  # TESTS is a space-separated list of test file names
 waited "$TMP/inner.out" guest enter "$RUN" setpriv --reuid "$GUSER" --regid "$GGROUP" --init-groups \
   env -i HOME="$GHOME" USER="$GUSER" LOGNAME="$GUSER" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb \
+  FLEET_TEST_BOX_CHECK=off \
   bash -c 'cd "$HOME" && bash "$HOME/$1/inner.sh" "$@"; rc=$?; sleep 1; exit $rc' _ "$RUNREL" "$SHA" "$PARTS" "$JOBS" "$CONC" "$TIMEOUT" $TESTS < /dev/null
 inner_rc=$?
 cat "$TMP/inner.out" >> "$LOG"

@@ -7,7 +7,9 @@
 - -j N       files run at once (default: CPU count; never more than 8). On a shared Mac the run looks at the load
              again before each new test: load that other work makes takes it down to 4 at the least, and it goes back
              up when there is room. Its own tests and the release gate's Linux leg don't count as other work. A run of
-             the whole suite first waits up to 10 minutes for a quiet Mac, then starts anyway (issue #611).
+             the whole suite first waits up to 10 minutes for a quiet Mac, then starts anyway (issue #611). While the
+             box is short of memory (the limit fleet test-slot uses, issue #1232) one test runs at a time, whatever -j
+             is and for named files too.
 - -t SECS    per-file timeout (default 900; a file named in test/ci_caps.tsv gets the larger of -t and its own seconds,
              for a file that only waits out a slow box, #909). A file over it is stopped (TERM to its process group, then KILL) and
              counted as TIMEOUT. After every file, whatever is left of its group and every process whose argv or
@@ -272,6 +274,9 @@ def clean_env():
     # issue #1021: the installers, `fleet update` and `fleet ui` fetch the ready Fleet UI page from the GitHub release;
     # no test does that. test_ui_ready_page.py, which is about it, names a file:// place of its own.
     env["FLEET_UI_PAGES"] = "off"
+    # issue #1232: a test that takes slots of its own never waits for room on the real box. test_test_slot_box.py, which
+    # is about that wait, makes up its readings.
+    env["FLEET_TEST_BOX_CHECK"] = "off"
     return env
 
 
@@ -559,12 +564,14 @@ class Width:
     gate's other leg while it runs, are taken off the one-minute load average first. The load average trails what runs
     by about a minute, so what is taken off trails it the same way. Tests that mostly wait make less load than
     LOAD_PER_TEST and hide some of the other work, but not much: 8 at once needs load - 12 <= 10 on 18 cores, so 22 at
-    the most. load, clock and leg_up are parameters for tests."""
+    the most. load, clock and leg_up are parameters for tests. short() says why memory is short, for a run of any width."""
 
-    def __init__(self, ceiling, cores=None, load=None, clock=time.monotonic, leg_workers=0, leg_up=lambda: False):
+    def __init__(self, ceiling, cores=None, load=None, clock=time.monotonic, leg_workers=0, leg_up=lambda: False,
+                 short=lambda: ""):
         self.ceiling, self.cores, self.clock = ceiling, cores or os.cpu_count() or 1, clock
         self.load = load or (lambda: os.getloadavg()[0])
         self.leg_workers, self.leg_up = leg_workers, leg_up
+        self.short, self.low = short, ""  # why memory is short now, "" when it is not (#1232)
         self.running, self.leg = 0, 0  # now: this run's tests, the other leg's workers
         self.mine, self.legs = 0.0, 0.0  # each averaged the way the load average is
         self.at, self.leg_at = clock(), None
@@ -602,6 +609,10 @@ class Width:
 
     def allowed(self):
         self._look_for_leg()
+        self.low = self.short()
+        if self.low:  # unlike load, memory that runs out takes the whole box down: one test at a time, never none
+            self.why = self.low
+            return 1
         try:
             load = self.load()
         except (AttributeError, OSError):
@@ -617,7 +628,7 @@ class Width:
     def quiet(self, room):
         """Room for the full width, or other work on at most a third of the cores: on a Mac with 8 or 10 cores even
         an idle load leaves less than the full width, so waiting for that would never end."""
-        return room >= self.ceiling or self.other <= self.cores / 3
+        return not self.low and (room >= self.ceiling or self.other <= self.cores / 3)
 
 
 def wait_quiet(width, say, sleep=time.sleep, clock=time.monotonic):
@@ -640,12 +651,24 @@ def shares_the_machine():
     return os.environ.get("GITHUB_ACTIONS") != "true" and os.path.isfile(os.path.join(ROOT, "bin", "fleet-test-slot"))
 
 
+def memory_rule():
+    """#1232: the slot tool's look at free memory, or None when it is turned off (a release gate's own legs)."""
+    if os.environ.get("FLEET_TEST_BOX_CHECK", "").strip().lower() == "off":
+        return None
+    return runpy.run_path(os.path.join(ROOT, "bin", "fleet-test-slot")).get("memory_short")
+
+
 def load_width(ceiling, commit=""):
-    """-> the Width for this run, or None when it keeps its width: see shares_the_machine, or nothing above the floor."""
-    if ceiling <= LOAD_FLOOR or not shares_the_machine():
+    """-> the Width for this run, or None when it keeps its width: see shares_the_machine, or there is nothing to trim.
+    The load trims nothing at the floor or under it; short memory does."""
+    if ceiling <= 1 or not shares_the_machine():
+        return None
+    short = memory_rule()
+    if ceiling <= LOAD_FLOOR and not short:
         return None
     leg = os.environ.get("FLEET_TEST_SLOT_OTHER_LEG", "")
-    return Width(ceiling, leg_workers=int(leg) if leg.isdigit() else 0, leg_up=lambda: linux_leg_up(commit))
+    return Width(ceiling, leg_workers=int(leg) if leg.isdigit() else 0, leg_up=lambda: linux_leg_up(commit),
+                 short=short or (lambda: ""))
 
 
 def admit_parallel(jobs):

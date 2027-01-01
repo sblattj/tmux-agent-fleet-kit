@@ -190,6 +190,7 @@ def run(args):
     elif "inner.sh" in script:
         sha, tests = rest[1], rest[6:]
         log(f"inner m={machine} cgroup={entered} envi={'env -i' in script} setsid={'setsid -w' in script} args=" + " ".join(rest[1:]))
+        log(f"inner-box-check-off {'FLEET_TEST_BOX_CHECK=off' in sys.argv[sys.argv.index('env'):sys.argv.index('_')]}")
         if os.environ.get("FAKE_INNER_SLEEP"):
             time.sleep(float(os.environ["FAKE_INNER_SLEEP"]))
         heads = subprocess.run(["git", "bundle", "list-heads", os.path.join(run_dir, "kit.bundle")],

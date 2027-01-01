@@ -9,6 +9,8 @@ Dispatched as `fleet test-slot`.
     fleet test-slot status [--slots N] [--json]
     fleet test-slot run    [--slots N] [--holder H] [--wait SECS] [--lock NAME]... [--lock-any A,B,...] [--no-slot]
                            -- CMD [ARG...]
+    fleet test-slot run-many [-j J] [--out DIR] [--timeout SECS] [--failed-too] [--slots N] [--holder H] [--wait SECS]
+                           FILE|-
 
 Suite runs are isolated (run_all gives every test file its own TMPDIR and TMUX_TMPDIR and drops the calling fleet's
 FLEET_*, TMUX* and per-user config vars), so several can run at once; what they share is the box's cores and memory,
@@ -37,6 +39,27 @@ run     takes a slot (unless --no-slot) and every --lock for this process, runs 
         already set by a slot this process holds (its pid is an ancestor, as for a run inside a run or a release
         gate's legs, or its holder is this --holder) reuses slot K and leaves it held when CMD ends (issue #861), so a
         wrapped gate holds one slot; a free, stale or foreign K is ignored and a slot is taken as usual.
+run-many  runs the commands in FILE (- is stdin) side by side inside one slot (taken, or reused, as run does), issue
+        #1232. One command per line; blank lines and lines that start with # are skipped. A line is split into words with
+        quotes and backslashes, and no shell runs it: a sign only a shell understands ($ * ? | & ; < > ( ) ` outside
+        single quotes, a leading ~ or NAME=value) is refused with its line number before anything starts. For a shell,
+        write sh -c '...'. At most J run at once (default 8), never more than the slot's share, and while the box is
+        full no new one starts as long as one of them runs. The first 4 start at once; after that each one that makes the run
+        wider than it was waits 2 s, so the box is read with the last one in it. Each gets its share of the slot as FLEET_TEST_SLOT_JOBS, no
+        stdin, its own process group, a log in DIR, --timeout seconds (default 1800) and one line with its verdict:
+        PASS, FAIL or TIMEOUT. A stop (TERM, INT or HUP), a timeout and a command's end send TERM to that command's
+        group, then KILL, and touch nothing else. The same --out DIR again skips the commands that finished there and
+        still counts their verdicts; --failed-too runs the failed and timed-out ones again. Exit 0 when every command
+        passed, 1 when one did not, 2 for a bad list, 3 BUSY, 128+signal after a stop.
+
+A full box (issue #1232): a new slot is given only while the box has room, looked at before every try. Full means free
+memory (file cache counts as free) under FLEET_TEST_MIN_FREE_GB, default 16% of the box's memory but at least 1 and
+at most 24 GB, or a one-minute load of FLEET_TEST_MAX_LOAD or more, default 2 per core; 0 turns one off. take, run and
+run-many then wait like they do for a slot, keep their place, and end with `BUSY: the box is full: ...`, exit 3. A slot
+already held, a run inside one and locks are never checked. A number that can't be read is not checked, and one line says
+so. What has just started shows in no reading yet, so a second slot is given at least 2 s after
+the last one. Only what goes through these commands waits: a test command started in any other way is not seen, apart
+from the memory and load it uses. FLEET_TEST_BOX_CHECK=off turns all of it off; a release gate sets that for its legs, so one that runs is not held up.
 
 N is --slots, else FLEET_TEST_SLOTS, else sized to the box: min(cores / 12 on macOS or cores / 4 elsewhere, available memory GB / 4), at least 1,
 computed when a slot is taken (held slots stay held when it shrinks). The holder defaults to FLEET_NAME, else
@@ -58,12 +81,17 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
+import math
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
@@ -73,6 +101,10 @@ DEFAULT_TTL = 7200
 MAX_JOBS = 16
 STALL_SECS = 60  # a waiter polls every 0.5 s; one silent this long is passed over, and keeps its place
 FORGET_SECS = 86400  # a ticket nobody touched for a day: its pid now belongs to another process
+MIN_FREE_SHARE, MIN_FREE_GB = 0.16, (1.0, 24.0)  # stop adding well before the system starts to squeeze; the bounds are for tiny and huge boxes
+LOAD_PER_CORE = 2  # twice as much to run as there are cores; fleet resume waits at the same point
+START_GAP, START_AT_ONCE = 2.0, 4  # what just started shows in no reading yet, so leave a gap after the first few
+MANY_JOBS, MANY_TIMEOUT, MANY_GRACE = 8, 1800, 25  # run_all stops its own test files within 20 s of a TERM
 LOCK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 
 
@@ -89,7 +121,7 @@ def cores():
 
 
 def avail_mem_gb():
-    """Available memory in GB (Linux MemAvailable; macOS free + inactive + speculative pages), or None."""
+    """Available memory in GB (Linux MemAvailable; macOS free pages and file cache), or None."""
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -101,13 +133,128 @@ def avail_mem_gb():
         out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
-    m = re.search(r"page size of (\d+) bytes", out)
-    page = int(m.group(1)) if m else 4096
-    pages = 0
-    for key in ("Pages free", "Pages inactive", "Pages speculative"):
-        m = re.search(re.escape(key) + r":\s+(\d+)", out)
-        pages += int(m.group(1)) if m else 0
-    return pages * page / (1024 ** 3) if pages else None
+    page = re.search(r"page size of (\d+) bytes", out)
+    # "File-backed pages" holds the speculative ones too. Inactive pages are no measure: many are a program's own memory.
+    free, cache = (re.search(key + r":\s+(\d+)", out) for key in ("Pages free", "File-backed pages"))
+    if not (page and free and cache):
+        return None
+    return (int(free.group(1)) + int(cache.group(1))) * int(page.group(1)) / (1024 ** 3)
+
+
+def total_mem_gb():
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1024 ** 3)
+    except (OSError, ValueError):
+        return None
+
+
+TOLD = set()
+
+
+def tell_once(text):
+    if text not in TOLD:
+        TOLD.add(text)
+        print(f"test-slot: {text}", file=sys.stderr, flush=True)
+
+
+def number(x):
+    """-> x as a float when it is a usable amount, else None."""
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) and x >= 0 else None
+
+
+def limit(name, default):
+    """-> the limit an environment variable sets, else the default; a value that is no number is said and not used."""
+    text = os.environ.get(name, "").strip()
+    if text and number(text) is None:
+        tell_once(f"{name}={text!r} is not a number of 0 or more, using the default")
+    return default if number(text) is None else number(text)
+
+
+def read_box():
+    """-> {free_gb, total_gb, load, cores}, None for what can't be read. FLEET_TEST_BOX_READING names a JSON file that
+    holds them instead (the tests' made-up boxes)."""
+    fake = os.environ.get("FLEET_TEST_BOX_READING")
+    if fake:
+        r = read(fake) or {}
+        return {k: number(r.get(k)) for k in ("free_gb", "total_gb", "load", "cores")}
+    try:
+        load = os.getloadavg()[0]
+    except (AttributeError, OSError):
+        load = None
+    return {"free_gb": number(avail_mem_gb()), "total_gb": number(total_mem_gb()), "load": number(load), "cores": cores()}
+
+
+BOX = {}
+BOX_LOCK = threading.Lock()
+
+
+def box():
+    """-> the box's numbers and limits, with memory and load each "" or why there is no room. Read at most once a
+    second: run_all asks before every test, from every worker."""
+    with BOX_LOCK:
+        if not BOX or not 0 <= time.monotonic() - BOX["at"] < 1:
+            BOX.clear()
+            BOX.update(look_at_box(), at=time.monotonic())
+        return dict(BOX)
+
+
+def check_off():
+    return os.environ.get("FLEET_TEST_BOX_CHECK", "").strip().lower() == "off"
+
+
+def look_at_box():
+    if check_off():
+        return {"off": True, "memory": "", "load": ""}
+    r = read_box()
+    free, total, load = r["free_gb"], r["total_gb"], r["load"]
+    share = min(max(total * MIN_FREE_SHARE, MIN_FREE_GB[0]), MIN_FREE_GB[1]) if total else None
+    min_free = limit("FLEET_TEST_MIN_FREE_GB", share)
+    max_load = limit("FLEET_TEST_MAX_LOAD", LOAD_PER_CORE * (r["cores"] or cores()))
+    out = {"off": False, "free_gb": free, "total_gb": total, "load1": load, "min_free_gb": min_free, "max_load": max_load,
+           "memory": "", "load": ""}
+    if min_free != 0:
+        if free is None or min_free is None or (total and free > total):
+            tell_once("free memory can't be read, going on without that check")
+        elif free < min_free:
+            out["memory"] = f"{free:.1f} GB of memory free, the limit is {min_free:.1f} GB"
+    if max_load != 0:
+        if load is None:
+            tell_once("the load can't be read, going on without that check")
+        else:
+            out["load"] = load_text(load, max_load)
+    return out
+
+
+def load_text(load, most):
+    return f"load {load:.1f}, the limit is {most:g}" if load >= most else ""
+
+
+def box_full(fresh=0.0):
+    """-> why nothing new should start on this box now, "" when there is room. fresh is load the caller has started and
+    the one-minute average does not show yet. Never call it under the mutex: a slow vm_stat would hold up every other
+    caller."""
+    b = box()
+    load = b["load"]
+    if fresh and b.get("load1") is not None and b["max_load"]:
+        load = load_text(b["load1"] + fresh, b["max_load"])
+    return "; ".join(x for x in (b["memory"], load) if x)
+
+
+def slot_gap(n, held):
+    """-> seconds until the next slot may be given: START_GAP after the last one still held, else 0."""
+    if check_off():
+        return 0.0
+    ages = [now() - float(r.get("started") or 0) for k, r in held.items() if k <= n and not stale_reason(r)]
+    return max([START_GAP - a for a in ages if 0 <= a < START_GAP], default=0.0)
+
+
+def memory_short():
+    """-> the memory half of box_full, for run_all, which has its own rule for the load."""
+    return box()["memory"]
 
 
 def slot_count(arg=None):
@@ -292,9 +439,10 @@ def check_pause(d):
         sys.exit("test-slot: the fleet is paused. Retry after fleet resume.")
 
 
-def try_take(d, n, holder, pid, ttl, note, ticket=None):
+def try_take(d, n, holder, pid, ttl, note, ticket=None, full=""):
     """-> (k, rec) for the slot taken (or already held by holder), or (None, holders) when all n are held or go to the
-    waiters ahead: every live one, or with a ticket (this process waits) those before it."""
+    waiters ahead: every live one, or with a ticket (this process waits) those before it. full (box_full's answer), or
+    a slot given under START_GAP ago, gives no new slot; one the holder has already stays its own."""
     with mutex(d):
         # Admission and the pause scanner use the same mutex. An existing waiter keeps its place.
         if ticket is None or ticket.seq is None:
@@ -308,7 +456,7 @@ def try_take(d, n, holder, pid, ttl, note, ticket=None):
         queue = waiters(d, prune=True)
         mine = ticket.seq if ticket else None
         k = open_slot(held, n, [w for seq, w in queue if mine is None or seq < mine])
-        if k is not None:
+        if k is not None and not full and not slot_gap(n, held):
             new = record(holder, pid, ttl, note, jobs_for(n))
             write(slot_path(d, k), new)
             if ticket:
@@ -367,17 +515,19 @@ def describe(rec):
     return s + (f" STALE ({why})" if why else "")
 
 
-def wait_loop(attempt, wait, what):
-    """Call attempt() until it returns (True, x) or wait seconds pass. Prints one waiting line. -> (ok, x)."""
+def wait_loop(attempt, wait, what, more=lambda: 0.0):
+    """Call attempt() until it returns (True, x) or wait seconds pass. Prints one waiting line; what is its text, or a
+    function that returns (kind, text), and then each kind gets its line once. more() is time on top of wait, asked when that is up. -> (ok, x)."""
     end = time.monotonic() + wait
-    said = False
+    said = set()
     while True:
         ok, x = attempt()
-        if ok or time.monotonic() >= end:
+        if ok or (time.monotonic() >= end and time.monotonic() >= end + more()):
             return ok, x
-        if not said:
-            print(f"test-slot: waiting for {what} (up to {int(wait)}s)", file=sys.stderr, flush=True)
-            said = True
+        kind, text = what() if callable(what) else ("", what)
+        if kind not in said:
+            print(f"test-slot: waiting for {text} (up to {int(wait)}s)", file=sys.stderr, flush=True)
+            said.add(kind)
         time.sleep(0.5)
 
 
@@ -422,31 +572,51 @@ def inherited_slot(d, holder):
 
 
 def take_slot(a, pid, cancelled=None):
+    """-> (ok, n, k, x, why): x is the slot's record, or when none came the held ones, and why what stood in the way."""
     d = state_dir()
     n = slot_count(a.slots)
+    last = {"held": {}, "full": ""}
 
     with Ticket(d) as ticket:
         def attempt():
             if cancelled:
                 return True, (None, None)
-            k, x = try_take(d, n, a.holder, pid, a.ttl, a.note, ticket if a.wait > 0 else None)
+            last["full"] = box_full()
+            k, x = try_take(d, n, a.holder, pid, a.ttl, a.note, ticket if a.wait > 0 else None, last["full"])
+            last["held"] = x
             return k is not None, (k, x)
 
-        ok, (k, x) = wait_loop(attempt, a.wait, f"one of {n} test slots")
-    return ok, n, k, x
+        ok, (k, x) = wait_loop(attempt, a.wait, lambda: waits_for(n, last["held"], last["full"]),
+                               # the gap between two slots is no BUSY, also for a caller that does not wait
+                               lambda: START_GAP * n if not last["full"] and slot_open(n, last["held"])
+                               and slot_gap(n, last["held"]) else 0.0)
+    return ok, n, k, x, "" if ok else busy(n, x, last["full"])
 
 
-def busy(n, held):
-    """What a caller that got no slot is told: held is try_take's {k: rec}."""
-    if sum(1 for r in held.values() if not stale_reason(r)) < n:
-        return f"every free slot of {n} goes to a waiter ahead"
+def slot_open(n, held):
+    return sum(1 for r in held.values() if not stale_reason(r)) < n
+
+
+def waits_for(n, held, full=""):
+    """-> (kind, text) for the waiting line: the box only when a slot is free, else a full box would hide who holds them."""
+    if full and slot_open(n, held):
+        return "box", f"room on this box: {full}"
+    if slot_open(n, held) and slot_gap(n, held):
+        return "gap", f"{START_GAP:g} s between two slots"
+    return "slot", f"one of {n} test slots"
+
+
+def busy(n, held, full=""):
+    """What a caller that got no slot is told: held is try_take's {k: rec}, full box_full's answer."""
+    if slot_open(n, held):
+        return f"the box is full: {full}" if full else f"every free slot of {n} goes to a waiter ahead"
     return f"all {n} slots held"
 
 
 def cmd_take(a):
-    ok, n, k, x = take_slot(a, a.pid)
+    ok, n, k, x, why = take_slot(a, a.pid)
     if not ok:
-        print(f"BUSY: {busy(n, x)}")
+        print(f"BUSY: {why}")
         for kk, rec in sorted(x.items()):
             print(f"  slot {kk}: {describe(rec)}")
         with mutex(state_dir()):
@@ -503,7 +673,7 @@ def cmd_status(a):
                 rec = read(os.path.join(d, f)) or {}
                 locks[rec.get("name") or f[5:-5]] = rec
     if a.json:
-        out = {"slots": n, "cores": cores(), "jobs": jobs_for(n),
+        out = {"box": {k: v for k, v in box().items() if k != "at"}, "slots": n, "cores": cores(), "jobs": jobs_for(n),
                "held": {str(k): dict(r, stale=stale_reason(r) or None) for k, r in sorted(held.items())},
                "waiting": [dict(w, stale=w["stale"] or None) for w in queue],
                "locks": {k: dict(r, stale=stale_reason(r) or None) for k, r in locks.items()}}
@@ -520,7 +690,37 @@ def cmd_status(a):
     print(f"locks: {len(locks) or 'none'}")
     for name, rec in locks.items():
         print(f"  {name}: {describe(rec)}")
+    b = box()
+    if b["off"]:
+        print("box: not checked (FLEET_TEST_BOX_CHECK=off)")
+    else:
+        def show(x, form):
+            return "unknown" if x is None else "off" if x == 0 else form % x
+        print("box: " + ("full" if box_full() else "room") + ", %s of memory free (limit %s), load %s (limit %s)" % (
+            "unknown" if b["free_gb"] is None else "%.1f GB" % b["free_gb"], show(b["min_free_gb"], "%.1f GB"),
+            "unknown" if b["load1"] is None else "%.1f" % b["load1"], show(b["max_load"], "%g")))
     return 0
+
+
+def enter_slot(a, env, seen):
+    """Reuse the slot this process is in, or take one, and name it in env. -> (an exit code when none came, else None;
+    whether the caller has to free it)."""
+    k, x = inherited_slot(state_dir(), a.holder)
+    if k is not None:  # issue #861: run inside a slot we hold already: reuse it, and leave it for its owner to free
+        env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs") or env.get("FLEET_TEST_SLOT_JOBS")
+                                                                     or jobs_for(slot_count(a.slots))))
+        print(f"test-slot: SLOT {k} holder={x.get('holder')} jobs={env['FLEET_TEST_SLOT_JOBS']} (inherited)",
+              flush=True)
+        return None, False
+    ok, n, k, x, why = take_slot(a, os.getpid(), seen)
+    if k is None and seen:
+        return 128 + seen[0], False
+    if not ok:
+        print(f"test-slot {a.cmd_name}: BUSY: {why} after {int(a.wait)}s", flush=True)
+        return 3, False
+    env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs", jobs_for(n))))
+    print(f"test-slot: SLOT {k}/{n} holder={a.holder} jobs={env['FLEET_TEST_SLOT_JOBS']}", flush=True)
+    return None, True
 
 
 def cmd_run(a):
@@ -530,7 +730,7 @@ def cmd_run(a):
         check_lock_name(name)
     d, me = state_dir(), os.getpid()
     check_pause(d)
-    got_slot, got_locks = None, []
+    got_slot, got_locks = False, []
     seen = []
 
     def on_signal(signum, _frame):
@@ -539,22 +739,10 @@ def cmd_run(a):
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     env = dict(os.environ)
     try:
-        k, x = (None, None) if a.no_slot else inherited_slot(d, a.holder)
-        if k is not None:  # issue #861: run inside a slot we hold already: reuse it, and leave it for its owner to free
-            env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs") or env.get("FLEET_TEST_SLOT_JOBS")
-                                                                         or jobs_for(slot_count(a.slots))))
-            print(f"test-slot: SLOT {k} holder={x.get('holder')} jobs={env['FLEET_TEST_SLOT_JOBS']} (inherited)",
-                  flush=True)
-        elif not a.no_slot:
-            ok, n, k, x = take_slot(a, me, seen)
-            if k is None and seen:
-                return 128 + seen[0]
-            if not ok:
-                print(f"test-slot run: BUSY: {busy(n, x)} after {int(a.wait)}s", flush=True)
-                return 3
-            got_slot = k
-            env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs", jobs_for(n))))
-            print(f"test-slot: SLOT {k}/{n} holder={a.holder} jobs={env['FLEET_TEST_SLOT_JOBS']}", flush=True)
+        if not a.no_slot:
+            rc, got_slot = enter_slot(a, env, seen)
+            if rc is not None:
+                return rc
         if a.lock_any:
             pool = [x.strip() for x in a.lock_any.split(",") if x.strip()]
             for name in pool:
@@ -607,10 +795,249 @@ def cmd_run(a):
     finally:
         for name in got_locks:
             free_lock(d, name, a.holder, pid=me)
-        if got_slot is not None:
+        if got_slot:
             free_slot(d, holder=a.holder, pid=me)
         for s, h in old.items():
             signal.signal(s, h)
+
+
+SHELL_SIGNS = "$`*?|&;<>()"
+
+
+def split_command(line):
+    """-> the words of one line of a run-many list. ValueError for what a shell would do and this does not."""
+    def refuse(what):
+        raise ValueError(f"{what} means something only to a shell, and none runs this line: put it in single quotes, "
+                         "or write sh -c '...'")
+    quote, first, i = "", True, 0
+    while i < len(line):
+        c = line[i]
+        if quote == "'":
+            quote = "" if c == "'" else quote
+        elif c == "\\":
+            i += 1
+            if quote and line[i:i + 1] in ("$", "`"):  # a shell drops this backslash, shlex keeps it
+                refuse("\\" + line[i])
+        elif quote:
+            if c in "$`":
+                refuse(c)
+            quote = "" if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        elif c in SHELL_SIGNS or (first and c in "~#"):
+            refuse(c)
+        first = not quote and c in " \t"
+        i += 1
+    words = shlex.split(line)
+    if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        raise ValueError(f"{words[0].split('=')[0]}=... in front of a command works only in a shell: write env NAME=value CMD")
+    return words
+
+
+def read_list(path):
+    """-> [(line number, words)]. Exits 2 on a bad line, before anything has started."""
+    try:
+        with contextlib.nullcontext(sys.stdin.buffer) if path == "-" else open(path, "rb") as f:
+            text = f.read().decode("utf-8", "surrogateescape")
+    except OSError as e:
+        print(f"test-slot run-many: cannot read {path}: {e.strerror or e}", flush=True)
+        sys.exit(2)
+    out, bad = [], []
+    for i, line in enumerate(text.split("\n"), 1):
+        line = line.strip()
+        if line and not line.startswith("#"):
+            try:
+                out.append((i, split_command(line)))
+            except ValueError as e:
+                bad.append(f"test-slot run-many: line {i}: {e}")
+    if not out and not bad:
+        bad = ["test-slot run-many: the list holds no command"]
+    if bad:
+        print("\n".join(bad), flush=True)
+        sys.exit(2)
+    return out
+
+
+class Job:
+    """One command of a run-many list. key names it in results.json: the folder, the words, and which of several equal
+    lines it is, so an edited or reordered list still finds what is finished."""
+
+    def __init__(self, line, words, nth):
+        self.line, self.words = line, words
+        self.key = hashlib.sha256(json.dumps([os.getcwd(), words, nth]).encode()).hexdigest()
+        self.text = shlex.join(words)
+        self.p, self.rc, self.secs, self.verdict, self.kill_at, self.killed = None, None, 0.0, None, None, False
+
+    def start(self, out, env):
+        self.log = f"{self.line:03d}-{self.key[:8]}.log"
+        self.t0 = time.monotonic()
+        fd = os.open(os.path.join(out, self.log), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with open(fd, "wb") as f:
+            try:
+                self.p = subprocess.Popen(self.words, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=f,
+                                          start_new_session=True)
+            except (OSError, ValueError) as e:
+                f.write(f"cannot start {self.words[0]}: {e}\n".encode("utf-8", "backslashreplace"))
+                self.rc, self.verdict = 127, "FAIL"
+
+    def signal(self, sig):
+        with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS says EPERM for a group of zombies
+            os.killpg(self.p.pid, sig)
+
+    def end(self, grace, verdict=None):
+        """TERM to the command's own group; poll sends KILL after grace."""
+        if verdict and self.rc is None:
+            self.verdict = verdict
+        if self.kill_at is None:
+            self.signal(signal.SIGTERM)
+            self.kill_at = time.monotonic() + grace
+
+    def poll(self, grace):
+        """-> True when the command is over and nothing of its group is left (or 3 s after the KILL)."""
+        if self.p is None:
+            return True
+        now = time.monotonic()
+        if self.rc is None and self.p.poll() is not None:
+            self.rc, self.secs = self.p.returncode, now - self.t0
+            self.verdict = self.verdict or ("PASS" if self.rc == 0 else "FAIL")
+        if self.rc is not None:
+            try:
+                os.killpg(self.p.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                return True
+            self.end(min(grace, 5))  # what the command left running in its group
+        if self.kill_at is not None and now >= self.kill_at:
+            if self.killed and now >= self.kill_at + 3:
+                return self.rc is not None
+            self.signal(signal.SIGKILL)
+            self.killed = True
+        return False
+
+
+def cmd_run_many(a):
+    if a.j < 1 or a.timeout <= 0 or a.grace < 0:
+        print("test-slot run-many: -j and --timeout must be above 0, --grace 0 or more", flush=True)
+        return 2
+    sys.stdout.reconfigure(errors="backslashreplace")
+    jobs, count = [], {}
+    for line, words in read_list(a.file):
+        nth = count[tuple(words)] = count.get(tuple(words), 0) + 1
+        jobs.append(Job(line, words, nth))
+    check_pause(state_dir())
+    try:
+        out = os.path.abspath(a.out) if a.out else tempfile.mkdtemp(prefix="fleet-run-many.")
+        os.makedirs(out, mode=0o700, exist_ok=True)
+        lock = os.open(os.path.join(out, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as e:
+        print(f"test-slot run-many: cannot use {a.out or 'a new folder'}: {e.strerror or e}", flush=True)
+        return 2
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return run_list(a, jobs, out)
+    except BlockingIOError:
+        print(f"test-slot run-many: another run-many works in {out}", flush=True)
+        return 2
+    finally:
+        os.close(lock)
+
+
+def run_list(a, jobs, out):
+    results = os.path.join(out, "results.json")
+    done = read(results)
+    if done is not None and not all(isinstance(r, dict) and {"rc", "secs", "log"} <= set(r)
+                                    and r.get("verdict") in ("PASS", "FAIL", "TIMEOUT") for r in done.values()) or done == {}:
+        print(f"test-slot run-many: {results} is damaged: move it away to run everything again", flush=True)
+        return 2
+    done = done or {}
+    old = {j.key: done[j.key] for j in jobs if j.key in done and (done[j.key]["verdict"] == "PASS" or not a.failed_too)}
+    todo = [j for j in jobs if j.key not in old]
+    tally = {"PASS": 0, "FAIL": 0, "TIMEOUT": 0}
+
+    def say(verdict, job, rc, secs, log, note=""):
+        text = job.text if len(job.text) <= 160 else job.text[:157] + "..."
+        print(f"{verdict:7} line {job.line} (rc={rc}, {secs:.1f}s{note}): {text}  [{os.path.join(out, log)}]", flush=True)
+
+    for j in jobs:
+        if j.key in old:
+            r = old[j.key]
+            tally[r["verdict"]] += 1
+            say(r["verdict"], j, r["rc"], r["secs"], r["log"], ", from the earlier run")
+    seen, running, got_slot, env, t0 = [], [], False, dict(os.environ), time.monotonic()
+    handlers = {s: signal.signal(s, lambda signum, _frame: seen.append(signum))
+                for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        if todo:
+            share = os.environ.get("FLEET_TEST_SLOT_JOBS", "")
+            a.ttl = max(a.ttl, len(todo) * (a.timeout + a.grace + 10) + 600)  # one at a time at the worst; our pid frees it sooner
+            rc, got_slot = enter_slot(a, env, seen)
+            if rc is not None:
+                return rc
+            room = int(env["FLEET_TEST_SLOT_JOBS"])
+            if not got_slot and share.isdigit() and int(share):  # inside a slot: an outer run may pass on less than all of it
+                room = min(room, int(share))
+            width = max(1, min(a.j, room, len(todo)))
+            env["FLEET_TEST_SLOT_JOBS"] = str(max(1, room // width))
+            print(f"run-many: {len(todo)} commands, {width} at once, {a.timeout:g}s each at most, logs in {out}", flush=True)
+        queue, stopped, told, widest, last = list(todo), False, None, START_AT_ONCE, 0.0
+        while running or (queue and not stopped):
+            if seen and not stopped:
+                stopped = True
+                for j in running:
+                    j.end(a.grace, "STOPPED")
+            for j in list(running):
+                if j.p and j.rc is None and j.kill_at is None and time.monotonic() - j.t0 >= a.timeout:
+                    j.end(a.grace, "TIMEOUT")
+                if j.poll(a.grace):
+                    running.remove(j)
+                    say(j.verdict, j, j.rc, j.secs, j.log)
+                    if j.verdict in tally:
+                        tally[j.verdict] += 1
+                        done[j.key] = {"verdict": j.verdict, "rc": j.rc, "secs": round(j.secs, 1), "log": j.log,
+                                       "command": j.words}
+                        write(results, done)
+            while queue and not stopped and not seen and len(running) < width:
+                now_ = time.monotonic()
+                if len(running) >= widest and now_ - last < START_GAP and not check_off():
+                    break
+                # as make -l does: our own fresh starts count, each until the average has caught up with it
+                fresh = sum(math.exp((j.t0 - now_) / 60) for j in running)
+                full = box_full(fresh) if running else ""  # one always runs, so a full box slows the list and never stops it
+                if full:
+                    if told is None or now_ - told >= 60:
+                        print(f"run-many: the box is full: {full}. No new command starts while one runs "
+                              f"({len(running)} running, {len(queue)} to go)", flush=True)
+                        told = now_
+                    widest = max(1, len(running))  # from here it grows step by step again
+                    break
+                j = queue.pop(0)
+                running.append(j)
+                j.start(out, env)
+                widest, last = max(widest, len(running)), now_
+            if running:
+                time.sleep(0.1)
+    except OSError as e:
+        print(f"run-many: stopped, cannot write in {out}: {e.strerror or e}", flush=True)
+        return 1
+    finally:
+        left = [j for j in running if j.p]  # only after an error: the loop ends with none
+        for j in left:
+            j.end(min(a.grace, 5))
+        while left:
+            left = [j for j in left if not j.poll(a.grace)]
+            time.sleep(0.1)
+        if got_slot:
+            free_slot(state_dir(), holder=a.holder, pid=os.getpid())
+        for s, h in handlers.items():
+            signal.signal(s, h)
+    missing = len(jobs) - sum(tally.values())
+    good = tally["PASS"] == len(jobs)
+    print(f"run-many: {'PASS' if good else 'FAIL'} {tally['PASS']}/{len(jobs)} passed, {tally['FAIL']} failed, "
+          f"{tally['TIMEOUT']} timed out" + (f", {missing} not finished" if missing else "")
+          + (f", {len(old)} from the earlier run" if old else "") + f", wall {time.monotonic() - t0:.1f}s, results in {out}",
+          flush=True)
+    if missing:
+        print(f"run-many: the same list with --out {shlex.quote(out)} runs what is not finished", flush=True)
+    return 128 + seen[0] if stopped else 0 if good else 1
 
 
 def main(argv):
@@ -650,7 +1077,16 @@ def main(argv):
     r.add_argument("--lock", action="append", default=[])
     r.add_argument("--lock-any", default="")
     r.add_argument("--no-slot", action="store_true")
+    m = sp.add_parser("run-many")
+    common(m, wait=7200.0)
+    m.add_argument("-j", type=int, default=MANY_JOBS)
+    m.add_argument("--out")
+    m.add_argument("--timeout", type=float, default=MANY_TIMEOUT)
+    m.add_argument("--grace", type=float, default=MANY_GRACE)
+    m.add_argument("--failed-too", action="store_true")
+    m.add_argument("file", metavar="FILE|-")
     a = p.parse_args(argv)
+    a.cmd_name = a.cmd
     if a.cmd == "run":
         a.cmd = cmd_args
         rc = cmd_run(a)
@@ -662,7 +1098,8 @@ def main(argv):
         return rc
     if cmd_args:
         p.error("only `run` takes a command after --")
-    fn = {"take": cmd_take, "done": cmd_done, "lock": cmd_lock, "unlock": cmd_unlock, "status": cmd_status}.get(a.cmd)
+    fn = {"take": cmd_take, "done": cmd_done, "lock": cmd_lock, "unlock": cmd_unlock, "status": cmd_status,
+          "run-many": cmd_run_many}.get(a.cmd)
     if not fn:
         print(__doc__.strip())
         return 2

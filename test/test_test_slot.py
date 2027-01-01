@@ -42,7 +42,7 @@ class TestSlot(unittest.TestCase):
 
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k != "GITHUB_ACTIONS"}
-        env.update(FLEET_STATE=self.state)
+        env.update(FLEET_STATE=self.state, FLEET_TEST_BOX_CHECK="off")  # test_test_slot_box.py turns it on
         env.update(extra)
         return env
 
@@ -606,7 +606,8 @@ class LoadWidth(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FLEET_TEST_SLOT_OTHER_LEG": "8"}):
             os.environ.pop("GITHUB_ACTIONS", None)
             self.assertEqual(make(8).leg_workers, 8)
-            self.assertIsNone(make(4), "at the floor there is nothing to trim, so nothing to wait for")
+            with mock.patch.dict(os.environ, FLEET_TEST_BOX_CHECK="off"):
+                self.assertIsNone(make(4), "at the floor the load trims nothing, and nobody looks at the memory")
             os.environ["GITHUB_ACTIONS"] = "true"
             self.assertIsNone(make(8))
 
@@ -678,7 +679,7 @@ exec(code, main.__dict__)
                 f'touch "$UP/{i}"\nuntil [ -e "$UP/go" ] || [ -e "$UP/go{i}" ]; do [ "$SECONDS" -lt 60 ] || exit 1; sleep 0.05; done\n'
                 f'rm "$UP/{i}"\n')
         env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k != "GITHUB_ACTIONS"}
-        env.update(FLEET_STATE=str(root / "state"), FLEET_TEST_SLOTS="1", HOME=str(root), XDG_CACHE_HOME=str(root / "cache"),
+        env.update(FLEET_STATE=str(root / "state"), FLEET_TEST_BOX_CHECK="off", FLEET_TEST_SLOTS="1", HOME=str(root), XDG_CACHE_HOME=str(root / "cache"),
                    UP=str(root / "up"), LOAD_FILE=str(root / "load"), **extra)
         log = root / "log"
         with log.open("w") as f:
@@ -732,7 +733,7 @@ exec(code, main.__dict__)
         (root / "test" / "ci_times.tsv").write_text("test_big.py\t400\n")
         (root / "test" / "ci_times_linux.tsv").write_text("test_big.py\t400\n")
         env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k != "GITHUB_ACTIONS"}
-        env.update(FLEET_STATE=str(root / "state"), FLEET_TEST_SLOTS="1", HOME=str(root), XDG_CACHE_HOME=str(root / "cache"),
+        env.update(FLEET_STATE=str(root / "state"), FLEET_TEST_BOX_CHECK="off", FLEET_TEST_SLOTS="1", HOME=str(root), XDG_CACHE_HOME=str(root / "cache"),
                    LOAD_FILE=str(root / "load"))
         r = subprocess.run([sys.executable, str(root / "driver.py"), SLOT, "run", "--", sys.executable, str(root / "driver.py"),
                             str(root / "test" / "run_all.py"), "-j", "8", "-o", str(root / "out2"), "test_big"], env=env,
