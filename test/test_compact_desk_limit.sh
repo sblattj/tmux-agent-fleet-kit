@@ -160,9 +160,15 @@ for n in 175000 200000; do  # the installer's number now, and the one it wrote u
 done
 printf '{"plugin":[[%s,{"limit":120000}]]}\n' "$ocref" > "$T/oc/opencode.json"
 FLEET_OC_CONFIG_DIR=$T/oc dry opencode --role decide DECIDE desk; eq "opencode: a limit of your own does" 120000 "$(num opencode)"
-for c in claude codex agy; do  # no second transport to cover: a desk never runs over ACP
-  dry $c --transport acp --role route ROUTE desk "$T/prompt.txt"; has "a $c desk over ACP is refused" "$ERR" "desks stay on tmux"
-done
+acpnum() { # KEY: what the ACP host config gives the lane for KEY
+  printf '%s\n' "$OUT" | sed -n '/^## acp config/{n;p;}' | jq -r --arg k "$1" '.env[$k] // "unset"' 2>/dev/null
+}
+dry codex --transport acp --role route --model big ROUTE desk; has "a desk start over ACP is refused" "$ERR" "desks stay on tmux"
+# a desk's name started by hand with a prompt is not
+dry claude --transport acp --role route ROUTE prompt "$T/prompt.txt"; eq "ROUTE with a prompt over ACP, claude: 283000" 283000 "$(num claude)"
+dry agy --transport acp --role route ROUTE prompt "$T/prompt.txt"; eq "the same on agy: 250000" 250000 "$(acpnum AGY_CLI_AUTO_COMPACT_OVERRIDE)"
+dry codex --transport acp --role route --model big ROUTE prompt "$T/prompt.txt"; eq "the same on codex: 250000" 250000 "$(acpnum CODEX_CONFIG | jq -r .model_auto_compact_token_limit)"
+dry codex --transport acp --model big wrk prompt "$T/prompt.txt"; eq "a codex worker over ACP: 175000" 175000 "$(acpnum CODEX_CONFIG | jq -r .model_auto_compact_token_limit)"
 dry claude --transport acp wrk prompt "$T/prompt.txt"; eq "a claude worker over ACP: 233000" 233000 "$(num claude)"
 put '[model]' 'route = "opus"' 'decide = "opus"' '' '[compact]' 'threshold = 200000' 'route = 250000' 'decide = 250000'
 for d in route:ROUTE:283000 decide:DECIDE:283000 auth:AUTH:233000; do  # a box whose lanes are all at 200000, its desks on opus

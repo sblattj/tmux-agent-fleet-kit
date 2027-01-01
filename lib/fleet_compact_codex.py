@@ -21,7 +21,7 @@ told to compact later, a setting can only go lower):
   3. roles.toml [compact] threshold                the box's cross-CLI number
   4. 175000                                        the codex kit default (DEFAULT)
 A standing desk's own limit (issue #1230, lib/fleet_compact_desk.py, which checked that the model's window holds it) comes
-in as --desk-limit N and ranks above all four, uncapped (args only: a desk never runs over ACP).
+in as --desk-limit N and ranks above all four, uncapped. In merge-json a limit already in the JSON still lowers it.
 The result always goes to codex with -c (ACP: in CODEX_CONFIG), which codex stacks as its SessionFlags layer above
 the user, profile and project layers (codex-rs/config/src/loader/mod.rs, rust-v0.174.0). So a user's own limit under
 the cap is passed back as the same number, a limit above it becomes 200000 (a warning on stderr, the launch log), and
@@ -159,6 +159,12 @@ def report(n, source, raw):
             warn("codex limit %d from your codex config %s" % (n, where))
 
 
+def desk(limit, config=None):
+    """issue #1230: the (tokens, source, raw) of a desk's own limit; one already in CODEX_CONFIG may only lower it."""
+    own = (config or {}).get(LIMIT_KEY)
+    return (own, "desk", own) if _valid(own) and own < limit else (limit, "desk", limit)
+
+
 def args(n):
     return ["-c", "%s=%d" % (LIMIT_KEY, n), "-c", '%s="total"' % SCOPE_KEY]
 
@@ -193,7 +199,7 @@ def main(argv):
         n, source, _ = resolve(o["codex_home"], o["profile"])
         print("%d\t%s" % (n, source) if o["source"] else n)
     elif cmd == "args":
-        n, source, raw = (o["desk_limit"], "desk", o["desk_limit"]) if o["desk_limit"] else resolve(o["codex_home"], o["profile"])
+        n, source, raw = desk(o["desk_limit"]) if o["desk_limit"] else resolve(o["codex_home"], o["profile"])
         report(n, source, raw)
         sys.stdout.write("\0".join(args(n)) + "\0")
     elif cmd == "merge-json":
@@ -201,8 +207,8 @@ def main(argv):
         if not isinstance(d, dict):
             warn("merge-json: stdin is not a JSON object")
             return 2
-        n, source, raw = resolve(o["codex_home"], o["profile"])
-        if source != "roles:[compact.codex]" and not source.startswith("codex:") and _valid(d.get(LIMIT_KEY)):
+        n, source, raw = desk(o["desk_limit"], d) if o["desk_limit"] else resolve(o["codex_home"], o["profile"])
+        if source not in ("desk", "roles:[compact.codex]") and not source.startswith("codex:") and _valid(d.get(LIMIT_KEY)):
             # the role profile already merged into CODEX_CONFIG is the user's profile file: its limit ranks as theirs
             raw = d[LIMIT_KEY]
             n, source = min(raw, CAP), "codex:CODEX_CONFIG profile"
