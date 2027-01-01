@@ -623,7 +623,7 @@ def card_line(result):
                 "first stops the send." % names(result["base"].get("members") or []))
     if result.get("base") and messages.first_number(result["base"].get("chat")) and not result.get("why"):
         return ("New chat: Messages on this Mac has no chat with this number, so there is nothing to read yet. A number without "
-                "iMessage won't get it, and it doesn't go out as SMS. A chat with the number before the send stops it.")
+                "iMessage won't get it: the kit never sends it as SMS. A chat with the number before the send stops it.")
     if result.get("base"):
         base = result["base"]
         newest = base["ids"][0] if base["ids"] else None

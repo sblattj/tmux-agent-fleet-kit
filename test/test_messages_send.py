@@ -102,6 +102,8 @@ if not pressing:
     print("".join("1" if x in mode["chats"] else "0" for x in files[0].split("\n")))
     sys.exit(0)
 text, chat = files
+if chat.startswith("+") and "1st account whose service type = iMessage\n" not in script:
+    sys.exit("a first message goes through the iMessage account only")
 die("press")
 if mode.get("late"):  # the chat and its row turn up after osascript is gone
     if os.fork():
@@ -948,7 +950,7 @@ class FirstMessage(Scratch):
         for guid in ("iMessage;-;5555550123", "any;-;15555550123", "iMessageLite;-;" + NEW):
             self.chats(GROUP, guid)
             self.refused("m1", "has-chat")
-        self.chats(GROUP, "any;-;5555550199", "any;-;50123")
+        self.chats(GROUP, "any;-;5555550199", "any;-;50123", "any;-;+5555550123")  # the last one: another full number
         self.assertEqual(self.preview("m1")["chatId"], FIRST)  # the control: other numbers don't count
 
     def test_a_chat_that_turns_up_after_the_card_stops_the_send(self):
@@ -1030,6 +1032,22 @@ class FirstMessage(Scratch):
             self.approve(mid)
             self.assertIn("OK sent", self.send(mid))
         self.assertEqual([x[1] for x in self.presses()], [NEW, "any;-;" + NEW, "any;-;" + NEW])
+
+    def test_a_row_that_went_as_sms_is_named(self):
+        self.mode(service="SMS")
+        said = "Messages shows it as SMS, not iMessage"
+        self.assertIn(said, self.go(thread=NEW))
+        self.assertEqual((self.state_of(), len(self.presses())), ("delivery-unclear", 1))
+        self.assertIn(said, json.dumps(self.inbox("DECIDE")))
+
+    def test_read_check_says_there_is_no_chat(self):
+        out = self.fleet("read-check", "--app", "messages", "--thread", NEW, desk="outbox", rc=1)
+        self.assertIn("FAIL the messages chat can't be read: Messages has no chat with this number", out)
+        self.assertIn("OK ", self.fleet("read-check", "--app", "messages", "--thread", PERSON, desk="outbox"))
+
+    def test_an_approval_without_a_chat_is_refused_as_target(self):
+        for thread in (NEW, PERSON, GROUP, "pat@example.com"):
+            self.assertEqual(self.sender_alone(thread, None), (3, 0, "target"), thread)
 
     def test_what_counts_as_no_chat(self):
         """Per chat that is there: the chat a send to the number goes to."""
@@ -1141,23 +1159,28 @@ class FirstMessage(Scratch):
         self.ready("m1", thread=NEW)
         self.refused("m1", "no-database")
 
+    def sender_alone(self, thread, chat):
+        """(exit code, presses, reason) of the sender on a spent approval made by hand."""
+        snap = Path(tempfile.mkdtemp(dir=str(self.root))) / "send-abcdefgh"
+        snap.mkdir()
+        ap = {"id": "m1", "approval": "ap-1", "fingerprint": "f", "app": "messages", "threadId": thread, "chatId": chat,
+              "attachments": [], "bodyHash": hashlib.sha256(b"hi").hexdigest(), "used": True}
+        (snap / "body").write_text("hi")
+        (snap / "approval.json").write_text(json.dumps(ap))
+        (snap.parent / "approvals.jsonl").write_text(json.dumps(ap) + "\n")
+        (snap / ".lease").touch()
+        before = len(self.presses())
+        with (snap / ".lease").open("rb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            p = subprocess.run([sys.executable, sender.__file__, str(snap / "approval.json")], env=self.env,
+                               pass_fds=(lease.fileno(),), stdout=subprocess.PIPE, encoding="utf-8", timeout=60)
+        return p.returncode, len(self.presses()) - before, json.loads(p.stdout).get("reason")
+
     def test_the_mark_only_fits_its_own_number(self):
         for thread, chat, ok in ((NEW, FIRST, True), (PERSON, FIRST, False), ("+15555550124", FIRST, False),
                                  (NEW[1:], "first;-;" + NEW[1:], False), (NEW, "first;-;+15555550124", False)):
-            snap = Path(tempfile.mkdtemp(dir=str(self.root))) / "send-abcdefgh"
-            snap.mkdir()
-            ap = {"id": "m1", "approval": "ap-1", "fingerprint": "f", "app": "messages", "threadId": thread, "chatId": chat,
-                  "attachments": [], "bodyHash": hashlib.sha256(b"hi").hexdigest(), "used": True}
-            (snap / "body").write_text("hi")
-            (snap / "approval.json").write_text(json.dumps(ap))
-            (snap.parent / "approvals.jsonl").write_text(json.dumps(ap) + "\n")
-            (snap / ".lease").touch()
-            before = len(self.presses())
-            with (snap / ".lease").open("rb") as lease:
-                fcntl.flock(lease, fcntl.LOCK_EX)
-                p = subprocess.run([sys.executable, sender.__file__, str(snap / "approval.json")], env=self.env,
-                                   pass_fds=(lease.fileno(),), stdout=subprocess.PIPE, encoding="utf-8", timeout=60)
-            self.assertEqual((p.returncode, len(self.presses()) - before), (0, 1) if ok else (3, 0), (thread, chat, p.stdout))
+            got = self.sender_alone(thread, chat)
+            self.assertEqual(got[:2], (0, 1) if ok else (3, 0), (thread, chat, got))
             self.chats(GROUP)
 
 

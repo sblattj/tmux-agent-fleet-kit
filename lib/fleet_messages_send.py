@@ -224,7 +224,7 @@ def load(path):
     if not text.strip() or any(unicodedata.category(c) == "Cc" and c not in "\n\r\t" for c in text):
         raise NotSent("text")
     where = target(ap["threadId"])
-    if not where or ap["chatId"] not in where[2] + [first_id(ap["threadId"])]:
+    if not where or ap["chatId"] is None or ap["chatId"] not in where[2] + [first_id(ap["threadId"])]:
         raise NotSent("target")
     return folder, text, ap["chatId"], held
 
@@ -336,7 +336,8 @@ def look(ids):
 def look_first(number):
     """The newest message row, when no chat in the database can be this number's. Read-only and starts no process.
 
-    A chat made from a number without its country code has those shorter digits as its id, so they count too."""
+    A chat made from a number without its country code has those shorter digits as its id, so they count too. An id with a +
+    is a full number: another one with the same ending is another person's."""
     mark = newest()
     chats = None if mark is None else query("SELECT guid, chat_identifier FROM chat")
     if chats is None or new_rows(mark, time.time(), FIRST + number) is None:
@@ -345,7 +346,8 @@ def look_first(number):
         kind, _, rest = (guid or "").partition(";")[2].partition(";")
         for have in (rest, name or "") if kind != "+" else ():
             digits = re.sub(r"[^0-9]", "", have).lstrip("0")
-            if "@" not in have and len(digits) >= 7 and number.endswith(digits):
+            same = number[1:] == digits if have.startswith("+") else len(digits) >= 7 and number.endswith(digits)
+            if "@" not in have and same:
                 raise NotSent("has-chat")
     return mark
 
@@ -394,19 +396,27 @@ def proof(mark, since, chat, text):
     return None
 
 
-def row_error(mark, since, chat, text):
-    """The error Messages put on the row of a first message, or None. It proves nothing: only the words get better."""
-    return next((r[4] for r in new_rows(mark, since, chat) or []
-                 if r[4] and (r[1] or blob_text(r[2]) or "").rstrip("\n") == text.rstrip("\n")), None)
+def row_says(mark, since, chat, text):
+    """What Messages put on the row of a first message that isn't proven: an error, or SMS or RCS as its service; {} when
+    neither. It proves nothing: only the words get better."""
+    same = [r for r in new_rows(mark, since, chat) or []
+            if (r[1] or blob_text(r[2]) or "").rstrip("\n") == text.rstrip("\n")]
+    for r in same:
+        if r[4]:
+            return {"error": r[4]}
+    return next(({"service": r[5].upper()} for r in same if (r[5] or "").upper() in ("SMS", "RCS")), {})
 
 
 def unclear_of(out):
     """What the human reads with an unclear first message, from the sender's own line; None when it says nothing."""
     try:
-        error = json.loads(out).get("error")
+        said = json.loads(out)
+        error, service = said.get("error"), said.get("service")
     except (ValueError, AttributeError, RecursionError):
         return None
-    return "Messages shows an error (%d); the number may have no iMessage" % error if type(error) is int else None
+    if type(error) is int:
+        return "Messages shows an error (%d); the number may have no iMessage" % error
+    return "Messages shows it as %s, not iMessage" % service if service in ("SMS", "RCS") else None
 
 
 def proof_wait():
@@ -437,9 +447,9 @@ def press(folder, chat, text, lease):
             if time.monotonic() >= due:
                 break
             time.sleep(.25)
-        error = row_error(mark, since, chat, text) if number else None
-        if error:
-            print(json.dumps({"ok": False, "error": error}))
+        said = row_says(mark, since, chat, text) if number else None
+        if said:
+            print(json.dumps({"ok": False, **said}))
     except Exception:
         pass
     return UNCLEAR

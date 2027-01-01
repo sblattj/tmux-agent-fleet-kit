@@ -4045,6 +4045,8 @@ def cmd_read_check(a):
         if how is None:
             raise replies.Unread(why)
         chat = messages_chat(a.thread) if how == "messages" else a.thread
+        if how == "messages" and living.messages.first_number(chat):  # issue #1228: no chat, so nothing was read
+            raise replies.Unread("Messages has no chat with this number; a draft to it would be a first message")
         got = replies.read(own, a.app, {"threadId": a.thread, "chatId": chat}, "read-check")
     except replies.Unread as e:
         print("FAIL the %s chat can't be read: %s%s" % (a.app, e, note))

@@ -227,12 +227,12 @@ there still is no chat, for the card, at the approval, before the send and right
 |---|---|
 | the number is somebody else's | nothing can tell; the card shows the full number |
 | no iMessage account, or Messages can't find the number | not sent, and proven so |
-| the number has no iMessage | Messages makes a row with an error: unclear, and the error is named. It never goes out as SMS by itself |
+| the number has no iMessage | Messages makes a row with an error: unclear, and the error is named. The kit never sends it as SMS |
 | osascript fails or hangs at the press | the row decides; no row is unclear |
 | the chat or the row comes late | 20 seconds of waiting, then unclear |
-| two rows, two chats, or an SMS row | unclear |
+| two rows, two chats, or an SMS or RCS row | unclear; an SMS or RCS row is named |
 | a chat turns up after the card | not sent; a new card into that chat |
-| another first message to the number runs or is unclear | no approval and no send until it is settled |
+| another first message to the number runs or is unclear | no send until it is settled, and no approval on a new card |
 
 Unclear is never tried again and never called sent. Sending by SMS when there is no iMessage is left out: it would be a second
 send after one that may have arrived, so it would need its own card.
