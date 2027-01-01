@@ -109,27 +109,35 @@ class Readers(Base):
                 lane = self.p.lane_pieces(name, self.entry, NOW)
             return lane["context"], dict(self.p.lane_texts(lane, list(self.p.PIECES)))["context"]
 
-        def record(name, text):
+        def record(name, text, window="283000"):  # with the settings file the same start writes
             d = os.path.join(os.environ["FLEET_STATE"], "launch")
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, name + ".compact.json"), "w") as f:
                 f.write(text)
+            with open(os.path.join(d, name + ".settings.json"), "w") as f:
+                json.dump({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": window}}, f)
 
         today = {"used": 240000, "window": 200000, "percent": 100}
         big = {"used": 240000, "window": 1000000, "percent": 24}
         for n in ("ROUTE", "DECIDE", "INBOX", "kit-mock"):  # no entry anywhere: as before, [1m] names too
             self.assertEqual(context(n), (today, "240k of 200k (100%)"))
             self.assertEqual(context(n, "claude-opus-5-5[1m]")[0], big)
-        record("ROUTE", '{"asked":250000,"used":250000}')
+        good = '{"asked":250000,"used":250000,"cli":"claude","window":"283000"}'
+        record("ROUTE", good, window="233000")  # started since by an older kit, or under another role
+        self.assertEqual(context("ROUTE")[0], today)
+        record("ROUTE", good)
+        self.entry.update(pid=41, adopted={"pid": 41})  # a session the kit did not start
+        self.assertEqual(context("ROUTE")[0], today)
+        self.entry["pid"] = 42  # the kit started it since
         self.assertEqual(context("ROUTE"), ({"used": 240000, "window": 250000, "percent": 96}, "240k of 250k (96%)"))
         self.assertEqual(context("ROUTE", "claude-opus-5-5[1m]")[0]["window"], 250000)
         for n in ("DECIDE", "INBOX", "kit-mock"):
             self.assertEqual(context(n)[0], today)
             self.assertEqual(context(n, "claude-opus-5-5[1m]")[0], big)
-        record("ROUTE", '{"asked":250000,"used":167000,"why":"its model can not hold it"}')
+        record("ROUTE", '{"asked":250000,"used":167000,"why":"its model can not hold it","cli":"claude","window":"233000"}', "233000")
         self.assertEqual(context("ROUTE", tokens=83500)[0], {"used": 83500, "window": 167000, "percent": 50})
-        for bad in ("", "[]", '{"used":null}', '{"used":"x"}', '{"used":0}', '{"used":true}'):
-            record("ROUTE", bad)
+        for bad in ("", "[]", "null", '"x"', "0", "true"):
+            record("ROUTE", bad if bad in ("", "[]") else '{"cli":"claude","window":"283000","used":%s}' % bad)
             self.assertEqual(context("ROUTE")[0], today, bad)
 
     def test_unknown_is_a_question_mark_never_zero(self):

@@ -289,6 +289,10 @@ eq "the same in --json" "250000 250000" "$("$FLEET" roles show --json | jq -r '.
 put '[compact]' 'route = 240000' 'decide = 250000'
 has "changed since its start: it says so" "$(show)" "compact limit of ROUTE: 240000 (file); in use: 250000 on claude"
 has "with the reason" "$(show)" "it was 250000 when ROUTE last started"
+cp "$FLEET_STATE/launch/ROUTE.settings.json" "$T/keep.json"  # an older kit's start: its settings file, and our record left behind
+jq '.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW="233000"' "$T/keep.json" > "$FLEET_STATE/launch/ROUTE.settings.json"
+has "a start since by an older kit: not in use" "$(show)" "not in use: ROUTE last started without it"
+cp "$T/keep.json" "$FLEET_STATE/launch/ROUTE.settings.json"
 "$FLEET" stop ROUTE >/dev/null 2>&1; forget
 run "a start on a 200000 model" "$FLEET" launch --no-proof --cli claude --dir "$W" --role route --model claude-opus-4-6 ROUTE desk
 started "fallback" ROUTE 233000

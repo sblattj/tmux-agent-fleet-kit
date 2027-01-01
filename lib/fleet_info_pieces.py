@@ -237,8 +237,12 @@ def window_of(model):
     return WINDOW_1M if model and "[1m]" in model.lower() else WINDOW_DEFAULT
 
 
-def own_limit(name):
-    """issue #1230: the number a desk with its own compaction limit runs with, what fleet roles show calls in use."""
+def own_limit(name, entry):
+    """issue #1230: the number a desk with its own compaction limit runs with, what fleet roles show calls in use. A
+    session it adopted was not started by the kit, so its record is about another one."""
+    a = entry.get("adopted")  # it stays in the row after a later start, which gives the row another pid
+    if isinstance(a, dict) and a.get("pid") == entry.get("pid"):
+        return None
     try:
         import fleet_compact_desk
         import fleet_mesh as mesh
@@ -289,7 +293,7 @@ def lane_pieces(name, entry, now, kinds=None, states=None, unread=None):
         "subagents": {"live": live_helpers(path, now)},
         "queue": {"unread": unread},
         "confirm": {"pending": (states or {}).get(sid) == "waiting" if sid and states is not None else None},
-        "context": context_of(f["usage"], f["model"], own_limit(name)),
+        "context": context_of(f["usage"], f["model"], own_limit(name, entry)),
         "tokens": {"in": (so_far or {}).get("in"), "out": (so_far or {}).get("out"), "cacheHit": cache_hit(so_far)},
         "sandbox": {"sandboxed": f["sandboxed"]},
     }

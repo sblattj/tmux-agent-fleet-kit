@@ -179,13 +179,15 @@ def window_tokens(text):
     return (max(n, fleet_roles.CLAUDE_WINDOW_MIN) - fleet_roles.CLAUDE_AUTOCOMPACT_BUFFER if n else None), why
 
 
-def used(path, tokens, why=None):
-    """What the start really got. WHY None keeps the reason already there."""
+def used(path, tokens, why=None, window=None):
+    """What the start really got. WHY None keeps the reason already there. WINDOW: the Claude window text it was given."""
     row = read(path) if path else {}
     if row:
         if str(tokens).isdigit():
             tokens = min(int(tokens), row.get("top") or int(tokens))  # the CLI caps itself at its model's window
         row["used"] = tokens
+        if window is not None:
+            row["window"] = window
         if why is not None:
             row["why"] = why
         elif tokens != row.get("asked") and not row.get("why"):
@@ -209,9 +211,17 @@ def limit(name, role, cli, model=None, home=None, path=None, env=None, cwd=None,
     return asked
 
 
+def is_last_start(name, row, state):
+    """Whether ROW is about NAME's last start: every kit writes the window of a Claude start to its settings file, so a
+    start by an older kit, or under another role, shows there. Nothing to hold it against on another CLI: True."""
+    env = read(os.path.join(state, "launch", name + ".settings.json")).get("env")
+    return row.get("cli") != "claude" or (isinstance(env, dict) and env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == row.get("window"))
+
+
 def in_use(name, state):
-    """The tokens desk NAME really compacts at since its last start, or None without an entry of its own then."""
-    n = read(os.path.join(state, "launch", name + ".compact.json")).get("used")
+    """The tokens the Claude desk NAME really compacts at since its last start, or None without an entry of its own then."""
+    row = read(os.path.join(state, "launch", name + ".compact.json"))
+    n = row.get("used") if row.get("cli") == "claude" and is_last_start(name, row, state) else None
     return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
 
 
@@ -222,6 +232,8 @@ def status(role, asked, state):
            "model": row.get("model"), "at": row.get("at")}
     if not row:
         out["why"] = "%s has not started since this was set" % role.upper()
+    elif not is_last_start(role.upper(), row, state):
+        out["used"], out["why"] = None, "%s last started without it" % role.upper()
     elif row.get("asked") != asked:
         out["why"] = "it was %s when %s last started" % (row.get("asked"), role.upper())
     return out
@@ -246,7 +258,7 @@ def main(argv):
     if a[0] == "used":
         tokens, why = window_tokens(o["--window"]) if "--window" in o else (o.get("--tokens"), None)
         if tokens is not None:
-            used(o.get("--record"), tokens, o.get("--why") or why)
+            used(o.get("--record"), tokens, o.get("--why") or why, o.get("--window"))
         return 0
     n = limit(o.get("--name"), o.get("--role"), o.get("--cli"), o.get("--model"), o.get("--codex-home"), o.get("--record"),
               cwd=o.get("--dir"), local=bool(o.get("--local")))
