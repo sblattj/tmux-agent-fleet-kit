@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Two test files failed in every run from 31 December 2026 on: their made-up calls had expired (fixes #1226). The tests only; the kit itself is unchanged.
+- Two test files failed in every run from 31 December 2026 on: their made-up calls had expired. A third, the browser tab tests, would have failed the same way from 15 January 2027 (fixes #1226). The tests only; the kit itself is unchanged.
 
 ## v1.0.54 (2026-12-31)
 

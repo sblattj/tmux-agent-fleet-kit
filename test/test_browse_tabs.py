@@ -362,7 +362,7 @@ os.read(r, 1)
     def test_owner_reconciles_disappearance_and_reopens_same_address_and_label(self):
         self.add_tab("AGENT", label="reference")
         lease = self.art / "lease-chrome-AGENT.json"
-        lease.write_text(json.dumps(dict(label=OWNER, pid=os.getpid(), lastUsedAt=NOW * 1000, ttlMs=1000)))
+        lease.write_text(json.dumps(dict(label=OWNER, pid=os.getpid(), lastUsedAt=NOW * 1000, ttlMs=10 ** 15)))
         key = self.command("reserve", "AGENT")
         self.assertEqual(self.command("reserve", "AGENT"), key)
         self.assertEqual(self.list_tabs(lane=OTHER), {})
@@ -768,7 +768,7 @@ os.read(r, 1)
         token = f"chrome:{target}:{nonce}"
         (self.art / f"lease-chrome-{target}.json").write_text(json.dumps(dict(
             backend="chrome", targetId=target, label=lane, pid=os.getpid(), nonce=nonce,
-            lastUsedAt=NOW * 1000, ttlMs=60_000)))
+            lastUsedAt=NOW * 1000, ttlMs=10 ** 15)))  # lease_stale reads the real clock, not FLEET_NOW
         self.fleet("browse", "claim", token, lane=lane)
         return token
 
@@ -2614,7 +2614,7 @@ esac
         token = "chrome:A:" + "a" * 24
         (self.art / "lease-chrome-A.json").write_text(json.dumps(dict(
             backend="chrome", targetId="A", label=OWNER, pid=os.getpid(), nonce="a" * 24,
-            lastUsedAt=NOW * 1000, ttlMs=300)))
+            lastUsedAt=NOW * 1000, ttlMs=10 ** 15)))
         self.fleet("browse", "claim", token)
         self.fleet("browse", "sweep", "--lane", OWNER)
         self.assertFalse((self.root / "release-page").exists())
