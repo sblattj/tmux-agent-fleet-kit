@@ -209,6 +209,12 @@ def limit(name, role, cli, model=None, home=None, path=None, env=None, cwd=None,
     return asked
 
 
+def in_use(name, state):
+    """The tokens desk NAME really compacts at since its last start, or None without an entry of its own then."""
+    n = read(os.path.join(state, "launch", name + ".compact.json")).get("used")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+
+
 def status(role, asked, state):
     """What `fleet roles show` says about a desk's entry: {value, used, why, cli, model, at}."""
     row = read(os.path.join(state, "launch", role.upper() + ".compact.json"))

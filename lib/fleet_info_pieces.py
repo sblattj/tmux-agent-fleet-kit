@@ -237,12 +237,23 @@ def window_of(model):
     return WINDOW_1M if model and "[1m]" in model.lower() else WINDOW_DEFAULT
 
 
-def context_of(usage, model):
+def own_limit(name):
+    """issue #1230: the number a desk with its own compaction limit runs with, what fleet roles show calls in use."""
+    try:
+        import fleet_compact_desk
+        import fleet_mesh as mesh
+        return fleet_compact_desk.in_use(name, mesh.state_dir())
+    except Exception:
+        return None
+
+
+def context_of(usage, model, limit=None):
+    """LIMIT: measure against this many tokens, not the window the model's name gives."""
     if not isinstance(usage, dict):
         return None
     used = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens",
                                                    "cache_creation_input_tokens"))
-    win = window_of(model)
+    win = limit or window_of(model)
     return {"used": used, "window": win, "percent": min(100, round(used * 100 / win))}
 
 
@@ -278,7 +289,7 @@ def lane_pieces(name, entry, now, kinds=None, states=None, unread=None):
         "subagents": {"live": live_helpers(path, now)},
         "queue": {"unread": unread},
         "confirm": {"pending": (states or {}).get(sid) == "waiting" if sid and states is not None else None},
-        "context": context_of(f["usage"], f["model"]),
+        "context": context_of(f["usage"], f["model"], own_limit(name)),
         "tokens": {"in": (so_far or {}).get("in"), "out": (so_far or {}).get("out"), "cacheHit": cache_hit(so_far)},
         "sandbox": {"sandboxed": f["sandboxed"]},
     }

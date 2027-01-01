@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -99,6 +100,37 @@ class Readers(Base):
         for p in ("tasks", "artifacts", "vim"):
             self.assertEqual(t[p], "? (only in the lane's own status line)")
         self.assertNotIn("$", json.dumps(t))
+
+    def test_a_desk_with_its_own_limit_is_measured_against_it(self):
+        # issue #1230: the number its last start recorded, what fleet roles show prints as in use
+        def context(name, model="claude-opus-5-5", tokens=240000):
+            facts = dict(self.p.transcript_facts(None), model=model, usage={"cache_read_input_tokens": tokens})
+            with mock.patch.object(self.p, "transcript_facts", return_value=facts):
+                lane = self.p.lane_pieces(name, self.entry, NOW)
+            return lane["context"], dict(self.p.lane_texts(lane, list(self.p.PIECES)))["context"]
+
+        def record(name, text):
+            d = os.path.join(os.environ["FLEET_STATE"], "launch")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, name + ".compact.json"), "w") as f:
+                f.write(text)
+
+        today = {"used": 240000, "window": 200000, "percent": 100}
+        big = {"used": 240000, "window": 1000000, "percent": 24}
+        for n in ("ROUTE", "DECIDE", "INBOX", "kit-mock"):  # no entry anywhere: as before, [1m] names too
+            self.assertEqual(context(n), (today, "240k of 200k (100%)"))
+            self.assertEqual(context(n, "claude-opus-5-5[1m]")[0], big)
+        record("ROUTE", '{"asked":250000,"used":250000}')
+        self.assertEqual(context("ROUTE"), ({"used": 240000, "window": 250000, "percent": 96}, "240k of 250k (96%)"))
+        self.assertEqual(context("ROUTE", "claude-opus-5-5[1m]")[0]["window"], 250000)
+        for n in ("DECIDE", "INBOX", "kit-mock"):
+            self.assertEqual(context(n)[0], today)
+            self.assertEqual(context(n, "claude-opus-5-5[1m]")[0], big)
+        record("ROUTE", '{"asked":250000,"used":167000,"why":"its model can not hold it"}')
+        self.assertEqual(context("ROUTE", tokens=83500)[0], {"used": 83500, "window": 167000, "percent": 50})
+        for bad in ("", "[]", '{"used":null}', '{"used":"x"}', '{"used":0}', '{"used":true}'):
+            record("ROUTE", bad)
+            self.assertEqual(context("ROUTE")[0], today, bad)
 
     def test_unknown_is_a_question_mark_never_zero(self):
         os.environ["FLEET_INFO_ACH"] = ""
