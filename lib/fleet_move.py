@@ -74,7 +74,7 @@ def owned_panes(name, snap=None):
 
 def launch_files(name):
     return [state() / "launch" / (name + suffix) for suffix in
-            (".sh", ".txt", ".launch.json", ".agy-settings.json", ".mcp.json",
+            (".sh", ".txt", ".launch.json", ".agy-settings.json", ".mcp.json", ".compact.json",
              ".tools.md")] + [
                 state() / "handoff" / (name + suffix) for suffix in (".md", ".goal.txt")
             ]

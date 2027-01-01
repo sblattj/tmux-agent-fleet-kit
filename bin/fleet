@@ -886,7 +886,8 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   if [ -n "$toolscut" ]; then # issue #1135: what the lane's answer leaves out, after everything that could bring it back
     occ=$(opencode_tools opencode-config "$toolsfile" <<< "$occ") || die "$name not started: its tool answer could not be put in its config"
   fi
-  occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
+  occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge --desk-limit "$desklim" <<< "$occ") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
+  desk_compact_used "$(env_given OPENCODE_CONFIG_CONTENT "$occ" | jq -r '[.plugin[]? | arrays | .[1].limit? // empty] | last // empty' 2>/dev/null)"
   exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
   [ -z "$toolscut" ] || exports=$exports$(jq -r '.env | to_entries[] | "\nexport \(.key)=\(.value | @sh)"' <<< "$toolscut")
   if [ -n "${localm:-}" ]; then # issue #765: a LAN endpoint's per-device key is read when the lane starts, straight
@@ -1051,7 +1052,7 @@ kiro_compact_apply() { # home: issue #571, the roles.toml [compact] threshold as
   # An unknown model window no longer fails (apply assumes 1000000 and warns); what still can is a write error, so say
   # so loudly: the lane then runs at kiro's own 80%, which can be past the 200000 cap on a large window.
   local out rc=0
-  out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" apply --home "$1" --bin "$bin" --model "$model" 2>&1) || rc=$?
+  out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" apply --home "$1" --bin "$bin" --model "$model" --desk-limit "$desklim" --desk-record "$deskrec" 2>&1) || rc=$?
   printf '%s\n' "$out" >&2
   [ "$rc" = 0 ] || printf 'warn: kiro compact: apply failed (exit %s) for %s; the lane is NOT held to the compaction threshold\n' "$rc" "$1" >&2
 }
@@ -1126,8 +1127,9 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   fi
   # Q844, #700: the compaction threshold rides in CODEX_CONFIG too (no -c passthrough here): always set, with scope
   # "total"; the user's codex config (or the role profile already in CODEX_CONFIG) ranks as theirs, capped at 200000
-  ccfg=$(python3 "$ROOT/lib/fleet_compact_codex.py" merge-json --codex-home "$codex_home" --profile "fleet-$role" <<< "$ccfg") \
+  ccfg=$(python3 "$ROOT/lib/fleet_compact_codex.py" merge-json --codex-home "$codex_home" --profile "fleet-$role" --desk-limit "$desklim" <<< "$ccfg") \
     || die "--transport acp --cli codex: compact threshold"
+  desk_compact_used "$(jq -r '.model_auto_compact_token_limit' <<< "$ccfg")"
   if [ -n "$toolscut" ]; then # issue #1135: last, so an --env CODEX_CONFIG can't bring back what the lane is started without
     ccfg=$({ printf '%s\n' "$toolscut"; printf '%s' "$ccfg"; } | python3 "$ROOT/lib/fleet_tools_other_clis.py" codex-config) \
       || die "$name not started: its tool answer could not be put in its CODEX_CONFIG"
@@ -1266,6 +1268,31 @@ server_cred_clear() { # issue #875: drop SERVER_CRED_STRIP from the fleet tmux s
     fi
   done
   return 0
+}
+
+desk_compact_limit() { # issue #1230, cmd_launch locals: sets desklim, this desk's own compaction limit, or leaves it
+  # empty for the normal one (another lane, no entry, or a model that can't hold it; lib/fleet_compact_desk.py says so)
+  case $role in route|decide|auth|outbox|inbox) ;; *) return 0 ;; esac
+  local k; local -a e=()
+  [ "$dry" = 1 ] || { mkdir -p "$STATE/launch"; deskrec=$STATE/launch/$name.compact.json; }
+  [ -z "$localm" ] || { [ -z "$deskrec" ] || rm -f "${deskrec:?}"; deskrec=; return 0; }  # a local model has its own cap
+  for k in CLAUDE_CODE_DISABLE_1M_CONTEXT CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY; do
+    [ "$cli" != claude ] || e+=("$k=$(launch_config_env "$k")")
+  done
+  desklim=$(env ${e[@]+"${e[@]}"} python3 "$ROOT/lib/fleet_compact_desk.py" limit --name "$name" --role "$role" --cli "$cli" \
+    --model "$model" --codex-home "$codex_home" --dir "$dir" --record "$deskrec") || desklim=
+  case $desklim in *[!0-9]*) desklim= ;; esac
+  [ -n "$deskrec" ] && [ -f "$deskrec" ] || deskrec=
+}
+
+desk_compact_used() { # tokens: what this start of a desk with its own limit really got, for fleet roles show (#1230)
+  [ -z "$deskrec" ] || [ -z "$1" ] || python3 "$ROOT/lib/fleet_compact_desk.py" used --record "$deskrec" --tokens "$1" || true
+}
+
+env_given() { # key default: what this launch's own environment (--env, stored, the hook) gives KEY, else the default
+  local i v=$2
+  for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != "$1" ] || v=${ENVV[$i]}; done
+  printf '%s' "$v"
 }
 
 launch_config_env() { # key: resolve the environment of the selected transport and wrapper
@@ -2450,6 +2477,7 @@ cmd_launch() {
   q_state=$(printf '%q' "$STATE"); q_session=$(printf '%q' "$SESSION")
   q_log=$(printf '%q' "$STATE/log/fleet.log"); q_logdir=$(printf '%q' "$STATE/log")
 
+  local desklim= deskrec=; desk_compact_limit
   local rdir=$ROOT/roles
   [ -f "$rdir/$role.md" ] || die "role file missing: $rdir/$role.md"
   local lean= pstart=  # issue #1130: the plan of a probe that starts on the short rules, and which start it got
@@ -2495,12 +2523,14 @@ cmd_launch() {
       bgenv=$(jq -c '.env // {}' <<< "$cdef" 2>/dev/null) || bgenv=; [ -n "$bgenv" ] || bgenv='{}'
       bglines=$(jq -r '.script // empty' <<< "$cdef" 2>/dev/null) || bglines=
       case $ctok in ''|*[!0-9]*) ctok=233000 ;; esac  # the kit default 200000 plus the 33000 buffer
+      [ -z "$desklim" ] || ctok=$((desklim + 33000))  # issue #1230: this desk's own limit; an --env below can only lower it
       for i in ${ENVK[@]+"${!ENVK[@]}"}; do
         case ${ENVK[$i]} in CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS|CLAUDE_AUTO_BACKGROUND_TASKS)
           bgenv=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '.[$k] = $v' <<< "$bgenv") ;; esac
       done
       local lanewin=$ctok
       for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CODE_AUTO_COMPACT_WINDOW ] || lanewin=${ENVV[$i]}; done
+      case $lanewin in ''|*[!0-9]*) ;; *) desk_compact_used $((lanewin - 33000)) ;; esac
       # issue #850: the prompt-cache TTL goes in the settings env too (it beats the process env), and a --env value wins
       local lanettl=$cacheeff; [ "$lanettl" != auto ] || lanettl=
       for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CODE_PROMPT_CACHE_TTL ] || lanettl=${ENVV[$i]}; done
@@ -2731,7 +2761,9 @@ cmd_launch() {
     agyset=$ldir/$name.agy-settings.json agylog=$STATE/log/$name.agy.log
     # Q844, #700: the roles.toml [compact] threshold (capped at 200000, default 175000), exported as
     # AGY_CLI_AUTO_COMPACT_OVERRIDE on tmux and ACP; an --env value above the cap is lowered (lib/fleet_compact_cap.py)
-    agycompact=$(python3 "$ROOT/lib/fleet_agy_compact.py" threshold) || agycompact=175000
+    agycompact=$desklim  # issue #1230: a desk's own limit
+    [ -n "$agycompact" ] || agycompact=$(python3 "$ROOT/lib/fleet_agy_compact.py" threshold) || agycompact=175000
+    desk_compact_used "$(env_given AGY_CLI_AUTO_COMPACT_OVERRIDE "$agycompact")"
     # goal mode types /goal into the TUI: agy sends an -i first prompt as plain text, never as a slash command (PROVEN)
     [ "$mode" != goal ] || agytype=1
   fi
@@ -2793,8 +2825,11 @@ cmd_launch() {
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
       [ -z "$effort" ] || cmd="$cmd -c $(printf '%q' "model_reasoning_effort=$effort")"
       local cparg  # Q844, #700: [compact.codex] > the user's codex config > [compact] > 175000, capped at 200000 (lib/fleet_compact_codex.py)
-      while IFS= read -r -d '' cparg; do cmd="$cmd $(printf '%q' "$cparg")"; done < <(python3 "$ROOT/lib/fleet_compact_codex.py" args \
-        --codex-home "$codex_home" --profile "$selected_profile")
+      while IFS= read -r -d '' cparg; do
+        cmd="$cmd $(printf '%q' "$cparg")"
+        case $cparg in model_auto_compact_token_limit=*) desk_compact_used "${cparg#*=}" ;; esac
+      done < <(python3 "$ROOT/lib/fleet_compact_codex.py" args \
+        --codex-home "$codex_home" --profile "$selected_profile" --desk-limit "$desklim")
       # issue #1209: Codex saves its first shell's variables in a file, values too: not in a lane that was given a key
       [ -z "$keysgiven" ] || cmd="$cmd -c features.shell_snapshot=false"
       cmd="$cmd -C $q_dir"

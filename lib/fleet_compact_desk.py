@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""A standing desk's own compaction limit (issue #1230): roles.toml [compact] route, decide, auth, outbox, inbox.
+
+  fleet_compact_desk.py limit --name NAME --role ROLE --cli CLI [--model M] [--codex-home H] [--dir D] [--record FILE]
+      prints the tokens NAME compacts at by its own entry, or nothing: no entry, or one its model can't hold (one
+      `fleet compact:` line on stderr then says why, and the desk starts on the normal limit).
+  fleet_compact_desk.py used --record FILE --tokens N [--why TEXT]
+      notes what the start really got, when something else lowered it.
+
+The launcher (bin/fleet cmd_launch) asks once per launch, with the name and role of the launch itself, and hands the
+answer to each CLI's helper as --desk-limit N. Nothing reads it from the environment, so no --env, stored launch env or
+shell of another desk can lift the 200000 cap (#700) for a lane without an entry. NAME has to be the desk's own (ROUTE
+for route), so a worker started with a desk's role, or a lane that took a desk's name with another role, keeps the
+normal limit. So does a desk renamed with FLEET_ROUTE or FLEET_DECIDE.
+
+Does it fit? Only a window known to be too small falls back; every CLI caps its limit at the model's window by itself.
+  claude    needs the limit plus Claude's 33000 buffer. Models up to Opus 4.6, Sonnet 4.6 and Haiku 4.5 have 200000
+            without the [1m] suffix, and CLAUDE_CODE_DISABLE_1M_CONTEXT gives every model 200000.
+  codex     compacts at 90% of the model's window at the latest; the window is in <codex home>/models_cache.json. A
+            window the kit can't read counts as too small, since the usual one (272000) is.
+  kiro      compacts at 80% of the window at the latest (lib/fleet_kiro_compact.py asks the CLI, and decides there).
+  opencode, agy   the kit does not know their windows; a smaller model compacts earlier by itself.
+
+The record ($FLEET_STATE/launch/<DESK>.compact.json: asked, used, why, top, cli, model, at) is what the desk's last start
+really got. `fleet roles show` prints it.
+"""
+import datetime
+import json
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
+import fleet_roles  # noqa: E402
+
+SMALL_CLAUDE = 200000
+CODEX_PERCENT = 90
+NO_1M = "CLAUDE_CODE_DISABLE_1M_CONTEXT"
+_CLAUDE_ID = re.compile(r"claude-(?:(opus|sonnet|haiku)-)?(\d)(?:[-.](\d{1,2}))?(?!\d)")
+
+
+def warn(msg):
+    sys.stderr.write("fleet compact: %s\n" % msg)
+
+
+def truthy(v):
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def claude_window(model, env, cwd=None):
+    """200000 for a model known to have no more, else None (1000000, or not known: Claude caps it itself)."""
+    import fleet_claude_defaults  # a settings file's env block beats the process environment in Claude Code
+    blocks = [d["env"] for d in fleet_claude_defaults.settings_docs(cwd or os.getcwd(), env) if isinstance(d.get("env"), dict)]
+    if truthy(next((b[NO_1M] for b in blocks if NO_1M in b), env.get(NO_1M))):
+        return SMALL_CLAUDE
+    m = (model or "").strip().lower()
+    if m.endswith("[1m]"):
+        return None
+    if m == "haiku" and any(truthy(env.get("CLAUDE_CODE_USE_" + p)) for p in ("BEDROCK", "VERTEX", "FOUNDRY")):
+        return SMALL_CLAUDE  # Haiku 4.5 there
+    got = _CLAUDE_ID.search(m)
+    if not got:
+        return None
+    family, major, minor = got.group(1), int(got.group(2)), int(got.group(3) or 0)
+    return SMALL_CLAUDE if major < 4 or (major == 4 and not (family == "opus" and minor >= 7)) else None
+
+
+def codex_model(home, role):
+    """The model a codex start without --model runs: the role profile's, else the user's config.toml, else None."""
+    import fleet_compact_codex
+    for path in fleet_compact_codex.user_layers(home, "fleet-%s" % role):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.lstrip().startswith("["):
+                        break  # top-level keys only
+                    got = re.match(r"""\s*model\s*=\s*["']([^"']+)["']""", line)
+                    if got:
+                        return got.group(1)
+        except OSError:
+            continue
+    return None
+
+
+def codex_window(model, home):
+    home = home or os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+    try:
+        with open(os.path.join(home, "models_cache.json"), encoding="utf-8") as f:
+            models = json.load(f).get("models")
+        n = next((m.get("context_window") for m in models if isinstance(m, dict) and m.get("slug") == model), None)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+
+
+def too_small(limit, cli, model, role, home, env, cwd=None):
+    """(why a desk on CLI and MODEL can't compact at LIMIT, the latest it can), or (None, None)."""
+    if cli == "claude":
+        win = claude_window(model, env, cwd)
+        need = limit + fleet_roles.CLAUDE_AUTOCOMPACT_BUFFER
+        if win and win < need:
+            return ("%s has a window of %d and this needs %d" % (model or "its model", win, need),
+                    win - fleet_roles.CLAUDE_AUTOCOMPACT_BUFFER)
+    elif cli == "codex":
+        model = model or codex_model(home, role)
+        win = codex_window(model, home)
+        if win is None:
+            return "the window of %s is not known here" % (model or "codex's own default model"), None
+        top = win * CODEX_PERCENT // 100
+        if top < limit:
+            return ("codex compacts %s at %d at the latest, %d%% of its window of %d" % (model, top, CODEX_PERCENT, win),
+                    top)
+    return None, None
+
+
+def fallback_line(asked, why):
+    return "this desk's own limit of %d can't be used: %s. It starts on the normal limit (#1230)" % (asked, why)
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            row = json.load(f)
+        return row if isinstance(row, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write(path, row):
+    """The record only feeds `fleet roles show`, so a failure never stops a start."""
+    if not path:
+        return
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(row, f)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        warn("could not write %s (%s); only fleet roles show misses it" % (path, e))
+
+
+def used(path, tokens, why=None):
+    """What the start really got. WHY None keeps the reason already there."""
+    row = read(path) if path else {}
+    if row:
+        if str(tokens).isdigit():
+            tokens = min(int(tokens), row.get("top") or int(tokens))  # the CLI caps itself at its model's window
+        row["used"] = tokens
+        if why is not None:
+            row["why"] = why
+        elif tokens != row.get("asked") and not row.get("why"):
+            row["why"] = "a lower limit of your own, or an --env value, applies"
+        write(path, row)
+
+
+def limit(name, role, cli, model=None, home=None, path=None, env=None, cwd=None):
+    """The tokens, or None for the normal limit."""
+    asked = fleet_roles.desk_compact(role) if role and name == role.upper() else None
+    if asked is None:
+        if path and os.path.exists(path):
+            os.unlink(path)  # its entry left roles.toml: this start has none
+        return None
+    why, top = too_small(asked, cli, model, role, home, os.environ if env is None else env, cwd)
+    write(path, {"asked": asked, "used": None if why else asked, "why": why or "", "top": top, "cli": cli, "model": model or "",
+                 "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    if why:
+        warn(fallback_line(asked, why))
+        return None
+    return asked
+
+
+def status(role, asked, state):
+    """What `fleet roles show` says about a desk's entry: {value, used, why, cli, model, at}."""
+    row = read(os.path.join(state, "launch", role.upper() + ".compact.json"))
+    out = {"value": asked, "used": row.get("used"), "why": row.get("why") or "", "cli": row.get("cli"),
+           "model": row.get("model"), "at": row.get("at")}
+    if not row:
+        out["why"] = "%s has not started since this was set" % role.upper()
+    elif row.get("asked") != asked:
+        out["why"] = "it was %s when %s last started" % (row.get("asked"), role.upper())
+    return out
+
+
+def status_line(role, s):
+    head = "compact limit of %s: %d (file)" % (role.upper(), s["value"])
+    if s["used"] is None:
+        return "%s; not in use yet: %s" % (head, s["why"])
+    on = " ".join(x for x in (s["cli"], s["model"]) if x)
+    return "%s; in use: %s on %s since %s%s" % (head, s["used"], on, s["at"], "; " + s["why"] if s["why"] else "")
+
+
+def main(argv):
+    a = argv[1:]
+    takes = {"limit": ("--name", "--role", "--cli", "--model", "--codex-home", "--record", "--dir"),
+             "used": ("--record", "--tokens", "--why")}.get(a[0] if a else "", ())
+    if not takes or len(a) % 2 != 1 or any(k not in takes for k in a[1::2]):
+        sys.stderr.write(__doc__)
+        return 2
+    o = dict(zip(a[1::2], a[2::2]))
+    if a[0] == "used":
+        used(o.get("--record"), o["--tokens"], o.get("--why"))
+        return 0
+    n = limit(o.get("--name"), o.get("--role"), o.get("--cli"), o.get("--model"), o.get("--codex-home"), o.get("--record"),
+              cwd=o.get("--dir"))
+    if n is not None:
+        print(n)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

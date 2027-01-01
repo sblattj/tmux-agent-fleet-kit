@@ -28,6 +28,8 @@ plugin entry with the kit's file URL in the user's global opencode.json (the fil
 ${FLEET_OC_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/opencode}/opencode.json). It counts only when it is a positive
 number (or 150k / 1.5m text) below the kit value; 0 (no forced compaction), a missing or unparsable file, or a
 higher value is ignored. The user's file is only read, never written. `threshold` prints the effective number.
+`merge --desk-limit N` (issue #1230, lib/fleet_compact_desk.py): a standing desk's own limit takes the kit value's place and
+may be above CAP; the user's own limits still lower it.
 Env: FLEET_OC_COMPACT_PLUGIN_DIR overrides the plugin dir (tests, a non-default install).
 """
 import json
@@ -101,10 +103,11 @@ def user_limit(ref):
     return None, path
 
 
-def threshold(ref=None):
-    v = _from_fleet_roles()
+def threshold(ref=None, desk=None):
+    v = desk or _from_fleet_roles()
     v = KIT_DEFAULT if v is None else v
-    v = min(v, CAP)
+    cap = desk or CAP
+    v = min(v, cap)
     if ref is None:
         d, want = plugin_dir()
         ref = "file://" + (d or want)
@@ -112,7 +115,7 @@ def threshold(ref=None):
     if u is not None and u < v:
         sys.stderr.write("note: using the opencode compact limit %d from %s (lower than the kit's %d)\n" % (u, path, v))
         v = u
-    return min(v, CAP)
+    return min(v, cap)
 
 
 def plugin_dir():
@@ -125,7 +128,7 @@ def plugin_dir():
     return d, d
 
 
-def merge(occ, limit, d):
+def merge(occ, limit, d, cap=CAP):
     ref = "file://" + d
     plugins = occ.get("plugin") or []
     if not isinstance(plugins, list):
@@ -136,7 +139,7 @@ def merge(occ, limit, d):
             if u is not None and u < limit:
                 limit = u
     plugins = [p for p in plugins if (p[0] if isinstance(p, list) and p else p) != ref]
-    occ["plugin"] = plugins + [[ref, {"limit": min(limit, CAP)}]]
+    occ["plugin"] = plugins + [[ref, {"limit": min(limit, cap)}]]
     return fleet_lane_checks.with_plugin(occ)
 
 
@@ -153,6 +156,7 @@ def main(argv):
         print(d)
         return 0
     if cmd == "merge":
+        desk = int(argv[3]) if argv[2:3] == ["--desk-limit"] and argv[3:4] != [""] else None
         try:
             occ = json.loads(sys.stdin.read() or "{}")
         except ValueError:
@@ -168,7 +172,7 @@ def main(argv):
                   "at the plugin)" % (want, CAP), file=sys.stderr)
             return 3
         try:
-            occ = merge(occ, threshold(), d)
+            occ = merge(occ, threshold(desk=desk), d, desk or CAP)
         except fleet_lane_checks.Refused as e:
             print("refused: %s (#1127); reinstall the kit" % e, file=sys.stderr)
             return 3
