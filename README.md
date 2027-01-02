@@ -2781,15 +2781,43 @@ What does not split is the CPU, and the few things there is one of on the box: t
 
 ```bash
 fleet test-slot run -- sh -c 'python3 test/run_all.py -j "$FLEET_TEST_SLOT_JOBS"'   # wait for a slot, run, free it
+fleet test-slot run-many -j 4 --out /tmp/checks list.txt   # many commands side by side inside one slot; a rerun skips what is finished
 fleet test-slot take                 # SLOT 2/4 holder=kit-lane-x jobs=4  (exit 3 BUSY, with every holder, when all are held)
 fleet test-slot done                 # FREED slot 2 holder=kit-lane-x
 fleet test-slot lock browser         # LOCK browser holder=kit-lane-x; unlock browser frees it
-fleet test-slot status [--json]      # test slots: 2/4 held, 4 jobs each (18 cores), then one line per slot, waiter in order, and lock
+fleet test-slot status [--json]      # test slots: 2/4 held, 4 jobs each (18 cores), then one line per slot, waiter in order, and lock, then the box: room or full
 ```
 
 - **N** is `--slots N`, else `FLEET_TEST_SLOTS`, else what the box fits: one slot per 12 cores on macOS (eight Linux workers plus four Mac workers) or per four cores elsewhere and one slot per 4 GB of free memory, the smaller, at least 1. Each slot's `-j` share is cores / N (at most 16), printed as `jobs=` and exported to the command by `run` as `FLEET_TEST_SLOT_JOBS`, with the slot number as `FLEET_TEST_SLOT`.
 - **The holder** is `--holder`, else the lane's `FLEET_NAME`. `take` again by the same holder keeps its slot. A holder whose process is gone, or whose `--ttl` (default 7200 s) has passed, is stale, and the next taker reclaims it; `status` marks it `STALE`.
 - **`run`** waits (`--wait`, default 7200 s, then exit 3) for a slot and every `--lock NAME`, or for any one of `--lock-any A,B` (exported as `FLEET_TEST_LOCK_ANY`), runs the command, forwards TERM, INT and HUP to it, frees everything when it ends however it ends, and exits with its code. `--no-slot` takes only the locks. A `run` started with `FLEET_TEST_SLOT=K` from a slot it already holds (an outer `run` or a release gate up its process tree, or a `take` by the same `--holder`) reuses slot K and leaves it held when it ends, so nesting never takes a second slot (#861); a free, stale or another lane's K is ignored.
+- **A full box gets nothing new** (#1232). Before every try to give a new slot the kit reads the box's free memory (file cache counts as free) and its one-minute load. Without room `run`, `run-many`, `run_all.py`, `take --wait` and a release gate that has no slot yet wait as they do for a slot, in the same queue, say once what for (`test-slot: waiting for room on this box: load 41.0, the limit is 36`), and end with `BUSY: the box is full: ...`, exit 3, when `--wait` is up. What already runs goes on.
+
+  | Limit | Default | Why | 18 cores, 128 GB | 4 cores, 8 GB |
+  |---|---|---|---|---|
+  | `FLEET_TEST_MIN_FREE_GB`: full under this | 16% of the memory, at least 1 and at most 24 GB | stops adding before the system starts to squeeze | 20.5 GB | 1.3 GB |
+  | `FLEET_TEST_MAX_LOAD`: full at this or more | 2 per core | `fleet resume` waits at the same point | 36 | 8 |
+
+  - `0` switches one of the two off. `FLEET_TEST_BOX_CHECK=off` switches all of it off: the way back to how it was.
+  - A number that can't be read, or makes no sense, is not checked, and one line says so.
+  - What has just started shows in no reading yet, so a second slot is given at least 2 seconds after the last one. A box with one slot never waits for that.
+  - While memory is short, `run_all.py` runs one test at a time, never none, at any `-j` and for named files too. For the load it keeps its own rule (below).
+  - Never checked: a slot you hold already, a `run` inside one, locks, the legs of a release gate that runs, and a `run_all.py` with `CI=true`.
+  - A waiter the box holds back keeps its place, but keeps no slot from a caller that has room, such as one with a lower limit or the check off.
+  - Only what goes through these commands waits. A test command started in any other way is not seen, apart from the memory and load it uses.
+- **Many commands side by side: `run-many`** (#1232). `fleet test-slot run-many [-j J] [--out DIR] [--timeout SECS] [--grace SECS] [--failed-too] FILE` (`-` reads the list from stdin) runs one command per line inside one slot:
+
+  ```
+  # list.txt: blank lines and lines that start with # are skipped
+  python3 test/check_a.py --case "two words"
+  sh -c 'make docs | tee docs.log'
+  ```
+
+  - No shell reads the list. Quotes and backslashes work as usual; a sign only a shell understands (`$ * ? [ { | & ; < > ( )` or a backtick outside single quotes, a leading `~` or `NAME=value`) is refused with its line number before anything starts. For those write `sh -c '...'`, or `env NAME=value CMD`.
+  - At most J run at once (default 8), never more than the slot's share; each gets its part of the share as `FLEET_TEST_SLOT_JOBS`. The first 4 start together. Each one that makes the run wider than before waits 2 seconds, so the box is read again; one that takes a finished one's place waits for nothing. On a full box no new one starts as long as one of them runs.
+  - Each command has its own log in DIR, no stdin, a time limit (`--timeout`, default 1800 s) and one line: `PASS`, `FAIL` or `TIMEOUT`, its exit code, its time, its log. Exit 0 when all passed, 1 when one did not, 2 for a bad list, 3 when no slot came.
+  - A time limit, a stop (Ctrl-C, TERM, HUP) and the end of a command send TERM to that command's own process group, and KILL 25 seconds later (`--grace`; at most 5 at the end of a command, and half the outer one's for a `run-many` inside another). Under `nohup` a HUP is ignored. Nothing else is touched. A program that starts a session of its own gets away from this. So do all of them when `run-many` itself is ended with KILL.
+  - The same `--out DIR` again skips what finished there, in any order of lines, and still counts its verdicts; `--failed-too` runs the failed and timed-out ones again. DIR doesn't notice that your code changed: take a new one then.
 - **The queue** is first come, first served (#885): waiting `take --wait`, `run`, `run_all.py` and release gate processes get slots in the order they started to wait, and a new caller goes behind them, so `take` without `--wait` is BUSY when the free slot is a waiter's. `status` lists the queue in order. A waiter that gave up, was cancelled or died drops out; one that is alive but has not polled for 60 s (suspended, say) is passed over and keeps its place. A waiter limited by `--slots` holds back only a slot it can use. Locks have no queue, and neither does a kit older than this one: its callers still take a free slot when they see one.
 - **Lock names** are letters, digits and `_.:-`: `orbstack:<machine>`, `browser`, `port:<N>`.
 - Parallel `python3 test/run_all.py` commands automatically wait for a slot or reuse a verified inherited slot, including named files, `--set` and `--part` (#867). Once admitted, the runner runs at most 8 test files at once, or the requested width or the slot share when that is less. Below that it goes by the load other work makes (#611): the one-minute load minus 1.5 for each test it runs itself (and for each worker of a release gate's Linux leg while that works in its VM), taken off the cores, but never under 4. It looks again before each new test, so a busy start is back at 8 once the other work ends, and each change is printed with the load, its own share and the rest. A whole-suite run that would start under its full width first waits up to 10 minutes for the Mac to get quiet (room for the full width, or other work on at most a third of the cores). On a GitHub runner (`GITHUB_ACTIONS=true`) the workflow's `-j` stands and no slot is taken. Partition membership stays fixed. Serial runs and `--list` skip admission.

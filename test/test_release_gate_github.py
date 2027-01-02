@@ -130,7 +130,7 @@ class Base(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "STUB_", "TAFK_GATE_", "GH_"))}
         env.update(FLEET_STATE=self.state, HOME=self.home, STUB_OUT=self.out, PATH=self.path, GH_FAKE=self.fake_file,
                    FLEET_RELEASE_GATE_MAC_LEG=self.stubs["mac"], FLEET_RELEASE_GATE_LINUX_LEG=self.stubs["linux"],
-                   FLEET_RELEASE_GATE_GITHUB_WAIT="0")
+                   FLEET_RELEASE_GATE_GITHUB_WAIT="0", FLEET_TEST_BOX_CHECK="off")
         env.update(extra)
         return subprocess.run([sys.executable, GATE, *args], cwd=self.repo, env=env, capture_output=True, text=True,
                               timeout=timeout)

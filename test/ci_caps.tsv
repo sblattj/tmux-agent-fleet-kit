@@ -7,8 +7,8 @@ test_bootstrap_windows.sh	1800
 test_outbox_last_word_kept.py	1500
 # test_update_every_cli.sh runs some 60 installs and updates: 447 s to 552 s on a busy Mac (#542).
 test_update_every_cli.sh	1800
-# test_tools_apply.sh closes and reopens lanes some 30 times: 742 s on a busy Mac beside other files (#1161).
-test_tools_apply.sh	1500
+# test_tools_apply.sh closes and reopens lanes some 30 times: 1154 s to 1464 s on a macOS runner, and one cut it at 1500 s (#1161).
+test_tools_apply.sh	2200
 # test_fleet_restart.sh was stopped at 870 s on a busy macOS runner with 187 checks passed and none failed; it says where it is stuck by itself.
 test_fleet_restart.sh	1500
 # test_fleet_restart_all.sh takes 507 s on a macOS runner; a slower one cut it at 900 s with no failed check until then.

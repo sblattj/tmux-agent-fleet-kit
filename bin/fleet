@@ -167,9 +167,10 @@
 #   fleet probe <verb>|stats|nuked|resume ...           DECIDE read-only probes (bin/fleet-probe)
 #   fleet release-gate run [--commit SHA] [--legs mac,linux|mac,github] | after-tag TAG | status SHA [--install]
 #                                                       local release gate: full suite on this Mac and in OrbStack Linux (bin/fleet-release-gate)
-#   fleet test-slot take|done|lock|unlock|status|run ...
+#   fleet test-slot take|done|lock|unlock|status|run|run-many ...
 #                                                       N test slots with a -j share each, plus exclusive locks for shared
-#                                                       test resources (orbstack, browser, port:N), with who holds each (bin/fleet-test-slot)
+#                                                       test resources (orbstack, browser, port:N), with who holds each; a full box
+#                                                       gives no new slot; run-many: a list of commands side by side (bin/fleet-test-slot)
 #   fleet tools [LANE] | ask NAME --why TEXT            what a lane was started with; a worker asks ROUTE for a tool it lacks (#1135)
 #   fleet tools add LANE NAME[,NAME] | deny ID --why TEXT
 #                                                       ROUTE or the human answers; the tool comes with the lane's next reopen
@@ -4831,7 +4832,7 @@ case $sub in
     resdlg "$@" ;;
   listen) exec python3 "$ROOT/lib/fleet_listen.py" "$@" ;;
   release-gate) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-release-gate" "$@" ;;  # issue #646: run|status, records $FLEET_STATE/release-gate/<sha>.json
-  test-slot) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-test-slot" "$@" ;;  # issue #675: take|done|lock|unlock|status|run, $FLEET_STATE/test-slots/
+  test-slot) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-test-slot" "$@" ;;  # issue #675: take|done|lock|unlock|status|run|run-many, $FLEET_STATE/test-slots/
   tools) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-tools" "$@" ;;  # issue #1135: a lane asks for a tool, ROUTE or the human answers
   signin-view) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-signin-view" "$@" ;;  # issue #858: watch AUTH's sign-in, read-only
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
