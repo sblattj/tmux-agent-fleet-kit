@@ -343,6 +343,18 @@ class BoxCheck(Case):
         self.assertEqual((p.wait(timeout=30), p.stderr.read()), (7, ""))
         self.assertRegex(said, r"\Atest-slot: LOCK one holder=\S+\nresult\n\Z")
 
+    def test_a_pipe_another_writer_fills_first_loses_nothing(self):
+        slot, real, full = load_slot(), os.write, [True, False, True]
+
+        def write(fd, data):
+            if full and full.pop(0):  # select said there is room, and by now there is none
+                raise BlockingIOError(errno.EAGAIN, "full")
+            return real(fd, data[:5])
+        path = os.path.join(self.tmp, "said")
+        with open(path, "w") as f, mock.patch.object(sys, "stdout", f), mock.patch.object(slot.os, "write", write):
+            slot.write_out("one line")
+        self.assertEqual((Path(path).read_text(), full), ("one line\n", []))
+
     def test_a_closed_output_changes_no_exit_code(self):
         def closed(*args):
             r, w = os.pipe()
