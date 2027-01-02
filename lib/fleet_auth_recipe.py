@@ -229,7 +229,12 @@ def _labelled(t):
             return what
     for m in _FAR.finditer(t):
         v = m.group(2).rstrip(".,;:!?")
-        if _REMARK.search(m.group()[:m.start(2) - m.start()]) or re.match(r"^(?:19|20)\d\d$", v):
+        between = m.group()[:m.start(2) - m.start()]
+        box = _REMARK.search(between)  # "password form is", not "password for the form is"
+        if box and (re.search(r"(?<!\w)(?:for|on|in|at|of|to|we|i|you)(?!\w)", between[:box.start()], re.I)
+                    or re.search(r"(?<!\w)now\W*$", between, re.I)):
+            box = None
+        if box or re.match(r"^(?:19|20)\d\d$", v):
             continue
         if re.match(r"^\d{4,8}$", v) or m.group(1) and len(v) >= 5 and _has_both(v) and "." not in v \
                 and not re.match(r"^\d+-?[a-z]+$", v):
@@ -267,7 +272,8 @@ def secret_kind(text, device=False):
     if A.is_secret(t):
         return "a token, key or password"
     t = _ERROR_CODE.sub(" . ", t)
-    t = re.sub(r"_(?=(?:pass(?:word|phrase|code)?|pwd|pw|secret|pin)\d?\s*(?::|=(?!>)))", " ", t, flags=re.I)  # client_secret=... reads as a secret with its label
+    t = re.sub(r"_(?=(?:pass(?:word|phrase|code)?|pwd|pw|secret|pin)\d?\s*(?::|=(?!>))"
+               r"|(?:tokens?|keys?|codes?)\s*(?::|=(?!>))\s*\S*\d)", " ", t, flags=re.I)  # client_secret=... reads as a secret with its label
     if re.search(r"\botpauth(?:-migration)?://", t, re.I) or _SEED.search(t):
         return "a TOTP seed"
     if any(sum(_has_both(g) for g in re.split(r"[ -]", m.group())) >= 2 for m in _SEED_GROUPS.finditer(t)):

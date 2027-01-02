@@ -304,7 +304,11 @@ class Private(RecipeCase):
                      "client_secret=abcdefghijkl", "the password is now Rover99!", "password for tv: rover99",
                      "the password (tv) is Rover99!", "the pin for the tv is 4821", "enter 4829 as pin",
                      "password: 4829", "PIN 4829 times out after 5 min", "zip 90210 4111 1111 1111 1111",
-                     'Password: "my dog rover"', "the tv shows code KXPW", "error code: G-482913", "login.example.com/signin?sid=abcdefgh"):
+                     'Password: "my dog rover"', "the tv shows code KXPW", "error code: G-482913",
+                     "the password for the login page is Rover99!", "the password to use is Rover99!",
+                     "password changed, now: Rover99!", "the pin for the tv screen is 4821",
+                     "the code on the screen was 4829", "api_token=rover99", "sms_code: 4829",
+                     "login.example.com/signin?sid=abcdefgh"):
             with self.subTest(text=text):
                 rc, out = self.run_fa("recipe", "save", "Example Stream", "--note", text)
                 self.assertEqual(rc, 1, out)
