@@ -812,15 +812,11 @@ def find(site="", text="", device=""):
 
 
 def _of_signin(row, device=""):
-    """The recipes for an auth-log row (an ask or a sign-in), the ask it serves included. For an ended one: what `begin`
-    found, by the very same search; its own row, with the site whose account was checked, counts only if that is none."""
+    """The recipes for an auth-log row (an ask or a sign-in), the ask it serves included. An ended one goes by its
+    `started` row, so `end` names what `begin` named; the site whose account `end` checked plays no part."""
     log = A.read_log()
     if row.get("event") == "ended":
-        for r in log:
-            if r.get("id") == row.get("id") and r.get("event") == "started":
-                hits = _of_signin(r, device)
-                if hits:
-                    return hits
+        row = next((r for r in log if r.get("id") == row.get("id") and r.get("event") == "started"), row)
     rows = [row]
     if row.get("ask"):
         rows += [r for r in log if r.get("id") == row["ask"] and r.get("event") == "requested"]

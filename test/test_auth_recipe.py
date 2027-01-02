@@ -642,6 +642,30 @@ class Use(RecipeCase):
                 self.assertEqual((any("alpha" in x for x in said), any("beta" in x for x in said)), (True, both), out)
                 self.assertEqual("none marked" in out, both and want == 4, out)
 
+    def test_begin_and_end_name_the_same_in_every_mix_of_sites(self):
+        self.recipe("save", "Alpha", "--host", "alpha.example", "--step", "open it")
+        self.recipe("save", "Beta", "--host", "beta.example", "--step", "open it")
+        sites = ("", "alpha.example", "beta.example", "nobody.example")
+        asks = {}
+        for site in sites:
+            out = self.ok("ask", "--what", "signed out", *(["--site", site] if site else []), role="worker", name="W1")
+            asks[site] = re.search(r"A\d+", out).group(0)
+        seen = set()
+        for site in sites:
+            for ask in [None] + list(sites):
+                for what in ("Alpha sign-in", "the provider"):
+                    more = (["--site", site] if site else []) + ([] if ask is None else ["--ask", asks[ask]])
+                    rid, out = self.begin(what, *more)
+                    named = set(re.findall(r"RECIPE read it first: fleet auth recipe show (\w+)", out))
+                    out = self.ok("end", rid, "--result", "failed")
+                    marked = set(re.findall(r"RECIPE (\w+) is now doubtful", out))
+                    with self.subTest(site=site, ask=ask, what=what):
+                        self.assertEqual(marked, named, out)
+                        if "nobody.example" in (site, site or ask):
+                            self.assertEqual(named, set())
+                    seen.add(tuple(sorted(named)))
+        self.assertEqual(seen, {(), ("alpha",), ("beta",)})
+
     def test_an_empty_steps_value_does_not_clear_a_doubt(self):
         self.save()
         self.recipe("failed", "Example Stream", "--why", "the form moved")
