@@ -30,7 +30,7 @@ def isolated_environment():
     root = os.path.realpath(tempfile.mkdtemp(prefix="pause-"))
     no_host_tick(os.environ, root)
     os.environ.update(FLEET_STATE=os.path.join(root, "state"), FLEET_WAKE_SPAWN="0", FLEET_GOAL_REARM_SPAWN="0",
-                      FLEET_RESUME_WAVE_WAIT="0", FLEET_RESUME_LOAD_WAIT="0", FLEET_PAUSE_GAP="0",
+                      FLEET_RESUME_WAVE_WAIT="0", FLEET_RESUME_LOAD_WAIT="0", FLEET_PAUSE_GAP="0", FLEET_TEST_BOX_CHECK="off",
                       FLEET_PAUSE_POLL="0.05", FLEET_TMUX_SOCKET="pause-none-%d" % os.getpid(),
                       TMUX_TMPDIR=root, FLEET_WAKE_BACKOFF="0.05")
     return root

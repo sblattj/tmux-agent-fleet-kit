@@ -82,6 +82,7 @@ check "pass: machine created isolated, network too, as ubuntu 26.04, user tafk" 
 check "pass: provisioned as root with the CI node and bun, and Playwright's chromium" 'grep -q "^provision m=tafk-gate-ubuntu2604 cg=run-[^ ]* bash -s -- 24.22.3 1.4.5 1.65.2" <<< "$CALLS"'
 check "pass: the bundle holds the commit and the tag" 'has "refs/heads/gate,refs/tags/v0.0.1"'
 check "pass: inner run under env -i, in the session enter makes and no second one, with 26 parts at -j 4, two at a time" 'has "inner m=tafk-gate-ubuntu2604 cgroup=True envi=True setsid=False args=$SHA 26 4 2 6600"'
+check "pass: the suite in the machine waits for no room there, a gate that runs is not held up (#1232)" 'has "inner-box-check-off True"'
 check "pass: logs fetched into LOGDIR/out" '[ "$(cat "$LOGDIR/out/rc")" = 0 ] && [ -s "$LOGDIR/leg.log" ]'
 check "pass: leg.log ends with the same GATE-LEG line" '[ -n "$LAST" ] && [ "$(tail -n 1 "$LOGDIR/leg.log")" = "$LAST" ]'
 check "pass: the log says the leg is not the amd64 confirmation" 'grep -q "GitHub Actions on the tag stays the amd64 confirmation" "$LOGDIR/leg.log"'

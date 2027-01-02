@@ -46,6 +46,7 @@ The why, rare cases and settings behind these rules: `fleet skills show fleet-ru
 - Never `rm -rf` (or any recursive `rm`) a path built from a bare variable (`rm -rf $S/$k`): write `rm -rf "${S:?}/${k:?}"` or a literal path. Put this rule in every seat brief you write.
 - Some commands raise a Claude dialog that stalls the lane even in bypass mode. Avoid zsh parameter flags (`${(f)X}`, nested `${${X}...}`; use `while IFS= read -r l; do ...; done <<< "$X"` or a pipe) and `rm` on a command's output (`rm -rf $(...)`; list the paths, then `rm` them by name). When the rm-dialog gate denies a command, use its rewrite. Never answer such a dialog in another lane's pane; {{ROUTE}} declines it with `fleet approval-decline NAME` (Escape, never Yes). An `APPROVAL-DECLINED` line means rewrite the command and carry on.
 - Never run `tmux kill-server` or `tmux kill-session` without `-L`/`-S` naming your own server, or `env -u TMUX` with your own `TMUX_TMPDIR`: in a lane `$TMUX` wins over `TMUX_TMPDIR`, so a bare one kills every lane and desk. Never aim a kill at the fleet's own socket (`tmux -L fleet`) either. The kit's tmux guard on lane PATHs refuses these, login shells (`zsh -lc`, `bash -lc`) included; don't route around it. On an older fleet on the default socket a bare `env -u TMUX` kill is fatal too. Put this rule in every seat brief you write too.
+- Many test commands at once: `fleet test-slot run-many`.
 
 ### Reporting
 - At each phase exit send {{ROUTE}} a short status with deliverable paths and gate lines.

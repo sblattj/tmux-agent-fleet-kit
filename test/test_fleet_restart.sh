@@ -126,6 +126,7 @@ t "a refused one writes nothing" test ! -e "$FLEET_STATE/pause.json"
 
 # ---- NOT SAFE: named, nothing stopped, nothing recorded
 turn BG1 shell
+export FLEET_TEST_BOX_CHECK=off  # who holds the slot is the point here, not how busy this box is
 sleep 600 & slot=$!
 "$FLEET" test-slot take --slots 1 --holder other --pid "$slot" >/dev/null
 ( exec "$FLEET" test-slot run --slots 1 --holder QUEUE --wait 600 -- true ) > /dev/null 2>&1 & queue=$!

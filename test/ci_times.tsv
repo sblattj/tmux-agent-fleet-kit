@@ -599,6 +599,7 @@ test_retire.sh	15.6
 test_auth_agy_wake_totp.py	10.3
 test_parallel_runs.py	6.0
 test_test_slot.py	12.0
+test_test_slot_box.py	50.0
 test_agy_quota.py	1.7
 test_codex_limit.py	0.2
 test_tmux_socket_restart.sh	0.1
@@ -730,7 +731,7 @@ test_tools_sets.py	90.0
 test_launch_tools_answer.sh	300.0
 test_launch_tools_other_clis.sh	300.0
 test_tools_ask_add.sh	213.0
-test_tools_apply.sh	350.0
+test_tools_apply.sh	1464.0
 test_tools_apply_unit.py	65.0
 test_tools_carried.sh	415.0
 test_tools_ls_tick.sh	150.0
