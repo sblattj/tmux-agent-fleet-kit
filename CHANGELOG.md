@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- ROUTE and DECIDE share the width half and half until you move the divider, on a terminal of 101 columns or more. Before, DECIDE always got at least 80 columns: at 107 wide the split was 26 and 80, now it is 53 and 53. Narrower terminals look as before.
+
+### Fixed
+
+- Zooming the terminal or switching to one of another size no longer moves the divider between ROUTE and DECIDE (fixes #1233). Put it where you want it, and that ratio comes back after every resize, a kit update and a tmux restart. The line between AUTH and ROUTE and the splits of the other desk windows are kept too.
+  - Only your own drag or tmux resize keys change the ratio. Before, the adaptive layout put a divider you moved back within a second.
+  - `fleet watchers restart` also replaces the watcher that keeps the divider while the adaptive layout is off.
+  - `fleet desks layout divider reset` goes back to half and half, `divider off` to the behaviour before this release, and `divider status` shows what is remembered.
+  - A split that tmux refuses is tried five times and logged once. The next try comes after a new window size or a move of yours.
+  - The update starts it on a running fleet. No desk restarts.
+
 ## v1.0.56 (2027-01-01)
 
 ### Added

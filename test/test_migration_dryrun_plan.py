@@ -80,7 +80,7 @@ class DryRunPlan(engine.Case):
     def test_the_dry_run_says_a_layout_turned_off_stays_off(self):
         dry, said, asked = self.both("0")
         self.assertIn("migration: adaptive desk layout left off", said)
-        self.assertEqual(asked, [])
+        self.assertEqual(asked, [engine.KEEP_DIVIDER])
         self.assertIn("migration: at the end: adaptive desk layout left off", dry)
         self.assertNotIn("turn on", dry)
 

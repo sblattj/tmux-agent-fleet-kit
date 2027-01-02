@@ -2919,6 +2919,27 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 - `fleet desks layout show|hide AUTH|INBOX|OUTBOX|BROWSER-JOBS`, `enable`, `refresh`, `swap-route`, `disable`. Roles: `route` and `decide` may show and hide
   any of the three desks, `auth`, `inbox` and `outbox` only their own; `enable`, `refresh` and `disable` are for `route` and a
   shell with no role. `BROWSER-JOBS` (the browser supervisor's pane) is for a shell with no role, and needs a live browser pane.
+- Divider (#1233, `lib/fleet_desk_divider.py`): `fleet desks layout divider status|on|off|reset` (`status` for everyone, the
+  rest for `route` and a shell with no role). `desk-divider.json` in the state dir is `{"keep": "on"|"off", "ratios":
+  {"ROUTE|DECIDE": [105, 70], "AUTH/ROUTE": [29, 20]}, "at": ...}`: the two sizes as the human left them, named after the
+  desks beside (`|`) or over (`/`) each other; the burn pane counts as ROUTE. Only a human's move and `reset` write `ratios`, and a
+  missing or bad file means on with nothing remembered. At 101 columns or more `plan()` splits ROUTE | DECIDE by it (half and
+  half without one, floors 20 and 40) and AUTH / ROUTE (2 : 3); under 101 the one-row view is unchanged.
+  Global hooks at index 1233 on `after-resize-pane`, `after-select-layout`, `after-split-window` and `window-resized` only count, in the window
+  options `@fleet-divider-human` (a mouse drag, or a resize key: no `-t`, the client in the prefix
+  table), `@fleet-divider-other` and `@fleet-divider-resized`; `@fleet-divider-drag` is the layout a drag began with. They are set when missing or changed (`@fleet-divider-hooks`), never
+  again after that, since each `set-hook` adds to the info pane's tamper mark. A layout change is the human's only when the
+  human count went up, and then until a pane comes or goes, someone else sets a layout or 10 seconds pass without a move. The
+  kit's own layouts carry a mark (`@fleet-divider-own`) and end no drag; each is refused by tmux when a person moved a
+  divider since the watcher looked. Nothing acts in a hook: the adaptive layout's watcher restores
+  deskA and the other desk windows, and with that layout off `fleet_desk_divider.py watch` does (lock
+  `desk-divider.watch.lock`). Both look every 0.5 s (env for tests: `FLEET_DIVIDER_POLL`), wait for
+  the size to stay put for 0.1 s (at most 2 s) and for a hand that just took hold of a divider to move it (2 s), then set one layout. One that tmux refuses 5
+  times (`TRIES`) is given up with one log line until the size, a human's move, the ratios or the panes change; zoomed
+  windows and ones with `@fleet-wake-room` (the wake box and the account dialog set it, believed for 120 s) are left alone,
+  but deskA under the adaptive layout goes only by the layout lock, which the wake box holds. `enable` replaces a layout watcher that runs older code
+  (`@fleet-desk-layout-watch-code`), the other one ends by itself when `@fleet-divider-watch-code` changes; no desk restarts.
+  `fleet watchers restart` replaces whichever runs. An update that leaves the adaptive layout off runs `divider ensure`.
 - Requests are tmux session options, cleared by `disable`. A requested pane shows once its desk is live and there is room; the
   status row reads `Shown: ... | Waiting: ...`. Hiding is `break-pane -d` into a `hidden-<name>` window.
 - Burn pane (#644): roles.toml top level `deska_burn_pane` = `off` (kit default) | `on`. Only a CLI entry (`enable`,

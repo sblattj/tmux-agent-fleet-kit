@@ -147,7 +147,7 @@ try:
     second = Client(session, 110, 25)
     tm("set-option", "-w", "-t", panes["DECIDE"], "window-size", "latest")
     second.key(bytes([118, 13]))
-    poll("two terminals respect DECIDE minimum", lambda: int(geo("DECIDE", "pane_width")) >= 80
+    poll("two terminals: half of the smaller one", lambda: geo("DECIDE", "pane_width") == "55"
          and int(geo("DECIDE", "pane_height")) >= 18 and not shown("OUTBOX"))
     second.close()
     second = None
@@ -157,13 +157,13 @@ try:
     first.resize(110, 26)
     tm("select-window", "-t", session + ":" + geo("DECIDE", "window_id"))
     poll("switching back to deskA recalculates the new terminal size",
-         lambda: geo("DECIDE", "window_width") == "110" and int(geo("DECIDE", "pane_width")) >= 80)
+         lambda: geo("DECIDE", "window_width") == "110" and geo("DECIDE", "pane_width") == "55")
     tm("kill-window", "-t", side)
     for width in (60, 83, 100, 110, 200):
         first.resize(width, 40)
         poll(f"terminal width {width} gives DECIDE available width",
              lambda: int(geo("DECIDE", "window_width")) == width
-             and int(geo("DECIDE", "pane_width")) >= min(80, width))
+             and int(geo("DECIDE", "pane_width")) == (width if width < 101 else width // 2))  # half (#1233)
     tm("new-session", "-d", "-s", "layout-mirror", "-t", session)
     tm("select-window", "-t", "layout-mirror:" + geo("DECIDE", "window_id"))
     first.close()
@@ -191,7 +191,7 @@ try:
     assert layout("show", "AUTH") == "AUTH: visible"
     first.resize(110, 27)
     poll("nine sessions allow show, hide and resize reconciliation",
-         lambda: int(geo("DECIDE", "pane_width")) >= 80 and not shown("OUTBOX"))
+         lambda: geo("DECIDE", "pane_width") == "55" and not shown("OUTBOX"))
     layout("disable")
     assert tm("show-options", "-qv", "-t", session, "@fleet-desk-layout") == "0"
     print("PASS nine sessions allow rollback")
@@ -236,7 +236,7 @@ try:
     print("PASS show survives closing the detached mirror's current window with the same server and pane", flush=True)
     first.resize(110, 34)
     poll("clientless linked mirror does not veto DECIDE size repair",
-         lambda: geo("DECIDE", "window_width") == "110" and int(geo("DECIDE", "pane_width")) >= 80)
+         lambda: geo("DECIDE", "window_width") == "110" and geo("DECIDE", "pane_width") == "55")
     tm("kill-session", "-t", "linked")
 
     # Hold the watcher while arranging two hidden desks by hand. Each show
@@ -335,13 +335,13 @@ try:
     first.resize(110, 32)
     poll("session's own resize handler and DECIDE repair both run",
          lambda: tm("show-options", "-gqv", "@test-resized") == "yes"
-         and geo("DECIDE", "window_width") == "110" and int(geo("DECIDE", "pane_width")) >= 80)
+         and geo("DECIDE", "window_width") == "110" and geo("DECIDE", "pane_width") == "55")
     tm("set-option", "-w", "-t", panes["DECIDE"], "window-size", "manual")
     tm("resize-window", "-t", panes["DECIDE"], "-x", "170", "-y", "40")
     poll("manual window size shows OUTBOX", lambda: shown("OUTBOX"))
     tm("set-option", "-w", "-t", panes["DECIDE"], "window-size", "latest")
     poll("window-size option change alone restores terminal geometry", lambda: not shown("OUTBOX")
-         and geo("DECIDE", "window_width") == "110" and int(geo("DECIDE", "pane_width")) >= 80)
+         and geo("DECIDE", "window_width") == "110" and geo("DECIDE", "pane_width") == "55")
 
     first.resize(170, 40)
     poll("large client restores OUTBOX before ignore-size test", lambda: shown("OUTBOX"))
@@ -418,7 +418,7 @@ try:
     time.sleep(2)
     first.resize(110, 29)
     probe("renamed deskA still reconciles on resize",
-          lambda: int(geo("DECIDE", "pane_width")) >= 80 and not shown("OUTBOX"))
+          lambda: geo("DECIDE", "pane_width") == "55" and not shown("OUTBOX"))
     tm("rename-window", "-t", window, "deskA")
     first.resize(170, 40)
     layout("refresh")
@@ -431,7 +431,7 @@ try:
     finally:
         os.rename(roster + ".held", roster)
     probe("restored roster retries the same resize without another event",
-          lambda: int(geo("DECIDE", "pane_width")) >= 80 and not shown("OUTBOX"))
+          lambda: geo("DECIDE", "pane_width") == "55" and not shown("OUTBOX"))
     first.resize(170, 40)
     layout("refresh")
 
@@ -444,7 +444,7 @@ try:
         os.kill(server, signal.SIGCONT)
     first.resize(110, 29)
     probe("watcher survives a real tmux timeout and repairs geometry",
-          lambda: int(geo("DECIDE", "pane_width")) >= 80 and not shown("OUTBOX"))
+          lambda: geo("DECIDE", "pane_width") == "55" and not shown("OUTBOX"))
 
     for action in (("refresh",), ("hide", "AUTH"), ("show", "AUTH")):
         for pid in watcher_pids():

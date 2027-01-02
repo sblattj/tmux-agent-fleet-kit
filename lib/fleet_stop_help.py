@@ -261,6 +261,8 @@ NOT_LISTED_VERBS = {pair: why for why, pairs in (
      [('lib/fleet_watch.py', 'pause')]),
     ("turns off the adaptive window layout; no session is touched",
      [('lib/fleet_desk_layout.py', 'disable')]),
+    ("lets the divider between desks move with the window again; no session is touched",
+     [('lib/fleet_desk_layout.py', 'off')]),
     ("restarts the kit's two small background watchers; no session is closed",
      [('lib/fleet_watchers.py', 'restart')]),
 ) for pair in pairs}
