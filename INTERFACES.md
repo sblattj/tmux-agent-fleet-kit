@@ -2933,7 +2933,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   kit's own layouts carry a mark (`@fleet-divider-own`) and end no drag; each is refused by tmux when a person moved a
   divider since the watcher looked. Nothing acts in a hook: the adaptive layout's watcher restores
   deskA and the other desk windows, and with that layout off `fleet_desk_divider.py watch` does (lock
-  `desk-divider.watch.lock`). Both wait for the size to stay put for 0.1 s (at most 2 s), then set one layout. One that tmux refuses 5
+  `desk-divider.watch.lock`). Both look every 0.5 s (env for tests: `FLEET_DIVIDER_POLL`), wait for
+  the size to stay put for 0.1 s (at most 2 s) and for a hand that just took hold of a divider to move it (2 s), then set one layout. One that tmux refuses 5
   times (`TRIES`) is given up with one log line until the size, a human's move, the ratios or the panes change; zoomed
   windows and ones with `@fleet-wake-room` (the wake box and the account dialog set it, believed for 120 s) are left alone,
   but deskA under the adaptive layout goes only by the layout lock, which the wake box holds. `enable` replaces a layout watcher that runs older code

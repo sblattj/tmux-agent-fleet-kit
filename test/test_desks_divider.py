@@ -49,6 +49,7 @@ FAULTS = {
                   "        if seen and not zoomed and", "        if False and"),
     "no-drag": ("fleet_desk_layout.py", 'if event == "human" and', 'if False and'),
     "endless-retry": ("fleet_desk_divider.py", "TRIES = 5 ", "TRIES = 10 ** 9 "),
+    "no-hold": ("fleet_desk_divider.py", "GRAB = 2 ", "GRAB = 0 "),
     "keep-80": ("fleet_desk_layout.py", "if ratios is not None and width >= columns:", "if False:"),
 }
 fault = os.environ.get("DIVIDER_FAULT")
@@ -131,13 +132,25 @@ class Client:
         os.close(self.fd)
 
 
+def real_time(test):
+    """A test of what happens between two looks of the watcher: it looks as often as it really does."""
+    test.real_time = True
+    return test
+
+
 class Base(unittest.TestCase):
-    """Desk panes that run sleep, tagged as desks up tags them."""
+    """Desk panes that run sleep, tagged as desks up tags them. The watcher looks three times as often as it really does,
+    so a wait for it is short, but for the tests marked real_time."""
     adaptive = True
 
     def setUp(self):
         shutil.rmtree(os.environ["FLEET_STATE"], ignore_errors=True)
         os.makedirs(os.environ["FLEET_STATE"])
+        slow = hasattr(getattr(self, self._testMethodName), "real_time")
+        self.quiet = 1.3 if slow else .8
+        poll = mock.patch.dict(os.environ, FLEET_DIVIDER_POLL="0.5" if slow else "0.15")
+        poll.start()
+        self.addCleanup(poll.stop)
         guard_own_tmux(SOCKET, dirs=[T])  # a run that is killed leaves no server
         self.addCleanup(self.stop)
         self.clients = []
@@ -233,8 +246,9 @@ class Base(unittest.TestCase):
     def remembered(self):
         return dv.load()[1]
 
-    def rest(self, quiet=1.3):
+    def rest(self, quiet=None):
         """Wait until the layout has been the same for longer than two looks of the watcher."""
+        quiet = quiet or self.quiet
         last, since, end = None, time.monotonic(), time.monotonic() + 20
         while time.monotonic() < end:
             now = tm("display-message", "-p", "-t", self.window, "#{window_layout}") + dv.stamp()
@@ -288,6 +302,7 @@ class Adaptive(Base):
         self.assertEqual(105, self.width(), "drifted by rounding")
         self.assertEqual(want, self.remembered())
 
+    @real_time
     def test_ten_sizes_in_a_row_with_no_wait(self):
         client = self.attach(176, 50)
         until("the client's size", lambda: self.columns() == 176)
@@ -305,6 +320,7 @@ class Adaptive(Base):
         self.assertEqual(60, self.width())
         self.assertEqual(want, self.remembered())
 
+    @real_time
     def test_live_sizes_in_random_order_two_clients_taking_turns(self):
         one, two = self.attach(176, 56), self.attach(107, 34)
         one.send(b"x")
@@ -358,6 +374,7 @@ class Adaptive(Base):
         self.rest()
         self.near(175 * 40 / 119, self.width())
 
+    @real_time
     def test_a_slow_drag_is_not_fought(self):
         client = self.attach(176, 50)
         until("the client's size", lambda: self.columns() == 176)
@@ -455,6 +472,7 @@ class Adaptive(Base):
         self.rest()
         return client
 
+    @real_time
     def test_held_past_the_floor_then_dragged_back(self):
         """The kit's own fix of a split past the floor, made with the button still down, is not the end of the drag."""
         client = self.ready()
@@ -473,6 +491,7 @@ class Adaptive(Base):
         self.near(90, self.width(), "where the button went up")
         self.near(90, self.remembered()[dv.COLUMNS][0], "remembered")
 
+    @real_time
     def test_a_drag_right_after_a_resize(self):
         client = self.ready()
         for gap in (.05, .2, .35, .5):
@@ -501,6 +520,7 @@ class Adaptive(Base):
             self.near(to - 1, self.width(), "a drag %ss after a resize" % gap)
             self.near(to - 1, self.remembered()[dv.COLUMNS][0], "remembered")
 
+    @real_time
     def test_what_follows_a_drag_is_not_the_drag(self):
         client = self.ready()
         self.drag(client, 105)
@@ -637,6 +657,7 @@ class Adaptive(Base):
         self.rest()
         self.assertEqual(64, self.width())
 
+    @real_time
     def test_quiet(self):
         """No key typed, focus and zoom left alone, and one fix for a burst."""
         client = self.attach(176, 50)
@@ -788,6 +809,8 @@ class Plain(Base):
         self.assertIn("divider watcher restarted", got.stdout)
         until("another one", lambda: self.holder() not in (old, []))
 
+        until("its lock", self.watching)  # before that it is still starting, and stopping it holds nobody up
+        self.rest()
         old = self.holder()
         os.kill(old[0], signal.SIGSTOP)
         try:
@@ -891,13 +914,13 @@ exec '%s' "$@"
         self.refuse(True)
         client.size(140, 50)
         until("the tries", lambda: self.refused() >= self.tries)
-        self.rest(3)
+        self.rest(1.5)
         self.assertEqual(self.tries, self.refused(), "tried without end")
         self.assertEqual(1, len(self.given_up()), self.given_up())
         self.assertIn("did not go through %d times" % self.tries, self.given_up()[0])
         self.refuse(False)
         left = self.width()
-        self.rest(2)
+        self.rest()
         self.assertEqual(left, self.width(), "tried again with nothing new")
         client.size(160, 50)  # a new size
         until("size", lambda: self.columns() == 160)
@@ -906,9 +929,9 @@ exec '%s' "$@"
         self.refuse(True)
         self.drag(client, 5)  # a person's move, under ROUTE's least width: it has to be put at 20
         until("given up after a move", lambda: len(self.given_up()) >= 2)
-        self.rest(1)
+        self.rest()
         tries, lines = self.refused(), len(self.given_up())  # a hand that rests on its way gets tries of its own
-        self.rest(3)
+        self.rest(1.5)
         self.assertEqual((tries, lines), (self.refused(), len(self.given_up())), "tried without end after a move")
         self.refuse(False)
         self.drag(client, 6)
@@ -928,9 +951,9 @@ exec '%s' "$@"
         until("given up", lambda: self.given_up())
         for _ in range(2):
             tm("resize-pane", "-Z", "-t", self.decide)
-            self.rest(3)
+            self.rest(1.5)
             tm("resize-pane", "-Z", "-t", self.decide)
-            self.rest(3)
+            self.rest(1.5)
         self.assertEqual(1, len(self.given_up()), "a zoom is no new size")
         before = self.refused()
         tm("kill-pane", "-t", self.auth)
@@ -1015,6 +1038,23 @@ class Pure(unittest.TestCase):
             tracker = dv.Tracker()
             tracker.step(before)
             self.assertEqual(want, tracker.step(self.look(151, 110, 1, 1, drag)), drag)
+
+    def test_a_divider_just_taken_hold_of_is_left_alone(self):
+        before, share = self.look(177, 60), self.look(151, 47)
+        held = self.look(151, 47, 1, 1, "1:" + share.layout)
+        tracker, keeper, names, calls = dv.Tracker(), dv.Keeper("$1"), {"%1": "WATCH", "%2": "LEARN"}, []
+        dv.save(True, {})
+        with mock.patch.object(dv.time, "monotonic", lambda: clock):
+            for clock, now, want, fixes in ((0, before, "first", 0), (1, held, "held", 0), (2, held, "held", 0),
+                                            (4, held, "same", 1)):  # nobody moved it: the split after the resize is put right
+                with self.subTest(clock):
+                    self.assertEqual(want, tracker.step(now))
+                    keeper.rows = lambda: {"@1": (now, names)}
+                    keeper.run(lambda now, layout: calls.append(layout) or True)
+                    self.assertEqual(fixes, len(calls))
+        tracker = dv.Tracker()
+        for now, want in ((before, "first"), (held, "held"), (self.look(151, 90, 1, 1, "1:" + share.layout), "human")):
+            self.assertEqual(want, tracker.step(now))
 
     def test_a_failed_fix_is_made_again(self):
         keeper, names = dv.Keeper("$1"), {"%1": "WATCH", "%2": "LEARN"}

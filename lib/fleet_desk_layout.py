@@ -299,6 +299,8 @@ def start_script(target, script, *args):
         "FLEET_TMUX_SOCKET": os.environ.get("FLEET_TMUX_SOCKET", ""),
         "FLEET_TMUX_SESSION": os.environ.get("FLEET_TMUX_SESSION", "fleet"),
     }
+    if os.environ.get("FLEET_DIVIDER_POLL"):  # set by tests only
+        env["FLEET_DIVIDER_POLL"] = os.environ["FLEET_DIVIDER_POLL"]
     server_pid = fmt(target, "#{pid}")
     # issue #923: run-shell hands the watcher the tmux server's env; drop a static credential (fleet_cred_env)
     command = shlex.join(["env", *cred_env.unset_args(), *(f"{k}={v}" for k, v in env.items()),
@@ -1149,7 +1151,7 @@ def watch(target, state, server_pid):
         tracker, keeper, settling, moving = divider.Tracker(), divider.Keeper(target), 0, False
         refused = None, 0  # the window's size and the person's last move at a split tmux refused, and how often it did
         while True:
-            time.sleep(2 if outage else divider.SETTLE if settling else .5)
+            time.sleep(2 if outage else divider.SETTLE if settling else divider.POLL)
             with open(os.path.join(state, "desk-layout.lock"), "a") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1185,7 +1187,7 @@ def watch(target, state, server_pid):
                             continue
                     else:
                         settling = 0
-                    if event == "human":  # their hand may still be on it: lay out again once it rests
+                    if event in ("human", "held"):  # their hand may still be on it: lay out again once it rests
                         previous, moving = fingerprint, True
                         continue
                     if changed or moving:

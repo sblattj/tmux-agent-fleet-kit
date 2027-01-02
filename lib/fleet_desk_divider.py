@@ -39,9 +39,11 @@ WATCH_CODE = "@fleet-divider-watch-code"
 ROOM = "@fleet-wake-room"  # lib/fleet_wake_box.py: a pane is grown for a moment
 MIN_COLS, MIN_ROWS = 20, 6  # a pane keeps at least this much while the window has room for it
 DESK_COLS = {"DECIDE": 40}
+GRAB = 2  # seconds to wait for the first move of a divider somebody has just taken hold of
 HAND = 10  # seconds a hand may rest on the divider; tmux does not say when the button goes up
 ROOM_MAX = 120  # a ROOM mark older than this was left by a process that died
-POLL, SETTLE, SETTLE_MAX = .5, .1, 20
+POLL = float(os.environ.get("FLEET_DIVIDER_POLL") or .5)  # seconds between two looks; the setting is for tests
+SETTLE, SETTLE_MAX = .1, 20
 TRIES = 5  # how often a split tmux refuses is tried, until the window has a new size or a person moves a divider
 COLUMNS, COLUMN = "ROUTE|DECIDE", "AUTH/ROUTE"
 HALF = {COLUMNS: [1, 1], "WATCH|LEARN": [1, 1], COLUMN: [2, 3]}  # what `reset` puts in place
@@ -346,34 +348,39 @@ class Tracker(object):
         self.seen = None
         self.base = None  # the tree a person moved a divider in, after a "human" step
         self.hand = None  # when a person last moved it: a drag counts once at its start, then only moves the layout
+        self.grab = None  # when a person took hold of it, until it moves
 
     def step(self, now):
-        """first, zoomed, shape (panes came or went), resized, same, human or kit (anyone but a person)."""
+        """first, zoomed, shape (panes came or went), resized, same, held (a hand on the divider, no move yet), human or
+        kit (anyone but a person)."""
         if now.zoomed:  # the look before the zoom stays, so what happened meanwhile is seen after it
             return "zoomed"
         was, self.seen = self.seen, now
         if was is None:
             return "first"
         if now.shape != was.shape:
-            self.hand = None
+            self.hand = self.grab = None
             return "shape"
         began, at = now.human != was.human, time.monotonic()
         ours = now.other == was.other + 1 and now.own_other == str(now.other) and now.own is not None
         foreign = now.other != was.other and not ours
         if began:
-            self.hand = at
+            self.hand = self.grab = at
         elif foreign or (self.hand is not None and at - self.hand > HAND):
             self.hand = None
         if (now.width, now.height, now.resized) != (was.width, was.height, was.resized):
             if not (began and now.drag and now.drag_resized == str(now.resized)) or now.other != was.other:
+                if now.drag_resized != str(now.resized):
+                    self.grab = None
                 return "resized"
             base = now.drag  # the drag began after the last resize
         elif foreign:
             return "kit"
         else:
             base = now.own if ours else was.layout
-        if now.layout == base:
-            return "same"
+        if now.layout == base:  # a fix now would pull the divider out of the hand
+            return "held" if self.grab is not None and at - self.grab < GRAB else "same"
+        self.grab = None
         if self.hand is None:
             return "kit"
         self.hand, self.base = at, parse(base)
@@ -441,6 +448,9 @@ class Keeper(object):
                 continue
             if event in ("resized", "human", "shape"):
                 mine[5] = 0  # another size, a person's move or other panes: no longer the split tmux refused
+            if event == "held":
+                mine[3] = True  # the window may have a new size since the last look
+                continue
             if event == "resized":
                 mine[3] = busy = True  # once the size stays put, one fix for the whole burst
                 continue
