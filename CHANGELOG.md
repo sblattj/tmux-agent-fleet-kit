@@ -8,6 +8,15 @@
   - `FLEET_TEST_MIN_FREE_GB` and `FLEET_TEST_MAX_LOAD` change the limits, `0` switches one off, and `FLEET_TEST_BOX_CHECK=off` brings the old behaviour back. `fleet test-slot status` shows both. On a Mac the number of slots goes by the same free memory, so a big one short of memory hands out fewer.
 - `fleet test-slot run-many FILE` runs a list of commands side by side inside one test slot: a limit on how many at once, a log, a time limit and a verdict for each, a stop that ends only its own, and a rerun that skips what is finished.
 
+## v1.0.56 (2027-01-01)
+
+### Added
+
+- One standing desk can have its own compaction limit (fixes #1230): `route = 250000` under `[compact]` in roles.toml, also `decide`, `auth`, `outbox` and `inbox`, from 67000 to 267000 tokens. Every other desk and lane stays at its limit of today, and the 200000 cap stays for them.
+  - A desk whose model can't hold the number starts on the normal limit and says so. `fleet roles show` prints the number each such desk really runs with, and why, and the info pane measures its context against that number.
+  - A longer context means more tokens read at every step, and fewer compactions.
+  - A running desk has it after `fleet desks restart NAME`. An older kit refuses these keys, so update first, add the lines after, and take them out before going back.
+
 ## v1.0.55 (2027-01-01)
 
 ### Added

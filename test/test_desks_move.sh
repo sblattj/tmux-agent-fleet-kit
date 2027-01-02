@@ -209,6 +209,27 @@ eq "6: on its old claude session" "claude $csid" "$(cli DECIDE) $(sid DECIDE)"
 t "6: the record is gone" test ! -e "$FLEET_STATE/desks/DECIDE.move.json"
 t "6: it says rolled back" has "$out" "rolled back: DECIDE is on its old session $csid (claude) again"
 
+echo "== (C) #1230: DECIDE's own compaction limit across a move: claude holds 250000, this codex model can't, --back does again"
+win() { jq -r '.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW' "$FLEET_STATE/launch/DECIDE.settings.json"; }
+mkdir -p "$FLEET_CONFIG_DIR"
+printf '[compact]\ndecide = 250000\n' > "$FLEET_CONFIG_DIR/roles.toml"
+printf '{"models":[{"slug":"small","context_window":272000}]}\n' > "$CODEX_HOME/models_cache.json"
+printf 'model = "small"\n' > "$CODEX_HOME/config.toml"
+install_codex_roles
+t "C: setup: DECIDE restarts" "$FLEET" desks restart DECIDE --no-proof --poll 0.2 --timeout 60 --wait
+eq "C: on claude: a window of 283000, so 250000" 283000 "$(win)"
+moved "C: claude -> codex" DECIDE --cli codex
+t "C: on codex: the normal 175000" grep -q 'model_auto_compact_token_limit=175000' "$FLEET_STATE/launch/DECIDE.sh"
+show=$("$FLEET" roles show 2>&1)
+t "C: roles show has the number in use" has "$show" "compact limit of DECIDE: 250000 (file); in use: 175000 on codex"
+t "C: and why" has "$show" "codex compacts small at 244800 at the latest, 90% of its window of 272000"
+codex_session DECIDE >/dev/null
+rm -f "$FLEET_STATE/launch/DECIDE.settings.json"
+moved "C: codex -> claude (--back)" DECIDE --back
+eq "C: back on claude: 283000 again" 283000 "$(win)"
+t "C: and roles show says 250000 in use" has "$("$FLEET" roles show 2>&1)" "compact limit of DECIDE: 250000 (file); in use: 250000 on claude"
+rm -f "$FLEET_CONFIG_DIR/roles.toml" "$CODEX_HOME/models_cache.json" "$CODEX_HOME/config.toml"
+
 echo "== (P) every pair with codex: claude -> codex -> agy -> (--back) codex -> claude"
 install_codex_roles
 eq "P: setup: DECIDE starts on claude, its old session" "claude $csid" "$(cli DECIDE) $(sid DECIDE)"

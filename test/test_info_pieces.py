@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -99,6 +100,45 @@ class Readers(Base):
         for p in ("tasks", "artifacts", "vim"):
             self.assertEqual(t[p], "? (only in the lane's own status line)")
         self.assertNotIn("$", json.dumps(t))
+
+    def test_a_desk_with_its_own_limit_is_measured_against_it(self):
+        # issue #1230: the number its last start recorded, what fleet roles show prints as in use
+        def context(name, model="claude-opus-5-5", tokens=240000):
+            facts = dict(self.p.transcript_facts(None), model=model, usage={"cache_read_input_tokens": tokens})
+            with mock.patch.object(self.p, "transcript_facts", return_value=facts):
+                lane = self.p.lane_pieces(name, self.entry, NOW)
+            return lane["context"], dict(self.p.lane_texts(lane, list(self.p.PIECES)))["context"]
+
+        def record(name, text, window="283000"):  # with the settings file the same start writes
+            d = os.path.join(os.environ["FLEET_STATE"], "launch")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, name + ".compact.json"), "w") as f:
+                f.write(text)
+            with open(os.path.join(d, name + ".settings.json"), "w") as f:
+                json.dump({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": window}}, f)
+
+        today = {"used": 240000, "window": 200000, "percent": 100}
+        big = {"used": 240000, "window": 1000000, "percent": 24}
+        for n in ("ROUTE", "DECIDE", "INBOX", "kit-mock"):  # no entry anywhere: as before, [1m] names too
+            self.assertEqual(context(n), (today, "240k of 200k (100%)"))
+            self.assertEqual(context(n, "claude-opus-5-5[1m]")[0], big)
+        good = '{"asked":250000,"used":250000,"cli":"claude","window":"283000"}'
+        record("ROUTE", good, window="233000")  # started since by an older kit, or under another role
+        self.assertEqual(context("ROUTE")[0], today)
+        record("ROUTE", good)
+        self.entry.update(pid=41, adopted={"pid": 41})  # a session the kit did not start
+        self.assertEqual(context("ROUTE")[0], today)
+        self.entry["pid"] = 42  # the kit started it since
+        self.assertEqual(context("ROUTE"), ({"used": 240000, "window": 250000, "percent": 96}, "240k of 250k (96%)"))
+        self.assertEqual(context("ROUTE", "claude-opus-5-5[1m]")[0]["window"], 250000)
+        for n in ("DECIDE", "INBOX", "kit-mock"):
+            self.assertEqual(context(n)[0], today)
+            self.assertEqual(context(n, "claude-opus-5-5[1m]")[0], big)
+        record("ROUTE", '{"asked":250000,"used":167000,"why":"its model can not hold it","cli":"claude","window":"233000"}', "233000")
+        self.assertEqual(context("ROUTE", tokens=83500)[0], {"used": 83500, "window": 167000, "percent": 50})
+        for bad in ("", "[]", "null", '"x"', "0", "true"):
+            record("ROUTE", bad if bad in ("", "[]") else '{"cli":"claude","window":"283000","used":%s}' % bad)
+            self.assertEqual(context("ROUTE")[0], today, bad)
 
     def test_unknown_is_a_question_mark_never_zero(self):
         os.environ["FLEET_INFO_ACH"] = ""
