@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Test runs wait while the box is full (fixes #1232). A new test slot is given only with 16% of the memory free (at least 1 GB, at most 24 GB) and a one-minute load under 2 per core. Until then `fleet test-slot run`, `take --wait`, `run_all.py` and a release gate that has not started wait their turn, say what for, and end with a plain BUSY when their time is up. What already runs goes on; while memory is short `run_all.py` runs one test at a time. A test command started in any other way is not seen.
+  - `FLEET_TEST_MIN_FREE_GB` and `FLEET_TEST_MAX_LOAD` change the limits, `0` switches one off, and `FLEET_TEST_BOX_CHECK=off` brings the old behaviour back. `fleet test-slot status` shows both. On a Mac the number of slots goes by the same free memory, so a big one short of memory hands out fewer.
+- `fleet test-slot run-many FILE` runs a list of commands side by side inside one test slot: a limit on how many at once, a log, a time limit and a verdict for each, a stop that ends only its own, and a rerun that skips what is finished.
+
 ## v1.0.55 (2027-01-01)
 
 ### Added
@@ -9,12 +17,6 @@
   - If a chat with the number turns up before the send, nothing goes out and the draft needs a new card. The same holds for a second draft to that number.
   - Not proven yet with a real send: that Messages finds a participant for a number it never talked to, and which service name it gives the new message. It counts as sent only when the message is there as a new iMessage row, sent and without an error.
   - Drafts to existing chats work as before. A draft to a new number from before the update needs a new card. No restart is needed.
-
-### Added
-
-- Test runs wait while the box is full (fixes #1232). A new test slot is given only with 16% of the memory free (at least 1 GB, at most 24 GB) and a one-minute load under 2 per core. Until then `fleet test-slot run`, `take --wait`, `run_all.py` and a release gate that has not started wait their turn, say what for, and end with a plain BUSY when their time is up. What already runs goes on; while memory is short `run_all.py` runs one test at a time. A test command started in any other way is not seen.
-  - `FLEET_TEST_MIN_FREE_GB` and `FLEET_TEST_MAX_LOAD` change the limits, `0` switches one off, and `FLEET_TEST_BOX_CHECK=off` brings the old behaviour back. `fleet test-slot status` shows both. On a Mac the number of slots goes by the same free memory, so a big one short of memory hands out fewer.
-- `fleet test-slot run-many FILE` runs a list of commands side by side inside one test slot: a limit on how many at once, a log, a time limit and a verdict for each, a stop that ends only its own, and a rerun that skips what is finished.
 
 ### Fixed
 
