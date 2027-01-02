@@ -278,7 +278,8 @@ class BoxCheck(Case):
             if path == "/proc/meminfo":
                 raise FileNotFoundError(path)
             return real(path, *a, **k)
-        with mock.patch.object(slot, "open", no_proc, create=True), mock.patch.object(slot.subprocess, "run", return_value=done):
+        with mock.patch.object(slot, "open", no_proc, create=True), mock.patch.object(slot.subprocess, "run", return_value=done), \
+                mock.patch.dict(os.environ, FLEET_TEST_BOX_CHECK=""):  # a CI machine's run has it off
             self.assertEqual(slot.avail_mem_gb(), 3.0)
             with mock.patch.dict(os.environ, FLEET_TEST_BOX_CHECK="off"):  # as before: free, inactive and speculative
                 self.assertAlmostEqual(slot.avail_mem_gb(), (65536 + 800000 + 1000) * 16384 / 1024 ** 3)
