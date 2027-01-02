@@ -2920,7 +2920,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 - Divider (#1233, `lib/fleet_desk_divider.py`): `fleet desks layout divider status|on|off|reset` (`status` for everyone, the
   rest for `route` and a shell with no role). `desk-divider.json` in the state dir is `{"keep": "on"|"off", "ratios":
   {"ROUTE|DECIDE": [105, 70], "AUTH/ROUTE": [29, 20]}, "at": ...}`: the two sizes as the human left them, named after the
-  desks beside (`|`) or over (`/`) each other; the burn pane counts as ROUTE. Only a human's move writes `ratios`, and a
+  desks beside (`|`) or over (`/`) each other; the burn pane counts as ROUTE. Only a human's move and `reset` write `ratios`, and a
   missing or bad file means on with nothing remembered. At 101 columns or more `plan()` splits ROUTE | DECIDE by it (half and
   half without one, floors 20 and 40) and AUTH / ROUTE (2 : 3); under 101 the one-row view is unchanged.
   Global hooks at index 1233 on `after-resize-pane`, `after-select-layout`, `after-split-window` and `window-resized` only count, in the window

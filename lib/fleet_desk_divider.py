@@ -387,6 +387,7 @@ class Keeper(object):
         self.windows = {}  # id -> [tracker, the layout to scale from, what was set last, a fix is due, the desks' names]
         self.stamp = None
         self.rooms = {}  # id -> when its ROOM mark was first seen
+        self.failing = False
 
     def rows(self):
         looks, names = {}, {}
@@ -410,10 +411,13 @@ class Keeper(object):
         if not on:
             return False
         stamp_now = stamp()
-        fresh, self.stamp = stamp_now != self.stamp, stamp_now
-        found, busy = self.rows(), False
+        found, busy, failed = self.rows(), False, None
         for gone in set(self.windows) - set(found):
             del self.windows[gone]
+        if stamp_now != self.stamp:  # other ratios: every window is due until its own fix is made
+            self.stamp = stamp_now
+            for mine in self.windows.values():
+                mine[3] = True
         for window, (now, names) in found.items():
             if set(names.values()) & set(skip):
                 self.windows.pop(window, None)
@@ -426,7 +430,6 @@ class Keeper(object):
                 mine[3], mine[4] = True, names
             event = mine[0].step(now)
             if event == "zoomed":
-                mine[3] = mine[3] or fresh
                 continue
             if event == "resized":
                 mine[3] = busy = True  # once the size stays put, one fix for the whole burst
@@ -441,15 +444,20 @@ class Keeper(object):
                 continue
             if event in ("first", "shape") or (event == "kit" and now.layout != mine[2]):
                 mine[1], mine[3] = now.tree, True
-            if not (mine[3] or fresh):
+            if not mine[3]:
                 continue
-            mine[3] = True  # until it is done: a tmux call that fails or times out is tried again
             layout = fit(mine[1], now.width, now.height, names, ratios)
             if layout and layout != now.layout:
                 mine[2] = layout
-                mine[3] = not apply(now, layout)
+                try:
+                    mine[3] = not apply(now, layout)
+                except (OSError, ValueError, subprocess.SubprocessError) as err:  # still due; the other windows go on
+                    failed = (getattr(err, "stderr", None) or str(err)).strip()
             else:
                 mine[3] = False
+        if failed and not self.failing:
+            note("divider: " + failed)
+        self.failing = bool(failed)
         return busy
 
 

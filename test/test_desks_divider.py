@@ -20,6 +20,7 @@ import termios
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -731,6 +732,11 @@ class Plain(Base):
         self.rest()
         self.assertEqual(want, self.remembered())
 
+    def test_reset_halves_every_split_a_person_set(self):
+        dv.save(True, {"LISTEN|BROWSE": [130, 46], dv.COLUMNS: [3, 1]})
+        self.cli("divider", "reset")
+        self.assertEqual({"LISTEN|BROWSE": [1, 1], **dv.HALF}, self.remembered())
+
     def test_desk_b(self):
         watch = tm("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "dvd:", "-n", "deskB", "cat")
         learn = tm("split-window", "-d", "-h", "-P", "-F", "#{pane_id}", "-t", watch, "cat")
@@ -787,7 +793,7 @@ class Plain(Base):
             tm("set-option", "-t", self.target, dv.WATCH_CODE, "other code")
             got = subprocess.run([sys.executable, LIB + "/fleet_desk_layout.py", "divider", "ensure"],
                                  capture_output=True, text=True, timeout=60)
-            self.assertEqual((1, "FAIL desk layout: the old divider watcher did not end; run this again\n"),
+            self.assertEqual((1, "FAIL desk layout: the choice is saved, but the old divider watcher did not end; run this again\n"),
                              (got.returncode, got.stderr))
         finally:
             os.kill(old[0], signal.SIGCONT)
@@ -887,9 +893,9 @@ class Pure(unittest.TestCase):
             tree = dv.parse(layout)
             self.assertEqual(layout, dv.fit(tree, tree.w, tree.h, {}, {}))
 
-    def look(self, width, left, human=0, resized=0, drag=""):
+    def look(self, width, left, human=0, resized=0, drag="", room=""):
         body = "%dx50,0,0{%dx50,0,0,1,%dx50,%d,0,2}" % (width, left, width - 1 - left, left + 1)
-        return dv.Look("|".join(map(str, ("@1", width, 50, 0, human, 0, resized, "", drag, "", dl.checksum(body)))))
+        return dv.Look("|".join(map(str, ("@1", width, 50, 0, human, 0, resized, room, drag, "", dl.checksum(body)))))
 
     def test_a_resize_and_a_whole_drag_between_two_looks(self):
         before = self.look(177, 88)
@@ -900,6 +906,7 @@ class Pure(unittest.TestCase):
 
     def test_a_failed_fix_is_made_again(self):
         keeper, names = dv.Keeper("$1"), {"%1": "WATCH", "%2": "LEARN"}
+        dv.save(True, {})
         looks = [self.look(177, 60), self.look(121, 32, resized=1), self.look(121, 32, resized=1)]
         calls = []
 
@@ -918,6 +925,45 @@ class Pure(unittest.TestCase):
         keeper.run(apply)
         self.assertEqual(2, len(calls), "not tried again")
         self.assertEqual(41, dv.parse(calls[1]).kids[0].w)
+
+    def test_new_ratios_reach_every_window_after_a_failure(self):
+        names = {"%1": "WATCH", "%2": "LEARN"}
+        for broken in ("the list", "a fix", "a pane with more room"):
+            with self.subTest(broken):
+                dv.save(True, {"WATCH|LEARN": [2, 1]})
+                keeper, now, calls = dv.Keeper("$1"), self.look(177, 117), []
+                found = {"@1": (now, names), "@2": (now, names)}
+                keeper.rows = lambda: dict(found)
+                keeper.run(lambda *a: True)
+                dv.save(True, dict(dv.HALF))
+                if broken == "the list":
+                    keeper.rows = mock.Mock(side_effect=subprocess.TimeoutExpired("tmux", 10))
+                    self.assertRaises(subprocess.TimeoutExpired, keeper.run, None)
+                elif broken == "a fix":
+                    keeper.run(mock.Mock(side_effect=subprocess.TimeoutExpired("tmux", 10)))
+                else:
+                    roomy = self.look(177, 117, room="1")
+                    self.assertTrue(roomy.room)
+                    keeper.rows = lambda: {"@1": (roomy, names), "@2": (roomy, names)}
+                    keeper.run(lambda *a: self.fail("a fix while a pane has more room"))
+                keeper.rows = lambda: dict(found)
+                keeper.run(lambda look, layout: calls.append(dv.parse(layout).kids[0].w) or True)
+                self.assertEqual([88, 88], calls)
+
+    def test_one_window_that_fails_does_not_hold_up_the_others(self):
+        names, calls = {"%1": "WATCH", "%2": "LEARN"}, []
+        dv.save(True, dict(dv.HALF))
+        keeper, now = dv.Keeper("$1"), self.look(177, 117)
+        keeper.rows = lambda: {"@1": (now, names), "@2": (now, names)}
+
+        def apply(look, layout):
+            calls.append(layout)
+            if len(calls) % 2:
+                raise subprocess.CalledProcessError(1, "tmux")
+            return True
+        keeper.run(apply)
+        self.assertEqual(2, len(calls))
+        self.assertTrue(keeper.due())
 
     def test_auth_keeps_six_rows(self):
         desks = {"ROUTE": "%1", "DECIDE": "%2", "AUTH": "%3", "BROWSER-JOBS": "%4"}
