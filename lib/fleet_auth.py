@@ -1376,8 +1376,6 @@ def main(argv=None):
     a.add_argument("--why", default="")
     a.add_argument("--site", default="", help="the site to sign in to, one name (as begin --site and identities.json "
                                               "use it): AUTH picks its helper by it, fleet auth wait --site finds it")
-    a.add_argument("--auto", action="store_true", help="for the kit's own askers: no length limit, so a request "
-                                                       "nobody can reword is never lost")
     w = sp.add_parser("wait", help="any role, read-only: block until AUTH reports the ask for a site fixed (#755)")
     w.add_argument("--site", default="", help="wait on the newest ask for this site, from any lane")
     w.add_argument("--ask", dest="ask_id", default="", help="wait on this ask, A<n>")
@@ -1510,9 +1508,12 @@ def main(argv=None):
     ky.add_argument("--json", action="store_true")
     dr.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    # The kit's own askers set this: no length limit, so a request nobody can reword is never lost. Not a flag, so an
+    # older kit takes the same call; popped, so a desk reopened by this ask does not inherit it.
+    auto = os.environ.pop("FLEET_AUTH_AUTO", "") == "1"
     try:
         if args.cmd == "ask":
-            row, res = ask(args.what, args.why, args.site, limit=0 if args.auto else TEXT_MAX)
+            row, res = ask(args.what, args.why, args.site, limit=0 if auto else TEXT_MAX)
             print("OK %s asked AUTH: %s%s" % (row["id"], row["what"], (" (site %s)" % row["site"])
                                               if row.get("site") else ""))
             print(res)

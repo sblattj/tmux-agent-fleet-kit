@@ -136,7 +136,7 @@ class TestBound(Case):
 
     def test_the_kits_own_askers_are_never_refused(self):
         big = long_text(LIMIT + 500)
-        self.ok("ask", "--what", big, "--auto")
+        self.ok("ask", "--what", big, FLEET_AUTH_AUTO="1")
         self.assertEqual(self.inbox()[-1], "AUTH-ASK A1 from W1: %s" % big)
         self.py("import fleet_auth; fleet_auth.ask(%r)" % big)
         self.py("import fleet_account_rollover as r\nr._state_dir = lambda: %r\n"
@@ -166,7 +166,7 @@ class TestBound(Case):
     def test_outbox_and_browser_job_askers_say_auto(self):
         for name in ("fleet_outbox_living.py", "browser_jobs_prompt.md"):
             with open(os.path.join(LIB, name)) as f:
-                self.assertIn("--auto", f.read(), name)
+                self.assertIn("FLEET_AUTH_AUTO", f.read(), name)
 
 
 class TestSecret(Case):

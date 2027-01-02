@@ -1278,8 +1278,8 @@ def _auth_ask(what, why):
     """Hand a sign-in to the AUTH desk (`fleet auth ask`); never a login here. Returns True when AUTH took it."""
     fb = mesh.fleet_bin()
     try:
-        r = subprocess.run([fb, "auth", "ask", "--what", what, "--why", why, "--auto"], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL, timeout=60)
+        r = subprocess.run([fb, "auth", "ask", "--what", what, "--why", why], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=60, env=dict(os.environ, FLEET_AUTH_AUTO="1"))
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0
