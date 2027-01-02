@@ -289,7 +289,7 @@ class TestResultMessages(Case):
             self.assertNotEqual(rc, 0, out)
             first = out.strip().splitlines()[0]
             self.assertTrue(first.startswith("FAIL sign-in %s NOT ENDED, the slot is STILL HELD. " % sid), first)
-            self.assertIn("same command again: fleet auth end %s --result failed --note TEXT" % sid, first)
+            self.assertIn("run the same fleet auth end %s command again, every other flag as before." % sid, first)
             self.assertIn(why, first)
             self.assertNotIn(TOKEN, out)
         self.auth("end", sid, "--result", "failed", "--note", "shorter")
@@ -298,6 +298,23 @@ class TestResultMessages(Case):
         self.assertNotIn("STILL HELD", out)
         rc, out = self.fa("resolve", "A1", "--note", long_text(LIMIT + 1), FLEET_ROLE="auth", FLEET_NAME="AUTH")
         self.assertIn("ask A1 NOT RESOLVED, it is STILL OPEN. ", out.strip().splitlines()[0])
+
+    def test_a_refusal_claims_nothing_that_is_not_so(self):
+        auth = {"FLEET_ROLE": "auth", "FLEET_NAME": "AUTH"}
+        long = long_text(LIMIT + 1)
+        self.ok("ask", "--what", "sso expired")
+        self.auth("begin", "--what", "work sso", "--flow", "session", "--ask", "A1")
+        sid = self.log()[-1]["id"]
+        rc, out = self.fa("resolve", "A1", "--note", long, **auth)
+        self.assertIn("STILL OPEN. Sign-in %s serves it: finish with fleet auth end %s." % (sid, sid), out)
+        os.remove(os.path.join(self.st, "auth", "slot.json"))  # as when a later begin broke a stale slot
+        rc, out = self.fa("end", sid, "--result", "failed", "--note", long, **auth)
+        self.assertIn("sign-in %s NOT ENDED. Shorten" % sid, out)
+        self.assertNotIn("STILL HELD", out)
+        self.auth("end", sid, "--result", "failed", "--note", "no luck")
+        rc, out = self.fa("resolve", "A1", "--note", long, **auth)
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("STILL OPEN", out)
 
 
 if __name__ == "__main__":
