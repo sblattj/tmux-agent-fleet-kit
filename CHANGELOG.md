@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.0.57 (2027-01-02)
 
 ### Added
 
