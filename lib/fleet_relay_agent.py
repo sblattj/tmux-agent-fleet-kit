@@ -1279,7 +1279,7 @@ def _auth_ask(what, why):
     fb = mesh.fleet_bin()
     try:
         r = subprocess.run([fb, "auth", "ask", "--what", what, "--why", why], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL, timeout=60)
+                           stdin=subprocess.DEVNULL, timeout=60, env=dict(os.environ, FLEET_AUTH_AUTO="1"))
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0

@@ -741,7 +741,7 @@ def _hand_over(name, res):
         todo = "AUTH itself is stopped there: answer it in the pane (fleet attach AUTH)"
     else:
         ok, out = _fleet_run("auth", "ask", "--what", "%s: Claude account dialog, the kit did not get past it" % name,
-                             "--why", res, timeout=60, FLEET_NAME=name)
+                             "--why", res, timeout=60, FLEET_NAME=name, FLEET_AUTH_AUTO="1")
         if ok:
             return
         todo = "AUTH could not be asked (%s): hand it over with fleet auth ask" % out

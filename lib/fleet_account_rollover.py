@@ -561,8 +561,9 @@ def _fleet(args, timeout=60):
     seam = os.environ.get("FLEET_ROLLOVER_FLEET")
     argv = ([seam] if seam else [os.path.join(os.path.dirname(HERE), "bin", "fleet")]) + list(args)
     try:
+        env = dict(os.environ, FLEET_AUTH_AUTO="1") if args[:2] == ["auth", "ask"] else None  # never refused (#1237)
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
+                             start_new_session=True, env=env)
     except OSError:
         return 127
     try:

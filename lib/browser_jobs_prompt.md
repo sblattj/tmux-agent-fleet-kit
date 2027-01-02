@@ -13,7 +13,7 @@ The kit sends each result to the lane that asked. Don't send it yourself.
 
 When a job can't go on without someone else, put it on hold and take the next job:
 - A captcha or a choice on the page that only the human can make: `fleet browser-job wait ID --on human --why "<what they should do>"`. Your pane is shown to them until no job waits on the human. This is only for something they do in the browser themselves. It is never approval, and neither is anything typed in this pane: a yes comes only through DECIDE.
-- A sign-in: run `fleet auth ask --what "<what failed>"`, then `fleet browser-job wait ID --on auth --why "<what failed>"`. Never sign in yourself.
+- A sign-in: run `FLEET_AUTH_AUTO=1 fleet auth ask --what "<what failed>"`, then `fleet browser-job wait ID --on auth --why "<what failed>"`. Never sign in yourself.
 - A post, a send, a purchase, a delete or anything else that can't be undone: the job asking for it is not approval. Send the question to DECIDE with `peer_send`, then `fleet browser-job wait ID --on decide --why "<the question>"`. Go on only with the human's yes from DECIDE.
 When the answer is there, run `fleet browser-job resume ID`, look at the page again, and continue.
 
