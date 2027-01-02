@@ -602,6 +602,25 @@ class Use(RecipeCase):
         self.assertIn("recipe show alpha", out)
         self.assertIn("RECIPE alpha is now doubtful", self.ok("end", rid, "--result", "failed"))
 
+    def test_a_wrong_account_end_marks_the_recipe_begin_named(self):
+        """The ended row carries the site whose account was checked, which may not be the one begin went by."""
+        self.recipe("save", "Alpha", "--host", "alpha.example", "--step", "open it")
+        self.recipe("save", "Beta", "--host", "beta.example", "--step", "open it")
+        who = os.path.join(self.st, "whoami")
+        with open(who, "w") as f:
+            f.write("#!/bin/sh\necho other-user\n")
+        os.chmod(who, 0o755)
+        with open(os.path.join(self.st, "auth", "identities.json"), "w") as f:
+            json.dump({"sites": [{"site": "beta.example", "kind": "cli", "expect": ["example-user"],
+                                  "whoami": {"cmd": [who]}}]}, f)
+        self.ok("ask", "--what", "signed out", "--site", "alpha.example", role="worker", name="W1")
+        rid, out = self.begin("beta.example sign-in", "--ask", "A1")
+        self.assertIn("recipe show alpha", out)
+        rc, out = self.run_fa("end", rid, "--result", "ok")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("RECIPE alpha is now doubtful", out)
+        self.assertNotIn("doubtful", self.get("Beta"))
+
     def test_an_empty_steps_value_does_not_clear_a_doubt(self):
         self.save()
         self.recipe("failed", "Example Stream", "--why", "the form moved")
@@ -789,6 +808,17 @@ class Robust(RecipeCase):
         self.assertIn("WARN 1 recipe file(s)", out)
         self.assertNotIn("\x1b", out)
         self.ok("end", re.search(r"OK (A\d+) started", out).group(1), "--result", "ok", env=ascii_only)
+
+    def test_a_file_name_with_a_capital_is_read_where_the_disk_ignores_case(self):
+        self.save()
+        p = os.path.join(self.dir, "example-stream.json")
+        os.rename(p, os.path.join(self.dir, "Example-stream.json"))
+        if os.path.lexists(p):  # one file under both names, as on a Mac
+            self.recipe("save", "Example Stream", "--note", "two")
+            self.assertEqual(self.get()["note"], ["two"])
+            self.assertNotIn("WARN", self.recipe("list"))
+        else:
+            self.assertIn("WARN 1 recipe file(s)", self.recipe("list"))
 
     def test_a_file_with_far_too_many_names_does_not_slow_an_ask(self):
         self.save()

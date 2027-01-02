@@ -505,6 +505,9 @@ def load_all():
     for n in names:
         if not n.endswith(".json") or n.startswith("."):
             continue
+        low = n.lower()
+        if low != n and low not in names and os.path.lexists(os.path.join(folder(), low)):
+            n = low  # the disk ignores case: a save of that name writes this very file
         if not _FILE.match(n):  # no save made it, and its name would be printed as a recipe's
             bad.append(n)
             continue
@@ -813,9 +816,10 @@ def _of_signin(row, device=""):
     rows = [row]
     if row.get("ask"):
         rows += [r for r in A.read_log() if r.get("id") == row["ask"] and r.get("event") == "requested"]
-    sites = list(rows)
-    if row.get("event") == "ended":  # the site `begin` was given, as it named the recipe by it, before the ask's
-        sites[1:1] = [r for r in A.read_log() if r.get("id") == row.get("id") and r.get("event") == "started"]
+    sites = rows
+    if row.get("event") == "ended":  # as `begin` went: its own site, the ask's, and only then the one `end` checked
+        sites = [r for r in A.read_log() if r.get("id") == row.get("id") and r.get("event") == "started"]
+        sites += rows[1:] + [row]
     site = next((r["site"] for r in sites if r.get("site")), "")
     return find(site, " . ".join("%s . %s" % (r.get("what") or "", r.get("why") or "") for r in rows), device)
 
