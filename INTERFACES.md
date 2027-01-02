@@ -5970,16 +5970,18 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
     `token-restore`, `token-rotate`, `token-keys`.
 - Sign-in recipes (#1236, `lib/fleet_auth_recipe.py`). `auth/recipes/<id>.json`, one per recipe (0600, folder 0700, own
   `.lock`), `old/` beside them. Roles auth and unset only; others exit 1. An older kit never reads the folder.
-  - `recipe save NAME [flags] [-]`: add, or change only the fields given. Texts: `--service --account --account-proof
+  - `recipe save NAME [flags] [-]`: add, or change only the fields given; NAME may be an alias or another spelling of
+    one on file (`added`, `changed` or `unchanged`). Texts: `--service --account --account-proof
     --start --form --done`. Lists, repeatable: `--alias --host --device --step --code --error --limit --note`; `--add`
     appends, `''` empties. `-` reads the same names as one JSON object on stdin. At most 600 characters a text, 40 a
     list, 256 KB a recipe: over that exit 1, nothing cut, the old version kept. A text shaped like a secret is refused by
     field name, the value not repeated. A damaged file is moved to `old/` first (`WARN`).
   - `recipe show NAME [--json] [--old]`, `recipe list [--json]`, `recipe find [WORDS] [--site S] [--ask A<n>]
     [--device D]` (`ID  SERVICE (by name|host): STATE`; exit 1 for none). Match: id, service or alias without case,
-    accents, spaces and punctuation; an exact host in `host`; a whole name or host inside an ask's text.
+    accents, spaces and punctuation; an exact host in `host`; a whole name or host inside an ask's text. A `--site` that is a
+    host no recipe lists rules out every recipe that lists hosts.
   - `recipe worked NAME [--steps 1,3]`, `recipe failed NAME --why W`, `recipe drop NAME [--purge]` (`--purge` also
-    deletes the kept versions, 5 a recipe).
+    deletes the kept versions, 5 a recipe, and names another recipe that goes by NAME).
   - `ask` adds ` (recipe on file: fleet auth recipe find --ask A<n>)` to AUTH's inbox line only, never to a relayed one
     or to the asker's output. `begin` and `end` add `RECIPE ...` and `WARN ...` lines after their own; exit codes and log
     rows don't change. `end` failed or wrong-account marks the recipe doubtful when exactly one fits.

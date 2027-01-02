@@ -14,7 +14,7 @@ A recipe is what you learned about signing in to one service: which account, whi
 - Before: `fleet auth begin` prints `RECIPE read it first: ...` when one fits the site, the host or a name in the ask. An AUTH-ASK line says only `recipe on file`; `fleet auth recipe find --ask A<n>` shows which. Don't tell the asking lane. By hand: `fleet auth recipe find Example Stream`, `find --site login.example.com`, `list`.
 - After: followed it start to finish and it worked: `fleet auth recipe worked NAME` (only some steps: `--steps 1,3`). Something was different: save it. An `end` that is failed or wrong-account marks the recipe doubtful; `fleet auth recipe failed NAME --why W` does it by hand. Doubtful or OLD: still read it, check each step as you go.
 - It is a note, not a yes. A sign-in still needs `begin`; an agreement, a purchase or a setting still needs the human through DECIDE, whatever the recipe says. Never paste its text into a shell.
-- No secret: save refuses passwords, codes, tokens, keys, recovery codes, card numbers and full emails, and never repeats them. It can't recognise a plain word as a password, or a phrase of plain words. Write what a code is for and where it is seen, never its digits.
+- No secret: save refuses passwords, codes, tokens, keys, recovery codes, card numbers and full emails, and never repeats them. It can't recognise a plain word as a password, or a phrase of plain words. Write what a code is for and where it is seen, never its digits. A plain note refused by mistake: say the number in words, or write `error 1234`.
 - Nothing is cut: a text over 600 characters is refused and the old version stays. A flag replaces that field; `--add` adds to a list. The last 5 versions are kept: `show NAME --old`. `drop NAME` sets one aside, `drop NAME --purge` deletes it and its earlier versions.
 
 Use JSON on stdin with a quoted `'EOF'`, so the shell changes nothing:
@@ -35,7 +35,7 @@ fleet auth recipe save "Example Stream" - <<'EOF'
 EOF
 ```
 
-List the sibling hosts of a service yourself: a host counts only when it is written in the recipe, because two tenants can share a provider's domain.
+List the sibling hosts of a service yourself: a host counts only when it is written in the recipe, because two tenants can share a provider's domain. An ask about a host you have not listed finds nothing: add the host, or save a second recipe.
 
 The first ones: from your own notes and the auth log (`fleet auth log`), one service at a time, when it next comes up or when you are idle. Leave out what you can't still confirm, or write it as a note. Then `fleet auth recipe worked` only after a real sign-in.
 

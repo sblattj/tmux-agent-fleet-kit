@@ -2,10 +2,10 @@
 
 Loaded by lib/fleet_auth.py (bind() hands it that module) for these verbs, all for AUTH and the human only:
 
-  fleet auth recipe save NAME [flags] [-]   add a recipe or change one (fields not given are kept; a list flag given
-                                            replaces that list, with --add it is added to it, '' empties it). With a
-                                            last `-` the fields come as one JSON object on stdin, for text a shell
-                                            would change
+  fleet auth recipe save NAME [flags] [-]   add a recipe or change the one it names (fields not given are kept; a
+                                            list flag given replaces that list, with --add it is added to it, ''
+                                            empties it). With a last `-` the fields come as one JSON object on
+                                            stdin, for text a shell would change
   fleet auth recipe show NAME [--json] [--old]
   fleet auth recipe find [WORDS] [--site S] [--ask A<n>] [--device D]      exit 1 when there is none
   fleet auth recipe list [--json]
@@ -23,12 +23,14 @@ AUTH only says that one is on file, `begin` and `end` name it in AUTH's own outp
 
 What a save refuses (the field is named, the value never repeated): what the auth log refuses (tokens, keys, a password
 after the word), one-time and recovery codes, card and other long numbers, TOTP seeds, links with a query or a user
-part, full email addresses (--account is masked as the auth log masks it). It can't know a bare password or a recovery
-phrase made of plain words with nothing beside it that says so: never write one.
+part, full email addresses (--account is masked as the auth log masks it). It goes by the look of a text, so it can't be
+complete: a password or recovery phrase of plain words ("the password is rover", three words after "password:"), or a
+code written out in words, gets through. Never write one.
 
 Finding: the name, service and aliases in any case, spacing and accents; a host that is exactly one in `hosts`, so a
 sibling host counts once it is listed; a whole name or host inside an ask's text, the longest name winning. Never by a
-similar name or a shared domain: two tenants of one provider share that.
+similar name or a shared domain: two tenants of one provider share that. When --site is a host, a recipe that lists
+other hosts only is not offered. A service named like an everyday word (Box) is offered when a text uses the word.
 
 Damage: each recipe is its own file, written to a temp file and renamed, under this folder's own lock. A file that can't
 be read is skipped with a WARN and moved to old/ by the next save of that name. ask, begin and end go on without
@@ -129,19 +131,40 @@ def host_of(s):
 
 # ---------------------------------------------------------------- secrets
 
-_CODE_WORD = r"(?:codes?|pins?|otps?|passcodes?|cvv|cvc|2fa|mfa|totp)"
-_IS = r"\s*(?:is|was|are|=|:|->|=>)?\s*[\"'(]?"
-_PASS = re.compile(r"\b(?:pass(?=\s*[=:])|password|passwd|passphrase|passcode|pwd|pw)(?:(?:\s*(?:is|was|=|:|->|=>))?\s+|\s*[=:]\s*)"
-                   r"(?:[\"'`]\S|(?=\S*[a-z])(?=\S*[\d!@#$%^&*+=~])\S{5,}|(?=\S*[a-z][A-Z])\S{6,})", re.I)
-_PASS_CASE = re.compile(r"[a-z][A-Z]")
-_NEAR_CODE = re.compile(r"(?<!error )(?<!status )(?<!exit )(?<!http )\b" + _CODE_WORD + r"\b" + _IS + r"(\d{3,8})(?!\w)",
-                        re.I)
-_CODE_AFTER = re.compile(r"(?<!\w)\d{4,8}\s+(?:is|was)\s+(?:the|my|a|our)\s+(?:\S+\s+){0,2}" + _CODE_WORD + r"\b", re.I)
-_NEAR_ALNUM = re.compile(r"(?<!error )\b" + _CODE_WORD + r"\b" + _IS + r"(\w{3,}(?:-\w{3,})*)", re.I)
+_CODE = r"(?:codes?|pins?|otps?|passcodes?|cvv|cvc|2fa|mfa|totp)"
+_LABEL = re.compile(r"(?<!\w)(pass(?:word|wd|phrase|code|wort)?s?|kennwort|pwd|pw|secrets?|seeds?|tokens?|bearer|keys?|credentials?"
+                    r"|recovery|backup|" + _CODE + r")(?!\w)(\s*(?:[:=\u2192]|->|=>)\s*|\s+-\s+|\s+(?:is|was)\s+|\s+)"
+                    r"([\"'`(]?)([^\s\"'`()]+)(.?)(\s*\S?)", re.I)
+# single words that may follow "password:" or "code" and say something about it: no secret
+_ORDINARY = frozenset("""accepted activate allowed asked automatic autofill autofilled blank blocked cancel changed confirm
+    continue correct denied disabled email emailed empty enabled enter entered error expired failed filled filler fine forgotten
+    found generated hidden ignored incorrect injector invalid keychain known later letters locked login mail manager
+    manual masked missing needed never next none numeric okay only optional phone prefilled prompt ready refused rejected
+    remembered required resend reset retry same saved screen sent shown skip skipped stored submit text texted typed unknown
+    unchanged unused used vault verify verified visible works wrong""".split())
+_STRONG = re.compile(r"[:=\u2192>-]")
+# numbers that are not codes: an error number, a port, a date, a length of time, a price, a version, an address
+_PLAIN_NUMBER = re.compile(
+    r"(?<!\w)(?:error|status|exit|https?|reason|return|response|result|zip|postal|country|area|dialing|ticket|case|issue"
+    r"|build|port)s?(?:\s+(?:codes?|numbers?|no\.?|id))?\s*[:#]?\s*\d{1,8}(?:\s*(?:,|/|and|or|\s)\s*\d{2,5}(?!\w))*(?!\w)"
+    r"|(?<!\d)(?:19|20)\d\d-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?(?:\.\d+)?Z?)?(?!\d)"
+    r"|(?<![\w-])(?:19|20)\d\d-(?:0[1-9]|1[0-2])(?![\w-])"
+    r"|(?<!\w)\d{1,4}(?:\s*(?:-|to|or)\s*\d{1,4})?[\s-]*(?:s|ms|secs?|seconds?|mins?|minutes?|hours?|days?|weeks?|months?"
+    r"|years?|times|tries|digits?|characters?|letters?)(?!\w)"
+    r"|[$\u20ac\u00a3]\s?\d[\d.,]*"
+    r"|(?<!\w)(?:version\s+|v)\d+(?:\.\d+)+"
+    r"|(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])", re.I)
+_RUN = r"\d(?:[ .,_\u2013-]?\d){%s}"
+_DIGITS = re.compile(r"(?<!\w)" + _RUN % "5," + r"(?!\w)")
+_NEAR_CODE = re.compile(r"(?<!\w)(?:" + _CODE + r"\W{1,4}(?:[a-z]+\W{1,3}){0,2}|(?:sms|text|e?mail|message)\s*[:=#]\s*)"
+                        + _RUN % "3,7" + r"(?!\w)", re.I)
+_CVV = re.compile(r"(?<!\w)(?:cvv|cvc|security code)\W{1,4}(?:is\s+)?\d{3}(?!\w)", re.I)
+_CODE_AFTER = re.compile(r"(?<!\w)" + _RUN % "3,7" + r"(?:\s*[(:=]?\s*|\s+(?:is|was)\s+(?:the|my|a|our)\s+(?:\S+\s+){0,2})"
+                         + _CODE + r"(?!\w)", re.I)
 _MIXED = re.compile(r"(?<![\w-])[A-Za-z0-9]{4,8}(?:-[A-Za-z0-9]{4,8})+(?![\w-])")
+_GROUPS = re.compile(r"(?<!\w)(?:recovery|backup)\b[^.;]*?(?<![\w-])(\w{4,}(?:-\w{4,})+)(?![\w-])", re.I)
+_ERROR_NAME = re.compile(r"^(?:[A-Z]{5,}\d{4,}|[A-Za-z]+_\w+)$")  # AADSTS50076, ERR_1234
 _BLOB = re.compile(r"[A-Za-z0-9+_=]{10,}")
-_DATE = re.compile(r"(?<!\d)(?:19|20)\d\d-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?(?:\.\d+)?Z?)?(?!\d)")
-_DIGITS = re.compile(r"(?<!\w)\d(?:[ -]?\d){5,}(?!\w)")
 _SEED = re.compile(r"(?<!\w)[A-Z2-7]{16,}=*(?!\w)")
 _SEED_GROUPS = re.compile(r"(?<!\w)(?:[A-Za-z2-7]{4}[ -]){3,}[A-Za-z2-7]{4}(?!\w)")
 _EMAIL = re.compile(r"[^\s@<>()\"',;:/]+@[^\s@<>()\"',;:/]+\.[^\W\d_]{2,}")
@@ -159,10 +182,50 @@ def _has_both(s):
     return bool(re.search(r"\d", s)) and bool(re.search(r"[A-Za-z]", s))
 
 
+def _labelled(t):
+    """A value right after a word like password, secret, recovery or code. After a colon, arrow or dash one lone word
+    counts too, unless it is an ordinary one (required, emailed); after a space or "is" only what no sentence holds."""
+    for at in range(len(t)):
+        m = _LABEL.match(t, at)
+        if not m or re.search(r"error\s$", t[:at], re.I):
+            continue
+        label, sep, quote, value, after, more = m.groups()
+        value = value.rstrip(".,;:!?")
+        lone = not quote and not re.match(r"\s*\w", after + more) or bool(quote) and after in ("\"", "'", "`", ")")
+        code = re.fullmatch(_CODE, label, re.I) and label.lower() not in ("passcode", "passcodes")
+        if value.lower() in _ORDINARY or _ERROR_NAME.match(value) or "://" in value:
+            continue
+        what = "a one-time or recovery code" if code else "a password, key or token"
+        if _has_both(value) and len(value) >= 3 and not re.match(r"^\d+-?[a-z]+$", value) and \
+                (not code or re.match(r"^[\w-]{4,}$", value)):
+            return what
+        if quote and quote != "(" and lone and len(value) >= 4:
+            return what
+        if _STRONG.search(sep) and lone and len(value) >= 4 and not value.isdigit():
+            return what
+        if code and lone and re.match(r"^(?:[A-Z]{5,10}|[A-Z]{4}-[A-Z]{4})$", value):
+            return what
+        if not code and re.match(r"^[A-Za-z]{16,}$", value) and not re.search(r"(?:tion|ties|ment|ness|ing)s?$", value):
+            return what
+    return ""
+
+
+def _blob(v):
+    """A run of letters and digits no word looks like."""
+    parts = [x for x in re.split(r"[_+=]+", v) if x]
+    if all(re.match(r"^(?:[A-Z]?[a-z]*|[A-Z]+)\d{0,2}$", x) for x in parts):
+        return False  # words joined by _ or +, like invalid_client2
+    if not _has_both(v):
+        return len(v) >= 16 and len(re.findall(r"[A-Z]?[a-z]+|[A-Z]", v)) * 3 > len(v)
+    turns = len(re.findall(r"\d[A-Za-z]|[A-Za-z]\d", v))
+    return not _ERROR_NAME.match(v) and (len(v) >= 16 or (len(re.findall(r"\d", v)) >= 3 and turns >= 3))
+
+
 def secret_kind(text):
     """What kind of secret the text seems to hold ('' for none). Leans to refusing: the writer can say it in words."""
     t = unicodedata.normalize("NFKC", str(text or ""))
     t = "".join(c for c in t if unicodedata.category(c) != "Cf")
+    t = re.sub(r"(?<!\w)1password(?!\w)", "Vault", t, flags=re.I)  # a product, not a value
     if A.is_secret(t):
         return "a token, key or password"
     if re.search(r"\botpauth(?:-migration)?://", t, re.I) or _SEED.search(t):
@@ -171,41 +234,37 @@ def secret_kind(text):
         return "a TOTP seed"
     if re.search(r"\b[a-z][a-z0-9+.-]*://(?:[^\s/?#]*@|[^\s?#]*[?][^\s]*=|[^\s#]*#[^\s]*=)", t, re.I):
         return "a link with a query or a user part (write the address without it)"
-    for m in _PASS.finditer(t):
-        value = re.split(r"(?:is|was|=|:|->|=>|\s)+", m.group(), maxsplit=1, flags=re.I)[-1]
-        if value[:1] in "\"'`" or re.search(r"[\d!@#$%^&*+=~]", value) or _PASS_CASE.search(value):
-            return "a password"
     for m in _MIXED.finditer(t):
         if sum(_has_both(g) for g in m.group().split("-")) >= 2:
             return "a recovery code"
-    no_dates = _DATE.sub(" ", t)
-    for m in _DIGITS.finditer(no_dates):
-        raw = m.group()
-        d = re.sub(r"\D", "", raw)
+    for m in _GROUPS.finditer(t):
+        if len(set(len(g) for g in m.group(1).split("-"))) == 1:
+            return "a recovery code"
+    n = _PLAIN_NUMBER.sub(" . ", t)
+    for m in _DIGITS.finditer(n):
+        d = re.sub(r"\D", "", m.group())
         if 13 <= len(d) <= 19 and _luhn(d):
             return "a card number"
-        if len(d) >= 9:
-            return "a long number (an account, card or phone number)"
-        parts = re.split(r"[ -]", raw)
-        if len(parts) <= 2 or all(len(p) == 1 for p in parts):
-            return "a one-time code"
-    if _NEAR_CODE.search(no_dates) or _CODE_AFTER.search(no_dates):
+        return "a long number (an account, card or phone number)" if len(d) >= 9 else "a one-time code"
+    if _NEAR_CODE.search(n) or _CODE_AFTER.search(n) or _CVV.search(n):
         return "a one-time code"
-    for m in _NEAR_ALNUM.finditer(t):
-        v = m.group(1)
-        if (_has_both(v) and len(v) >= 4) or re.match(r"^(?:[A-Z]{4}-[A-Z]{4}|[A-Z]{6,10})$", v):
-            return "a one-time or recovery code"
-    for m in _BLOB.finditer(t):
-        v = m.group()
-        turns = len(re.findall(r"\d[A-Za-z]|[A-Za-z]\d", v))
-        if _has_both(v) and (len(v) >= 16 or (len(re.findall(r"\d", v)) >= 3 and turns >= 3)):
-            return "a key or recovery code"
+    kind = _labelled(n)
+    if kind:
+        return kind
+    if any(_blob(m.group()) for m in _BLOB.finditer(t)):
+        return "a key or recovery code"
     if _EMAIL.search(t):
         return "a full email address (name the account by a label)"
     return ""
 
 
-def _clean(field, value, mask=False):
+def _mask(m):
+    if len(m.group()) > 100:  # handle() would cut it
+        raise A.Refused("--account holds an address over 100 characters. Nothing was saved, nothing was cut")
+    return A.identity.handle(m.group())
+
+
+def _clean(field, value, mask=False, host=False):
     """One line of plain text. The secret check comes first, so no later refusal can repeat a secret; no message here
     ever repeats the value."""
     if not isinstance(value, str):
@@ -214,11 +273,14 @@ def _clean(field, value, mask=False):
                 if unicodedata.category(c) not in ("Cf", "Cs"))
     v = " ".join(v.split())
     if mask:
-        v = _EMAIL.sub(lambda m: A.identity.handle(m.group()), v)
-    kind = secret_kind(re.sub(r"\*\*\*@", " ", v) if mask else v)
+        v = _EMAIL.sub(_mask, v)
+    if host:  # a tenant's host may hold a long number: only what is surely a token counts there
+        kind = "a token or key" if A.is_secret(v) else ""
+    else:
+        kind = secret_kind(re.sub(r"\*\*\*@", " ", v) if mask else v)
     if kind:
         raise A.Refused("%s looks like it holds %s; a recipe never does. Say in words what it is for and where it is "
-                        "seen. Nothing was saved" % (field, kind))
+                        "seen; write an error's number as 'error 1234'. Nothing was saved" % (field, kind))
     if len(v) > MAX_TEXT:
         raise A.Refused("%s is %d characters, over %d. Nothing was saved, nothing was cut; what was on file stays as "
                         "it was. Split it up" % (field, len(v), MAX_TEXT))
@@ -234,6 +296,8 @@ class _Lock:
     def __enter__(self):
         d = folder()
         try:
+            if os.path.islink(d):
+                raise NotADirectoryError
             os.makedirs(d, mode=0o700, exist_ok=True)
             os.chmod(d, 0o700)
             self.fd = os.open(os.path.join(d, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
@@ -306,6 +370,16 @@ def _olds(rid, what=""):
     return [os.path.join(_old_dir(), n) for n in names if n.startswith("%s.%s" % (rid, what))]
 
 
+def _set_aside(rid, what):
+    """Move a recipe's file to old/, as private as the rest whatever put it there. Returns its new path."""
+    to = _old_name(rid, what)
+    os.makedirs(_old_dir(), mode=0o700, exist_ok=True)
+    os.replace(_path(rid), to)
+    if stat.S_ISREG(os.lstat(to).st_mode):
+        os.chmod(to, 0o600)
+    return to
+
+
 def _prune(rid):
     for p in _olds(rid, "was.")[:-KEEP_OLD]:
         os.remove(p)
@@ -335,7 +409,9 @@ def _parse(data):
         if not isinstance(v, list) or not all(isinstance(x, dict) and isinstance(x.get("text"), str) if k == "step"
                                               else isinstance(x, str) for x in v):
             raise ValueError("not a recipe")
-    if not isinstance(r.get("doubtful", {}), dict):
+    d = r.get("doubtful", {})
+    stamps = [r.get(k, "") for k in STAMPS if k != "doubtful"] + [s.get("tested", "") for s in r.get("step", [])]
+    if not isinstance(d, dict) or not all(isinstance(x, str) for x in stamps + [d.get("at", ""), d.get("why", "")]):
         raise ValueError("not a recipe")
     return r
 
@@ -351,6 +427,8 @@ def load(rid):
 def load_all():
     """({id: recipe}, [file name that can't be read])"""
     good, bad = {}, []
+    if os.path.islink(folder()):
+        return good, ["the recipes folder itself"]
     try:
         names = sorted(os.listdir(folder()))
     except FileNotFoundError:
@@ -406,8 +484,11 @@ def _checked(fields):
                 raise A.Refused("%s must be a list of texts; nothing was saved" % _field(k))
             vs = []
             for i, x in enumerate(v, 1):
-                x = _clean("%s %d" % (_field(k), i), x)
+                x = _clean("%s %d" % (_field(k), i), x, host=(k == "host"))
                 if k == "host" and x:
+                    if re.search(r"[?#@]|[^/:]/[^/]", x):
+                        raise A.Refused("%s %d has more than a host in it; only the host is matched. Put the rest in "
+                                        "--start or --note. Nothing was saved" % (_field(k), i))
                     x = host_of(x)
                     if not x:
                         raise A.Refused("%s %d is not a host name; nothing was saved" % (_field(k), i))
@@ -422,20 +503,22 @@ def _checked(fields):
 
 
 def save(name, fields, add=False):
-    """(id, recipe, is new, set-aside damaged file or '')"""
+    """(id, recipe, added | changed | unchanged, set-aside damaged file or '')"""
     _guard()
     name = _clean("the name", name)
     rid = slug(name)
     fields = _checked(fields)
     with _Lock():
-        aside = ""
+        damaged, old = False, None
+        if not os.path.lexists(_path(rid)):  # another spelling or an alias of one on file changes that one
+            hits = _named(name, load_all()[0])
+            if len(hits) > 1:
+                raise A.Refused("more than one recipe has that name: %s. Nothing was saved" % ", ".join(hits))
+            rid = hits[0] if hits else rid
         try:
             old = load(rid)
         except (OSError, ValueError, RecursionError):
-            aside = _old_name(rid, "damaged")
-            os.makedirs(_old_dir(), mode=0o700, exist_ok=True)
-            os.replace(_path(rid), aside)
-            old = None
+            damaged = True
         r = json.loads(json.dumps(old or {"service": name, "createdAt": A.now_iso()}))
         had = {s["text"]: s for s in r.get("step", [])}
         for k, v in fields.items():
@@ -453,9 +536,12 @@ def save(name, fields, add=False):
         if not key(r["service"]):
             raise A.Refused("--service needs letters or digits; nothing was saved")
         _recheck(r)
+        if old == r:  # nothing new: no earlier version is pushed out for it
+            return rid, r, "unchanged", ""
         r["updatedAt"], r["by"] = A.now_iso(), A.me()
+        aside = _set_aside(rid, "damaged") if damaged else ""
         _store(rid, r, keep_old=True)
-    return rid, r, old is None, aside
+    return rid, r, "changed" if old else "added", aside
 
 
 def _recheck(r):
@@ -464,7 +550,11 @@ def _recheck(r):
         _clean(_field(k), r.get(k, ""), mask=(k == "account"))
     for k in LISTS:
         for i, x in enumerate(r.get(k, []), 1):
-            _clean("%s %d" % (_field(k), i), x["text"] if k == "step" else x)
+            _clean("%s %d" % (_field(k), i), x["text"] if k == "step" else x, host=(k == "host"))
+
+
+def _named(name, recipes):
+    return [rid for rid, r in recipes.items() if key(name) in _keys(rid, r)]
 
 
 def _known(name):
@@ -473,7 +563,7 @@ def _known(name):
     rid = slug(name)
     if rid in good:
         return rid, good[rid]
-    hits = [k for k, r in good.items() if key(name) in _keys(k, r)]
+    hits = _named(name, good)
     if len(hits) == 1:
         return hits[0], good[hits[0]]
     if hits:
@@ -488,7 +578,7 @@ def worked(name, steps=""):
     _guard()
     with _Lock():
         rid, r = _known(name)
-        today = A.now_iso()
+        today, doubt = A.now_iso(), not steps and "doubtful" in r
         n = len(r.get("step", []))
         which = range(1, n + 1)
         if steps:
@@ -503,7 +593,7 @@ def worked(name, steps=""):
         if not steps:
             r["lastWorked"] = today
             r.pop("doubtful", None)
-        _store(rid, r, keep_old=False)
+        _store(rid, r, keep_old=doubt)  # the version with the doubt and its reason is kept
     return rid, r
 
 
@@ -523,22 +613,24 @@ def failed(name, why, keep_why=False):
 
 
 def drop(name, purge=False):
-    """(id, how many files were deleted or set aside). Works on a damaged file too."""
+    """(id, how many files were deleted or set aside, the id of a live recipe that also goes by this name or '').
+    Works on a damaged file too."""
     _guard()
     with _Lock():
-        rid = slug(name)
-        if not os.path.lexists(_path(rid)) and not (purge and _olds(rid)):
-            rid = _known(name)[0]
-        p, n = _path(rid), 0
-        if purge:
-            for x in ([p] if os.path.lexists(p) else []) + _olds(rid):
-                os.remove(x)
-                n += 1
-            return rid, n
-        os.makedirs(_old_dir(), mode=0o700, exist_ok=True)
-        os.replace(p, _old_name(rid, "was"))
-        _prune(rid)
-    return rid, 1
+        rid, also = slug(name), ""
+        if not os.path.lexists(_path(rid)):
+            if purge and _olds(rid):
+                also = ", ".join(_named(name, load_all()[0]))
+            else:
+                rid = _known(name)[0]
+        if not purge:
+            _set_aside(rid, "was")
+            _prune(rid)
+            return rid, 1, ""
+        files = ([_path(rid)] if os.path.lexists(_path(rid)) else []) + _olds(rid)
+        for x in files:
+            os.remove(x)
+    return rid, len(files), also
 
 
 # ---------------------------------------------------------------- finding
@@ -547,24 +639,37 @@ def _keys(rid, r):
     return set(k for k in [key(rid), key(r["service"])] + [key(a) for a in r.get("alias", [])] if k)
 
 
-_HOST_IN_TEXT = re.compile(r"(?:[a-z][a-z0-9+.-]*://\S+|(?<![\w@.-])[^\W_](?:[\w-]*\.)+[^\W\d_][\w-]+)", re.I)
+_HOST_IN_TEXT = re.compile(r"(?:[a-z][a-z0-9+.-]*://[^\s,;()\"'`<>\[\]]+|(?<![\w@.-])[^\W_](?:[\w-]*\.)+[^\W\d_][\w-]+)",
+                           re.I)
+
+
+def _breaks(name):
+    """Where a name may be split in a text: between its words and at its capitals. 'ex stream' is ExStream, but
+    'tar get' is not Target."""
+    at, n = set(), 0
+    for w in _words(re.sub(r"(?<=[^\W\dA-Z_])(?=[A-Z])", " ", str(name))):
+        n += len(w)
+        at.add(n)
+    return at
 
 
 def _in_text(text, recipes):
     """{id: how} for the recipes whose host or whole name is in the text. A name inside a longer hit does not count:
     'Example' is not meant by 'Example Stream' when both have a recipe."""
-    out, hosts = {}, set(host_of(m.group()) for m in _HOST_IN_TEXT.finditer(text or ""))
-    words = _words(_HOST_IN_TEXT.sub(" . ", text or ""))
+    text = _EMAIL.sub(" . ", text or "")  # the domain of somebody's address names no service
+    out, hosts = {}, set(host_of(m.group().rstrip(".:!?")) for m in _HOST_IN_TEXT.finditer(text))
+    words = _words(_HOST_IN_TEXT.sub(" . ", text))
     spans = []
     for rid, r in recipes.items():
         if hosts & set(r.get("host", [])):
             out[rid] = "host"
-        for k in _keys(rid, r):
+        for name in [rid, r["service"]] + r.get("alias", []):
+            k, breaks = key(name), _breaks(name)
             if len(k) < 3:
                 continue  # too short to mean it inside a text; --site or the exact name still finds it
             for i in range(len(words)):
                 j, got = i, ""
-                while j < len(words) and len(got) < len(k):
+                while j < len(words) and len(got) < len(k) and (not got or len(got) in breaks):
                     got += words[j]
                     j += 1
                 if got == k:
@@ -577,9 +682,10 @@ def _in_text(text, recipes):
 
 def find(site="", text="", device=""):
     """[(id, recipe, how)], the best first; [] when none fits. how: name | host. An exact site or name beats what the
-    text mentions. When a device is named, a recipe for another device is left out if one for this device is there."""
+    text mentions, and a site that is a host rules out every recipe that lists other hosts only. When a device is named, a
+    recipe for another device is left out if one for this device is there."""
     good, _ = load_all()
-    hits = {}
+    hits, known = {}, good
     for s in [site, text]:
         s = str(s or "").strip()
         if s:
@@ -587,7 +693,10 @@ def find(site="", text="", device=""):
                     if key(s) in _keys(rid, r) or (host_of(s) and host_of(s) in r.get("host", []))}
         if hits:
             break
+        if s and s == str(site).strip() and "." in s and host_of(s):
+            good = {rid: r for rid, r in good.items() if not r.get("host")}
     hits = hits or _in_text(text, good)
+    good = known
     words = set(_words("%s %s" % (text, site)))
     want = {key(device)} if device else set(key(d) for r in good.values() for d in r.get("device", [])
                                             if set(_words(d)) <= words)
@@ -595,7 +704,7 @@ def find(site="", text="", device=""):
     return [(rid, good[rid], hits[rid]) for rid in (mine or sorted(hits))]
 
 
-def _of_signin(row):
+def _of_signin(row, device=""):
     """The recipes for an auth-log row (an ask or a sign-in), the ask it serves included."""
     rows = [row]
     if row.get("ask"):
@@ -604,7 +713,7 @@ def _of_signin(row):
     if not site and row.get("event") == "ended":
         site = next((r.get("site") or "" for r in A.read_log() if r.get("id") == row.get("id")
                      and r.get("event") == "started"), "")
-    return find(site, " . ".join("%s . %s" % (r.get("what") or "", r.get("why") or "") for r in rows))
+    return find(site, " . ".join("%s . %s" % (r.get("what") or "", r.get("why") or "") for r in rows), device)
 
 
 # ---------------------------------------------------------------- the three places the auth desk meets a recipe
@@ -612,7 +721,7 @@ def _of_signin(row):
 def on_file(row):
     """For an ask's line to AUTH: that there is a recipe, never which or what it says. '' on any trouble."""
     try:
-        if "@" in A.auth_name() or not _of_signin(row):  # an AUTH in another fleet: nothing of a recipe crosses a relay
+        if "@" in A.auth_name() or A.me() == A.auth_name() or not _of_signin(row):  # an AUTH in another fleet, or the asker itself is the inbox
             return ""
         return " (recipe on file: fleet auth recipe find --ask %s)" % row["id"]
     except Exception:  # whatever is wrong with a recipe, the ask goes out
@@ -659,7 +768,9 @@ def at_end(row):
 
 def _warn():
     bad = load_all()[1]
-    return ["WARN %d recipe file(s) can't be read, kept as they are: %s" % (len(bad), ", ".join(bad))] if bad else []
+    return ["WARN %d recipe file(s) can't be read, kept as they are: %s" % (
+        len(bad), ", ".join(n if re.match(r"^[a-z0-9-]{1,80}\.json$|^the ", n) else "(one with an odd name)"
+                            for n in bad))] if bad else []
 
 
 # ---------------------------------------------------------------- output
@@ -681,12 +792,12 @@ def _state(r):
     return ", ".join(bits)
 
 
-def _shown(text, mask=False):
+def _shown(text, mask=False, host=False):
     """A text from the file, safe to print: a secret put there by hand is not repeated, no control characters."""
     try:
-        return _clean("x", text, mask)
+        return _clean("x", text, mask, host)
     except A.Refused:
-        kind = secret_kind(text)
+        kind = "a token or key" if host else secret_kind(text)
         return "(left out, it looks like %s)" % kind if kind else "(left out, too long)"
 
 
@@ -699,7 +810,7 @@ def view(rid, r):
     for k in LISTS:
         if r.get(k):
             out[k] = [dict({"text": _shown(x["text"])}, **({"tested": _day(x["tested"])} if x.get("tested") else {}))
-                      if k == "step" else _shown(x) for x in r[k]]
+                      if k == "step" else _shown(x, host=(k == "host")) for x in r[k]]
     for k in ("createdAt", "updatedAt", "lastWorked", "lastFailed"):
         if r.get(k):
             out[k] = _shown(str(r[k])[:20])
@@ -816,14 +927,15 @@ def main(argv):
         return 2
     _guard()
     if args.verb == "save":
-        rid, r, new, aside = save(args.name, _fields(args), args.add)
+        rid, r, how, aside = save(args.name, _fields(args), args.add)
         if aside:
             print("WARN the file on hand could not be read; it is kept as %s" % aside)
-        print("OK recipe %s %s: fleet auth recipe show %s" % (rid, "added" if new else "changed", rid))
+        print("OK recipe %s %s: fleet auth recipe show %s" % (rid, how, rid))
         if not r.get("host"):
             print("NOTE no --host yet: a sign-in found only by its host won't find it")
     elif args.verb == "show" and args.old:
         rid = slug(_clean("the name", args.name))
+        rid = rid if _olds(rid) else _known(args.name)[0]
         found = _olds(rid)
         for p in found:
             try:
@@ -841,7 +953,7 @@ def main(argv):
             rows = [r for r in A.read_log() if r.get("id") == args.ask and r.get("event") in ("requested", "started")]
             if not rows:
                 raise A.Refused("no such ask or sign-in in the auth log")
-            hits = _of_signin(rows[-1])
+            hits = _of_signin(rows[-1], args.device)
         else:
             hits = find(args.site, " ".join(args.words), args.device)
         for w in _warn():
@@ -868,7 +980,9 @@ def main(argv):
         rid, r = failed(args.name, args.why)
         print("OK recipe %s: %s" % (rid, _state(r)))
     elif args.verb == "drop":
-        rid, n = drop(args.name, args.purge)
+        rid, n, also = drop(args.name, args.purge)
         print("OK recipe %s %s" % (rid, "deleted for good, its kept earlier versions too (%d files)" % n if args.purge else
                                    "set aside under %s" % _old_dir()))
+        if also:
+            print("NOTE only its earlier versions were left. Another recipe goes by that name and is still there: %s" % also)
     return 0

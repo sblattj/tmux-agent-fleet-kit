@@ -166,6 +166,29 @@ class Keep(RecipeCase):
         self.assertEqual(self.run_fa("recipe", "drop", "Example Stream", "--purge")[0], 1)
 
 
+    def test_a_save_that_changes_nothing_pushes_no_earlier_version_out(self):
+        self.recipe("save", "Example Stream", "--note", "first")
+        self.recipe("save", "Example Stream", "--note", "second")
+        for _ in range(6):
+            self.assertIn("unchanged", self.recipe("save", "Example Stream", "--note", "second"))
+        self.assertIn("first", self.recipe("show", "Example Stream", "--old"))
+
+    def test_the_reason_of_a_cleared_doubt_is_kept(self):
+        self.save()
+        self.recipe("failed", "Example Stream", "--why", "the partner page moved")
+        self.recipe("worked", "Example Stream")
+        self.assertNotIn("doubtful", self.get())
+        self.assertTrue([p for p in glob.glob(self.dir + "/old/*") if b"partner page moved" in read(p)])
+
+    def test_purge_says_when_another_recipe_goes_by_the_name(self):
+        self.recipe("save", "Old Name", "--note", "x")
+        self.recipe("drop", "Old Name")
+        self.recipe("save", "New Name", "--alias", "Old Name")
+        out = self.recipe("drop", "Old Name", "--purge")
+        self.assertIn("still there: new-name", out)
+        self.get("New Name")
+
+
 class Private(RecipeCase):
     def test_files_are_0600_in_a_0700_folder_whatever_the_umask(self):
         self.save(umask="000")
@@ -237,13 +260,43 @@ class Private(RecipeCase):
         self.assertNotIn(tok[:12], out)
         self.assertEqual(self.holding(tok[:12]) + glob.glob(self.dir + "/*"), [])
 
+    def test_a_labelled_secret_is_refused_however_it_is_written(self):
+        for text in ("password: opensesame", "password \u2192 hunter2", "password - hunter2", "pass hunter2", "pwd=abc1",
+                     "credentials: me:hunter2", "Passwort: geheim123", "secret: abcdefgh", "api key: abcdefghijkl",
+                     "totp secret abcdefghijklmnop", "Bearer abcdefghijklmnopqrst", "code #4829", "code sent: 4829",
+                     "4829 (pin)", "SMS: 4829", "code: 4 8 2 9", "code 12-34-56", "482.915", "482,915", "code: xkjqpz",
+                     "recovery codes: abcd-efgh ijkl-mnop", "RECOVERY: ABCD-EFGH-JKLM-NPQR", "backup: 3f9a1c2b",
+                     "4111.1111.1111.1111", "https://x.example.com/reset/QWxhZGRpbjpvcGVu"):
+            with self.subTest(text=text):
+                rc, out = self.run_fa("recipe", "save", "Example Stream", "--note", text)
+                self.assertEqual(rc, 1, out)
+                self.assertNotIn(text, out)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "example-stream.json")))
+
+    def test_a_tenant_host_with_a_long_number_is_kept_and_a_path_is_refused(self):
+        hosts = ["dev-12345678.example.com", "d-1234567890.example.net", "123456789012.signin.example.org",
+                 "web01-east2.example.com"]
+        self.recipe("save", "Example Stream", *[x for h in hosts for x in ("--host", h)])
+        self.assertEqual(self.get()["host"], hosts)
+        self.assertIn(hosts[1], self.recipe("show", "Example Stream"))
+        self.assertIn("example-stream", self.recipe("find", "--site", hosts[2]))
+        rc, out = self.run_fa("recipe", "save", "Example Stream", "--host", "https://idp.example.com/tenant-a")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("more than a host", out)
+
     def test_plain_notes_are_not_mistaken_for_secrets(self):
         for text in ("the password box is on the second page", "password manager fills it", "error code 403 means blocked",
                      "the code has six digits and shows on the tv", "a 6-digit code comes by text", "worked 2027-01-01",
                      "press Sign-In then Two-Step", "http 502 from the partner", "wait 15 minutes, up to 3 times",
                      "password and code are asked on one page", "open https://www.example.com/activate",
                      "the code is shown on the tv", "the pin is asked by the tv", "version 12.4.1 of the app",
-                     "error code ERR_1234 means expired"):
+                     "error code ERR_1234 means expired", "wait 120-180 seconds for the push", "works since 2026-12",
+                     "the error 500121 means the push was denied", "reason code 53003 => conditional access",
+                     "return code 1001 => not eligible", "zip code 94105 is asked", "ports 8443 9443", "ticket 1234567",
+                     "code EXPIRED => ask for a new one", "the page says code INVALID", "MFA REQUIRED",
+                     "the code VERIFY button", "code AADSTS50076 means more proof is needed",
+                     "password: 1Password fills it", "after the password 'Stay signed in?' comes up, click No",
+                     "invalid_oauth2_client => the app was removed", "press Cmd+Option+Shift+4", "password: required"):
             with self.subTest(text=text):
                 self.recipe("save", "Example Stream", "--note", text)
 
@@ -331,7 +384,7 @@ class Find(RecipeCase):
         super().setUp()
         self.save("Example Stream", "--alias", "Ex+ Tele", "--device", "tv")
         self.recipe("save", "Example", "--host", "example.org")
-        self.recipe("save", "Café Länder", "--host", "https://www.cafe.example:8443/login")
+        self.recipe("save", "Café Länder", "--host", "https://www.cafe.example:8443/")
 
     def find(self, *args):
         rc, out = self.run_fa("recipe", "find", *args)
@@ -356,6 +409,39 @@ class Find(RecipeCase):
         self.assertEqual(self.find("other.example.com"), [])
         self.assertEqual(self.find("the Example site is down"), ["example"])
         self.assertEqual(self.find("the Example Stream app is down"), ["example-stream"])
+
+    def test_a_host_nobody_lists_an_email_and_split_words_offer_nothing(self):
+        self.assertEqual(self.find("Example Stream sign-in", "--site", "other.example.com"), [])
+        self.assertEqual(self.find("Example Stream sign-in", "--site", "web"), ["example-stream"])
+        self.assertEqual(self.find("signed in as bob@example.org elsewhere"), [])
+        self.recipe("save", "Target", "--host", "target.example")
+        self.assertEqual(self.find("could not tar get the archive"), [])
+        self.recipe("save", "No Host Yet", "--note", "x")
+        self.assertEqual(self.find("No Host Yet again", "--site", "other.example.com"), ["no-host-yet"])
+        self.ok("ask", "--what", "Example Stream sign-in", "--site", "other.example.com", role="worker", name="W1")
+        rid, out = self.begin("Example Stream sign-in", "--ask", "A1")
+        self.assertNotIn("read it first", out)
+        self.ok("end", rid, "--result", "failed")
+        self.assertNotIn("doubtful", self.get())
+
+    def test_a_link_is_found_whatever_follows_it(self):
+        for words in ("open https://login.example.com, then it fails", "signed out (https://login.example.com)",
+                      'see "https://login.example.com"', "at https://login.example.com/x."):
+            self.assertEqual(self.find(words), ["example-stream"], words)
+
+    def test_an_alias_or_other_spelling_changes_the_same_recipe(self):
+        before = len(glob.glob(self.dir + "/*.json"))
+        for name in ("ExampleStream", "Ex+ Tele", "ex plus tele"):
+            self.assertIn("recipe example-stream", self.recipe("save", name, "--add", "--note", "from " + name))
+        self.assertEqual(len(glob.glob(self.dir + "/*.json")), before)
+        self.assertEqual(len(self.get()["note"]), 3)
+        self.assertIn("earlier", self.recipe("show", "Ex+ Tele", "--old"))
+
+    def test_find_by_ask_heeds_the_device(self):
+        self.recipe("save", "Phone One", "--host", "login.example.com", "--device", "phone")
+        self.ok("ask", "--what", "signed out", "--site", "login.example.com", role="worker", name="W1")
+        self.assertEqual(len(self.find("--ask", "A1")), 2)
+        self.assertEqual(self.find("--ask", "A1", "--device", "tv"), ["example-stream"])
 
     def test_two_that_fit_are_both_listed_and_the_device_picks(self):
         self.recipe("save", "Example Stream phone", "--alias", "Example Stream", "--device", "phone")
@@ -512,6 +598,51 @@ class Robust(RecipeCase):
                 with open(aside, "rb") as f:
                     self.assertEqual(f.read(), data)
                 self.assertEqual(len(self.get()["step"]), 2)
+
+    def test_a_field_of_the_wrong_type_costs_one_recipe_only(self):
+        self.save("Good One")
+        self.save("Odd One")
+        p = os.path.join(self.dir, "odd-one.json")
+        for field, value in (("lastWorked", 5), ("doubtful", {"at": 5}), ("updatedAt", [])):
+            with open(p, "w") as f:
+                json.dump({"service": "Odd One", "host": ["login.example.com"], field: value}, f)
+            with self.subTest(field=field):
+                out = self.recipe("list")
+                self.assertIn("good-one", out)
+                self.assertIn("WARN 1 recipe file", out)
+                self.assertEqual(self.run_fa("recipe", "show", "Odd One")[0], 1)
+                rid, out = self.begin("x", "--site", "login.example.com")
+                self.assertIn("show good-one", out)
+                self.ok("end", rid, "--result", "cancelled")
+
+    def test_a_refused_save_leaves_a_damaged_file_where_it_is(self):
+        self.save()
+        p = os.path.join(self.dir, "example-stream.json")
+        with open(p, "w") as f:
+            f.write("{")
+        os.chmod(p, 0o644)
+        self.assertEqual(self.run_fa("recipe", "save", "Example Stream", "--service", "!!!")[0], 1)
+        self.assertEqual(read(p), b"{")
+        aside = re.search(r"kept as (\S+)", self.save()).group(1)
+        self.assertEqual(stat.S_IMODE(os.stat(aside).st_mode), 0o600)
+
+    def test_an_odd_file_name_is_not_printed(self):
+        self.save("Good One")
+        with open(os.path.join(self.dir, "odd \x1b[31m name.json"), "w") as f:
+            f.write("{")
+        out = self.recipe("list")
+        self.assertIn("an odd name", out)
+        self.assertNotIn("\x1b", out)
+
+    def test_a_linked_recipes_folder_is_not_written_through(self):
+        other = os.path.join(self.st, "other")
+        os.mkdir(other, 0o755)
+        os.makedirs(os.path.dirname(self.dir))
+        os.symlink(other, self.dir)
+        self.assertEqual(self.run_fa("recipe", "save", "x", "--note", "y")[0], 1)
+        self.assertEqual((os.listdir(other), stat.S_IMODE(os.stat(other).st_mode)), ([], 0o755))
+        rid, _ = self.begin()
+        self.ok("end", rid, "--result", "ok")
 
     def test_a_link_a_pipe_or_a_folder_in_its_place(self):
         self.save("Good One")

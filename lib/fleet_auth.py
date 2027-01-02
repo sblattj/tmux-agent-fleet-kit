@@ -131,8 +131,9 @@ Files, all under $FLEET_STATE/auth/:
                    $FLEET_AUTH_IDENTITIES overrides; lib/fleet_auth_identity.py has a generic example).
   keys.json        `fleet auth key set|rm` keeps it ($FLEET_AUTH_KEYS overrides the path): [{name, expiresAt, leadDays?,
                    renew?, store?, owner?, note?, updatedAt?, by?}]. Never a key's value; an unknown field is refused.
-  recipes/         one private file per sign-in recipe (0600, folder 0700), `fleet auth recipe` keeps it (#1236). Only
-                   AUTH's own commands read it; nothing of it goes in the log, `status`, a message or the page.
+  recipes/         one private file per sign-in recipe (0600, folder 0700), `fleet auth recipe` keeps it (#1236). `ask`
+                   only looks whether one fits and tells AUTH so; nothing of it goes in the log, `status`, a message or
+                   the page.
 
 Rules the code enforces:
   - begin, number and end run only as role auth or in the human's own shell (no FLEET_ROLE); every other role is
