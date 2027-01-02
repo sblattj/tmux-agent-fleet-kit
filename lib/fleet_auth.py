@@ -347,6 +347,25 @@ def _keep(row, key, line, whole):
             row[key + "Full"] = whole
 
 
+def _note(rid, note, limit, cmd):
+    """(line, whole) of an end or resolve --note. A refusal starts with what is still open and ends with the way to
+    finish, so AUTH cannot take the refused command for done."""
+    try:
+        line, whole = _whole("note", note)
+        _fits(limit, "--note", whole)
+    except Refused as ex:
+        events = {r.get("event") for r in read_log() if r.get("id") == rid}
+        if cmd.startswith("end"):
+            held = "started" in events and "ended" not in events and "sign-in %s NOT ENDED, the slot is STILL HELD" % rid
+        else:
+            held = "requested" in events and "resolved" not in events and "ask %s NOT RESOLVED, it is STILL OPEN" % rid
+        if not held:
+            raise
+        raise Refused("%s. Shorten --note and run the same command again: fleet auth %s --note TEXT. Why: %s"
+                      % (held, cmd, ex))
+    return line, whole
+
+
 def _one_line(text):
     """All of a text on one line, " / " where its lines broke."""
     lines = (fleet_inbox_text.UNSAFE.sub(" ", ln).strip() for ln in text.split("\n"))
@@ -661,8 +680,7 @@ def end(rid, result, note="", site="", verified=None, cdp_base="", limit=0):
     _guard_signin("end a sign-in")
     if result not in RESULTS:
         raise Refused("--result must be one of %s" % ", ".join(RESULTS))
-    note, note_full = _whole("note", note)
-    _fits(limit, "--note (sign-in %s is not ended by this)" % rid, note_full)
+    note, note_full = _note(rid, note, limit, "end %s --result %s" % (rid, result))
     site = _clean("site", site, 120)
     with _Locked():
         rows = read_log()
@@ -772,8 +790,7 @@ def resolve(rid, note, limit=0):
     that sign-in has ended, resolve says "already closed by A<n> ended <result>", logs the --note as a `note` row on
     the ask (never dropped) and tells nobody again (exit 0)."""
     _guard_signin("resolve an ask")
-    note, note_full = _whole("note", note)
-    _fits(limit, "--note", note_full)
+    note, note_full = _note(rid, note, limit, "resolve %s" % rid)
     if not note:
         raise Refused("--note is empty: say how it was fixed")
     with _Locked():

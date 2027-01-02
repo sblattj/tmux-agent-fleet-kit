@@ -280,6 +280,25 @@ class TestResultMessages(Case):
         self.assertEqual(self.log(), rows)
         self.assertEqual(self.inbox("W1"), [])
 
+    def test_a_refused_end_says_first_that_the_slot_is_held(self):
+        self.ok("ask", "--what", "sso expired")
+        self.auth("begin", "--what", "work sso", "--flow", "session")
+        sid = self.log()[-1]["id"]
+        for note, why in ((long_text(LIMIT + 1), str(LIMIT)), ("the key was " + TOKEN, "looks like a secret")):
+            rc, out = self.fa("end", sid, "--result", "failed", "--note", note, FLEET_ROLE="auth", FLEET_NAME="AUTH")
+            self.assertNotEqual(rc, 0, out)
+            first = out.strip().splitlines()[0]
+            self.assertTrue(first.startswith("FAIL sign-in %s NOT ENDED, the slot is STILL HELD. " % sid), first)
+            self.assertIn("same command again: fleet auth end %s --result failed --note TEXT" % sid, first)
+            self.assertIn(why, first)
+            self.assertNotIn(TOKEN, out)
+        self.auth("end", sid, "--result", "failed", "--note", "shorter")
+        rc, out = self.fa("end", sid, "--result", "failed", "--note", long_text(LIMIT + 1), FLEET_ROLE="auth",
+                          FLEET_NAME="AUTH")
+        self.assertNotIn("STILL HELD", out)
+        rc, out = self.fa("resolve", "A1", "--note", long_text(LIMIT + 1), FLEET_ROLE="auth", FLEET_NAME="AUTH")
+        self.assertIn("ask A1 NOT RESOLVED, it is STILL OPEN. ", out.strip().splitlines()[0])
+
 
 if __name__ == "__main__":
     unittest.main()

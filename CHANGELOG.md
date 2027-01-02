@@ -7,6 +7,7 @@
 - A long `fleet auth ask` reaches AUTH whole (fixes #1237). `--what` and `--why` were cut at 300 characters before the log row and AUTH's inbox line were made, so a long request lost its end, often the limits.
   - AUTH's line now holds both in full, line breaks kept. Over 4000 characters together, a typed ask is refused and nothing is filed or sent. The kit's own askers set `FLEET_AUTH_AUTO=1` and are never refused for length; an older kit ignores it, so going back loses no ask.
   - The sign-in heads-up to DECIDE, and the notes of `end`, `resolve` and `wrong-account` to the asking lane, are whole too, with the same bound.
+  - A refused `end` or `resolve` note starts by saying the slot is still held (or the ask still open) and how to finish.
   - The log and every display keep the short line. `fleet auth log --id A5` shows the whole text.
   - A known kind of token split over two lines (the end of one, the start of the next) is now refused as a secret. A split key of no known shape is caught only when both halves look random.
 
