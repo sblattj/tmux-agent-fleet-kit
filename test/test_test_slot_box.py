@@ -97,6 +97,17 @@ class Case(unittest.TestCase):
         self.addCleanup(stop)
         return p, log.read_text
 
+    def full_pipe(self):
+        """-> (its read end, its write end, how much is in it)."""
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        filled = 0
+        for size in (512, 1):
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    filled += os.write(w, b"x" * size)
+        return r, w, filled
+
     def held(self):
         return json.loads(self.slot("status", "--json").stdout)["held"]
 
@@ -264,13 +275,62 @@ class BoxCheck(Case):
             with mock.patch.object(slot, "try_take", slow):
                 self.assertEqual(slot.main(["take", "--holder", "b", *me]), 0, out.getvalue())
 
+    def test_a_stop_ends_a_wait_for_a_lock_or_a_reader(self):
+        self.assertEqual(self.slot("lock", "one", "--holder", "a", "--pid", str(os.getpid())).returncode, 0)
+        for args in (["--lock", "one"], ["--lock-any", "one"]):
+            with self.subTest(args):
+                p, out = self.start("waits", SLOT, "run", "--no-slot", *args, "--wait", "60", "--", "true")
+                self.assertTrue(wait_for(lambda: "waiting for" in out()), out())
+                p.send_signal(signal.SIGTERM)
+                self.assertEqual(p.wait(timeout=20), 143, out())
+        for blocking in (True, False):
+            with self.subTest(blocking=blocking):
+                r, w, _ = self.full_pipe()
+                self.addCleanup(os.close, r)
+                os.set_blocking(w, blocking)
+                p = subprocess.Popen([sys.executable, SLOT, "run", "--no-slot", "--lock", "two", "--", "true"], env=self.env(),
+                                     cwd=self.tmp, stdin=subprocess.DEVNULL, stdout=w, stderr=subprocess.DEVNULL)
+                self.addCleanup(p.wait)
+                self.addCleanup(p.kill)
+                os.close(w)
+                lock = os.path.join(self.state, "test-slots", "lock-two.json")
+                self.assertTrue(wait_for(lambda: os.path.exists(lock)))
+                p.send_signal(signal.SIGTERM)
+                self.assertEqual(p.wait(timeout=20), 143)
+                self.assertFalse(os.path.exists(lock))
+
+    def test_ctrl_c_stops_the_script_around_a_wait_too(self):
+        self.assertEqual(self.slot("take", "--slots", "1", "--holder", "a", "--pid", str(os.getpid())).returncode, 0)
+        self.assertEqual(self.slot("lock", "one", "--holder", "a", "--pid", str(os.getpid())).returncode, 0)
+        for args in ("take --slots 1", "lock one"):
+            with self.subTest(args):
+                log = Path(self.tmp, "script.log")
+                with open(log, "wb") as f:
+                    p = subprocess.Popen(["bash", "-c", f'"$0" "$1" {args} --holder b --wait 60; echo WENT ON', sys.executable, SLOT],
+                                         env=self.env(), cwd=self.tmp, stdin=subprocess.DEVNULL, stdout=f, stderr=f,
+                                         start_new_session=True,
+                                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+                self.addCleanup(p.wait)
+                self.addCleanup(p.kill)
+                self.assertTrue(wait_for(lambda: "waiting for" in log.read_text()), log.read_text())
+                os.killpg(p.pid, signal.SIGINT)  # as a terminal does
+                self.assertEqual(p.wait(timeout=20), -signal.SIGINT, log.read_text())
+                self.assertNotIn("WENT ON", log.read_text())
+                self.assertNotIn("Traceback", log.read_text())
+                self.assertEqual([n for n in os.listdir(os.path.join(self.state, "test-slots")) if n.startswith("wait-")], [])
+
+    def test_a_closed_error_output_changes_no_exit_code(self):
+        for args, code in ((["lock", "bad name"], 1), (["run"], 1), (["no-such-command"], 2), (["take", "--slots", "x"], 2)):
+            with self.subTest(args):
+                r, w = os.pipe()
+                os.close(r)
+                p = subprocess.run([sys.executable, SLOT, *args], env=self.env(), cwd=self.tmp, stdout=subprocess.PIPE, stderr=w)
+                os.close(w)
+                self.assertEqual((p.returncode, p.stdout), (code, b""))
+                self.assertNotEqual(self.slot(*args).stderr, "", "said when somebody reads")
+
     def test_a_full_pipe_loses_nothing(self):
-        r, w = os.pipe()
-        os.set_blocking(w, False)
-        filled = 0
-        with contextlib.suppress(BlockingIOError):
-            while True:
-                filled += os.write(w, b"x" * 512)
+        r, w, filled = self.full_pipe()
         p = subprocess.Popen([sys.executable, SLOT, "run", "--no-slot", "--lock", "one", "--", "sh", "-c", "echo result; exit 7"],
                              env=self.env(), cwd=self.tmp, stdin=subprocess.DEVNULL, stdout=w, stderr=subprocess.PIPE, text=True)
         self.addCleanup(p.stderr.close)
@@ -614,6 +674,12 @@ os.remove(os.path.join(up, "on-" + me))
         return ["run-many", "--holder", "me", "--out", self.out, *args], dict(
             {"FLEET_TEST_SLOT": "1", "FLEET_TEST_SLOT_JOBS": "8"}, **extra)
 
+    def verdicts(self):
+        try:
+            return [r["verdict"] for r in json.loads(Path(self.out, "results.json").read_text()).values()]
+        except FileNotFoundError:
+            return []
+
     def begin(self, name, *args, **extra):
         argv, env = self.many(*args, **extra)
         return self.start(name, SLOT, *argv, **env)
@@ -855,6 +921,51 @@ os.remove(os.path.join(up, "on-" + me))
                 code, err = self.closed(kind, "--wait", "0", self.list("true"), slot=False)
                 self.assertEqual(code, 3, err)
                 self.assertNotIn("Traceback", err)
+
+    def test_a_reader_that_stalls_holds_up_no_time_limit_and_no_stop(self):
+        pids, go = os.path.join(self.tmp, "pids"), os.path.join(self.tmp, "stay")
+        Path(go).touch()
+        work = f"sh -c 'echo $$ >> {pids}; while [ -e {go} ]; do sleep 0.1; done'"
+        for blocking in (True, False):
+            for how in ("limit", "stop"):
+                with self.subTest(blocking=blocking, how=how):
+                    shutil.rmtree(self.out, True)
+                    Path(pids).write_text("")
+                    argv, env = self.many("--grace", "1", "--timeout", "1" if how == "limit" else "600", self.list(work))
+                    r, w, _ = self.full_pipe()
+                    self.addCleanup(os.close, r)
+                    os.set_blocking(w, blocking)
+                    p = subprocess.Popen([sys.executable, SLOT, *argv], env=self.env(**env), cwd=self.tmp,
+                                         stdin=subprocess.DEVNULL, stdout=w, stderr=subprocess.DEVNULL)
+                    self.addCleanup(p.wait)
+                    self.addCleanup(p.kill)
+                    os.close(w)
+                    if how == "stop":
+                        self.assertTrue(wait_for(lambda: Path(pids).read_text().strip()))
+                        p.send_signal(signal.SIGTERM)
+                        self.assertEqual(p.wait(timeout=30), 143)
+                    else:
+                        self.assertTrue(wait_for(lambda: self.verdicts() == ["TIMEOUT"]))
+                    pid = Path(pids).read_text().strip()  # none when a slow box stopped it before its first line
+                    self.assertTrue(not pid or wait_for(lambda: not alive(pid)), "its command goes on")
+
+    def test_ctrl_c_ends_the_last_wait_for_a_reader_that_stalls(self):
+        argv, env = self.many(self.list("true"))
+        r, w, _ = self.full_pipe()
+        self.addCleanup(os.close, r)
+        os.set_blocking(w, True)
+        p = subprocess.Popen([sys.executable, SLOT, *argv], env=self.env(**env), cwd=self.tmp, stdin=subprocess.DEVNULL,
+                             stdout=w, stderr=w, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        os.close(w)
+        self.assertTrue(wait_for(lambda: self.verdicts() == ["PASS"]))
+        for _ in range(4):  # the first may come while its last command is still being booked
+            p.send_signal(signal.SIGINT)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=8)
+                break
+        self.assertIn(p.returncode, (130, -signal.SIGINT))
 
     def test_a_list_from_a_closed_input_is_refused(self):
         argv, env = self.many("-")
