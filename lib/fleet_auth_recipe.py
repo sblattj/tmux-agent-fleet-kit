@@ -22,11 +22,12 @@ never looks in that folder. Nothing of a recipe goes in the auth log, `status`, 
 AUTH only says that one is on file, `begin` and `end` name it in AUTH's own output.
 
 What a save refuses (the field is named, the value never repeated): what the auth log refuses (tokens, keys, a password
-after the word), one-time and recovery codes, card and other long numbers, TOTP seeds, links with a query or a user
-part, full email addresses (--account is masked as the auth log masks it). It goes by the look of a text, so it can't be
-complete: a password or recovery phrase of plain words ("the password is rover", three words after "password:"), a code
-written out in words, or a secret with no label beside it that looks like a word or a model number, gets through. Never
-write one.
+after the word), one-time and recovery codes, card and other long numbers, TOTP seeds, links with a name=value query or
+a user part, full email addresses (--account is masked as the auth log masks it). It goes by the look of a text, so it
+can't be complete. These get through: a password or recovery phrase of plain words ("the password is rover", three words
+after "password:"), a code written out in words, a seed or recovery code split by spaces into groups of letters with few
+or no digits, a link whose query is one bare value, a secret a long way after its label, and one with no label beside it
+that looks like a word or a model number. Never write one.
 
 Finding: the name, service and aliases in any case, spacing and accents; a host that is exactly one in `hosts`, so a
 sibling host counts once it is listed; a name that is itself a host (dr.example) as it is written; a whole name or host
@@ -349,6 +350,10 @@ class _Lock:
                 raise NotADirectoryError
             os.makedirs(d, mode=0o700, exist_ok=True)
             os.chmod(d, 0o700)
+            if os.path.lexists(_old_dir()):
+                if os.path.islink(_old_dir()) or not os.path.isdir(_old_dir()):
+                    raise NotADirectoryError
+                os.chmod(_old_dir(), 0o700)
             self.fd = os.open(os.path.join(d, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as ex:
             raise A.Refused("the recipe folder can't be used (%s); nothing was changed" % type(ex).__name__)
@@ -414,8 +419,10 @@ def _old_name(rid, what):
 def _olds(rid, what=""):
     try:
         names = sorted(os.listdir(_old_dir()))
-    except OSError:
+    except FileNotFoundError:
         return []
+    except OSError as ex:  # never "none": a purge would say they are gone
+        raise A.Refused("the earlier versions can't be read (%s); nothing was changed" % type(ex).__name__)
     return [os.path.join(_old_dir(), n) for n in names if n.startswith("%s.%s" % (rid, what))]
 
 
@@ -455,8 +462,10 @@ def _parse(data):
             raise ValueError("not a recipe")
     for k in LISTS:
         v = r.get(k, [])
-        if not isinstance(v, list) or not all(isinstance(x, dict) and isinstance(x.get("text"), str) if k == "step"
-                                              else isinstance(x, str) for x in v):
+        if not isinstance(v, list) or len(v) > MAX_ITEMS:  # more than a save takes would slow every ask down
+            raise ValueError("not a recipe")
+        if not all(isinstance(x, dict) and isinstance(x.get("text"), str) if k == "step" else isinstance(x, str)
+                   for x in v):
             raise ValueError("not a recipe")
     d = r.get("doubtful", {})
     stamps = [r.get(k, "") for k in STAMPS if k != "doubtful"] + [s.get("tested", "") for s in r.get("step", [])]
@@ -478,19 +487,26 @@ def load(rid):
         return None
 
 
+_FILE = re.compile(r"[a-z0-9-]{1,80}\.json\Z")
+WHOLE = "the recipes folder itself"
+
+
 def load_all():
     """({id: recipe}, [file name that can't be read])"""
     good, bad = {}, []
     if os.path.islink(folder()):
-        return good, ["the recipes folder itself"]
+        return good, [WHOLE]
     try:
         names = sorted(os.listdir(folder()))
     except FileNotFoundError:
         return good, bad
     except OSError:
-        return good, ["the recipes folder itself"]
+        return good, [WHOLE]
     for n in names:
         if not n.endswith(".json") or n.startswith("."):
+            continue
+        if not _FILE.match(n):  # no save made it, and its name would be printed as a recipe's
+            bad.append(n)
             continue
         try:
             r = load(n[:-5])
@@ -634,14 +650,15 @@ def _known(name):
     raise A.Refused("no recipe with that name; fleet auth recipe list shows them")
 
 
-def worked(name, steps=""):
+def worked(name, steps=None):
+    """steps: "1,3", or None for the whole recipe. An empty text is refused: a mistake must not clear a doubt."""
     _guard()
     with _Lock():
         rid, r = _known(name)
-        today, doubt = A.now_iso(), not steps and "doubtful" in r
+        today, doubt = A.now_iso(), steps is None and "doubtful" in r
         n = len(r.get("step", []))
         which = range(1, n + 1)
-        if steps:
+        if steps is not None:
             try:
                 which = sorted(set(int(x) for x in steps.split(",") if x.strip()))
             except ValueError:
@@ -650,7 +667,7 @@ def worked(name, steps=""):
                 raise A.Refused("--steps is step numbers from 1 to %d, like 1,3" % n)
         for i in which:
             r["step"][i - 1]["tested"] = today
-        if not steps:
+        if steps is None:
             r["lastWorked"] = today
             r.pop("doubtful", None)
         _store(rid, r, keep_old=doubt)  # the version with the doubt and its reason is kept
@@ -796,10 +813,10 @@ def _of_signin(row, device=""):
     rows = [row]
     if row.get("ask"):
         rows += [r for r in A.read_log() if r.get("id") == row["ask"] and r.get("event") == "requested"]
-    site = next((r["site"] for r in rows if r.get("site")), "")
-    if not site and row.get("event") == "ended":
-        site = next((r.get("site") or "" for r in A.read_log() if r.get("id") == row.get("id")
-                     and r.get("event") == "started"), "")
+    sites = list(rows)
+    if row.get("event") == "ended":  # the site `begin` was given, as it named the recipe by it, before the ask's
+        sites[1:1] = [r for r in A.read_log() if r.get("id") == row.get("id") and r.get("event") == "started"]
+    site = next((r["site"] for r in sites if r.get("site")), "")
     return find(site, " . ".join("%s . %s" % (r.get("what") or "", r.get("why") or "") for r in rows), device)
 
 
@@ -856,7 +873,7 @@ def at_end(row):
 def _warn():
     bad = load_all()[1]
     return ["WARN %d recipe file(s) can't be read, kept as they are: %s" % (
-        len(bad), ", ".join(n if re.match(r"^[a-z0-9-]{1,80}\.json$|^the ", n) else "(one with an odd name)"
+        len(bad), ", ".join(n if _FILE.match(n) or n == WHOLE else "(one with an odd name)"
                             for n in bad))] if bad else []
 
 
@@ -971,7 +988,7 @@ def _parser():
     ls.add_argument("--json", action="store_true")
     k = verb("worked", "it worked today: clears the doubt and dates the steps")
     k.add_argument("name")
-    k.add_argument("--steps", default="", help="only these steps, like 1,3; the recipe as a whole stays as it was")
+    k.add_argument("--steps", default=None, help="only these steps, like 1,3; the recipe as a whole stays as it was")
     x = verb("failed", "it did not work: doubtful from now on")
     x.add_argument("name")
     x.add_argument("--why", required=True)

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -587,6 +588,26 @@ class Use(RecipeCase):
         self.assertIn("wrong-account", self.get()["doubtful"]["why"])
         self.assertEqual(self.rows()[-1]["result"], "wrong-account")
 
+    def test_a_failed_sign_in_marks_the_recipe_begin_named(self):
+        self.recipe("save", "Alpha", "--host", "alpha.example", "--step", "open it")
+        self.recipe("save", "Beta", "--host", "beta.example", "--step", "open it")
+        self.ok("ask", "--what", "signed out", "--site", "alpha.example", role="worker", name="W1")
+        rid, out = self.begin("sign in at the provider", "--ask", "A1", "--site", "beta.example")
+        self.assertIn("recipe show beta", out)
+        self.assertNotIn("recipe show alpha", out)
+        self.assertIn("RECIPE beta is now doubtful", self.ok("end", rid, "--result", "failed"))
+        self.assertNotIn("doubtful", self.get("Alpha"))
+        # a sign-in that named no site still goes by the ask's
+        rid, out = self.begin("sign in at the provider", "--ask", "A1")
+        self.assertIn("recipe show alpha", out)
+        self.assertIn("RECIPE alpha is now doubtful", self.ok("end", rid, "--result", "failed"))
+
+    def test_an_empty_steps_value_does_not_clear_a_doubt(self):
+        self.save()
+        self.recipe("failed", "Example Stream", "--why", "the form moved")
+        self.assertEqual(self.run_fa("recipe", "worked", "Example Stream", "--steps", "")[0], 1)
+        self.assertIn("doubtful", self.get())
+
     def test_when_two_fit_a_failed_sign_in_marks_neither(self):
         self.save()
         self.save("Example Stream phone", "--alias", "Example Stream")
@@ -733,6 +754,55 @@ class Robust(RecipeCase):
         self.assertEqual((os.listdir(other), stat.S_IMODE(os.stat(other).st_mode)), ([], 0o755))
         rid, _ = self.begin()
         self.ok("end", rid, "--result", "ok")
+
+    def test_a_linked_folder_of_earlier_versions_is_not_written_through(self):
+        self.save()
+        other = os.path.join(self.st, "other")
+        os.mkdir(other)
+        os.chmod(other, 0o755)
+        os.symlink(other, os.path.join(self.dir, "old"))
+        self.assertEqual(self.run_fa("recipe", "save", "Example Stream", "--note", "new")[0], 1)
+        self.assertEqual(self.run_fa("recipe", "drop", "Example Stream")[0], 1)
+        self.assertEqual((os.listdir(other), stat.S_IMODE(os.stat(other).st_mode)), ([], 0o755))
+        self.assertNotIn("note", self.get())
+        rid, _ = self.begin()
+        self.ok("end", rid, "--result", "failed")
+
+    def test_purge_never_leaves_a_version_it_says_is_gone(self):
+        self.save()
+        self.recipe("save", "Example Stream", "--note", "new")
+        old = os.path.join(self.dir, "old")
+        self.assertEqual(len(os.listdir(old)), 1)
+        os.chmod(old, 0)
+        try:
+            rc, out = self.run_fa("recipe", "drop", "Example Stream", "--purge")
+        finally:
+            os.chmod(old, 0o700)
+        self.assertEqual((rc, os.listdir(old)), (0, []), out)
+        self.assertIn("(2 files)", out)
+
+    def test_a_file_with_an_odd_name_is_not_a_recipe(self):
+        self.save()
+        os.rename(os.path.join(self.dir, "example-stream.json"), os.path.join(self.dir, "ex\x1b[31m caf\u00e9.json"))
+        ascii_only = {"PYTHONIOENCODING": "ascii"}
+        out = self.ok("begin", "--what", "x", "--site", "login.example.com", env=ascii_only)
+        self.assertIn("WARN 1 recipe file(s)", out)
+        self.assertNotIn("\x1b", out)
+        self.ok("end", re.search(r"OK (A\d+) started", out).group(1), "--result", "ok", env=ascii_only)
+
+    def test_a_file_with_far_too_many_names_does_not_slow_an_ask(self):
+        self.save()
+        p = os.path.join(self.dir, "example-stream.json")
+        r = json.loads(read(p))
+        for n, good in ((40, True), (41, False), (30000, False)):
+            r["alias"] = ["qtv"] * n
+            with open(p, "w") as f:
+                json.dump(r, f)
+            out = self.recipe("list")
+            self.assertEqual("WARN 1 recipe file(s)" not in out, good, n)
+        t = time.monotonic()
+        self.ok("ask", "--what", "the qtv app is signed out", role="worker", name="W1")
+        self.assertLess(time.monotonic() - t, 10)  # it took 27 s
 
     def test_a_link_a_pipe_or_a_folder_in_its_place(self):
         self.save("Good One")
