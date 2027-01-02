@@ -13,8 +13,10 @@ json`, field context_window_tokens) and writes it into the lane's own KIRO_HOME.
     is LOWER than the kit's percent, so a setting only ever lowers the threshold. A percent this module wrote itself
     (recorded in .fleet-compact-percent beside settings/) is not the user's and is replaced.
 
-  fleet_kiro_compact.py apply --home H --bin B [--model M]
+  fleet_kiro_compact.py apply --home H --bin B [--model M] [--desk-limit N] [--desk-record FILE]
       write the percent into H/settings/cli.json; prints `kiro compact: threshold=T window=W model=M percent=P file=F`
+      --desk-limit (issue #1230, lib/fleet_compact_desk.py): a standing desk's own limit in place of the threshold, when it
+      is at most 80% of the window; else the threshold, and a line says so. FILE then notes what the lane really got.
   fleet_kiro_compact.py overlay --lane-home LH --source SRC --role ROLE
       build a tmux lane's overlay home: SRC with its own settings/ and hooks/ (SRC's hook files plus ROLE's role
       guard, issue #436). Every other entry of SRC (agents, steering,
@@ -34,6 +36,7 @@ import sys
 sys.path += {os.path.dirname(os.path.realpath(__file__))}.difference(sys.path)  # this file may be loaded on its own
 import fleet_state_guard  # noqa: E402,F401  only the installed kit uses the real records
 
+import fleet_compact_desk
 import fleet_role_guard
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -116,8 +119,7 @@ def window(kbin, home, model):
     return name, m["context_window_tokens"]
 
 
-def apply(home, kbin, model=""):
-    tokens, src = threshold()
+def apply(home, kbin, model="", desk=None, record=None):
     cfg = os.path.join(home, "settings", "cli.json")
     wsrc = ""
     try:
@@ -125,6 +127,14 @@ def apply(home, kbin, model=""):
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
         name, win, wsrc = model or "unknown", FALLBACK_WINDOW, " (assumed)"
         warn(f"window unknown ({e}); the percent assumes a {FALLBACK_WINDOW} window, so a smaller window compacts earlier")
+    why = None
+    if desk and desk * 100 > win * KIRO_MAX_PERCENT:
+        why = f"kiro compacts {name} at {win * KIRO_MAX_PERCENT // 100} at the latest, {KIRO_MAX_PERCENT}% of its window of {win}"
+        fleet_compact_desk.warn(fleet_compact_desk.fallback_line(desk, why))
+        desk = None
+    elif desk and wsrc:
+        why = f"the window of {name} is not known, {win} is assumed; a smaller one compacts earlier"
+    tokens, src = (desk, "the desk's own limit") if desk else threshold()
     p, note = percent(tokens, win)
     if note:
         warn(note)
@@ -144,7 +154,14 @@ def apply(home, kbin, model=""):
             f.write(str(p) if not psrc else "")
     except OSError as e:
         warn(f"NOT APPLIED, the lane keeps kiro's default {KIRO_MAX_PERCENT}%: {e}")
+        if record:
+            fleet_compact_desk.used(record, win * KIRO_MAX_PERCENT // 100, "its kiro settings could not be written")
         return 1
+    if record:
+        real = int(win * p // 100)
+        if why is None and p == kit and real != desk:
+            why = "kiro takes whole percents of the window"
+        fleet_compact_desk.used(record, real, why)
     print(f"kiro compact: threshold={tokens} ({src}) window={win}{wsrc} model={name} percent={p}{psrc} file={cfg}")
     return 0
 
@@ -274,6 +291,8 @@ def main(argv):
     a.add_argument("--home", required=True)
     a.add_argument("--bin", default=os.environ.get("FLEET_KIRO_BIN") or "kiro-cli")
     a.add_argument("--model", default="")
+    a.add_argument("--desk-limit", type=lambda v: int(v) if v else None)
+    a.add_argument("--desk-record")
     o = sub.add_parser("overlay")
     o.add_argument("--lane-home", required=True)
     o.add_argument("--source", required=True)
@@ -284,7 +303,7 @@ def main(argv):
     t.add_argument("--cli", default="kiro")
     args = ap.parse_args(argv)
     if args.cmd == "apply":
-        return apply(args.home, args.bin, args.model)
+        return apply(args.home, args.bin, args.model, args.desk_limit, args.desk_record)
     if args.cmd == "overlay":
         return overlay(args.lane_home, args.source, args.role)
     if args.cmd == "source":

@@ -10,6 +10,11 @@ if [ -n "${FLEET_KIT_BG_TASKS:-}" ] && [ "${CLAUDE_AUTO_BACKGROUND_TASKS:-}" = "
   unset CLAUDE_AUTO_BACKGROUND_TASKS
   [ -z "${FLEET_USER_BG_TASKS+x}" ] || export CLAUDE_AUTO_BACKGROUND_TASKS="$FLEET_USER_BG_TASKS"
 fi
+# issue #1230: a desk's own compaction limit is the desk's alone: a claude it starts keeps the 200000 cap (#700)
+case ${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-} in
+  ''|*[!0-9]*) ;;
+  *) [ "$CLAUDE_CODE_AUTO_COMPACT_WINDOW" -le 233000 ] 2>/dev/null || export CLAUDE_CODE_AUTO_COMPACT_WINDOW=233000 ;;
+esac
 unset FLEET_KIT_BG_MS FLEET_KIT_BG_TASKS FLEET_USER_BG_MS FLEET_USER_BG_TASKS
 # the person's own CLAUDE_ENV_FILE, kept by the lane's script; never a kit copy, which would run itself forever (#687)
 if [ -n "${FLEET_USER_CLAUDE_ENV_FILE:-}" ] && [ -r "$FLEET_USER_CLAUDE_ENV_FILE" ]; then

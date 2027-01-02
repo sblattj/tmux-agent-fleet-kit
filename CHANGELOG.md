@@ -10,6 +10,13 @@
   - Not proven yet with a real send: that Messages finds a participant for a number it never talked to, and which service name it gives the new message. It counts as sent only when the message is there as a new iMessage row, sent and without an error.
   - Drafts to existing chats work as before. A draft to a new number from before the update needs a new card. No restart is needed.
 
+### Added
+
+- One standing desk can have its own compaction limit (fixes #1230): `route = 250000` under `[compact]` in roles.toml, also `decide`, `auth`, `outbox` and `inbox`, from 67000 to 267000 tokens. Every other desk and lane stays at its limit of today, and the 200000 cap stays for them.
+  - A desk whose model can't hold the number starts on the normal limit and says so. `fleet roles show` prints the number each such desk really runs with, and why, and the info pane measures its context against that number.
+  - A longer context means more tokens read at every step, and fewer compactions.
+  - A running desk has it after `fleet desks restart NAME`. An older kit refuses these keys, so update first, add the lines after, and take them out before going back.
+
 ### Fixed
 
 - Two test files failed in every run from 31 December 2026 on: their made-up calls had expired. A third, the browser tab tests, would have failed the same way from 15 January 2027 (fixes #1226). The tests only; the kit itself is unchanged.

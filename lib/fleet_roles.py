@@ -115,6 +115,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   [compact]              # Q844: every lane and desk the kit launches compacts at this many tokens (kit default 175000,
                          # Claude 200000, #1099; capped at 200000, #700)
   threshold = 200000     # whole tokens; Claude needs at least 67000 (the kit exports it plus Claude's 33000 buffer)
+  route = 250000         # issue #1230: one standing desk's own limit, on whatever CLI it runs, 67000 to 267000; also
+                         # decide, auth, outbox, inbox; no worker lane has one (lib/fleet_compact_desk.py)
 
   [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
   threshold = 150000
@@ -270,6 +272,12 @@ CLAUDE_WINDOW_MIN = 100000
 CLI_COMPACT_MIN = {"claude": CLAUDE_WINDOW_MIN - CLAUDE_AUTOCOMPACT_BUFFER}
 # issue #676: desks and worker are the defaults; a desk's own key beats desks for that desk
 CLI_DESK_ROLES = ("auth", "route", "decide", "outbox", "inbox")
+# issue #1230: [compact] route = N, one standing desk's own limit (lib/fleet_compact_desk.py). The one thing that goes
+# above COMPACT_CAP, so it has a top of its own: Claude's 33000 buffer was measured up to a window of 300000 (above), and
+# 300000 - 33000 is the latest compaction the kit knows it gets right. A desk also reads its whole context again at every
+# step, so each token above the cap is paid for many times. The floor is Claude's, as a desk can move to any CLI.
+COMPACT_DESK_MAX = 300000 - CLAUDE_AUTOCOMPACT_BUFFER
+COMPACT_DESK_MIN = CLI_COMPACT_MIN["claude"]
 CLI_ROLES = ("desks", "worker") + CLI_DESK_ROLES
 EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
 # issue #850: [cache], the prompt-cache TTL per role. Claude Code takes "5m" or "1h" for the main conversation in
@@ -791,15 +799,26 @@ def _check_agy_tiers(doc, s):
 
 
 def _validate_compact(doc, s):
-    """Q844: [compact] and [compact.CLI] hold one key, threshold, a whole token count. The value each CLI ends up
+    """Q844: [compact] and [compact.CLI] hold threshold, a whole token count; [compact] also a standing desk's own (#1230). The value each CLI ends up
     with must clear that CLI's floor (Claude: 67000, whose window of 100000 is Claude Code's own minimum), so a low
     [compact] needs a [compact.claude] of its own."""
     for name in ("compact",) + COMPACT_TABLES:
         if name not in doc:
             continue
         for k, (v, n) in doc[name].items():
+            if name == "compact" and k in CLI_DESK_ROLES:
+                if not _is_int(v) or not COMPACT_DESK_MIN <= v <= COMPACT_DESK_MAX:
+                    raise RolesError(n, "%s.%s" % (name, k), "a whole number of tokens from %d to %d (e.g. 250000)"
+                                     % (COMPACT_DESK_MIN, COMPACT_DESK_MAX))
+                continue
             if k not in COMPACT_KEYS:
-                raise RolesError(n, "%s.%s" % (name, k), "unknown key (%s)" % ", ".join(COMPACT_KEYS))
+                why = ""
+                if name == "compact":
+                    why = ("; only a standing desk can have a limit of its own here (%s), a worker lane can't"
+                           % ", ".join(CLI_DESK_ROLES))
+                elif k in CLI_DESK_ROLES:
+                    why = "; a desk's own limit goes in [compact]"
+                raise RolesError(n, "%s.%s" % (name, k), "unknown key (%s)%s" % (", ".join(COMPACT_KEYS), why))
             if not _is_int(v) or v < COMPACT_MIN:
                 raise RolesError(n, "%s.%s" % (name, k), "a whole number of tokens, at least %d (e.g. 200000)"
                                  % COMPACT_MIN)
@@ -1004,6 +1023,12 @@ def compact_threshold(cli=None, settings=None):
     if v is not None:
         return min(v, COMPACT_CAP), "file"
     return KIT_CLI_COMPACT_THRESHOLD.get(cli, KIT_COMPACT_THRESHOLD), "kit"
+
+
+def desk_compact(role, settings=None):
+    """issue #1230: [compact] ROLE, a standing desk's own limit, or None. Who gets it: fleet_compact_desk.limit()."""
+    s = load()[0] if settings is None else settings
+    return (s.get("compact") or {}).get(role) if role in CLI_DESK_ROLES else None
 
 
 def compact_cap_warning(cli=None, settings=None):
@@ -1798,6 +1823,10 @@ def show(settings=None, mode=None, cli=None):
     for name in CLIS:
         v, src = compact_threshold(name, settings=s)
         out["compact"][name] = {"value": v, "source": src}
+    own = {r: desk_compact(r, s) for r in CLI_DESK_ROLES}
+    if any(own.values()):  # issue #1230: nothing about it while no desk has a limit of its own
+        import fleet_compact_desk
+        out["compactDesks"] = {r: fleet_compact_desk.status(r, v, state_dir()) for r, v in own.items() if v}
     v, src = resolve("compact_loop", settings=s)
     out["compactLoop"] = {"value": v, "source": src}
     v, src = resolve("compact_loop", "repeats", settings=s)
@@ -1974,6 +2003,9 @@ def main(argv):
             print(line)
         print("compact threshold: %s" % ", ".join(
             "%s %s (%s)" % (c, r["value"], r["source"]) for c, r in out["compact"].items()))
+        for r, v in (out.get("compactDesks") or {}).items():
+            import fleet_compact_desk
+            print(fleet_compact_desk.status_line(r, v))
         print("compact loop limit: %s (%s)" % (out["compactLoop"]["value"] or "0, off", out["compactLoop"]["source"]))
         for r, v in (out.get("idleCompact") or {}).items():
             print("idle compact: %s after %dm idle from %d tokens (file)" % (r, v["afterSec"] // 60, v["minContext"]))
