@@ -276,7 +276,7 @@ def take_gate_slot(sha, timeout, stop):
                 # ttl covers the slot wait and the legs' own --timeout; the gate's pid frees it sooner if the gate dies
                 k, rec = lib.try_take(d, n, holder, os.getpid(), 2 * timeout + 600, "fleet release-gate run",
                                       ticket if timeout > 0 else None, full)
-                if k is not None or time.monotonic() >= end:
+                if k is not None or time.monotonic() >= end + lib.gap_time(n, rec, full):
                     break
                 kind, text = lib.waits_for(n, rec, full)
                 if kind not in said:

@@ -71,7 +71,7 @@ class Case(unittest.TestCase):
 
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("FLEET_", "TMUX", "STUB_", "TAFK_GATE_")) and k != "GITHUB_ACTIONS"}
+               if not k.startswith(("FLEET_", "TMUX", "STUB_", "TAFK_GATE_")) and k not in ("GITHUB_ACTIONS", "CI")}
         env.update(FLEET_STATE=self.state, FLEET_TEST_BOX_READING=self.reading, FLEET_TEST_SLOTS="1", HOME=self.tmp,
                    XDG_CACHE_HOME=os.path.join(self.tmp, "cache"), FLEET_TMUX_SOCKET="slot-box-none-%d" % os.getpid())
         env.update(extra)
@@ -206,6 +206,39 @@ class BoxCheck(Case):
         self.assertEqual([p.wait(timeout=60) for p in runs], [0, 0])
         self.assertEqual(Path(order).read_text().split(), ["first", "second"])
 
+    def test_a_waiter_the_box_holds_back_keeps_no_slot_from_a_caller_with_room(self):
+        self.box(NO_MEMORY)
+        p, out = self.start("ahead", SLOT, "run", "--holder", "ahead", "--wait", "60", "--", "true")
+        self.assertTrue(wait_for(lambda: "waiting for room" in out()), out())
+        for extra in ({"FLEET_TEST_BOX_CHECK": "off"}, {"FLEET_TEST_MIN_FREE_GB": "4"}):
+            with self.subTest(extra=extra):
+                late = self.slot("run", "--holder", "late", "--wait", "0", "--", "echo", "ran", **extra)
+                self.assertEqual(late.returncode, 0, late.stdout + late.stderr)
+        self.assertIsNone(p.poll(), out())
+        slot = load_slot()
+        b = {"off": False, "free_gb": 60, "load1": 3}
+        w = {"box": {"min_free_gb": 20.5, "max_load": 36, "full": "5 GB free"}}
+        self.assertFalse(slot.box_blocks(w, b), "room again: the one that waits goes first, also before its next look")
+        self.assertTrue(slot.box_blocks(w, dict(b, free_gb=5)))
+        self.assertTrue(slot.box_blocks(w, dict(b, load1=40)))
+        self.assertFalse(slot.box_blocks({}, dict(b, free_gb=5)), "a ticket of an older version")
+        self.box(ROOM)
+        self.assertEqual(p.wait(timeout=60), 0, out())
+
+    def test_nohup_stays_nohup(self):
+        for argv in (["run", "--", "sleep", "2"], ["run-many", "--out", os.path.join(self.tmp, "nohup"), "-"]):
+            with self.subTest(argv[0]):
+                p = subprocess.Popen(["sh", "-c", 'trap "" HUP; exec "$@"', "sh", sys.executable, SLOT, *argv], env=self.env(),
+                                     cwd=self.tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                self.addCleanup(p.wait)
+                p.stdin.write("sleep 2\n")
+                p.stdin.close()
+                self.assertTrue(wait_for(self.held))
+                p.send_signal(signal.SIGHUP)
+                said = p.stdout.read()
+                p.stdout.close()
+                self.assertEqual(p.wait(timeout=30), 0, said)
+
     def test_status_shows_the_box(self):
         self.box(NO_MEMORY)
         self.assertIn("box: full, 5.0 GB of memory free (limit 20.5 GB), load 3.0 (limit 36)", self.slot("status").stdout)
@@ -254,7 +287,9 @@ class RunAll(Case):
     def test_short_memory_means_one_at_a_time_never_none(self):
         low = ["5 GB free"]
         w = self.run_all.Width(8, cores=18, load=lambda: 3, short=lambda: low[0])
-        self.assertEqual((w.allowed(), w.quiet(1), w.why), (1, False, "5 GB free"))
+        self.assertEqual((w.allowed(), w.why), (1, "5 GB free"))
+        w.other = 50
+        self.assertTrue(w.quiet(1), "no wait for a quiet box first: one test goes on")
         low[0] = ""
         self.assertEqual((w.allowed(), w.quiet(8)), (8, True))
 
@@ -271,6 +306,19 @@ class RunAll(Case):
             self.box(NO_MEMORY)
             self.assertIsNone(self.run_all.load_width(4))
             self.assertEqual(self.run_all.load_width(8).short(), "")
+
+    def test_a_ci_machine_and_a_gate_older_than_the_check_are_left_alone(self):
+        def check(holder, **extra):
+            api = {"inherited_slot": lambda *_: (1, {"holder": holder, "jobs": 4}), "state_dir": str, "default_holder": str}
+            with mock.patch.dict(os.environ, self.env(**extra), clear=True), \
+                    mock.patch.object(self.run_all.runpy, "run_path", lambda _: api):
+                self.assertEqual(self.run_all.admit_parallel(8), 4)
+                return os.environ.get("FLEET_TEST_BOX_CHECK")
+        self.assertIsNone(check("lane"))
+        self.assertEqual(check("release-gate:0123456789ab"), "off")
+        self.assertEqual(check("lane", FLEET_TEST_SLOT_OTHER_LEG="8"), "off")
+        self.assertEqual(check("lane", CI="true"), "off")
+        self.assertEqual(check("lane", CI="true", FLEET_TEST_BOX_CHECK="on"), "on")
 
     def test_a_named_run_goes_on_one_by_one_and_widens_when_memory_comes_back(self):
         root = Path(self.tmp, "kit")
@@ -308,7 +356,7 @@ class Gate(Case):
 printf '%s' "$FLEET_TEST_BOX_CHECK" > "$STUB_OUT/LEG.check"
 : > "$STUB_OUT/LEG.started"
 i=0; while [ ! -e "$STUB_OUT/go" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
-"$STUB_PY" "$STUB_SLOT" run --holder leg-LEG --slots 9 --wait 0 -- true || exit 1
+env -u FLEET_TEST_SLOT "$STUB_PY" "$STUB_SLOT" run --holder leg-LEG --slots 9 --wait 0 -- true || exit 1
 echo "GATE-LEG LEG PASS $1 1s"
 """
 
@@ -354,6 +402,19 @@ echo "GATE-LEG LEG PASS $1 1s"
         self.assertEqual(p.wait(timeout=90), 0, out())
         self.assertEqual(late.wait(timeout=90), 0, late_out())
         self.assertLess(os.path.getmtime(os.path.join(self.out, "mac.started")), os.path.getmtime(os.path.join(self.tmp, "late.out")))
+
+    def test_a_gate_whose_time_ends_in_the_gap_still_gets_its_slot(self):
+        me = str(os.getpid())
+        Path(self.out, "go").touch()
+        self.assertEqual(self.slot("take", "--holder", "a", "--pid", me, "--slots", "2").returncode, 0)
+        loader = importlib.machinery.SourceFileLoader("gate_under_test", GATE)
+        gate = importlib.util.module_from_spec(importlib.util.spec_from_loader("gate_under_test", loader))
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            loader.exec_module(gate)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(FLEET_TEST_SLOTS="2"), clear=True), contextlib.redirect_stdout(out):
+            _, k, took = gate.take_gate_slot("0123456789abcdef", 0, [])
+        self.assertEqual((k, took), (2, True), out.getvalue())
 
     def test_a_gate_that_gets_no_room_says_so(self):
         self.box(NO_MEMORY)
@@ -476,10 +537,11 @@ os.remove(os.path.join(up, "on-" + me))
     def test_four_start_at_once_and_each_wider_step_waits_two_seconds(self):
         p, out = self.begin("ramp", "-j", "6", self.workers(7))
         self.assertTrue(wait_for(lambda: len(self.live()) == 6), out())
-        at = [float(t) for _, _, t in self.started()]
+        # a log is made right before its command starts and stays empty here, so a slow start of Python doesn't count
+        at = sorted(x.stat().st_mtime for x in Path(self.out).glob("*.log"))
         self.assertLess(at[3] - at[0], 1.9)
-        self.assertGreater(at[4] - at[3], 1.5)
-        self.assertGreater(at[5] - at[4], 1.5)
+        self.assertGreater(at[4] - at[3], 1.9)
+        self.assertGreater(at[5] - at[4], 1.9)
         t0 = time.time()
         self.go(self.live()[0])
         self.assertTrue(wait_for(lambda: len(self.started()) == 7), out())
@@ -510,7 +572,7 @@ os.remove(os.path.join(up, "on-" + me))
     def test_what_only_a_shell_understands_is_refused_before_anything_starts(self):
         ran = os.path.join(self.tmp, "ran")
         for bad in ("echo $HOME", 'echo "$HOME"', "echo `id`", "echo a | cat", "echo a; echo b", "echo a && echo b", "echo a > f",
-                    "cat < f", "(echo a)", "ls *.py", "ls a?", "~/bin/x", "echo ~/x", "A=1 echo a", "echo a # note", "echo 'open",
+                    "cat < f", "(echo a)", "echo a[12]", "echo {a,b}", "ls *.py", "ls a?", "~/bin/x", "echo ~/x", "A=1 echo a", "echo a # note", "echo 'open",
                     'echo "\\$HOME"'):
             with self.subTest(bad):
                 p = self.finish("-", stdin=f"touch {ran}\n{bad}\n")
@@ -580,6 +642,40 @@ os.remove(os.path.join(up, "on-" + me))
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual([who for who, _, _ in self.started()].count("w0"), 1)
         self.assertIn("run-many: PASS 5/5 passed, 0 failed, 0 timed out, 1 from the earlier run", again.stdout)
+
+    def test_a_slot_command_inside_keeps_the_smaller_share(self):
+        show = f"{sys.executable} {SLOT} run --holder me -- sh -c 'echo share=$FLEET_TEST_SLOT_JOBS'"
+        p = self.finish("-j", "4", self.list(show, "true", "true", "true"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        log = next(Path(self.out).glob("001-*.log")).read_text()
+        self.assertIn("share=2\n", log)
+
+    def test_a_stop_while_commands_fail_to_start(self):
+        slot = load_slot()
+        job = slot.Job(1, ["no-such-command-here"], 1)
+        job.start(self.tmp, self.env())
+        job.end(1, "STOPPED")
+        self.assertEqual((job.poll(1), job.rc, job.verdict), (True, 127, "FAIL"))
+
+    def test_a_closed_output_ends_nothing(self):
+        argv, env = self.many("-j", "1", self.list("true", "true", "sh -c 'exit 3'"))
+        p = subprocess.Popen([sys.executable, SLOT, *argv], env=self.env(**env), cwd=self.tmp, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p.stdout.close()
+        err = p.stderr.read()
+        p.stderr.close()
+        self.assertEqual((p.wait(timeout=30), err), (1, ""))
+        got = json.loads(Path(self.out, "results.json").read_text())
+        self.assertEqual(sorted(r["verdict"] for r in got.values()), ["FAIL", "PASS", "PASS"])
+
+    def test_a_run_many_inside_another_leaves_nothing_behind(self):
+        pids = os.path.join(self.tmp, "pids")
+        Path(self.tmp, "inner").write_text(f"sh -c 'trap \"\" TERM; echo $$ >> {pids}; while :; do sleep 0.1; done'\n")
+        inner = f"{sys.executable} {SLOT} run-many --holder me --grace 4 --out {self.tmp}/in {self.tmp}/inner"
+        p = self.finish("--timeout", "3", "--grace", "4", self.list(inner))
+        self.assertIn("TIMEOUT line 1", p.stdout, p.stderr)
+        got = Path(pids).read_text().split()
+        self.assertEqual((len(got), [x for x in got if alive(x)]), (1, []))
 
     def test_one_folder_serves_one_run_and_damage_is_said(self):
         p, out = self.begin("a", self.workers(1))

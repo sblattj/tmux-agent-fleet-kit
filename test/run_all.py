@@ -627,8 +627,9 @@ class Width:
 
     def quiet(self, room):
         """Room for the full width, or other work on at most a third of the cores: on a Mac with 8 or 10 cores even
-        an idle load leaves less than the full width, so waiting for that would never end."""
-        return not self.low and (room >= self.ceiling or self.other <= self.cores / 3)
+        an idle load leaves less than the full width, so waiting for that would never end. Short memory is no reason to
+        wait here: the run goes one by one then."""
+        return bool(self.low) or room >= self.ceiling or self.other <= self.cores / 3
 
 
 def wait_quiet(width, say, sleep=time.sleep, clock=time.monotonic):
@@ -679,6 +680,8 @@ def admit_parallel(jobs):
     slot = os.path.join(ROOT, "bin", "fleet-test-slot")
     api = runpy.run_path(slot)
     _, record = api["inherited_slot"](api["state_dir"](), api["default_holder"]())
+    if os.environ.get("CI") == "true":  # a CI machine, the release gate's Linux one included, has nobody to wait for
+        os.environ.setdefault("FLEET_TEST_BOX_CHECK", "off")
     wrapper = os.environ.pop("FLEET_RUN_ALL_WRAPPER", "")
     if record is None:
         if wrapper == str(os.getppid()):
@@ -688,6 +691,8 @@ def admit_parallel(jobs):
         os.environ["FLEET_RUN_ALL_WRAPPER"] = str(os.getpid())
         os.execv(sys.executable, [sys.executable, slot, "run", "--note", "parallel run_all", "--",
                                   sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+    if str(record.get("holder")).startswith("release-gate:") or os.environ.get("FLEET_TEST_SLOT_OTHER_LEG"):
+        os.environ.setdefault("FLEET_TEST_BOX_CHECK", "off")  # a gate older than the check runs this file and doesn't say so
     jobs = min(jobs, record["jobs"])
     share = os.environ.get("FLEET_TEST_SLOT_JOBS", "")
     if share.isdigit() and int(share) > 0:

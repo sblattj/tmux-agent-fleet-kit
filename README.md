@@ -2779,9 +2779,10 @@ fleet test-slot status [--json]      # test slots: 2/4 held, 4 jobs each (18 cor
   - A number that can't be read, or makes no sense, is not checked, and one line says so.
   - What has just started shows in no reading yet, so a second slot is given at least 2 seconds after the last one. A box with one slot never waits for that.
   - While memory is short, `run_all.py` runs one test at a time, never none, at any `-j` and for named files too. For the load it keeps its own rule (below).
-  - Never checked: a slot you hold already, a `run` inside one, locks, and the legs of a release gate that runs.
+  - Never checked: a slot you hold already, a `run` inside one, locks, the legs of a release gate that runs, and a `run_all.py` with `CI=true`.
+  - A waiter the box holds back keeps its place, but keeps no slot from a caller that has room, such as one with a lower limit or the check off.
   - Only what goes through these commands waits. A test command started in any other way is not seen, apart from the memory and load it uses.
-- **Many commands side by side: `run-many`** (#1232). `fleet test-slot run-many [-j J] [--out DIR] [--timeout SECS] [--failed-too] FILE` (`-` reads the list from stdin) runs one command per line inside one slot:
+- **Many commands side by side: `run-many`** (#1232). `fleet test-slot run-many [-j J] [--out DIR] [--timeout SECS] [--grace SECS] [--failed-too] FILE` (`-` reads the list from stdin) runs one command per line inside one slot:
 
   ```
   # list.txt: blank lines and lines that start with # are skipped
@@ -2789,10 +2790,10 @@ fleet test-slot status [--json]      # test slots: 2/4 held, 4 jobs each (18 cor
   sh -c 'make docs | tee docs.log'
   ```
 
-  - No shell reads the list. Quotes and backslashes work as usual; a sign only a shell understands (`$ * ? | & ; < > ( )` or a backtick outside single quotes, a leading `~` or `NAME=value`) is refused with its line number before anything starts. For those write `sh -c '...'`, or `env NAME=value CMD`.
+  - No shell reads the list. Quotes and backslashes work as usual; a sign only a shell understands (`$ * ? [ { | & ; < > ( )` or a backtick outside single quotes, a leading `~` or `NAME=value`) is refused with its line number before anything starts. For those write `sh -c '...'`, or `env NAME=value CMD`.
   - At most J run at once (default 8), never more than the slot's share; each gets its part of the share as `FLEET_TEST_SLOT_JOBS`. The first 4 start together. Each one that makes the run wider than before waits 2 seconds, so the box is read again; one that takes a finished one's place waits for nothing. On a full box no new one starts as long as one of them runs.
   - Each command has its own log in DIR, no stdin, a time limit (`--timeout`, default 1800 s) and one line: `PASS`, `FAIL` or `TIMEOUT`, its exit code, its time, its log. Exit 0 when all passed, 1 when one did not, 2 for a bad list, 3 when no slot came.
-  - A time limit, a stop (Ctrl-C, TERM, HUP) and the end of a command send TERM to that command's own process group, and KILL 25 seconds later (5 at the end of a command). Nothing else is touched. A program that starts a session of its own gets away from this. So do all of them when `run-many` itself is ended with KILL.
+  - A time limit, a stop (Ctrl-C, TERM, HUP) and the end of a command send TERM to that command's own process group, and KILL 25 seconds later (`--grace`; at most 5 at the end of a command, and half the outer one's for a `run-many` inside another). Under `nohup` a HUP is ignored. Nothing else is touched. A program that starts a session of its own gets away from this. So do all of them when `run-many` itself is ended with KILL.
   - The same `--out DIR` again skips what finished there, in any order of lines, and still counts its verdicts; `--failed-too` runs the failed and timed-out ones again. DIR doesn't notice that your code changed: take a new one then.
 - **The queue** is first come, first served (#885): waiting `take --wait`, `run`, `run_all.py` and release gate processes get slots in the order they started to wait, and a new caller goes behind them, so `take` without `--wait` is BUSY when the free slot is a waiter's. `status` lists the queue in order. A waiter that gave up, was cancelled or died drops out; one that is alive but has not polled for 60 s (suspended, say) is passed over and keeps its place. A waiter limited by `--slots` holds back only a slot it can use. Locks have no queue, and neither does a kit older than this one: its callers still take a free slot when they see one.
 - **Lock names** are letters, digits and `_.:-`: `orbstack:<machine>`, `browser`, `port:<N>`.

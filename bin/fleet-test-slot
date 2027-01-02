@@ -9,8 +9,8 @@ Dispatched as `fleet test-slot`.
     fleet test-slot status [--slots N] [--json]
     fleet test-slot run    [--slots N] [--holder H] [--wait SECS] [--lock NAME]... [--lock-any A,B,...] [--no-slot]
                            -- CMD [ARG...]
-    fleet test-slot run-many [-j J] [--out DIR] [--timeout SECS] [--failed-too] [--slots N] [--holder H] [--wait SECS]
-                           FILE|-
+    fleet test-slot run-many [-j J] [--out DIR] [--timeout SECS] [--grace SECS] [--failed-too] [--slots N] [--holder H]
+                           [--wait SECS] FILE|-
 
 Suite runs are isolated (run_all gives every test file its own TMPDIR and TMUX_TMPDIR and drops the calling fleet's
 FLEET_*, TMUX* and per-user config vars), so several can run at once; what they share is the box's cores and memory,
@@ -41,14 +41,14 @@ run     takes a slot (unless --no-slot) and every --lock for this process, runs 
         wrapped gate holds one slot; a free, stale or foreign K is ignored and a slot is taken as usual.
 run-many  runs the commands in FILE (- is stdin) side by side inside one slot (taken, or reused, as run does), issue
         #1232. One command per line; blank lines and lines that start with # are skipped. A line is split into words with
-        quotes and backslashes, and no shell runs it: a sign only a shell understands ($ * ? | & ; < > ( ) ` outside
+        quotes and backslashes, and no shell runs it: a sign only a shell understands ($ * ? [ { | & ; < > ( ) ` outside
         single quotes, a leading ~ or NAME=value) is refused with its line number before anything starts. For a shell,
         write sh -c '...'. At most J run at once (default 8), never more than the slot's share, and while the box is
         full no new one starts as long as one of them runs. The first 4 start at once; after that each one that makes the run
         wider than it was waits 2 s, so the box is read with the last one in it. Each gets its share of the slot as FLEET_TEST_SLOT_JOBS, no
         stdin, its own process group, a log in DIR, --timeout seconds (default 1800) and one line with its verdict:
         PASS, FAIL or TIMEOUT. A stop (TERM, INT or HUP), a timeout and a command's end send TERM to that command's
-        group, then KILL, and touch nothing else. The same --out DIR again skips the commands that finished there and
+        group, then KILL after --grace seconds (default 25), and touch nothing else. A HUP ignored at the start (nohup) stays ignored. The same --out DIR again skips the commands that finished there and
         still counts their verdicts; --failed-too runs the failed and timed-out ones again. Exit 0 when every command
         passed, 1 when one did not, 2 for a bad list, 3 BUSY, 128+signal after a stop.
 
@@ -71,11 +71,12 @@ never get the same slot.
 The queue (issue #885) is one ticket file per waiting process, numbered under that flock and touched on every poll. A
 waiter leaves it when it gets a slot, gives up or is cancelled; the ticket of one that was killed is dropped by the next
 caller (its pid is gone). One that is alive but has not polled for 60 s (a stopped process) is passed over and keeps its
-place. A waiter holds back only a slot it can use: one limited to slot 1 by --slots does not keep others off slot 2.
+place. A waiter holds back only a slot it can use: one limited to slot 1 by --slots does not keep others off slot 2, and
+one for which the box is full keeps nobody off who has room (a lower limit, or the check off).
 Locks have no queue: their waiters poll.
 
 State: $FLEET_STATE/test-slots/slot-K.json and lock-NAME.json, each {holder, pid, started, ttl, jobs, note}, and
-wait-SEQ.json, {holder, pid (the waiting process), started, slots, note}.
+wait-SEQ.json, {holder, pid (the waiting process), started, slots, note, box (its limits, and why the box was full for it)}.
 """
 import argparse
 import contextlib
@@ -372,7 +373,7 @@ class Ticket:
     context manager, so a waiter that gives up or is cancelled leaves the queue."""
 
     def __init__(self, d):
-        self.d, self.seq = d, None
+        self.d, self.seq, self.rec = d, None, None
 
     def __enter__(self):
         return self
@@ -391,16 +392,20 @@ class Ticket:
                 os.unlink(self.path())
             self.seq = None
 
-    def keep(self, queue, n, holder, note):
+    def keep(self, queue, n, holder, note, box=None):
         """Join the end of the queue, or say this waiter still polls. Caller holds the mutex."""
         if self.seq is not None:
             try:
                 os.utime(self.path())
+                if self.rec["box"] != box:
+                    self.rec["box"] = box
+                    write(self.path(), self.rec)
                 return
             except FileNotFoundError:
                 pass
         self.seq = max([q for q, _ in queue], default=0) + 1
-        write(self.path(), {"holder": holder, "pid": os.getpid(), "started": now(), "slots": n, "note": note or ""})
+        self.rec = {"holder": holder, "pid": os.getpid(), "started": now(), "slots": n, "note": note or "", "box": box}
+        write(self.path(), self.rec)
 
 
 def waiters(d, prune=False):
@@ -424,6 +429,18 @@ def waiters(d, prune=False):
     return sorted(out, key=lambda w: w[0])
 
 
+def box_blocks(waiter, b):
+    """Does the box hold this waiter back, by its own limits and the caller's reading b? Then it keeps no slot from a
+    caller that has room. A caller with the check off has no reading and goes by what the waiter last saw."""
+    w = waiter.get("box")
+    if not isinstance(w, dict):
+        return False
+    if b["off"]:
+        return bool(w.get("full"))
+    free, load, least, most = b["free_gb"], b["load1"], w.get("min_free_gb"), w.get("max_load")
+    return bool((least and free is not None and free < least) or (most and load is not None and load >= most))
+
+
 def open_slot(held, n, ahead):
     """-> the lowest slot of 1..n that is free once each waiter ahead has the lowest free one it can use, or None."""
     sizes = [int(w.get("slots") or 1) for w in ahead if not w["stale"]]
@@ -443,6 +460,7 @@ def try_take(d, n, holder, pid, ttl, note, ticket=None, full=""):
     """-> (k, rec) for the slot taken (or already held by holder), or (None, holders) when all n are held or go to the
     waiters ahead: every live one, or with a ticket (this process waits) those before it. full (box_full's answer), or
     a slot given under START_GAP ago, gives no new slot; one the holder has already stays its own."""
+    b = box()  # before the mutex: a slow vm_stat would hold up every other caller
     with mutex(d):
         # Admission and the pause scanner use the same mutex. An existing waiter keeps its place.
         if ticket is None or ticket.seq is None:
@@ -455,7 +473,7 @@ def try_take(d, n, holder, pid, ttl, note, ticket=None, full=""):
                 return k, rec
         queue = waiters(d, prune=True)
         mine = ticket.seq if ticket else None
-        k = open_slot(held, n, [w for seq, w in queue if mine is None or seq < mine])
+        k = open_slot(held, n, [w for seq, w in queue if (mine is None or seq < mine) and not box_blocks(w, b)])
         if k is not None and not full and not slot_gap(n, held):
             new = record(holder, pid, ttl, note, jobs_for(n))
             write(slot_path(d, k), new)
@@ -463,7 +481,8 @@ def try_take(d, n, holder, pid, ttl, note, ticket=None, full=""):
                 ticket.drop()
             return k, new
         if ticket:
-            ticket.keep(queue, n, holder, note)
+            ticket.keep(queue, n, holder, note, None if b["off"] else dict(
+                min_free_gb=b["min_free_gb"], max_load=b["max_load"], full=full))
         return None, {k: r for k, r in held.items() if k <= n}
 
 
@@ -587,14 +606,17 @@ def take_slot(a, pid, cancelled=None):
             return k is not None, (k, x)
 
         ok, (k, x) = wait_loop(attempt, a.wait, lambda: waits_for(n, last["held"], last["full"]),
-                               # the gap between two slots is no BUSY, also for a caller that does not wait
-                               lambda: START_GAP * n if not last["full"] and slot_open(n, last["held"])
-                               and slot_gap(n, last["held"]) else 0.0)
+                               lambda: gap_time(n, last["held"], last["full"]))
     return ok, n, k, x, "" if ok else busy(n, x, last["full"])
 
 
 def slot_open(n, held):
     return sum(1 for r in held.values() if not stale_reason(r)) < n
+
+
+def gap_time(n, held, full=""):
+    """-> seconds to wait on when the time is up: the gap between two slots is no BUSY, also for a caller that does not wait."""
+    return START_GAP * n if not full and slot_open(n, held) and slot_gap(n, held) else 0.0
 
 
 def waits_for(n, held, full=""):
@@ -707,10 +729,11 @@ def enter_slot(a, env, seen):
     whether the caller has to free it)."""
     k, x = inherited_slot(state_dir(), a.holder)
     if k is not None:  # issue #861: run inside a slot we hold already: reuse it, and leave it for its owner to free
-        env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs") or env.get("FLEET_TEST_SLOT_JOBS")
-                                                                     or jobs_for(slot_count(a.slots))))
-        print(f"test-slot: SLOT {k} holder={x.get('holder')} jobs={env['FLEET_TEST_SLOT_JOBS']} (inherited)",
-              flush=True)
+        share = env.get("FLEET_TEST_SLOT_JOBS", "")  # an outer run-many passes on less than all of the slot
+        share = [int(share)] if share.isdigit() and int(share) else []
+        jobs = min([int(x["jobs"])] + share) if x.get("jobs") else share[0] if share else jobs_for(slot_count(a.slots))
+        env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(jobs))
+        tell(f"test-slot: SLOT {k} holder={x.get('holder')} jobs={env['FLEET_TEST_SLOT_JOBS']} (inherited)")
         return None, False
     ok, n, k, x, why = take_slot(a, os.getpid(), seen)
     if k is None and seen:
@@ -719,7 +742,7 @@ def enter_slot(a, env, seen):
         print(f"test-slot {a.cmd_name}: BUSY: {why} after {int(a.wait)}s", flush=True)
         return 3, False
     env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs", jobs_for(n))))
-    print(f"test-slot: SLOT {k}/{n} holder={a.holder} jobs={env['FLEET_TEST_SLOT_JOBS']}", flush=True)
+    tell(f"test-slot: SLOT {k}/{n} holder={a.holder} jobs={env['FLEET_TEST_SLOT_JOBS']}")
     return None, True
 
 
@@ -736,7 +759,7 @@ def cmd_run(a):
     def on_signal(signum, _frame):
         seen.append(signum)
 
-    old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    old = {s: signal.signal(s, on_signal) for s in stop_signals()}
     env = dict(os.environ)
     try:
         if not a.no_slot:
@@ -801,7 +824,13 @@ def cmd_run(a):
             signal.signal(s, h)
 
 
-SHELL_SIGNS = "$`*?|&;<>()"
+def stop_signals():
+    """TERM, INT and HUP, but not a HUP ignored at the start: that is nohup."""
+    return [s for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+            if s != signal.SIGHUP or signal.getsignal(s) != signal.SIG_IGN]
+
+
+SHELL_SIGNS = "$`*?[{|&;<>()"
 
 
 def split_command(line):
@@ -886,6 +915,8 @@ class Job:
 
     def end(self, grace, verdict=None):
         """TERM to the command's own group; poll sends KILL after grace."""
+        if self.p is None:  # it never started
+            return
         if verdict and self.rc is None:
             self.verdict = verdict
         if self.kill_at is None:
@@ -941,6 +972,16 @@ def cmd_run_many(a):
         os.close(lock)
 
 
+def tell(text):
+    """print, and when nobody reads the output any more go on without it: run-many's logs and results.json have it all."""
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, sys.stdout.fileno())
+        os.close(null)
+
+
 def run_list(a, jobs, out):
     results = os.path.join(out, "results.json")
     done = read(results)
@@ -955,7 +996,7 @@ def run_list(a, jobs, out):
 
     def say(verdict, job, rc, secs, log, note=""):
         text = job.text if len(job.text) <= 160 else job.text[:157] + "..."
-        print(f"{verdict:7} line {job.line} (rc={rc}, {secs:.1f}s{note}): {text}  [{os.path.join(out, log)}]", flush=True)
+        tell(f"{verdict:7} line {job.line} (rc={rc}, {secs:.1f}s{note}): {text}  [{os.path.join(out, log)}]")
 
     for j in jobs:
         if j.key in old:
@@ -963,21 +1004,21 @@ def run_list(a, jobs, out):
             tally[r["verdict"]] += 1
             say(r["verdict"], j, r["rc"], r["secs"], r["log"], ", from the earlier run")
     seen, running, got_slot, env, t0 = [], [], False, dict(os.environ), time.monotonic()
-    handlers = {s: signal.signal(s, lambda signum, _frame: seen.append(signum))
-                for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    handlers = {s: signal.signal(s, lambda signum, _frame: seen.append(signum)) for s in stop_signals()}
+    outer = number(env.get("FLEET_RUN_MANY_GRACE"))
+    if outer is not None:  # inside another run-many: be done before its KILL comes
+        a.grace = min(a.grace, outer / 2)
+    env["FLEET_RUN_MANY_GRACE"] = f"{a.grace:g}"
     try:
         if todo:
-            share = os.environ.get("FLEET_TEST_SLOT_JOBS", "")
             a.ttl = max(a.ttl, len(todo) * (a.timeout + a.grace + 10) + 600)  # one at a time at the worst; our pid frees it sooner
             rc, got_slot = enter_slot(a, env, seen)
             if rc is not None:
                 return rc
             room = int(env["FLEET_TEST_SLOT_JOBS"])
-            if not got_slot and share.isdigit() and int(share):  # inside a slot: an outer run may pass on less than all of it
-                room = min(room, int(share))
             width = max(1, min(a.j, room, len(todo)))
             env["FLEET_TEST_SLOT_JOBS"] = str(max(1, room // width))
-            print(f"run-many: {len(todo)} commands, {width} at once, {a.timeout:g}s each at most, logs in {out}", flush=True)
+            tell(f"run-many: {len(todo)} commands, {width} at once, {a.timeout:g}s each at most, logs in {out}")
         queue, stopped, told, widest, last = list(todo), False, None, START_AT_ONCE, 0.0
         while running or (queue and not stopped):
             if seen and not stopped:
@@ -989,12 +1030,12 @@ def run_list(a, jobs, out):
                     j.end(a.grace, "TIMEOUT")
                 if j.poll(a.grace):
                     running.remove(j)
-                    say(j.verdict, j, j.rc, j.secs, j.log)
                     if j.verdict in tally:
                         tally[j.verdict] += 1
                         done[j.key] = {"verdict": j.verdict, "rc": j.rc, "secs": round(j.secs, 1), "log": j.log,
                                        "command": j.words}
                         write(results, done)
+                    say(j.verdict, j, j.rc, j.secs, j.log)
             while queue and not stopped and not seen and len(running) < width:
                 now_ = time.monotonic()
                 if len(running) >= widest and now_ - last < START_GAP and not check_off():
@@ -1004,8 +1045,8 @@ def run_list(a, jobs, out):
                 full = box_full(fresh) if running else ""  # one always runs, so a full box slows the list and never stops it
                 if full:
                     if told is None or now_ - told >= 60:
-                        print(f"run-many: the box is full: {full}. No new command starts while one runs "
-                              f"({len(running)} running, {len(queue)} to go)", flush=True)
+                        tell(f"run-many: the box is full: {full}. No new command starts while one runs "
+                             f"({len(running)} running, {len(queue)} to go)")
                         told = now_
                     widest = max(1, len(running))  # from here it grows step by step again
                     break
@@ -1016,7 +1057,7 @@ def run_list(a, jobs, out):
             if running:
                 time.sleep(0.1)
     except OSError as e:
-        print(f"run-many: stopped, cannot write in {out}: {e.strerror or e}", flush=True)
+        tell(f"run-many: stopped, cannot write in {out}: {e.strerror or e}")
         return 1
     finally:
         left = [j for j in running if j.p]  # only after an error: the loop ends with none
@@ -1031,12 +1072,11 @@ def run_list(a, jobs, out):
             signal.signal(s, h)
     missing = len(jobs) - sum(tally.values())
     good = tally["PASS"] == len(jobs)
-    print(f"run-many: {'PASS' if good else 'FAIL'} {tally['PASS']}/{len(jobs)} passed, {tally['FAIL']} failed, "
-          f"{tally['TIMEOUT']} timed out" + (f", {missing} not finished" if missing else "")
-          + (f", {len(old)} from the earlier run" if old else "") + f", wall {time.monotonic() - t0:.1f}s, results in {out}",
-          flush=True)
+    tell(f"run-many: {'PASS' if good else 'FAIL'} {tally['PASS']}/{len(jobs)} passed, {tally['FAIL']} failed, "
+         f"{tally['TIMEOUT']} timed out" + (f", {missing} not finished" if missing else "")
+         + (f", {len(old)} from the earlier run" if old else "") + f", wall {time.monotonic() - t0:.1f}s, results in {out}")
     if missing:
-        print(f"run-many: the same list with --out {shlex.quote(out)} runs what is not finished", flush=True)
+        tell(f"run-many: the same list with --out {shlex.quote(out)} runs what is not finished")
     return 128 + seen[0] if stopped else 0 if good else 1
 
 
