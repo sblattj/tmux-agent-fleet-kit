@@ -19,7 +19,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRATCH = tempfile.TemporaryDirectory(prefix="messages kit ")  # the space is on purpose
@@ -49,6 +51,8 @@ from no_host_tick import no_host_tick  # noqa: E402
 
 PERSON, GROUP, HANDLE = "iMessage;-;+15555550100", "iMessage;+;chat5550101", "+15555550100"
 SMS = "SMS;-;" + HANDLE
+NEW = "+15555550123"  # a number with no chat yet (#1228)
+FIRST = "first;-;" + NEW
 TRICKY = 'Say "hi" \\ it\'s $HOME `x`\n\nline two \U0001F44D\U0001F3FD é\n'
 
 # The fake app. mode.json steers it; finds and presses are logged, with argv and environment-free copies of what it was given.
@@ -58,18 +62,34 @@ from pathlib import Path
 root = Path(os.environ["FIXTURE"])
 mode = json.loads((root / "mode.json").read_text())
 script = sys.stdin.buffer.read().decode("utf-8")
-pressing = "to send messageText" in script
+pressing = "send messageText to " in script
+checking = not pressing and "participant " in script
 with (root / "argv").open("a") as f:
     f.write(json.dumps(sys.argv) + "\n")
 def die(when):
     if mode.get("killed") == when:
         os.kill(os.getpid(), signal.SIGKILL)
 files = [Path(p).read_bytes().decode("utf-8") for p in sys.argv[2:]]
-with (root / ("presses" if pressing else "finds")).open("a") as f:
+with (root / ("presses" if pressing else "checks" if checking else "finds")).open("a") as f:
     if pressing and mode.get("die") == "before":
         os.kill(os.getppid(), signal.SIGKILL)
         sys.exit(1)
     f.write(json.dumps(files) + "\n")
+def opened():
+    return sqlite3.connect(str(Path(os.environ["HOME"]) / "Library/Messages/chat.db"))
+def new_chat(db, guid):
+    return db.execute("INSERT INTO chat (guid, style, chat_identifier) VALUES (?,45,?)", (guid, guid.split(";")[2])).lastrowid
+if checking:
+    if mode.get("check-error"):
+        sys.stderr.write("execution error: private +15555550100 (%s)\n" % mode["check-error"])
+        sys.exit(1)
+    if mode.get("appears"):  # the other person writes first, at the last moment
+        db = opened()
+        new_chat(db, mode["appears"])
+        db.commit()
+        db.close()
+    print(mode.get("check", "ready"))
+    sys.exit(0)
 if not pressing:
     die("find")
     if mode.get("break-database"):
@@ -82,21 +102,47 @@ if not pressing:
     print("".join("1" if x in mode["chats"] else "0" for x in files[0].split("\n")))
     sys.exit(0)
 text, chat = files
+if chat.startswith("+") and "1st account whose service type = iMessage\n" not in script:
+    sys.exit("a first message goes through the iMessage account only")
 die("press")
+if mode.get("late"):  # the chat and its row turn up after osascript is gone
+    if os.fork():
+        sys.exit(0)
+    os.setsid()
+    for fd in range(3, 64):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in range(3):
+        os.dup2(null, fd)
+    time.sleep(mode["late"])
+if chat.startswith("+"):  # a press to a number: Messages makes the chat
+    db = opened()
+    made = [mode.get("makes", "any;-;" + chat)] if isinstance(mode.get("makes", ""), str) else mode["makes"]
+    for guid in made:
+        new_chat(db, guid)
+    db.commit()
+    db.close()
+    mode.setdefault("lands-in", made[0] if made else None)
 if mode.get("rows", 1):
-    db = sqlite3.connect(str(Path(os.environ["HOME"]) / "Library/Messages/chat.db"))
+    db = opened()
     where = db.execute("SELECT ROWID FROM chat WHERE guid = ?", (mode.get("lands-in", chat),)).fetchone()[0]
     body = mode.get("text", text)
     raw = body.encode("utf-8")
     size = bytes([len(raw)]) if len(raw) < 128 else b"\x81" + len(raw).to_bytes(2, "little")
     blob = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85" \
         b"\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+" + size + raw + b"\x86\x84\x02iI\x01"
+    before = db.execute("SELECT COUNT(*) FROM message WHERE guid LIKE 'AAAA0000-NEW-%'").fetchone()[0]
     for n in range(mode.get("rows", 1)):
-        row = db.execute("INSERT INTO message (guid, text, attributedBody, is_from_me, is_sent, error, date) VALUES (?,?,?,?,?,?,?)",
-                         ("AAAA0000-NEW-%d" % n, None if mode.get("blob") else body, blob if mode.get("blob") else None,
+        row = db.execute("INSERT INTO message (guid, text, attributedBody, is_from_me, is_sent, error, date, service) VALUES (?,?,?,?,?,?,?,?)",
+                         ("AAAA0000-NEW-%d" % (before + n), None if mode.get("blob") else body, blob if mode.get("blob") else None,
                           mode.get("from-me", 1), mode.get("is-sent", 1), mode.get("error", 0),
-                          int((time.time() - 978307200 - mode.get("age", 0)) * 10 ** 9))).lastrowid
+                          int((time.time() - 978307200 - mode.get("age", 0)) * 10 ** 9), mode.get("service", "iMessage"))).lastrowid
         db.execute("INSERT INTO chat_message_join VALUES (?, ?)", (where, row))
+        if mode.get("joined-twice"):
+            db.execute("INSERT INTO chat_message_join SELECT ROWID, ? FROM chat WHERE guid = ?", (row, mode["joined-twice"]))
     db.commit()
     db.close()
 die("after the row")
@@ -188,7 +234,7 @@ class Scratch(unittest.TestCase):
         with sqlite3.connect(str(self.db)) as db:
             db.executescript(
                 "CREATE TABLE message (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, attributedBody BLOB,"
-                " is_from_me INTEGER, is_sent INTEGER, error INTEGER, date INTEGER);"
+                " is_from_me INTEGER, is_sent INTEGER, error INTEGER, date INTEGER, service TEXT);"
                 "CREATE TABLE chat (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, style INTEGER, chat_identifier TEXT);"
                 "CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);")
             for guid, style in ((PERSON, 45), (GROUP, 43), ("iMessage;-;+15555550199", 45)):
@@ -382,9 +428,10 @@ class Messages(Scratch):
         self.go("m1", thread=HANDLE)
         self.assertEqual(self.presses(), [["Lunch at one?", PERSON]])
         self.ready("m2", thread=HANDLE)
-        for ids, code in (((PERSON, SMS), "several-chats"), ((GROUP,), "no-chat")):
+        self.ready("m3", thread="pat@example.com")
+        for mid, ids, code in (("m2", (PERSON, SMS), "several-chats"), ("m3", (GROUP,), "no-chat")):
             self.chats(*ids)
-            self.assertEqual(self.preview("m2")["delivery"], {"way": "copy", "reason": sender.REASONS[code]})
+            self.assertEqual(self.preview(mid)["delivery"], {"way": "copy", "reason": sender.REASONS[code]})
         self.assertEqual(len(self.presses()), 1)
 
     def test_a_handle_that_means_another_chat_than_on_the_card_is_refused(self):
@@ -659,8 +706,8 @@ class Messages(Scratch):
         self.assertIn("can't read the Messages database", out)
         self.approve("m1")
         self.assertIn("can't read the Messages database", self.send("m1", rc=4, FAIL_CHATS="1"))
-        self.chats(GROUP)
-        self.assertIn(sender.REASONS["no-chat"], self.send("m1", rc=4))
+        self.chats(GROUP)  # now it would be a first message, which the card didn't say (#1228)
+        self.assertIn("show a fresh preview", self.send("m1", rc=1))
         self.assertEqual((self.lines("argv"), self.state_of()), ([], "verified"))
         self.chats(PERSON)
         self.send("m1")  # the same approval is still good
@@ -834,6 +881,319 @@ class Messages(Scratch):
         self.assertEqual(len(self.presses()), 2)
 
 
+@unittest.skipUnless(sys.platform == "darwin", "the sender only runs on a Mac; OtherSystem covers the refusal")
+class FirstMessage(Scratch):
+    """#1228: a full + number that has no chat in Messages yet."""
+
+    def refused(self, mid, code):
+        card = self.preview(mid)
+        self.assertEqual(card["delivery"], {"way": "copy", "reason": sender.REASONS[code]})
+        self.assertNotIn("New chat:", self.card(mid)[0])
+        self.fleet("approve", mid, "--version", card["version"], "--words", "send %d" % card["number"], desk="decide", rc=1)
+        self.assertEqual((self.lines("argv"), self.presses()), ([], []))
+
+    def unclear(self, **mode):
+        """One press, never called sent, and nothing presses again: not a second send, not the tick, not the card."""
+        self.mode(**mode)
+        out = self.go(thread=NEW, rc=None)
+        self.assertEqual((self.state_of(), self.presses()), ("delivery-unclear", [["Lunch at one?", NEW]]), mode)
+        self.assertNotIn("OK sent", out)
+        self.assertNotIn("private", out)
+        self.mode()
+        self.send("m1", rc=1)
+        self.tick()
+        self.assertEqual((self.state_of(), len(self.presses())), ("delivery-unclear", 1))
+
+    def not_sent(self, code, **mode):
+        self.mode(**mode)
+        self.assert_not_sent(self.go(thread=NEW, rc=1), code)
+
+    def test_the_card_says_so_and_it_goes_out_once(self):
+        for n, guid in enumerate(("any;-;" + NEW, "iMessage;-;+15555550124")):
+            number, mid = guid.split(";")[2], "m%d" % n
+            self.mode(makes=guid)
+            self.ready(mid, thread=number)
+            self.send(mid, rc=1)  # no approval
+            shown = self.preview(mid)
+            self.assertEqual((shown["delivery"]["way"], shown["chatId"]), ("send", "first;-;" + number))
+            self.assertIn("first message", shown["delivery"]["reason"])
+            card = self.card(mid)[0].splitlines()
+            self.assertIn("Goes to: one person, as the first message to %s, by iMessage only" % number, card)
+            line, = [x for x in card if x.startswith("New chat:")]
+            self.assertIn("Messages on this Mac has no chat with this number", line)
+            self.send(mid, rc=1)  # a card alone is no approval
+            self.assertEqual(len(self.presses()), n)
+            self.approve(mid)
+            self.assertEqual(len(self.presses()), n)  # the approval alone sends nothing
+            self.assertIn("OK sent %s (message AAAA0000-NEW-%d)" % (mid, n), self.send(mid))
+            self.assertEqual((self.presses()[-1], self.state_of(mid)), (["Lunch at one?", number], "sent"))
+            self.send(mid, rc=1)
+            self.assertEqual(len(self.presses()), n + 1)
+        self.ready("m9", thread=NEW)  # the next one is an ordinary message
+        self.assertNotIn("first message", self.card("m9")[0])
+        self.assertEqual(self.preview("m9")["chatId"], "any;-;" + NEW)
+        self.assertNotIn("5555550123", "\n".join(self.lines("argv")) + self.fleet("log", "--json"))
+
+    def test_only_a_full_number_can_be_a_first_message(self):
+        for n, thread in enumerate((NEW[1:], "5555550123", "+05555550123", "+1555555", "+1555555012345678", "12345",
+                                    "pat@example.com", "iMessage;-;" + NEW, "any;-;" + NEW, "tel:" + NEW,
+                                    "+1 555 555 0123", "\uff0b15555550123", "+1555555012\u0663")):
+            with self.subTest(thread=thread):
+                self.ready("m%d" % n, thread=thread)
+                self.assertEqual(self.preview("m%d" % n)["delivery"]["way"], "copy")
+        self.ready("m90", thread=FIRST)  # the kit's own mark for such a send is no thread id
+        self.assertEqual(self.preview("m90")["delivery"]["way"], "copy")
+        self.assertEqual(self.lines("argv"), [])
+
+    def test_a_chat_with_the_number_in_another_form_is_no_first_message(self):
+        self.ready("m1", thread=NEW)
+        for guid in ("iMessage;-;5555550123", "any;-;15555550123", "iMessageLite;-;" + NEW):
+            self.chats(GROUP, guid)
+            self.refused("m1", "has-chat")
+        self.chats(GROUP, "any;-;5555550199", "any;-;50123", "any;-;+5555550123")  # the last one: another full number
+        self.assertEqual(self.preview("m1")["chatId"], FIRST)  # the control: other numbers don't count
+
+    def test_a_chat_that_turns_up_after_the_card_stops_the_send(self):
+        there = "any;-;" + NEW
+        self.ready("m1", thread=NEW)
+        card = self.preview("m1")
+        self.chats(there)
+        self.fleet("approve", "m1", "--version", card["version"], "--words", "send %d" % card["number"], desk="decide", rc=4)
+        self.chats(GROUP)
+        self.approve("m1")
+        self.chats(there)
+        self.assertIn("show a fresh preview", self.send("m1", rc=1))
+        self.assertEqual((self.lines("argv"), self.state_of()), ([], "verified"))
+        self.assertIn("Goes to: one person", self.card("m1")[0].splitlines())  # the usual card, and the usual way
+        self.approve("m1")
+        self.send("m1")
+        self.assertEqual((self.presses(), self.state_of()), ([["Lunch at one?", there]], "sent"))
+
+    def test_a_chat_only_messages_knows_stops_the_press(self):
+        self.not_sent("has-chat", chats=["any;-;" + NEW])
+
+    def test_a_chat_that_turns_up_while_the_sender_looks_stops_the_press(self):
+        self.mode(appears="any;-;" + NEW)
+        out = self.go(thread=NEW, rc=1)
+        self.assertIn(sender.REASONS["has-chat"], out)
+        self.assertEqual((self.presses(), self.state_of()), ([], "verified"))
+
+    def test_no_imessage_account_sends_nothing(self):
+        self.not_sent("no-imessage", check="account")
+
+    def test_a_number_messages_cannot_resolve_sends_nothing(self):
+        self.not_sent("no-person", check="participant")
+
+    def test_an_odd_answer_sends_nothing(self):
+        self.not_sent("no-answer", check="")
+
+    def test_no_permission_sends_nothing(self):
+        self.not_sent("no-automation", **{"check-error": "-1743"})
+
+    def test_a_press_error_with_a_row_is_sent(self):
+        for mode in ({"press-error": True}, {"killed": "after the row"}):
+            self.mode(**mode)
+            self.go(thread=NEW)
+            self.assertEqual((self.state_of(), len(self.presses())), ("sent", 1))
+            self.setUp()
+
+    def test_a_chat_that_appears_late_is_waited_for(self):
+        self.env["FLEET_MESSAGES_PROOF_WAIT"] = "15"
+        self.mode(late=1)
+        self.go(thread=NEW)
+        self.assertEqual((self.state_of(), len(self.presses())), ("sent", 1))
+
+    def test_an_unclear_first_message_holds_the_next_one_to_that_number(self):
+        self.unclear(makes=[], rows=0)
+        self.ready("m2", "Dinner?", NEW, "messages", "--separate")
+        self.ready("m3", "Dinner?", "+15555550124", "messages", "--separate")
+        card = self.preview("m2")
+        self.assertIn("Chat NOT READ", self.card("m2")[0])
+        self.fleet("approve", "m2", "--version", card["version"], "--words", "send %d" % card["number"], desk="decide", rc=1)
+        self.assertIn("New chat:", self.card("m3")[0])  # the control: another number
+        self.fleet("answer", "m1", "not-sent", "--attempt", self.row("m1")["approval"], desk="decide")
+        self.assertIn("New chat:", self.card("m2")[0])
+        self.approve("m2")
+        self.send("m2")
+        self.assertEqual(self.presses(), [["Lunch at one?", NEW], ["Dinner?", NEW]])
+
+    def test_an_error_on_the_row_is_named_and_a_no_frees_the_number(self):
+        self.mode(error=22, **{"is-sent": 0})
+        said = "Messages shows an error (22); the number may have no iMessage"
+        self.assertIn(said, self.go(thread=NEW))
+        self.assertEqual(self.state_of(), "delivery-unclear")
+        self.assertIn(said, json.dumps(self.inbox("DECIDE")))
+        self.mode(chats=["any;-;" + NEW])  # Messages made the chat all the same
+        self.fleet("answer", "m1", "not-sent", "--attempt", self.row("m1")["approval"], desk="decide")
+        for mid in ("m1", "m2"):  # the same draft, or another one to that number: an ordinary card into that chat
+            if mid == "m2":
+                self.ready(mid, text="Dinner?", thread=NEW)
+            self.assertEqual((self.preview(mid)["chatId"], self.preview(mid)["delivery"]["way"]), ("any;-;" + NEW, "send"))
+            self.approve(mid)
+            self.assertIn("OK sent", self.send(mid))
+        self.assertEqual([x[1] for x in self.presses()], [NEW, "any;-;" + NEW, "any;-;" + NEW])
+
+    def test_a_row_that_went_as_sms_is_named(self):
+        self.mode(service="SMS")
+        said = "Messages shows it as SMS, not iMessage"
+        self.assertIn(said, self.go(thread=NEW))
+        self.assertEqual((self.state_of(), len(self.presses())), ("delivery-unclear", 1))
+        self.assertIn(said, json.dumps(self.inbox("DECIDE")))
+
+    def test_read_check_says_there_is_no_chat(self):
+        out = self.fleet("read-check", "--app", "messages", "--thread", NEW, desk="outbox", rc=1)
+        self.assertIn("FAIL the messages chat can't be read: Messages has no chat with this number", out)
+        self.assertIn("OK ", self.fleet("read-check", "--app", "messages", "--thread", PERSON, desk="outbox"))
+
+    def test_an_approval_without_a_chat_is_refused_as_target(self):
+        for thread in (NEW, PERSON, GROUP, "pat@example.com"):
+            self.assertEqual(self.sender_alone(thread, None), (3, 0, "target"), thread)
+
+    def test_what_counts_as_no_chat(self):
+        """Per chat that is there: the chat a send to the number goes to."""
+        for n, (there, goes) in enumerate((
+                ("iMessage;+;chat" + NEW[1:], FIRST),  # only in a group: a first message
+                ("any;+;chat5550101", FIRST),
+                ("iMessage;-;pat@example.com", FIRST),  # only under an email address: the kit can't tell it's them
+                ("SMS;-;" + NEW, "SMS;-;" + NEW),  # only by SMS or RCS: the usual way, into that chat
+                ("RCS;-;" + NEW, "RCS;-;" + NEW),
+                ("any;-;" + NEW, "any;-;" + NEW))):  # all its messages deleted: the usual way
+            with self.subTest(there=there):
+                self.chats(there)
+                mid = "m%d" % n
+                self.ready(mid, thread=NEW)
+                self.assertEqual((self.preview(mid)["chatId"], self.preview(mid)["delivery"]["way"]), (goes, "send"))
+                self.mode(chats=[there])
+                self.approve(mid)
+                self.send(mid)
+                self.assertEqual(self.presses()[-1][1], NEW if goes == FIRST else goes)
+
+    def test_the_second_of_two_drafts_needs_a_fresh_card(self):
+        self.ready("m1", thread=NEW)
+        self.ready("m2", text="Dinner?", thread=NEW)
+        self.approve("m1")
+        self.approve("m2")
+        self.send("m1")
+        self.mode(chats=["any;-;" + NEW])
+        self.assertIn("show a fresh preview", self.send("m2", rc=1))
+        self.assertEqual((len(self.presses()), self.state_of("m2")), (1, "verified"))
+        self.assertNotIn("first message", self.card("m2")[0])
+        self.approve("m2")
+        self.send("m2")
+        self.assertEqual(self.presses(), [["Lunch at one?", NEW], ["Dinner?", "any;-;" + NEW]])
+
+    def test_two_sends_at_the_same_time_press_once(self):
+        mids, hold = ("m1", "m2"), self.root / "hold"
+        for mid in mids:
+            self.ready(mid, text="Dinner %s?" % mid, thread=NEW)
+            self.approve(mid)
+        self.addCleanup(lambda: hold.exists() and hold.unlink())
+        hold.touch()
+        one = self.argv("send", "ID", desk="outbox")  # one desk, both sends in its shell
+        line = " & ".join("{ %s > %s/out-%s 2>&1; echo $? > %s/rc.%s; mv %s/rc.%s %s/rc-%s; }" % (
+            " ".join(map(shlex.quote, one[4:-1] + [mid])), *[x for _ in range(4) for x in (self.root, mid)]) for mid in mids)
+        p = subprocess.Popen(one[:4] + ["/bin/sh", "-c", line + " & wait"], env=self.env, stdout=subprocess.DEVNULL)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+
+        def codes():
+            return [(self.root / ("rc-" + mid)).exists() and int((self.root / ("rc-" + mid)).read_text()) for mid in mids]
+        due = time.monotonic() + 15
+        while codes() == [False, False] and time.monotonic() < due:
+            time.sleep(.05)
+        early = codes()
+        hold.unlink()
+        p.wait(timeout=60)
+        outs = [(self.root / ("out-" + mid)).read_text() for mid in mids]
+        self.assertIn(early, ([1, False], [False, 1]), outs)  # one was refused while the other was at Messages
+        lost = early.index(1)
+        self.assertEqual((codes()[1 - lost], len(self.presses())), (0, 1), outs)
+        self.assertEqual((self.state_of(mids[1 - lost]), self.state_of(mids[lost])), ("sent", "verified"))
+        self.assertIn("settle it first", outs[lost])
+        self.mode(chats=["any;-;" + NEW])
+        self.send(mids[lost], rc=1)  # no second press on the old card
+        self.assertEqual(len(self.presses()), 1)
+
+    def test_the_last_look_under_the_lock_sees_another_first_message(self):
+        """Both read the chat before either was marked as started; the ledger lock then lets one through."""
+        import fleet_outbox_replies as replies
+        core = mock.patch.object(replies, "ob", types.SimpleNamespace(UNCLEAR="delivery-unclear"))
+        core.start()
+        self.addCleanup(core.stop)
+        rows = {"m1": {"id": "m1", "app": "messages", "threadId": NEW, "state": "delivery-unclear"}}
+        with self.assertRaises(replies.Unread):
+            replies.first_alone(rows, FIRST, "m2")
+        for chat, mid in ((FIRST, "m1"), ("first;-;+15555550124", "m2"), ("any;-;" + NEW, "m2"), (None, "m2")):
+            replies.first_alone(rows, chat, mid)
+        rows["m1"]["state"] = "sent"
+        replies.first_alone(rows, FIRST, "m2")
+
+    def test_a_first_message_that_starts_after_the_chat_was_read_stops_the_send(self):
+        """The order two sends at once can't be made to take: the first is marked as started right after the second looked."""
+        for mid in ("m1", "m2"):
+            self.ready(mid, text="Dinner %s?" % mid, thread=NEW)
+            self.approve(mid)
+        self.mode(makes=[], rows=0)
+        self.send("m1", rc=None)
+        self.assertEqual((self.state_of("m1"), len(self.presses())), ("delivery-unclear", 1))
+        path = KIT / "lib" / "fleet_outbox_replies.py"
+        code, look = path.read_text(encoding="utf-8"), "        first_alone(ob.load_ledger(), chat, mid)\n"
+        self.assertEqual(code.count(look), 1)
+        self.addCleanup(path.write_text, code, encoding="utf-8")
+        path.write_text(code.replace(look, "        pass  # looked before m1 started\n"), encoding="utf-8")
+        out = self.send("m2", rc=1)
+        self.assertIn("settle it first; nothing was sent and the approval still counts", out)
+        self.assertEqual((self.state_of("m2"), len(self.presses())), ("verified", 1))
+
+    def test_an_unreadable_database_is_refused_before_the_press(self):
+        self.ready("m1", thread=NEW)
+        self.approve("m1")
+        self.db.chmod(0)
+        self.assertIn("Full Disk Access", self.send("m1", rc=4))
+        self.assertEqual(self.lines("argv"), [])
+
+    def test_a_database_without_the_service_is_refused_before_the_press(self):
+        db = sqlite3.connect(str(self.db))
+        db.execute("ALTER TABLE message RENAME COLUMN service TO something")
+        db.commit()
+        db.close()
+        self.ready("m1", thread=NEW)
+        self.refused("m1", "no-database")
+
+    def sender_alone(self, thread, chat):
+        """(exit code, presses, reason) of the sender on a spent approval made by hand."""
+        snap = Path(tempfile.mkdtemp(dir=str(self.root))) / "send-abcdefgh"
+        snap.mkdir()
+        ap = {"id": "m1", "approval": "ap-1", "fingerprint": "f", "app": "messages", "threadId": thread, "chatId": chat,
+              "attachments": [], "bodyHash": hashlib.sha256(b"hi").hexdigest(), "used": True}
+        (snap / "body").write_text("hi")
+        (snap / "approval.json").write_text(json.dumps(ap))
+        (snap.parent / "approvals.jsonl").write_text(json.dumps(ap) + "\n")
+        (snap / ".lease").touch()
+        before = len(self.presses())
+        with (snap / ".lease").open("rb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            p = subprocess.run([sys.executable, sender.__file__, str(snap / "approval.json")], env=self.env,
+                               pass_fds=(lease.fileno(),), stdout=subprocess.PIPE, encoding="utf-8", timeout=60)
+        return p.returncode, len(self.presses()) - before, json.loads(p.stdout).get("reason")
+
+    def test_the_mark_only_fits_its_own_number(self):
+        for thread, chat, ok in ((NEW, FIRST, True), (PERSON, FIRST, False), ("+15555550124", FIRST, False),
+                                 (NEW[1:], "first;-;" + NEW[1:], False), (NEW, "first;-;+15555550124", False)):
+            got = self.sender_alone(thread, chat)
+            self.assertEqual(got[:2], (0, 1) if ok else (3, 0), (thread, chat, got))
+            self.chats(GROUP)
+
+
+# Each is one press that can't be proven. makes: the chats the press made.
+FIRST_UNPROVEN = (
+    ("error_22", {"error": 22, "is-sent": 0}), ("error_22_marked_sent", {"error": 22}), ("is_sent_0", {"is-sent": 0}),
+    ("no_chat", {"makes": [], "rows": 0}), ("a_chat_without_a_row", {"rows": 0}),
+    ("a_press_error", {"press-error": True, "rows": 0, "makes": []}), ("killed_at_the_press", {"killed": "press"}),
+    ("went_as_sms", {"service": "SMS"}), ("in_an_sms_chat", {"makes": "SMS;-;" + NEW, "service": "SMS"}),
+    ("two_rows", {"rows": 2}), ("other_text", {"text": "Something else"}), ("not_from_me", {"from-me": 0}),
+    ("an_old_row", {"age": 3600}), ("in_another_chat", {"lands-in": "iMessage;-;+15555550199"}),
+    ("in_two_chats", {"makes": ["any;-;" + NEW, "iMessage;-;" + NEW], "joined-twice": "iMessage;-;" + NEW}))
+
 # One method per case, so that each runs from a fresh setUp and the test shards balance.
 OTHER = "iMessage;-;+15555550199"
 NOTHING_PROVED = (("is_sent_0", {"is-sent": 0}), ("error_22", {"error": 22}), ("not_from_me", {"from-me": 0}),
@@ -858,6 +1218,8 @@ def _outlives(count):
 
 for _name, _mode in NOTHING_PROVED:
     setattr(Messages, "test_a_row_that_proves_nothing_is_unclear_" + _name, _nothing(_mode))
+for _name, _mode in FIRST_UNPROVEN:
+    setattr(FirstMessage, "test_unclear_" + _name, lambda self, mode=_mode: self.unclear(**mode))
 for _how in UNREADABLE:
     setattr(Messages, "test_an_unreadable_database_is_refused_before_the_press_" + _how.replace(" ", "_"), _unreadable(_how))
 for _count, _name in OUTLIVES:

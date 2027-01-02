@@ -3817,6 +3817,10 @@ def cmd_send(a):
             row_as_approved(d, m, ap, cfg)
             hand.refuse(d, m, binding, "send")
             hand.told_on_card(d, m, binding, "send")
+            try:
+                replies.first_alone(d, binding.get("chatId"), a.id)  # issue #1228: two at once would both make the chat
+            except replies.Unread as e:
+                raise Fail("send: %s; nothing was sent and the approval still counts" % e)
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
             # issue #778: the sent text for the read-back, written before the approval is spent
             check = None if binding.get("channelTarget") else delivered.plan(  # #1047: it reads chats only
@@ -3966,7 +3970,7 @@ def cmd_send(a):
         desk.tell_decide(ap, "sent", ". ".join(
             ["It went out %d times; delete the extra copies in the %s" % (copies, where(m))] + ([tabbed] if tabbed else []) + ([notice] if notice else [])))
         return 0
-    landed = None
+    landed, seen = None, rc != 0 and living.why_unclear(settings["command"], out) or ""
     if rc == 0 and check is not None:  # issue #778: ask the chat app whether it really landed
         try:
             landed, rec, note = delivered.after_send(cfg, a.id, ap, mid)
@@ -3983,7 +3987,7 @@ def cmd_send(a):
         print("OK sent %s (message %s) on approval %s: %s%s" % (a.id, mid or "?", ap["approval"], ap["words"],
                                                             ", " + delivered.line(a.id, rec) if landed else ""))
     elif not twice:
-        print("WARN %s delivery unclear; check whether the message arrived" % a.id)
+        print("WARN %s delivery unclear; check whether the message arrived%s" % (a.id, seen and ". " + seen))
     known = [message for message in twice if message != "unknown"]
     double = "%s: message %s of an earlier attempt or text was found while this one was being sent" % (
         "went out twice" if mid else "may have gone out twice", ", ".join(known)) if known else ""
@@ -3991,6 +3995,8 @@ def cmd_send(a):
         double = "may have gone out twice. An earlier send was reported during this send. Check the chat"
     notes = (["Sent unverified: %s; check it, it is never sent again" % unverified] if rc == 0 and unverified else []) \
         + ([note] if landed is not None else []) + (["It " + double] if double else []) + ([tabbed] if tabbed else [])
+    if seen:
+        notes.append(seen)
     if notice:
         notes.append(notice)
     desk.tell_decide(ap, "sent" if rc == 0 else "unclear", ". ".join(notes))
@@ -4039,6 +4045,8 @@ def cmd_read_check(a):
         if how is None:
             raise replies.Unread(why)
         chat = messages_chat(a.thread) if how == "messages" else a.thread
+        if how == "messages" and living.messages.first_number(chat):  # issue #1228: no chat, so nothing was read
+            raise replies.Unread("Messages has no chat with this number; a draft to it would be a first message")
         got = replies.read(own, a.app, {"threadId": a.thread, "chatId": chat}, "read-check")
     except replies.Unread as e:
         print("FAIL the %s chat can't be read: %s%s" % (a.app, e, note))

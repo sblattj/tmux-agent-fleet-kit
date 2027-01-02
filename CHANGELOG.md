@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## v1.0.55 (2027-01-01)
+
+### Added
+
+- Messages on a Mac: an approved draft to a full `+` number that has no chat yet now goes out on `send N`, as the first message to that number (fixes #1228). Until now it could only be copied. The card says `New chat:` and shows the number.
+  - It goes by iMessage only. If Messages shows an error, the send is unclear, the error is named, and DECIDE asks; it is never tried again by itself, and the kit never sends it as SMS.
+  - If a chat with the number turns up before the send, nothing goes out and the draft needs a new card. The same holds for a second draft to that number.
+  - Not proven yet with a real send: that Messages finds a participant for a number it never talked to, and which service name it gives the new message. It counts as sent only when the message is there as a new iMessage row, sent and without an error.
+  - Drafts to existing chats work as before. A draft to a new number from before the update needs a new card. No restart is needed.
 
 ### Added
 

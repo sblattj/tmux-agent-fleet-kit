@@ -1910,6 +1910,14 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   new row in the Messages database. Exit 3: nothing was sent, `{"ok": false, "sent": false, "reason": CODE}`. Exit 4: unclear.
   `FLEET_MESSAGES_PROOF_WAIT` shortens the 20 s wait for proof (tests). The card of a Messages draft also has
   `Goes to: one person` or `Goes to: a group`, when the chat's id says which.
+  First message (#1228): a thread that is a full number (`+`, 8 to 15 digits) with no chat on this Mac gets `chatId`
+  `first;-;NUMBER` (no thread id can be that) and a card with `Goes to: one person, as the first message to NUMBER, by iMessage
+  only` and a `New chat:` line. It goes to that participant of the Mac's iMessage account. Before the press, exit 3: `has-chat` (the
+  number has a chat by now, or one under a shorter form of it), `no-imessage`, `no-person`. Exit 0 needs one new row with the
+  text in one chat of that number, sent, error 0, service iMessage. Exit 4 prints `{"ok": false, "error": N}` when Messages
+  put error N on the row, or `{"ok": false, "service": "SMS"}` (or `RCS`) when the row isn't iMessage; the outbox's own output
+  and DECIDE's result line name it. While one first message to a number runs or is unclear, a new card for another one can't be
+  approved, and one approved on an older card isn't sent. `read-check` says FAIL for such a number: there is no chat to read.
 - Jira (`send.builtin` lists `jira`, #709): `lib/fleet_jira_send.py APPROVAL_FILE`, any system. Needs `switches.jira` and an
   outbox.json block `"jira": {"api": "https://HOST", "auth": {"type": "basic"|"bearer", "user": "...", "token": REF},
   "deployment": "cloud"|"server", "gateway": "https://api.atlassian.com/ex/jira/<cloud id>"}` (`deployment` optional, #945;
