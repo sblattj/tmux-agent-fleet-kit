@@ -1,6 +1,7 @@
 """fleet auth recipe (#1236, lib/fleet_auth_recipe.py): AUTH's private sign-in notes. Runs bin/fleet-auth with a temp
 FLEET_STATE, the calling lane's FLEET_* vars dropped, its own tmux socket name and a stub `tmux` first on PATH that
-fails, so the live fleet and every tmux server are untouched. Every service, host and secret here is made up."""
+fails, so the live fleet and every tmux server are untouched. Every host, account and secret here is
+made up; a product named in a note (1Password, YubiKey) only shows that the secret check lets it pass."""
 import base64
 import glob
 import json
@@ -568,6 +569,22 @@ class Use(RecipeCase):
         self.recipe("worked", "Example Stream")
         self.assertNotIn("doubtful", self.get())
         self.assertEqual(self.run_fa("recipe", "worked", "Example Stream", "--steps", "3")[0], 1)
+
+    def test_a_wrong_account_end_marks_it_and_keeps_its_exit_code(self):
+        self.save()
+        who = os.path.join(self.st, "whoami")
+        with open(who, "w") as f:
+            f.write("#!/bin/sh\necho other-user\n")
+        os.chmod(who, 0o755)
+        with open(os.path.join(self.st, "auth", "identities.json"), "w") as f:
+            json.dump({"sites": [{"site": "login.example.com", "kind": "cli", "expect": ["example-user"],
+                                  "whoami": {"cmd": [who]}}]}, f)
+        rid, _ = self.begin("Example Stream sign-in", "--site", "login.example.com")
+        rc, out = self.run_fa("end", rid, "--result", "ok")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("RECIPE example-stream is now doubtful", out)
+        self.assertIn("wrong-account", self.get()["doubtful"]["why"])
+        self.assertEqual(self.rows()[-1]["result"], "wrong-account")
 
     def test_when_two_fit_a_failed_sign_in_marks_neither(self):
         self.save()
