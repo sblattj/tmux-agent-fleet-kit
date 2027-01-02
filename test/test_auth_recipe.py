@@ -541,7 +541,7 @@ class Use(RecipeCase):
     def test_begin_names_it_and_end_reminds(self):
         rid, out = self.begin()
         self.assertNotIn("RECIPE", out)
-        self.assertIn("Save what you learned", self.ok("end", rid, "--result", "ok"))
+        self.assertIn("save what you learned", self.ok("end", rid, "--result", "ok"))
         self.save()
         rid, out = self.begin()
         self.assertIn("RECIPE read it first: fleet auth recipe show example-stream (never run start to finish)", out)
@@ -665,6 +665,15 @@ class Use(RecipeCase):
                             self.assertEqual(named, set())
                     seen.add(tuple(sorted(named)))
         self.assertEqual(seen, {(), ("alpha",), ("beta",)})
+
+    def test_a_site_given_only_to_end_does_not_make_it_say_there_is_no_recipe(self):
+        self.save()
+        rid, out = self.begin("the provider")
+        self.assertNotIn("RECIPE", out)
+        out = self.ok("end", rid, "--result", "ok", "--site", "login.example.com")
+        self.assertNotIn("none for this service", out)
+        self.assertIn("first: fleet auth recipe find", out)
+        self.assertIn("example-stream", self.recipe("find", "login.example.com"))
 
     def test_an_empty_steps_value_does_not_clear_a_doubt(self):
         self.save()

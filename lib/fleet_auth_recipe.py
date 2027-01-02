@@ -853,8 +853,9 @@ def at_end(row):
     try:
         hits, res, out = _of_signin(row), row.get("result"), []
         if not hits:
-            return ["RECIPE none for this service. Save what you learned: fleet auth recipe save NAME --host H --step S "
-                    "... (fleet auth recipe save -h)"] + _warn()
+            return ["RECIPE none was found for this sign-in. Look by name or host first: fleet auth recipe find WORDS. "
+                    "Still none: save what you learned, fleet auth recipe save NAME --host H --step S ... "
+                    "(fleet auth recipe save -h)"] + _warn()
         if res == "ok":
             for rid, r, _ in hits:
                 out.append("RECIPE followed %s start to finish? fleet auth recipe worked %s. Something was different? "
