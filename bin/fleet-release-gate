@@ -268,11 +268,11 @@ def take_gate_slot(sha, timeout, stop):
     k, rec = lib.inherited_slot(d, lib.default_holder())  # an ancestor's slot, or one the lane took (FLEET_NAME)
     took = False
     if k is None:
-        n = lib.slot_count()
         end, said, full = time.monotonic() + timeout, set(), ""
         with lib.Ticket(d) as ticket:  # issue #885: its place among the box's waiters, first come, first served
             while not stop:
                 b = lib.box()
+                n = lib.slot_count(b=b)
                 full = lib.box_full(b=b)  # issue #1232: a gate that has no slot yet waits for room like any run
                 # ttl covers the slot wait and the legs' own --timeout; the gate's pid frees it sooner if the gate dies
                 k, rec = lib.try_take(d, n, holder, os.getpid(), 2 * timeout + 600, "fleet release-gate run",

@@ -204,6 +204,49 @@ class BoxCheck(Case):
         held = self.held()
         self.assertGreaterEqual(held["1"]["started"] - held["2"]["started"], 2)
 
+    def test_a_waiter_gets_the_slot_count_of_the_moment_it_goes_on(self):
+        slot = load_slot()
+        room = {"off": False, "free_gb": 14, "total_gb": 16, "load1": 1, "min_free_gb": 2.6, "max_load": 32, "memory": "", "load": ""}
+        full = dict(room, free_gb=2, memory="2.0 GB of memory free, the limit is 2.6 GB")
+        loader = importlib.machinery.SourceFileLoader("gate_under_test", GATE)
+        gate = importlib.util.module_from_spec(importlib.util.spec_from_loader("gate_under_test", loader))
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            loader.exec_module(gate)
+        a = mock.Mock(slots=None, wait=30, holder="a", ttl=600, note="")
+        for name in ("take", "gate"):
+            with self.subTest(name), mock.patch.dict(os.environ, self.env(FLEET_TEST_SLOTS=""), clear=True), \
+                    mock.patch.object(slot, "cores", lambda: 16), mock.patch.object(slot.sys, "platform", "linux"), \
+                    mock.patch.object(slot, "box", mock.Mock(side_effect=[full, full] + [room] * 50)), \
+                    mock.patch.object(gate, "slot_lib", lambda: slot), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                if name == "take":
+                    ok, n, k, x, why = slot.take_slot(a, os.getpid())
+                    self.assertEqual((ok, n, x["jobs"]), (True, 3, 5), why)
+                else:
+                    _, k, took = gate.take_gate_slot("0123456789abcdef", 30, [])
+                    self.assertEqual((took, os.environ["FLEET_TEST_SLOT_JOBS"]), (True, "5"))
+                slot.free_slot(slot.state_dir(), k=k)
+
+    def test_a_closed_output_changes_no_exit_code(self):
+        def closed(*args):
+            r, w = os.pipe()
+            os.close(r)
+            p = subprocess.run([sys.executable, SLOT, *args], env=self.env(), cwd=self.tmp, stdin=subprocess.DEVNULL, stdout=w,
+                               stderr=subprocess.PIPE, text=True, timeout=60)
+            os.close(w)
+            self.assertEqual(p.stderr, "")
+            return p.returncode
+        self.assertEqual(closed("run", "--no-slot", "--lock", "one", "--", "sh", "-c", "exit 7"), 7)
+        self.assertEqual(closed("run", "--no-slot", "--lock-any", "one,two", "--", "sh", "-c", "exit 7"), 7)
+        self.assertEqual(closed("run", "--no-slot", "--", "no-such-command"), 127)
+        me = str(os.getpid())
+        self.assertEqual(closed("lock", "one", "--holder", "a", "--pid", me), 0)
+        self.assertEqual(closed("lock", "one", "--holder", "b", "--pid", me), 3)
+        self.assertEqual(closed("unlock", "one", "--holder", "a"), 0)
+        self.assertEqual(closed("take", "--holder", "a", "--pid", me), 0)
+        self.assertEqual(closed("take", "--holder", "b", "--pid", me), 3)
+        self.assertEqual(closed("done", "--holder", "a"), 0)
+
     def test_one_try_goes_by_one_reading(self):
         slot = load_slot()
         with mock.patch.dict(os.environ, self.env(), clear=True), mock.patch.object(slot, "box") as later:
@@ -762,6 +805,19 @@ os.remove(os.path.join(up, "on-" + me))
         self.assertEqual((p.returncode, p.stderr), (2, ""))
         self.assertIn("standard input is closed", p.stdout)
 
+    def test_a_stopped_rerun_keeps_no_old_verdict(self):
+        log, script = os.path.join(self.tmp, "runs"), os.path.join(self.tmp, "thrice")
+        Path(script).write_text(f"echo run >> {log}; case $(wc -l < {log} | tr -d ' ') in 1) exit 7;; 2) sleep 60;; esac\n")
+        args = self.list(f"sh {script}")
+        self.assertEqual(self.finish(args).returncode, 1)
+        p, out = self.begin("again", "--failed-too", args)
+        self.assertTrue(wait_for(lambda: len(Path(log).read_text().split()) == 2), out())
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=60), 143, out())
+        self.assertIn("runs what is not finished", out())
+        p = self.finish(args)  # what it advised
+        self.assertEqual((p.returncode, len(Path(log).read_text().split())), (0, 3), p.stdout + p.stderr)
+
     def test_a_limit_no_time_reaches_is_refused(self):
         for limit in ("--timeout", "--grace"):
             for x in ("nan", "inf", "-1"):
@@ -798,7 +854,8 @@ os.remove(os.path.join(up, "on-" + me))
         self.assertIn("another run-many works in", second.stdout)
         self.go()
         self.assertEqual(p.wait(timeout=30), 0, out())
-        for bad in ("{", "[]", "{}", '{"x": 1}', '{"x": {"verdict": "?", "rc": 0, "secs": 1, "log": "x"}}'):
+        for bad in ("{", "[]", "{}", '{"x": 1}', '{"x": {"verdict": "?", "rc": 0, "secs": 1, "log": "x"}}',
+                    '{"x": {"verdict": "PASS", "rc": 0, "secs": "x", "log": "x"}}', '{"x": {"verdict": "PASS", "rc": 0, "secs": 1, "log": 1}}'):
             with self.subTest(bad):
                 Path(self.out, "results.json").write_text(bad)
                 p2 = self.finish(self.workers(1))

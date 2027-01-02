@@ -273,7 +273,8 @@ def memory_short():
     return box()["memory"]
 
 
-def slot_count(arg=None):
+def slot_count(arg=None, b=None):
+    """N. b is a reading of the box in hand: a caller that waits for memory gets the N of the moment it gets its slot."""
     if arg:
         return max(1, int(arg))
     env = os.environ.get("FLEET_TEST_SLOTS", "").strip()
@@ -282,7 +283,8 @@ def slot_count(arg=None):
     # On macOS a slot can host two concurrent suites sharing the CPU
     # (#867). Allow for eight Linux workers and four Mac workers.
     n = cores() // (12 if sys.platform == "darwin" else 4)
-    mem = avail_mem_gb()
+    mem = b.get("free_gb") if b else None
+    mem = avail_mem_gb() if mem is None else mem
     if mem is not None:
         n = min(n, int(mem // 4))
     return max(1, n)
@@ -412,8 +414,8 @@ class Ticket:
         if self.seq is not None:
             try:
                 os.utime(self.path())
-                if self.rec["box"] != box:
-                    self.rec["box"] = box
+                if (self.rec["box"], self.rec["slots"]) != (box, n):
+                    self.rec.update(box=box, slots=n)
                     write(self.path(), self.rec)
                 return
             except FileNotFoundError:
@@ -615,22 +617,22 @@ def share_of(rec):
 def take_slot(a, pid, cancelled=None):
     """-> (ok, n, k, x, why): x is the slot's record, or when none came the held ones, and why what stood in the way."""
     d = state_dir()
-    n = slot_count(a.slots)
-    last = {"held": {}, "full": ""}
+    last = {"n": 1, "held": {}, "full": ""}
 
     with Ticket(d) as ticket:
         def attempt():
             if cancelled:
                 return True, (None, None)
             b = box()
+            n = last["n"] = slot_count(a.slots, b)
             last["full"] = box_full(b=b)
             k, x = try_take(d, n, a.holder, pid, a.ttl, a.note, ticket if a.wait > 0 else None, b)
             last["held"] = x
             return k is not None, (k, x)
 
-        ok, (k, x) = wait_loop(attempt, a.wait, lambda: waits_for(n, last["held"], last["full"]),
-                               lambda: gap_time(n, last["held"], last["full"]))
-    return ok, n, k, x, "" if ok else busy(n, x, last["full"])
+        ok, (k, x) = wait_loop(attempt, a.wait, lambda: waits_for(last["n"], last["held"], last["full"]),
+                               lambda: gap_time(last["n"], last["held"], last["full"]))
+    return ok, last["n"], k, x, "" if ok else busy(last["n"], x, last["full"])
 
 
 def slot_open(n, held):
@@ -661,26 +663,26 @@ def busy(n, held, full=""):
 def cmd_take(a):
     ok, n, k, x, why = take_slot(a, a.pid)
     if not ok:
-        print(f"BUSY: {why}")
+        tell(f"BUSY: {why}")
         for kk, rec in sorted(x.items()):
             if kk <= n:
-                print(f"  slot {kk}: {describe(rec)}")
+                tell(f"  slot {kk}: {describe(rec)}")
         with mutex(state_dir()):
             queue = waiters(state_dir())
         for i, (_, rec) in enumerate(queue, 1):
-            print(f"  waiting {i}: {describe(rec)}")
+            tell(f"  waiting {i}: {describe(rec)}")
         return 3
-    print(f"SLOT {k}/{n} holder={x['holder']} jobs={x.get('jobs', jobs_for(n))}")
+    tell(f"SLOT {k}/{n} holder={x['holder']} jobs={x.get('jobs', jobs_for(n))}")
     return 0
 
 
 def cmd_done(a):
     freed = free_slot(state_dir(), holder=a.holder, k=a.slot)
     if not freed:
-        print(f"test-slot: {a.holder if a.slot is None else 'slot %d' % a.slot} held no slot")
+        tell(f"test-slot: {a.holder if a.slot is None else 'slot %d' % a.slot} held no slot")
         return 1
     for k, h in freed:
-        print(f"FREED slot {k} holder={h}")
+        tell(f"FREED slot {k} holder={h}")
     return 0
 
 
@@ -692,18 +694,18 @@ def cmd_lock(a):
     check_lock_name(a.name)
     ok, rec = lock_one(state_dir(), a.name, a, a.pid)
     if not ok:
-        print(f"BUSY: lock {a.name} held by {describe(rec)}")
+        tell(f"BUSY: lock {a.name} held by {describe(rec)}")
         return 3
-    print(f"LOCK {a.name} holder={rec['holder']}")
+    tell(f"LOCK {a.name} holder={rec['holder']}")
     return 0
 
 
 def cmd_unlock(a):
     check_lock_name(a.name)
     if free_lock(state_dir(), a.name, a.holder):
-        print(f"UNLOCKED {a.name} holder={a.holder}")
+        tell(f"UNLOCKED {a.name} holder={a.holder}")
         return 0
-    print(f"test-slot: {a.holder} did not hold lock {a.name}")
+    tell(f"test-slot: {a.holder} did not hold lock {a.name}")
     return 1
 
 
@@ -805,7 +807,7 @@ def cmd_run(a):
                 return 3
             got_locks.append(name)
             env["FLEET_TEST_LOCK_ANY"] = name
-            print(f"test-slot: LOCK {name} holder={a.holder}", flush=True)
+            tell(f"test-slot: LOCK {name} holder={a.holder}")
         for name in a.lock:
             if seen:
                 return 128 + seen[0]
@@ -814,13 +816,13 @@ def cmd_run(a):
                 tell(f"test-slot run: BUSY: lock {name} held by {describe(rec)} after {int(a.wait)}s")
                 return 3
             got_locks.append(name)
-            print(f"test-slot: LOCK {name} holder={a.holder}", flush=True)
+            tell(f"test-slot: LOCK {name} holder={a.holder}")
         if seen:
             return 128 + seen[0]
         try:
             p = subprocess.Popen(a.cmd, env=env)
         except OSError as e:
-            print(f"test-slot run: cannot start {a.cmd[0]}: {e}", flush=True)
+            tell(f"test-slot run: cannot start {a.cmd[0]}: {e}")
             return 127
         forwarded = 0
         while True:
@@ -1004,11 +1006,15 @@ def cmd_run_many(a):
         os.close(lock)
 
 
+def good_record(r):
+    return (isinstance(r, dict) and r.get("verdict") in ("PASS", "FAIL", "TIMEOUT") and isinstance(r.get("rc"), int)
+            and isinstance(r.get("secs"), (int, float)) and isinstance(r.get("log"), str))
+
+
 def run_list(a, jobs, out):
     results = os.path.join(out, "results.json")
     done = read(results)
-    if done is not None and not all(isinstance(r, dict) and {"rc", "secs", "log"} <= set(r)
-                                    and r.get("verdict") in ("PASS", "FAIL", "TIMEOUT") for r in done.values()) or done == {}:
+    if done is not None and not all(map(good_record, done.values())) or done == {}:
         tell(f"test-slot run-many: {results} is damaged: move it away to run everything again")
         return 2
     done = done or {}
@@ -1041,6 +1047,11 @@ def run_list(a, jobs, out):
             width = max(1, min(a.j, room, len(todo)))
             env["FLEET_TEST_SLOT_JOBS"] = str(max(1, room // width))
             tell(f"run-many: {len(todo)} commands, {width} at once, {a.timeout:g}s each at most, logs in {out}")
+        if [done.pop(j.key) for j in todo if j.key in done]:  # --failed-too: a stop must not leave the old verdict with a new log
+            if done:
+                write(results, done)
+            else:
+                os.unlink(results)
         queue, stopped, told, widest, last = list(todo), False, None, START_AT_ONCE, 0.0
         while running or (queue and not stopped):
             if seen and not stopped:
