@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- AUTH keeps what it learned about a sign-in as a private recipe on this box (fixes #1236): `fleet auth recipe save|show|find|list|worked|failed|drop`, for AUTH and you only. `fleet auth begin` names the recipe that fits the service, host or ask, `fleet auth end` reminds AUTH to confirm or save it, and a failed sign-in marks it doubtful.
+  - A recipe is a note, never a permission, and its text is never run. Passwords, one-time and recovery codes, tokens, keys and card numbers are refused on save without repeating them; a password that is a plain word can't be recognised.
+  - The files are in `$FLEET_STATE/auth/recipes/` and nowhere else: not in the auth log, a message or the page. An older kit ignores them.
+  - A running AUTH desk gets the new role text at `fleet desks restart AUTH`.
+
 ## v1.0.56 (2027-01-01)
 
 ### Added

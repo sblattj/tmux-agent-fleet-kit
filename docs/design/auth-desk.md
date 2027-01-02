@@ -64,6 +64,17 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    ask (a `claude-login` that then exits 4 is told once more), and if DECIDE's inbox can't be written the result
    stands and the output says so. A lane name holding `@` is written as `an unnamed lane`. DECIDE as the asking lane
    gets this line in place of `end`'s result message.
+5d. **Recipes: what a sign-in taught, kept for the next one (#1236).** `fleet auth recipe` keeps one private file per
+   service under `$FLEET_STATE/auth/recipes/` (folder 0700, files 0600): account, hosts, order of steps, what each code
+   is for, errors with their real cause, limits. `begin` names the one that fits, `end` reminds AUTH to confirm or save,
+   a failed or wrong-account end marks it doubtful. Choices: (a) a command, because AUTH has no edit tools on any CLI;
+   (b) found by name, alias or an exact listed host, never by a similar name or a shared domain, since two tenants can
+   share one; (c) a note, never a permission: nothing runs its text and no guard reads it; (d) secrets are refused on
+   save, and the limits of that check are said plainly (a bare word that is a password looks like a word); (e) nothing
+   of it goes in the log, `status`, the page or a message. AUTH's copy of an ask says one is on file, the asker's
+   output says nothing; (f) each recipe is its own file, so one damaged file costs one recipe and never a sign-in. The
+   kit ships none (as for the browse desk): they are the human's. Still open: text AUTH shows in its own pane can be
+   seen wherever that pane is shown, and a lane on the same account could read the files directly.
 6. **Numbers, big and logged.** The moment a sign-in page shows a number to match, AUTH runs `fleet auth number NN`:
    the number prints as a block banner in AUTH's pane, which sits right beside DECIDE so the human reads it while
    their phone asks for it, and a `number-shown` row (time, sign-in, who asked) goes in the log. Every number shown

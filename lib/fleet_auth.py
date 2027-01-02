@@ -95,6 +95,10 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
   fleet auth key rm NAME | fleet auth key list [--json]
                                                         anyone: the registry of non-git API keys (names and dates only,
                                                         a field shaped like a secret is refused; lib/fleet_auth_keys.py)
+  fleet auth recipe save|show|find|list|worked|failed|drop
+                                                        AUTH and the human only: private notes on how a sign-in to one
+                                                        service went, found again at the next one. A note, never a
+                                                        permission, never run (lib/fleet_auth_recipe.py, #1236)
   fleet auth doctor [--json] [--no-keys]                anyone: each host/owner token, alive as the right login, days to
                                                         expiry, and every repo whose *DEPLOY_KEY* Actions secret has no
                                                         matching deploy key; exit 1 on a dead, missing or wrong-account
@@ -127,6 +131,9 @@ Files, all under $FLEET_STATE/auth/:
                    $FLEET_AUTH_IDENTITIES overrides; lib/fleet_auth_identity.py has a generic example).
   keys.json        `fleet auth key set|rm` keeps it ($FLEET_AUTH_KEYS overrides the path): [{name, expiresAt, leadDays?,
                    renew?, store?, owner?, note?, updatedAt?, by?}]. Never a key's value; an unknown field is refused.
+  recipes/         one private file per sign-in recipe (0600, folder 0700), `fleet auth recipe` keeps it (#1236). `ask`
+                   only looks whether one fits and tells AUTH so; nothing of it goes in the log, `status`, a message or
+                   the page.
 
 Rules the code enforces:
   - begin, number and end run only as role auth or in the human's own shell (no FLEET_ROLE); every other role is
@@ -184,6 +191,8 @@ mcp = _load("fleet_auth_mcp")
 mcp.bind(sys.modules[__name__], claude)
 identity = _load("fleet_auth_identity")
 identity.bind(sys.modules[__name__])  # whose account a sign-in landed on, checked before end reports ok (#714)
+recipe = _load("fleet_auth_recipe")
+recipe.bind(sys.modules[__name__])  # AUTH's private notes on a sign-in (#1236)
 SLOT_SECS_DEFAULT = 900
 RESULTS = ("ok", "failed", "cancelled")
 FLOWS = ("password", "session")
@@ -428,6 +437,7 @@ def ask(what, why="", site="", skip=None):
         _append(row)
     text = "AUTH-ASK %s from %s: %s%s%s" % (rid, me(), what, (" (site: %s)" % site) if site else "",
                                           (" (why: %s)" % why) if why else "")
+    text += recipe.on_file(row)  # AUTH's copy only, and only that there is one: the asker never learns it (#1236)
     res = mesh.deliver(me(), auth_name(), text)
     return row, res
 
@@ -1293,6 +1303,13 @@ def fmt(r):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["recipe"]:  # its own parser: this one repeats a bad argument, which may be a secret (#1236)
+        try:
+            return recipe.main(argv[1:])
+        except (Refused, ValueError, OSError) as ex:
+            print("FAIL %s" % (ex if isinstance(ex, Refused) else type(ex).__name__), file=sys.stderr)
+            return 1
     ap = argparse.ArgumentParser(prog="fleet auth", description="AUTH desk: sign-ins, the auth log, hand-offs")
     sp = ap.add_subparsers(dest="cmd")
     a = sp.add_parser("ask", help="hand an auth failure to AUTH and keep working")
@@ -1407,6 +1424,8 @@ def main(argv=None):
     kr.add_argument("name")
     kl = ksp.add_parser("list", help="each key: expiry, days left, lead time, OK / SOON / EXPIRED")
     kl.add_argument("--json", action="store_true")
+    sp.add_parser("recipe", add_help=False, help="AUTH and the human only: private notes on a sign-in, to read before the "
+                                                 "next one (fleet auth recipe -h)")
     dr = sp.add_parser("doctor", help="each git-host token: answers as the right login? days to expiry")
     dr.add_argument("--no-keys", action="store_true", help="skip the *DEPLOY_KEY* secret vs deploy key check")
     cl = sp.add_parser("claude-login", help="AUTH only: sign the Claude CLI in again as the expected account, no human step")
@@ -1456,6 +1475,8 @@ def main(argv=None):
             print("OK %s started: %s for %s (%s)%s" % (row["id"], row["what"], row["for"], row["flow"],
                                                        (" match %s" % row["match"]) if row.get("match") else ""))
             print("heads-up -> %s: %s" % (mesh.desk_name(), res))
+            for x in recipe.at_begin(row):
+                print(x)
             if row.get("match"):
                 print("\nMATCH THIS NUMBER (%s, %s for %s):\n\n%s\n" % (row["id"], row["what"], row["for"],
                                                                        big(row["match"])))
@@ -1475,6 +1496,8 @@ def main(argv=None):
                           row["id"], row["what"], row.get("identity"), row.get("site"), row.get("expected")))
                 if res:
                     print("told %s: %s" % (row["for"], res))
+                for x in recipe.at_end(row):
+                    print(x)
                 return 4
             if row.get("identityMatch") == "match":
                 print("OK %s ok: %s, signed in as %s on %s (the expected account)" % (
@@ -1486,6 +1509,8 @@ def main(argv=None):
                 print("OK %s %s: %s" % (row["id"], row["result"], row["what"]))
             if res:
                 print("told %s: %s" % (row["for"], res))
+            for x in recipe.at_end(row):
+                print(x)
         elif args.cmd == "tab":
             row = tab(args.target, args.signin)
             print("OK %s tab %s: fleet signin-view shows this tab while the sign-in runs" % (row["id"], row["target"]))
