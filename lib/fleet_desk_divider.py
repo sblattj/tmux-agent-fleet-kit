@@ -42,7 +42,10 @@ DESK_COLS = {"DECIDE": 40}
 GRAB = 2  # seconds to wait for the first move of a divider somebody has just taken hold of
 HAND = 10  # seconds a hand may rest on the divider; tmux does not say when the button goes up
 ROOM_MAX = 120  # a ROOM mark older than this was left by a process that died
-POLL = float(os.environ.get("FLEET_DIVIDER_POLL") or .5)  # seconds between two looks; the setting is for tests
+try:  # seconds between two looks; the setting is for tests
+    POLL = min(2, max(.1, float(os.environ.get("FLEET_DIVIDER_POLL") or .5)))
+except ValueError:
+    POLL = .5
 SETTLE, SETTLE_MAX = .1, 20
 TRIES = 5  # how often a split tmux refuses is tried, until the window has a new size or a person moves a divider
 COLUMNS, COLUMN = "ROUTE|DECIDE", "AUTH/ROUTE"
@@ -443,10 +446,11 @@ class Keeper(object):
             mine = self.windows.setdefault(window, [Tracker(), None, None, False, names, 0])
             if mine[4] != names:  # desks up names a pane only after its launch: only now is its ratio known
                 mine[3], mine[4], mine[5] = True, names, 0
+            was = mine[0].seen
             event = mine[0].step(now)
             if event == "zoomed":
                 continue
-            if event in ("resized", "human", "shape"):
+            if event in ("resized", "human", "shape") or was and was.resized != now.resized:  # "held" can hide a resize
                 mine[5] = 0  # another size, a person's move or other panes: no longer the split tmux refused
             if event == "held":
                 mine[3] = True  # the window may have a new size since the last look

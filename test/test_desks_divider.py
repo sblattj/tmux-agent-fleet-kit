@@ -201,6 +201,12 @@ class Base(unittest.TestCase):
         self.assertEqual(0, got.returncode, got.stderr)
         return got.stdout
 
+    def holder(self):
+        rows = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout.splitlines()
+        script = "fleet_desk_layout.py watch" if self.adaptive else "fleet_desk_divider.py watch"
+        return [int(r.split()[0]) for r in rows if script in r and "env " not in r
+                and r.endswith(" " + tm("display-message", "-p", "-t", self.target, "#{pid}"))]
+
     def watching(self):
         name = dl.WATCH_LOCK if self.adaptive else dv.LOCK
         with open(os.path.join(os.environ["FLEET_STATE"], name), "a") as lock:
@@ -520,6 +526,35 @@ class Adaptive(Base):
             self.near(to - 1, self.width(), "a drag %ss after a resize" % gap)
             self.near(to - 1, self.remembered()[dv.COLUMNS][0], "remembered")
 
+    def test_a_resize_and_a_grab_in_one_look(self):
+        client = self.ready()
+        self.drag(client, 105)  # so tmux's own split after a resize isn't the remembered one
+        self.rest()
+        until("its lock", self.watching)
+        watcher = self.holder()[0]
+        os.kill(watcher, signal.SIGSTOP)
+        try:
+            client.size(150, 50)
+            until("the size", lambda: self.columns() == 150)
+            x, moves = self.width() + 1, tm("show-options", "-wqv", "-t", self.window, dv.HUMAN)
+            client.press(x, 40)
+            client.move(x - 1, 40)
+            until("the grab", lambda: tm("show-options", "-wqv", "-t", self.window, dv.HUMAN) != moves)
+            grabbed = self.width()
+        finally:
+            os.kill(watcher, signal.SIGCONT)
+        end = time.monotonic() + 1
+        while time.monotonic() < end:
+            self.assertEqual(grabbed, self.width(), "set while a hand was on it")
+            time.sleep(.05)
+        for at in range(x - 2, x - 31, -1):
+            client.move(at, 40)
+            time.sleep(.02)
+        client.release(x - 30, 40)
+        self.rest()
+        self.near(x - 31, self.width(), "where the button went up")
+        self.near(x - 31, self.remembered()[dv.COLUMNS][0], "remembered")
+
     @real_time
     def test_what_follows_a_drag_is_not_the_drag(self):
         client = self.ready()
@@ -787,11 +822,6 @@ class Plain(Base):
         self.drag(client, 165)
         self.rest()
         self.assertEqual(40, self.width(self.decide))
-
-    def holder(self):
-        rows = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout.splitlines()
-        return [int(r.split()[0]) for r in rows if "fleet_desk_divider.py watch" in r and "env " not in r
-                and r.endswith(" " + tm("display-message", "-p", "-t", self.target, "#{pid}"))]
 
     def test_new_code_and_a_restart_replace_the_watcher(self):
         until("one watcher", lambda: len(self.holder()) == 1)
@@ -1119,7 +1149,7 @@ class Pure(unittest.TestCase):
 
     def test_a_fix_that_never_goes_through_ends(self):
         for how in ("an error", "a window that keeps changing"):
-            with self.subTest(how), mock.patch.object(dv, "note") as note:
+            with self.subTest(how), mock.patch.object(dv, "note") as note, mock.patch.object(dv, "GRAB", .05):
                 names = {"%1": "WATCH", "%2": "LEARN"}
                 dv.save(True, {})
                 keeper, calls = dv.Keeper("$1"), []
@@ -1143,10 +1173,21 @@ class Pure(unittest.TestCase):
                 self.assertEqual((0, 1), (passes(self.look(121, 32, resized=1)), note.call_count))
                 self.assertEqual((5, 2), (passes(self.look(141, 42, resized=2)), note.call_count), "a new size")
                 self.assertEqual((5, 3), (passes(self.look(141, 5, 1, 2)), note.call_count), "a person's move")
+                share = self.look(161, 15)
+                grabbed = self.look(161, 15, 2, 3, "3:" + share.layout)
+                self.assertEqual((0, 3), (passes(grabbed, 1), note.call_count), "a hand on it")
+                time.sleep(.1)
+                self.assertEqual((5, 4), (passes(grabbed), note.call_count), "a new size seen with a grab")
                 dv.save(True, dict(dv.HALF))
-                self.assertEqual((5, 4), (passes(self.look(141, 5, 1, 2)), note.call_count), "divider reset")
+                self.assertEqual((5, 5), (passes(grabbed), note.call_count), "divider reset")
                 names = {"%1": "WATCH", "%2": "AUTH"}
-                self.assertEqual((5, 5), (passes(self.look(141, 5, 1, 2)), note.call_count), "another desk")
+                self.assertEqual((5, 6), (passes(grabbed), note.call_count), "another desk")
+
+    def test_a_bad_poll_setting(self):
+        for value, want in (("", .5), ("soon", .5), ("0", .1), ("-1", .1), ("nan", .1), ("inf", 2), ("0.15", .15)):
+            got = subprocess.run([sys.executable, "-c", "import fleet_desk_divider as d; print(d.POLL)"], cwd=LIB,
+                                 env=dict(os.environ, FLEET_DIVIDER_POLL=value), capture_output=True, text=True, timeout=30)
+            self.assertEqual(str(want), got.stdout.strip(), (value, got.stderr))
 
     def test_auth_keeps_six_rows(self):
         desks = {"ROUTE": "%1", "DECIDE": "%2", "AUTH": "%3", "BROWSER-JOBS": "%4"}
