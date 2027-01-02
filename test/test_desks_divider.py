@@ -904,16 +904,38 @@ exec '%s' "$@"
         self.rest()
         self.near(159 * part, self.width(), "after a new size")
         self.refuse(True)
-        before = self.refused()
         self.drag(client, 5)  # a person's move, under ROUTE's least width: it has to be put at 20
-        until("the tries after a move", lambda: self.refused() >= before + self.tries)
+        until("given up after a move", lambda: len(self.given_up()) >= 2)
+        self.rest(1)
+        tries, lines = self.refused(), len(self.given_up())  # a hand that rests on its way gets tries of its own
         self.rest(3)
-        self.assertEqual(before + self.tries, self.refused())
-        self.assertEqual(2, len(self.given_up()), self.given_up())
+        self.assertEqual((tries, lines), (self.refused(), len(self.given_up())), "tried without end after a move")
         self.refuse(False)
         self.drag(client, 6)
         self.rest()
         self.assertEqual(20, self.width(), "after a move")
+
+    def test_given_up_through_a_zoom_until_a_pane_goes(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        if self.adaptive:
+            self.cli("show", "AUTH")
+        self.rest()
+        self.drag(client, 105)
+        self.rest()
+        self.refuse(True)
+        client.size(140, 50)
+        until("given up", lambda: self.given_up())
+        for _ in range(2):
+            tm("resize-pane", "-Z", "-t", self.decide)
+            self.rest(3)
+            tm("resize-pane", "-Z", "-t", self.decide)
+            self.rest(3)
+        self.assertEqual(1, len(self.given_up()), "a zoom is no new size")
+        before = self.refused()
+        tm("kill-pane", "-t", self.auth)
+        until("given up again", lambda: len(self.given_up()) >= 2)
+        self.assertGreaterEqual(self.refused(), before + self.tries, "a pane went: five new tries")
 
 
 class RefusingPlain(Refusing):

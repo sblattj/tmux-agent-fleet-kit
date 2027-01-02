@@ -1191,11 +1191,12 @@ def watch(target, state, server_pid):
                     if changed or moving:
                         try:
                             held = reconcile(target, "refresh", None, now)
-                            refused = None, 0
+                            if held != "zoomed":  # a zoomed window was not laid out: what was given up stays so
+                                refused = None, 0
                         except SplitRefused as err:
                             if now is None:  # the divider is off: as it always was
                                 raise
-                            at = now.width, now.height, now.resized, now.human, divider.stamp()
+                            at = now.width, now.height, now.resized, now.human, now.shape, divider.stamp()
                             refused = at, refused[1] + 1 if at == refused[0] else 1
                             if refused[1] == divider.TRIES:
                                 divider.gave_up(now.window, err)

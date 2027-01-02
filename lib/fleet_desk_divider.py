@@ -460,7 +460,8 @@ class Keeper(object):
                 continue
             layout = fit(mine[1], now.width, now.height, names, ratios)
             if layout and layout != now.layout:
-                mine[2], why = layout, "the window or the focus kept changing"
+                mine[2] = layout
+                why = "the window or the focus kept changing"
                 try:
                     mine[3] = not apply(now, layout)
                 except (OSError, ValueError, subprocess.SubprocessError) as err:  # still due; the other windows go on
