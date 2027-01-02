@@ -35,6 +35,7 @@ import fleet_tmux_socket  # noqa: E402
 fleet_tmux_socket.ensure()  # before the modules below read FLEET_TMUX_SOCKET
 import fleet_account_dialog as ad  # noqa: E402
 import fleet_cred_env as cred_env  # noqa: E402
+import fleet_desk_divider as divider  # noqa: E402
 import fleet_desk_layout as dl  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_rows  # noqa: E402
@@ -247,6 +248,14 @@ def restart_dl(dry, say):
     if not on:
         say("desk-layout: the adaptive layout is off; nothing to restart" + (
             " (pid %d ends by itself)" % old if old else ""))
+        if divider.load()[0]:  # its stand-in, which keeps the desks' divider over a resize (#1233)
+            if dry:
+                say("would restart the divider watcher")
+            elif not divider.restart(target):
+                say("FAIL desk-layout: the old divider watcher still runs")
+                return False
+            else:
+                say("divider watcher restarted")
         return True
     if dl.watcher_running() and not old:
         say("FAIL desk-layout: the watcher lock is held, but not by a watcher of session %s found by ps" % target)
