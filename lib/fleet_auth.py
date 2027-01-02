@@ -171,6 +171,7 @@ def _load(name):
 mesh = _load("fleet_mesh")
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_inbox_text  # noqa: E402
 import fleet_owed  # noqa: E402  (part of issue #505: an answer that can't be delivered while desks-off.json is damaged)
 githost = _load("fleet_auth_githost")
 githost.bind(sys.modules[__name__])  # it uses this module's log, lock, begin/end and guards
@@ -293,6 +294,44 @@ def _clean(field, value, limit=300):
     return v
 
 
+# ---------------------------------------------------------------- text another lane reads (#1237)
+
+# The longest text a typed command takes (for ask, --what and --why together). It is about 1,000 tokens in the reader's
+# context, twice a long request with its limits, and what a doorbell wake carries (REWAKE_CARRY_MAX): anything longer
+# is a log or a document, and belongs in a file the reader can open.
+TEXT_MAX = 4000
+
+
+def _whole(field, value):
+    """(line, whole) for text another lane reads. line is _clean's one short line, for the log's usual fields, every
+    display and the renew checks; whole is the text with its line breaks, for the message."""
+    v = str(value or "").strip()
+    if is_secret(v) or is_secret("".join(x.strip() for x in v.splitlines())):  # a token split over two lines
+        raise Refused("%s looks like a secret; a token, key or password never goes in the auth log or a message" % field)
+    return _clean(field, fleet_inbox_text.UNSAFE.sub(" ", v)), "\n".join(v.splitlines())
+
+
+def _fits(limit, what, *texts):
+    """Refuse, never cut. limit 0: no bound, for the kit's own askers, whose request must not be lost."""
+    n = sum(len(t) for t in texts)
+    if limit and n > limit:
+        raise Refused("%s is %d characters, over the %d limit; nothing was filed or sent. Keep what must be done and "
+                      "its limits here, put long output or detail in a file, name its path, and run it again"
+                      % (what, n, limit))
+
+
+def _keep(row, key, line, whole):
+    """row[key] stays the short line older code reads; row[key + "Full"] holds the whole text when it differs."""
+    if line:
+        row[key] = line
+        if whole != line:
+            row[key + "Full"] = whole
+
+
+def _full(row, key):
+    return row.get(key + "Full") or row.get(key)
+
+
 # ---------------------------------------------------------------- log (append-only)
 
 def read_log():
@@ -407,12 +446,14 @@ def big(number):
 
 # ---------------------------------------------------------------- verbs
 
-def ask(what, why="", site="", skip=None):
-    """(row, delivery). skip(rows) runs under the log's lock: a text it returns means no ask is filed, (None, text)."""
-    what = _clean("what", what)
+def ask(what, why="", site="", skip=None, limit=0):
+    """(row, delivery). skip(rows) runs under the log's lock: a text it returns means no ask is filed, (None, text).
+    AUTH's line holds the whole what and why; limit refuses a longer request (the typed command passes TEXT_MAX)."""
+    what, what_full = _whole("what", what)
     if not what:
         raise Refused("--what is empty")
-    why = _clean("why", why)
+    why, why_full = _whole("why", why)
+    _fits(limit, "the request (--what and --why together)", what_full, why_full)
     site = _site_ok(site)
     with _Locked():
         rows = read_log()
@@ -420,14 +461,14 @@ def ask(what, why="", site="", skip=None):
         if no:
             return None, no
         rid = _next_id(rows)
-        row = {"id": rid, "at": now_iso(), "event": "requested", "by": me(), "for": me(), "what": what}
-        if why:
-            row["why"] = why
+        row = {"id": rid, "at": now_iso(), "event": "requested", "by": me(), "for": me()}
+        _keep(row, "what", what, what_full)
+        _keep(row, "why", why, why_full)
         if site:
             row["site"] = site  # #755: AUTH picks its helper by site, and fleet auth wait --site finds the ask
         _append(row)
-    text = "AUTH-ASK %s from %s: %s%s%s" % (rid, me(), what, (" (site: %s)" % site) if site else "",
-                                          (" (why: %s)" % why) if why else "")
+    text = "AUTH-ASK %s from %s: %s%s%s" % (rid, me(), what_full, (" (site: %s)" % site) if site else "",
+                                          (" (why: %s)" % why_full) if why_full else "")
     res = mesh.deliver(me(), auth_name(), text)
     return row, res
 
@@ -484,9 +525,10 @@ def kit_wake_line(cli, decide, res):
             % (cli, d, how))
 
 
-def begin(what, for_lane="", match="", ask_id="", flow="password", site=""):
+def begin(what, for_lane="", match="", ask_id="", flow="password", site="", limit=0):
     _guard_signin("begin a sign-in")
-    what = _clean("what", what)
+    what, what_full = _whole("what", what)
+    _fits(limit, "--what", what_full)
     site = _clean("site", site, 120)
     if not what:
         raise Refused("--what is empty")
@@ -518,13 +560,14 @@ def begin(what, for_lane="", match="", ask_id="", flow="password", site=""):
             notes.append("WARN broke stale sign-in slot %s (%ds old)" % (slot.get("id"), age))
         rid = _next_id(rows)
         heads = "AUTH heads-up: sign-in %s, %s for %s, starting now (%s)%s" % (
-            rid, what, for_lane, "reuses a signed-in browser session" if flow == "session" else "fresh password sign-in",
+            rid, what_full, for_lane, "reuses a signed-in browser session" if flow == "session" else "fresh password sign-in",
             ("; match %s on the prompt" % match) if match else "; any number to match shows in AUTH's pane")
         res, hint = _wake_decide(heads)  # raises before anything starts if the inbox can't be written
         if hint:
             notes.append(hint)
         at = now_iso()
-        row = {"id": rid, "at": at, "event": "started", "by": me(), "for": for_lane, "what": what, "flow": flow}
+        row = {"id": rid, "at": at, "event": "started", "by": me(), "for": for_lane, "flow": flow}
+        _keep(row, "what", what, what_full)
         if match:
             row["match"] = match
         if ask_id:
@@ -582,7 +625,7 @@ def tell_desk_wrong_account(rid, service, lane, ask_id="", changed=False):
               % (desk, ex, rid), file=sys.stderr)
 
 
-def end(rid, result, note="", site="", verified=None, cdp_base=""):
+def end(rid, result, note="", site="", verified=None, cdp_base="", limit=0):
     """AUTH: log the result, free the slot, tell the asking lane (and DECIDE of a wrong account, #1194). Before an ok
     is logged, whose account the sign-in landed on is checked (#714, lib/fleet_auth_identity.py): a match logs ok with
     the identity, a mismatch logs
@@ -593,7 +636,8 @@ def end(rid, result, note="", site="", verified=None, cdp_base=""):
     _guard_signin("end a sign-in")
     if result not in RESULTS:
         raise Refused("--result must be one of %s" % ", ".join(RESULTS))
-    note = _clean("note", note)
+    note, note_full = _whole("note", note)
+    _fits(limit, "--note", note_full)
     site = _clean("site", site, 120)
     with _Locked():
         rows = read_log()
@@ -632,10 +676,10 @@ def end(rid, result, note="", site="", verified=None, cdp_base=""):
                     row[k] = _clean(k, idc[k], 200)
             if idc.get("reason"):
                 note = ("%s; %s" % (note, idc["reason"])) if note else idc["reason"]
+                note_full = ("%s; %s" % (note_full, idc["reason"])) if note_full else idc["reason"]
         if st.get("ask"):
             row["ask"] = st["ask"]  # the ask this sign-in served, so the ended row alone closes it
-        if note:
-            row["note"] = note
+        _keep(row, "note", note, note_full)
         _append(row)
         slot = read_slot()
         if slot and slot.get("id") == rid:
@@ -656,7 +700,7 @@ def end(rid, result, note="", site="", verified=None, cdp_base=""):
                 text = "AUTH %s %s%s: %s%s" % (
                     rid, "ok-unverified" if row.get("identityMatch") == "unverified" else result,
                     (" (ask %s)" % st["ask"]) if st.get("ask") else "", st.get("what"),
-                    (" (%s)" % note) if note else "")
+                    (" (%s)" % note_full) if note_full else "")
             res = fleet_owed.send(mesh.deliver, me(), lane, text)
         except (OSError, ValueError):
             res = None
@@ -697,13 +741,14 @@ def tab(target, rid=""):
     return row
 
 
-def resolve(rid, note):
+def resolve(rid, note, limit=0):
     """AUTH: close an open ask that was fixed with no sign-in. A `resolved` row (the ask's id), the asking lane told.
     No sign-in ran, so DECIDE gets nothing and the ask gets no verdict. An ask a sign-in served closes with end; once
     that sign-in has ended, resolve says "already closed by A<n> ended <result>", logs the --note as a `note` row on
     the ask (never dropped) and tells nobody again (exit 0)."""
     _guard_signin("resolve an ask")
-    note = _clean("note", note)
+    note, note_full = _whole("note", note)
+    _fits(limit, "--note", note_full)
     if not note:
         raise Refused("--note is empty: say how it was fixed")
     with _Locked():
@@ -718,20 +763,22 @@ def resolve(rid, note):
             ended = [r for r in rows if r.get("event") == "ended" and r.get("id") in served]
             if ended:  # already closed: say by what, keep the note as a `note` row, tell nobody again
                 d = ended[-1]
-                _append(_note_row(rows, rid, note, closed_by=d.get("id")))
+                kept = _note_row(rows, rid, note, closed_by=d.get("id"))
+                _keep(kept, "note", note, note_full)
+                _append(kept)
                 return dict(d, id=rid, event="already-closed", by_signin=d.get("id")), None
             raise Refused("ask %s was served by sign-in %s, still open; close that with fleet auth end %s" % (
                 rid, served[-1], served[-1]))
         a = asked[-1]
-        row = {"id": rid, "at": now_iso(), "event": "resolved", "by": me(), "for": a.get("by"), "what": a.get("what"),
-               "note": note}
+        row = {"id": rid, "at": now_iso(), "event": "resolved", "by": me(), "for": a.get("by"), "what": a.get("what")}
+        _keep(row, "note", note, note_full)
         _append(row)
     res = None
     lane = a.get("by") or ""
     if lane and lane not in ("human", me()):
         try:
             mesh._check_name(lane)
-            res = fleet_owed.send(mesh.deliver, me(), lane, "AUTH %s resolved: %s (%s)" % (rid, a.get("what"), note))
+            res = fleet_owed.send(mesh.deliver, me(), lane, "AUTH %s resolved: %s (%s)" % (rid, a.get("what"), note_full))
         except (OSError, ValueError):
             res = None
     return row, res
@@ -768,12 +815,13 @@ def note(rid, text, quote=""):
     return row
 
 
-def wrong_account(rid, text):
+def wrong_account(rid, text, limit=0):
     """AUTH: a sign-in that landed on the wrong account, found after the fact (an OAuth grant went to another login).
     No phone prompt is involved, so this is not unexpected-push: a `wrong-account` row on the sign-in, its verdict
     becomes wrong-account (an anomaly still wins), and the lane it served is told not to trust what it got."""
     _guard_signin("mark a sign-in as wrong-account")
-    text = _clean("note", text)
+    text, text_full = _whole("note", text)
+    _fits(limit, "--note", text_full)
     if not text:
         raise Refused("--note is empty: say which account it landed on and how it was found")
     with _Locked():
@@ -782,7 +830,8 @@ def wrong_account(rid, text):
         if not st:
             raise Refused("no started sign-in %s in the auth log" % rid)
         row = {"id": rid, "at": now_iso(), "event": "wrong-account", "by": me(), "for": st.get("for"),
-               "what": st.get("what"), "note": text}
+               "what": st.get("what")}
+        _keep(row, "note", text, text_full)
         _append(row)
     res = None
     lane = st.get("for") or ""
@@ -791,7 +840,7 @@ def wrong_account(rid, text):
             mesh._check_name(lane)
             res = fleet_owed.send(mesh.deliver, me(), lane,
                                   "AUTH %s wrong-account: %s landed on the wrong account (%s); do not use what it gave "
-                                  "you, AUTH signs in again" % (rid, st.get("what"), text))
+                                  "you, AUTH signs in again" % (rid, st.get("what"), text_full))
         except (OSError, ValueError):
             res = None
     return row, res
@@ -1289,6 +1338,8 @@ def fmt(r):
         if r.get(k):
             v = ",".join(r[k]) if k.startswith("scopes_") else r[k]
             bits.append("%s=%s" % (k, json.dumps(v) if k in ("why", "note", "quote") else v))
+    if any(r.get(k + "Full") for k in ("what", "why", "note")):
+        bits.append("(whole text: fleet auth log --id %s)" % r.get("id"))
     return " ".join(bits)
 
 
@@ -1300,6 +1351,8 @@ def main(argv=None):
     a.add_argument("--why", default="")
     a.add_argument("--site", default="", help="the site to sign in to, one name (as begin --site and identities.json "
                                               "use it): AUTH picks its helper by it, fleet auth wait --site finds it")
+    a.add_argument("--auto", action="store_true", help="for the kit's own askers: no length limit, so a request "
+                                                       "nobody can reword is never lost")
     w = sp.add_parser("wait", help="any role, read-only: block until AUTH reports the ask for a site fixed (#755)")
     w.add_argument("--site", default="", help="wait on the newest ask for this site, from any lane")
     w.add_argument("--ask", dest="ask_id", default="", help="wait on this ask, A<n>")
@@ -1355,6 +1408,7 @@ def main(argv=None):
     lg.add_argument("--last", type=int, default=0)
     lg.add_argument("--for", dest="for_lane", default="")
     lg.add_argument("--json", action="store_true")
+    lg.add_argument("--id", dest="rid", default="", help="only this id's rows, each long text in full")
     tr = sp.add_parser("trace", help="rows near a time: who asked for the sign-in behind a prompt")
     tr.add_argument("time")
     tr.add_argument("--window", type=int, default=10, help="minutes either side (default 10)")
@@ -1433,7 +1487,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         if args.cmd == "ask":
-            row, res = ask(args.what, args.why, args.site)
+            row, res = ask(args.what, args.why, args.site, limit=0 if args.auto else TEXT_MAX)
             print("OK %s asked AUTH: %s%s" % (row["id"], row["what"], (" (site %s)" % row["site"])
                                               if row.get("site") else ""))
             print(res)
@@ -1450,7 +1504,8 @@ def main(argv=None):
                 a["id"], args.timeout, a.get("what")))
             return WAIT_TIMEOUT_RC
         elif args.cmd == "begin":
-            row, res, notes = begin(args.what, args.for_lane, args.match, args.ask_id, args.flow, args.site)
+            row, res, notes = begin(args.what, args.for_lane, args.match, args.ask_id, args.flow, args.site,
+                                    limit=TEXT_MAX)
             for x in notes:
                 print(x)
             print("OK %s started: %s for %s (%s)%s" % (row["id"], row["what"], row["for"], row["flow"],
@@ -1468,7 +1523,7 @@ def main(argv=None):
                 print(hint)
             print("OK %s number-shown %s; -> %s: %s" % (row["id"], row["match"], mesh.desk_name(), res))
         elif args.cmd == "end":
-            row, res = end(args.id, args.result, args.note, args.site, cdp_base=args.cdp_base)
+            row, res = end(args.id, args.result, args.note, args.site, cdp_base=args.cdp_base, limit=TEXT_MAX)
             if row["result"] == "wrong-account":
                 print("FAIL %s signed in as the wrong account: %s is %s on %s, expected %s; logged wrong-account, "
                       "the slot is free, do not use this session" % (
@@ -1490,7 +1545,7 @@ def main(argv=None):
             row = tab(args.target, args.signin)
             print("OK %s tab %s: fleet signin-view shows this tab while the sign-in runs" % (row["id"], row["target"]))
         elif args.cmd == "resolve":
-            row, res = resolve(args.id, args.note)
+            row, res = resolve(args.id, args.note, limit=TEXT_MAX)
             if row["event"] == "already-closed":
                 print("OK %s already closed by %s ended %s: %s; --note logged as a note row" % (
                     row["id"], row["by_signin"], row.get("result"), row["what"]))
@@ -1503,7 +1558,7 @@ def main(argv=None):
             print("OK %s note logged on %s %s: %s" % (row["id"], row.get("on"), json.dumps(row.get("what")),
                                                       row["note"]))
         elif args.cmd == "wrong-account":
-            row, res = wrong_account(args.id, args.note)
+            row, res = wrong_account(args.id, args.note, limit=TEXT_MAX)
             print("OK %s wrong-account: %s for %s" % (row["id"], row["what"], row["for"]))
             if res:
                 print("told %s: %s" % (row["for"], res))
@@ -1541,12 +1596,19 @@ def main(argv=None):
             rows = read_log()
             if args.for_lane:
                 rows = [r for r in rows if r.get("for") == args.for_lane or r.get("by") == args.for_lane]
+            if args.rid:
+                rows = [r for r in rows if r.get("id") == args.rid]
             if args.last:
                 rows = rows[-args.last:]
             if args.json:
                 print(json.dumps(rows, indent=2))
             else:
                 print("\n".join(fmt(r) for r in rows) if rows else "(auth log empty: %s)" % log_path())
+                for r in rows if args.rid else ():
+                    for k in ("what", "why", "note"):
+                        if r.get(k + "Full"):
+                            print("%s %s, in full:\n%s%s" % (r.get("event"), k, fleet_inbox_text.MARK,
+                                                            fleet_inbox_text.body(r[k + "Full"])))
         elif args.cmd == "trace":
             rows = trace(args.time, args.window)
             if args.json:

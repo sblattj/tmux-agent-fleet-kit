@@ -3656,7 +3656,7 @@ codex_auth_route() { # name role why -> "; routed to AUTH (A<n>)" when why is a 
   fi
   what="$name: $detail"
   if aout=$(FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_NAME="$name" FLEET_ROLE="$crole" \
-      python3 "$ROOT/lib/fleet_auth.py" ask --what "$what" 2>/dev/null); then
+      python3 "$ROOT/lib/fleet_auth.py" ask --what "$what" --auto 2>/dev/null); then
     aid=$(sed -n 's/^OK \(A[0-9][0-9]*\) asked AUTH:.*/\1/p' <<< "$aout" | head -1)
     flog "$name routed codex sign-in to AUTH${aid:+ ($aid)}: $detail"
     printf '; routed to AUTH%s' "${aid:+ ($aid)}"
@@ -3886,7 +3886,7 @@ opencode_auth_ask() { # name what [why] -> prints A<n>, reusing an open ask for 
     | jq -r --arg n "$name" --arg w "$what" '[.openAsks[]? | select(.for==$n and .what==$w) | .id] | first // empty' 2>/dev/null || true)
   if [ -n "$aid" ]; then printf '%s' "$aid"; return 0; fi
   out=$(FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="${SOCKET:-}" FLEET_NAME="$name" \
-    python3 "$ROOT/lib/fleet_auth.py" ask --what "$what" --why "$why" 2>/dev/null || true)
+    python3 "$ROOT/lib/fleet_auth.py" ask --what "$what" --why "$why" --auto 2>/dev/null || true)
   aid=$(printf '%s\n' "$out" | sed -n 's/^OK \(A[0-9][0-9]*\) asked AUTH:.*/\1/p' | head -1)
   printf '%s' "$aid"
 }

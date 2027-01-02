@@ -347,7 +347,7 @@ def ask_signin(name, by, what, t):
         if old and not old.get("worked"):
             old["by"] = by
             return False
-        if _fleet(["auth", "ask", "--what", what]) not in (0, 124):
+        if _fleet(["auth", "ask", "--what", what, "--auto"]) not in (0, 124):
             return False  # not filed: asked again on the next run
         d[name] = {"by": by, "at": t}
         return True

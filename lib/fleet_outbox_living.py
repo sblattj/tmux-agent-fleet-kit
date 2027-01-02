@@ -819,7 +819,7 @@ def ask_auth(command, out):
         return
     fleet = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet")
     try:
-        p = subprocess.run([fleet, "auth", "ask", "--what", what], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        p = subprocess.run([fleet, "auth", "ask", "--what", what, "--auto"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=60)
         if p.returncode:
             raise OSError("exit %d" % p.returncode)
