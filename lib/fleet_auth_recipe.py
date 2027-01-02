@@ -812,15 +812,19 @@ def find(site="", text="", device=""):
 
 
 def _of_signin(row, device=""):
-    """The recipes for an auth-log row (an ask or a sign-in), the ask it serves included."""
+    """The recipes for an auth-log row (an ask or a sign-in), the ask it serves included. For an ended one: what `begin`
+    found, by the very same search; its own row, with the site whose account was checked, counts only if that is none."""
+    log = A.read_log()
+    if row.get("event") == "ended":
+        for r in log:
+            if r.get("id") == row.get("id") and r.get("event") == "started":
+                hits = _of_signin(r, device)
+                if hits:
+                    return hits
     rows = [row]
     if row.get("ask"):
-        rows += [r for r in A.read_log() if r.get("id") == row["ask"] and r.get("event") == "requested"]
-    sites = rows
-    if row.get("event") == "ended":  # as `begin` went: its own site, the ask's, and only then the one `end` checked
-        sites = [r for r in A.read_log() if r.get("id") == row.get("id") and r.get("event") == "started"]
-        sites += rows[1:] + [row]
-    site = next((r["site"] for r in sites if r.get("site")), "")
+        rows += [r for r in log if r.get("id") == row["ask"] and r.get("event") == "requested"]
+    site = next((r["site"] for r in rows if r.get("site")), "")
     return find(site, " . ".join("%s . %s" % (r.get("what") or "", r.get("why") or "") for r in rows), device)
 
 

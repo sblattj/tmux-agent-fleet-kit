@@ -621,6 +621,27 @@ class Use(RecipeCase):
         self.assertIn("RECIPE alpha is now doubtful", out)
         self.assertNotIn("doubtful", self.get("Beta"))
 
+    def test_end_names_the_recipes_begin_named_whatever_account_it_checked(self):
+        self.recipe("save", "Alpha", "--host", "alpha.example", "--step", "open it")
+        self.recipe("save", "Beta", "--host", "beta.example", "--step", "open it")
+        who = os.path.join(self.st, "whoami")
+        with open(who, "w") as f:
+            f.write("#!/bin/sh\necho example-user\n")
+        os.chmod(who, 0o755)
+        for site, both in (("idp.example", False), ("beta.example", True)):
+            for expect, want in (("example-user", 0), ("someone-else", 4)):
+                with open(os.path.join(self.st, "auth", "identities.json"), "w") as f:
+                    json.dump({"sites": [{"site": site, "kind": "cli", "expect": [expect],
+                                          "whoami": {"cmd": [who]}}]}, f)
+                rid, out = self.begin("Alpha sign-in at %s" % site)
+                self.assertEqual(("show alpha" in out, "show beta" in out), (True, both), out)
+                rc, out = self.run_fa("end", rid, "--result", "ok")
+                self.assertEqual(rc, want, out)
+                self.assertEqual(self.rows()[-1]["site"], site)  # the row does carry the other site
+                said = [ln for ln in out.splitlines() if ln.startswith("RECIPE")]
+                self.assertEqual((any("alpha" in x for x in said), any("beta" in x for x in said)), (True, both), out)
+                self.assertEqual("none marked" in out, both and want == 4, out)
+
     def test_an_empty_steps_value_does_not_clear_a_doubt(self):
         self.save()
         self.recipe("failed", "Example Stream", "--why", "the form moved")
