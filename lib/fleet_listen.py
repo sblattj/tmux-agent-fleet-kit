@@ -220,9 +220,9 @@ def is_secret(text):
 
 
 def is_token(text):
-    """is_secret without the spoken "the password is ..." rule: for two words glued back together, where that rule would
-    read a list's next number as part of the value (#1237)."""
-    return any(p.search(text or "") for p in SECRET_PATTERNS if "password" not in p.pattern)
+    """The known token shapes only, for two words glued back together (#1237): the spoken "the password is ..." rule
+    would read a list's next number as the value, and the random-string rule a setting and the word after it."""
+    return any(p.search(text or "") for p in SECRET_PATTERNS[:-1] if "password" not in p.pattern)
 
 
 def norm(s):

@@ -199,9 +199,18 @@ class TestSecret(Case):
     def test_ordinary_lists_are_not_secrets(self):
         for text in ("1. Git host token: expired\n2. Do not delete the old grant",
                      "The saved password is wrong\n* read only", "API key: expired\n3 lanes wait on it",
-                     "Lanes waiting:\nBuildBox\nReviewDesk\nWorker12\nDeployBot3\nRelayHost"):
+                     "Lanes waiting:\nBuildBox\nReviewDesk\nWorker12\nDeployBot3\nRelayHost",
+                     "Timed out with FLEET_AUTH_SLOT_SECS=900\notherwise the page was fine"):
             self.ok("ask", "--what", text)
-        self.assertEqual(len(self.inbox()), 4)
+        self.assertEqual(len(self.inbox()), 5)
+
+    def test_split_key_with_no_known_shape(self):
+        head, tail = "aB3dE5gH7jK9" + "mN1pQ3", "rS5tU7vW9xY1" + "zA3bC5"
+        for text in ("use %s\n%s now" % (head, tail), "\u2502 %s \u2502\n\u2502 %s \u2502" % (head, tail)):
+            rc, out = self.fa("ask", "--what", text)
+            self.assertNotEqual(rc, 0, out)
+            self.assertNotIn(tail, out)
+            self.nothing_filed()
 
     def test_over_the_bound_with_a_secret_repeats_nothing(self):
         """passes on base and branch."""

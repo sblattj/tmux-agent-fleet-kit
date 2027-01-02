@@ -153,6 +153,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import stat
 import sys
 import time
@@ -302,14 +303,22 @@ def _clean(field, value, limit=300):
 TEXT_MAX = 4000
 
 
+_MARKS = ">|\\\u2502\u2503"  # what quotes, continues or boxes a line
+_HALF = re.compile(r"(?=[A-Za-z0-9+]*\d)(?=[A-Za-z0-9+]*[A-Za-z])[A-Za-z0-9+]{8,}")
+
+
 def _split_token(text):
     """A token broken over two lines: the last word of a line glued to the first word of the next, only those two, so
-    the words around them neither hide the token nor join into one."""
-    lines = [w for w in ([x for x in ln.split() if x.strip(">|\\")] for ln in text.splitlines()) if w]
-    pairs = [a[-1].rstrip("\\") + b[0] for a, b in zip(lines, lines[1:])]
-    if pairs:
+    the words around them neither hide the token nor join into one. A key with no known shape counts when both halves
+    look like key material (letters and digits, 8 or more)."""
+    lines = [w for w in ([x for x in ln.split() if x.strip(_MARKS)] for ln in text.splitlines()) if w]
+    for a, b in zip(lines, lines[1:]):
+        head, tail = a[-1].rstrip("\\"), b[0]
+        random = _HALF.fullmatch(head) and _HALF.fullmatch(tail) and is_secret(head + tail)
         is_secret("")  # loads fleet_listen
-    return any(_LISTEN.is_token(p) for p in pairs)
+        if random or _LISTEN.is_token(head + tail):
+            return True
+    return False
 
 
 def _whole(field, value):
@@ -653,7 +662,7 @@ def end(rid, result, note="", site="", verified=None, cdp_base="", limit=0):
     if result not in RESULTS:
         raise Refused("--result must be one of %s" % ", ".join(RESULTS))
     note, note_full = _whole("note", note)
-    _fits(limit, "--note (sign-in %s still holds the slot)" % rid, note_full)
+    _fits(limit, "--note (sign-in %s is not ended by this)" % rid, note_full)
     site = _clean("site", site, 120)
     with _Locked():
         rows = read_log()
