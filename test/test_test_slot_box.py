@@ -5,6 +5,7 @@ left alone, and many commands side by side stay inside one slot.
 Every box here is made up: FLEET_TEST_BOX_READING names a file with its numbers, so no case needs or makes a full one.
 """
 import contextlib
+import errno
 import importlib.machinery
 import importlib.util
 import io
@@ -227,6 +228,61 @@ class BoxCheck(Case):
                     self.assertEqual((took, os.environ["FLEET_TEST_SLOT_JOBS"]), (True, "5"))
                 slot.free_slot(slot.state_dir(), k=k)
 
+    def test_waiters_keep_their_order_when_the_slot_count_grows(self):
+        slot = load_slot()
+        b = {"off": False, "free_gb": 5, "total_gb": 16, "load1": 1, "min_free_gb": 2.6, "max_load": 32, "memory": "", "load": ""}
+        with mock.patch.dict(os.environ, self.env(FLEET_TEST_SLOTS=""), clear=True), \
+                mock.patch.object(slot, "cores", lambda: 16), mock.patch.object(slot.sys, "platform", "linux"), \
+                mock.patch.object(slot, "START_GAP", 0):
+            d, me = slot.state_dir(), os.getpid()
+
+            def ask(who, ticket, slots=None):
+                return slot.try_take(d, slot.slot_count(slots, b), who, me, 600, "", ticket, b)[0]
+            self.assertEqual(ask("holder", None), 1)
+            small, first, second = slot.Ticket(d, 1), slot.Ticket(d), slot.Ticket(d)
+            self.assertEqual([ask("small", small, 1), ask("first", first), ask("second", second)], [None] * 3)
+            b["free_gb"] = 9  # two slots now, and the second asks before the first does
+            self.assertIsNone(ask("second", second))
+            self.assertEqual(ask("first", first), 2, "the one that set --slots 1 keeps slot 2 from nobody")
+            b["free_gb"] = 13
+            self.assertEqual(ask("second", second), 3)
+
+    def test_a_gap_that_ends_while_we_look_is_no_busy(self):
+        slot = load_slot()
+        clock, real = [1000.0], slot.try_take
+
+        def slow(*args):
+            got = real(*args)
+            clock[0] = max(clock[0], 1002.1)
+            return got
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(FLEET_TEST_SLOTS="2"), clear=True), mock.patch.object(slot, "now", lambda: clock[0]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            me = ["--pid", str(os.getpid())]
+            self.assertEqual(slot.main(["take", "--holder", "a", *me]), 0)
+            clock[0] = 1001.9
+            with mock.patch.object(slot, "try_take", slow):
+                self.assertEqual(slot.main(["take", "--holder", "b", *me]), 0, out.getvalue())
+
+    def test_a_full_pipe_loses_nothing(self):
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        filled = 0
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                filled += os.write(w, b"x" * 512)
+        p = subprocess.Popen([sys.executable, SLOT, "run", "--no-slot", "--lock", "one", "--", "sh", "-c", "echo result; exit 7"],
+                             env=self.env(), cwd=self.tmp, stdin=subprocess.DEVNULL, stdout=w, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.stderr.close)
+        os.close(w)
+        lock = os.path.join(self.state, "test-slots", "lock-one.json")
+        self.assertTrue(wait_for(lambda: os.path.exists(lock)))
+        time.sleep(0.5)  # it stands before the full pipe
+        with open(r, "rb") as f:
+            said = f.read()[filled:].decode()
+        self.assertEqual((p.wait(timeout=30), p.stderr.read()), (7, ""))
+        self.assertRegex(said, r"\Atest-slot: LOCK one holder=\S+\nresult\n\Z")
+
     def test_a_closed_output_changes_no_exit_code(self):
         def closed(*args):
             r, w = os.pipe()
@@ -245,6 +301,8 @@ class BoxCheck(Case):
         self.assertEqual(closed("unlock", "one", "--holder", "a"), 0)
         self.assertEqual(closed("take", "--holder", "a", "--pid", me), 0)
         self.assertEqual(closed("take", "--holder", "b", "--pid", me), 3)
+        self.assertEqual(closed("status"), 0)
+        self.assertEqual(closed("status", "--json"), 0)
         self.assertEqual(closed("done", "--holder", "a"), 0)
 
     def test_one_try_goes_by_one_reading(self):
@@ -817,6 +875,41 @@ os.remove(os.path.join(up, "on-" + me))
         self.assertIn("runs what is not finished", out())
         p = self.finish(args)  # what it advised
         self.assertEqual((p.returncode, len(Path(log).read_text().split())), (0, 3), p.stdout + p.stderr)
+
+    def test_a_command_the_box_had_no_process_for_is_not_judged(self):
+        slot = load_slot()
+        for code, verdict in ((errno.EAGAIN, "STOPPED"), (errno.ENOMEM, "STOPPED"), (errno.ENOENT, "FAIL")):
+            with self.subTest(code=code), mock.patch.object(slot.subprocess, "Popen", side_effect=OSError(code, "no")):
+                job = slot.Job(1, ["true"], 1)
+                job.start(self.tmp, self.env())
+                self.assertEqual((job.rc, job.verdict), (127, verdict))
+        args, real = self.list("true"), subprocess.Popen
+        argv, env = self.many(args)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(**env), clear=True), contextlib.redirect_stdout(out), \
+                mock.patch.object(sys, "stdout", out), mock.patch.object(out, "reconfigure", lambda **_k: None, create=True):
+            def popen(words, *a, **k):
+                if words == ["true"]:
+                    raise OSError(errno.EAGAIN, "no process")
+                return real(words, *a, **k)
+            with mock.patch.object(slot.subprocess, "Popen", popen):
+                self.assertEqual(slot.main(argv), 1)
+        self.assertIn("1 not finished", out.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.out, "results.json")))
+        p = self.finish(args)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("from the earlier run", p.stdout)
+
+    def test_a_write_error_leaves_nothing_of_an_inner_run_many(self):
+        pids = os.path.join(self.tmp, "pids")
+        Path(self.tmp, "inner").write_text(f"sh -c 'trap \"\" TERM; echo $$ >> {pids}; while [ -e {pids} ]; do sleep 0.1; done'\n")
+        inner = f"{sys.executable} {SLOT} run-many --holder me --out {self.tmp}/in {self.tmp}/inner"
+        quick = f"sh -c 'until [ -s {pids} ]; do sleep 0.1; done; mkdir {self.out}/results.json'"  # so it can't be written
+        p, out = self.begin("outer", "--grace", "12", self.list(inner, quick))
+        self.assertEqual(p.wait(timeout=60), 1, out())
+        self.assertIn("run-many: stopped, cannot write", out())
+        got = Path(pids).read_text().split()
+        self.assertEqual((len(got), [x for x in got if alive(x)]), (1, []))
 
     def test_a_limit_no_time_reaches_is_refused(self):
         for limit in ("--timeout", "--grace"):
