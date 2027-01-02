@@ -169,6 +169,10 @@ dry claude --transport acp --role route ROUTE prompt "$T/prompt.txt"; eq "ROUTE 
 dry agy --transport acp --role route ROUTE prompt "$T/prompt.txt"; eq "the same on agy: 250000" 250000 "$(acpnum AGY_CLI_AUTO_COMPACT_OVERRIDE)"
 dry codex --transport acp --role route --model big ROUTE prompt "$T/prompt.txt"; eq "the same on codex: 250000" 250000 "$(acpnum CODEX_CONFIG | jq -r .model_auto_compact_token_limit)"
 dry codex --transport acp --model big wrk prompt "$T/prompt.txt"; eq "a codex worker over ACP: 175000" 175000 "$(acpnum CODEX_CONFIG | jq -r .model_auto_compact_token_limit)"
+cxacp() { dry codex --transport acp --model big --env "CODEX_CONFIG={\"model_auto_compact_token_limit\":$1}" "${@:2}"; acpnum CODEX_CONFIG | jq -r .model_auto_compact_token_limit; }
+eq "--env CODEX_CONFIG can't lift a desk above its own number" 250000 "$(cxacp 300000 --role route ROUTE prompt "$T/prompt.txt")"
+eq "it can lower it" 120000 "$(cxacp 120000 --role route ROUTE prompt "$T/prompt.txt")"
+eq "nor lift a worker above 200000" 200000 "$(cxacp 300000 wrk prompt "$T/prompt.txt")"
 dry claude --transport acp wrk prompt "$T/prompt.txt"; eq "a claude worker over ACP: 233000" 233000 "$(num claude)"
 put '[model]' 'route = "opus"' 'decide = "opus"' '' '[compact]' 'threshold = 200000' 'route = 250000' 'decide = 250000'
 for d in route:ROUTE:283000 decide:DECIDE:283000 auth:AUTH:233000; do  # a box whose lanes are all at 200000, its desks on opus
