@@ -304,13 +304,13 @@ TEXT_MAX = 4000
 
 
 _MARKS = ">|\\\u2502\u2503"  # what quotes, continues or boxes a line
-_HALF = re.compile(r"(?=[A-Za-z0-9+]*\d)(?=[A-Za-z0-9+]*[A-Za-z])[A-Za-z0-9+]{8,}")
+_HALF = re.compile(r"(?=[A-Za-z0-9+]*\d)(?=[A-Za-z0-9+]*[a-z])(?=[A-Za-z0-9+]*[A-Z])[A-Za-z0-9+]{8,}")
 
 
 def _split_token(text):
     """A token broken over two lines: the last word of a line glued to the first word of the next, only those two, so
     the words around them neither hide the token nor join into one. A key with no known shape counts when both halves
-    look like key material (letters and digits, 8 or more)."""
+    look like key material (upper case, lower case and digits, 8 or more)."""
     lines = [w for w in ([x for x in ln.split() if x.strip(_MARKS)] for ln in text.splitlines()) if w]
     for a, b in zip(lines, lines[1:]):
         head, tail = a[-1].rstrip("\\"), b[0]

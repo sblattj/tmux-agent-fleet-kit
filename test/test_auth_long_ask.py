@@ -200,9 +200,10 @@ class TestSecret(Case):
         for text in ("1. Git host token: expired\n2. Do not delete the old grant",
                      "The saved password is wrong\n* read only", "API key: expired\n3 lanes wait on it",
                      "Lanes waiting:\nBuildBox\nReviewDesk\nWorker12\nDeployBot3\nRelayHost",
-                     "Timed out with FLEET_AUTH_SLOT_SECS=900\notherwise the page was fine"):
+                     "Timed out with FLEET_AUTH_SLOT_SECS=900\notherwise the page was fine",
+                     "broke at commit " + "3f9a1c7e" * 5 + "\nWorker12 waits on it"):
             self.ok("ask", "--what", text)
-        self.assertEqual(len(self.inbox()), 5)
+        self.assertEqual(len(self.inbox()), 6)
 
     def test_split_key_with_no_known_shape(self):
         head, tail = "aB3dE5gH7jK9" + "mN1pQ3", "rS5tU7vW9xY1" + "zA3bC5"
