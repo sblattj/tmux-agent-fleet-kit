@@ -39,7 +39,7 @@ WATCH_CODE = "@fleet-divider-watch-code"
 ROOM = "@fleet-wake-room"  # lib/fleet_wake_box.py: a pane is grown for a moment
 MIN_COLS, MIN_ROWS = 20, 6  # a pane keeps at least this much while the window has room for it
 DESK_COLS = {"DECIDE": 40}
-HAND = 30  # seconds a hand may rest on the divider; tmux does not say when the button goes up
+HAND = 10  # seconds a hand may rest on the divider; tmux does not say when the button goes up
 ROOM_MAX = 120  # a ROOM mark older than this was left by a process that died
 POLL, SETTLE, SETTLE_MAX = .5, .1, 20
 COLUMNS, COLUMN = "ROUTE|DECIDE", "AUTH/ROUTE"
@@ -384,7 +384,7 @@ class Keeper(object):
 
     def __init__(self, target):
         self.target = target
-        self.windows = {}  # id -> [tracker, the layout to scale from, what was set last, a fix is due]
+        self.windows = {}  # id -> [tracker, the layout to scale from, what was set last, a fix is due, the desks' names]
         self.stamp = None
         self.rooms = {}  # id -> when its ROOM mark was first seen
 
@@ -421,7 +421,9 @@ class Keeper(object):
             since = self.rooms.setdefault(window, time.monotonic()) if now.room else self.rooms.pop(window, None)
             if now.tree is None or now.room and time.monotonic() - since < ROOM_MAX:
                 continue
-            mine = self.windows.setdefault(window, [Tracker(), None, None, False])
+            mine = self.windows.setdefault(window, [Tracker(), None, None, False, names])
+            if mine[4] != names:  # desks up names a pane only after its launch: only now is its ratio known
+                mine[3], mine[4] = True, names
             event = mine[0].step(now)
             if event == "zoomed":
                 mine[3] = mine[3] or fresh
@@ -441,11 +443,13 @@ class Keeper(object):
                 mine[1], mine[3] = now.tree, True
             if not (mine[3] or fresh):
                 continue
-            mine[3] = False
+            mine[3] = True  # until it is done: a tmux call that fails or times out is tried again
             layout = fit(mine[1], now.width, now.height, names, ratios)
             if layout and layout != now.layout:
                 mine[2] = layout
                 mine[3] = not apply(now, layout)
+            else:
+                mine[3] = False
         return busy
 
 
@@ -493,21 +497,26 @@ def watch(target, server_pid):
 
 def ensure(target):
     """Start the watcher when nothing else keeps the split: the switch on, the adaptive layout off, none running. One with
-    older code ends by itself once WATCH_CODE changes."""
+    older code ends by itself once WATCH_CODE changes. False when it did not, so no new one could start."""
     import fleet_desk_layout as dl
     if not load()[0]:
-        return
+        return True
     install_hooks()
     if dl.option(target, dl.ENABLED) == "1":
-        return
+        return True
     code = dl.watch_code()
     if dl.option(target, WATCH_CODE) != code:
         tm("set-option", "-t", target, WATCH_CODE, code)
         end = time.monotonic() + 5
-        while running() and time.monotonic() < end:
+        while running():
+            if time.monotonic() > end:
+                tm("set-option", "-u", "-t", target, WATCH_CODE)  # the next ensure tries again
+                note("divider: the old watcher did not end")
+                return False
             time.sleep(.05)
     if not running():
         dl.start_script(target, os.path.abspath(__file__), "watch")
+    return True
 
 
 def restart(target):
@@ -518,8 +527,7 @@ def restart(target):
         if time.monotonic() > end:
             return False
         time.sleep(.05)
-    ensure(target)
-    return True
+    return ensure(target)
 
 
 def running():

@@ -171,7 +171,7 @@ def plan(width, height, desks, requested, left_pane=None, ratios=None):
             least = [POPUP_HEIGHT, POPUP_HEIGHT]
             popup = POPUP_HEIGHT + 1 if BROWSER_JOBS in requested else 0
             auth_height = divider.share(height - 1 - popup, ratios[divider.COLUMN], least)[0]
-            if popup and height - auth_height - 1 < 2 * popup - 1:  # the browser pane waits: AUTH and ROUTE have it all
+            if popup and (height - 1 - popup < 2 * POPUP_HEIGHT or height - auth_height - 1 < 2 * popup - 1):  # the browser pane waits: AUTH and ROUTE have it all
                 auth_height = divider.share(height - 1, ratios[divider.COLUMN], least)[0]
         left_top = auth_height + 1 if auth_height else 0
         left_bottom = height
@@ -1079,7 +1079,7 @@ def deska_event(target, tracker):
     if now.tree is None:
         return None, None
     event = tracker.step(now)
-    if event == "human":
+    if event == "human" and now.width > MIN_WIDTH + MIN_ROUTE_WIDTH:  # narrower, plan() does not go by the ratio
         names = {pane: name for name, pane in desks.items()}
         known, _ = burn_panes(target)
         if known:
@@ -1102,8 +1102,8 @@ def divider_cli(target, verb, adaptive):
         divider.remove_hooks()
     elif verb == "reset":
         divider.save(on, dict(divider.HALF))
-    if verb != "off":
-        divider.ensure(target)
+    if verb != "off" and not divider.ensure(target):
+        raise ValueError("the old divider watcher did not end; run this again")
     if adaptive:
         ensure_watcher(target)
         if verb != "ensure" and reconcile(target, "refresh", None) == "zoomed":

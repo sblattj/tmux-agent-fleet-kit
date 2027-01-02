@@ -2927,12 +2927,13 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   options `@fleet-divider-human` (a mouse drag, or a resize key: no `-t`, the client in the prefix
   table), `@fleet-divider-other` and `@fleet-divider-resized`; `@fleet-divider-drag` is the layout a drag began with. They are set when missing or changed (`@fleet-divider-hooks`), never
   again after that, since each `set-hook` adds to the info pane's tamper mark. A layout change is the human's only when the
-  human count went up, and then until a pane comes or goes, someone else sets a layout or 30 seconds pass without a move. The
+  human count went up, and then until a pane comes or goes, someone else sets a layout or 10 seconds pass without a move. The
   kit's own layouts carry a mark (`@fleet-divider-own`) and end no drag; each is refused by tmux when a person moved a
   divider since the watcher looked. Nothing acts in a hook: the adaptive layout's watcher restores
   deskA and the other desk windows, and with that layout off `fleet_desk_divider.py watch` does (lock
   `desk-divider.watch.lock`). Both wait for the size to stay put for 0.1 s (at most 2 s), then set one layout; zoomed
-  windows and ones with `@fleet-wake-room` (the wake box and the account dialog set it, believed for 120 s) are left alone. `enable` replaces a layout watcher that runs older code
+  windows and ones with `@fleet-wake-room` (the wake box and the account dialog set it, believed for 120 s) are left alone,
+  but deskA under the adaptive layout goes only by the layout lock, which the wake box holds. `enable` replaces a layout watcher that runs older code
   (`@fleet-desk-layout-watch-code`), the other one ends by itself when `@fleet-divider-watch-code` changes; no desk restarts.
   `fleet watchers restart` replaces whichever runs. An update that leaves the adaptive layout off runs `divider ensure`.
 - Requests are tmux session options, cleared by `disable`. A requested pane shows once its desk is live and there is room; the

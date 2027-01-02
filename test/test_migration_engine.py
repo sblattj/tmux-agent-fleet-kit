@@ -120,6 +120,9 @@ class Case(unittest.TestCase):
         return module
 
 
+KEEP_DIVIDER = ("desks", "layout", "divider", "ensure")  # with the layout off the divider has its own watcher (#1233)
+
+
 class LayoutGuard(Case):
     """#446: the layout step at the end of an update writes to tmux. It must reach only this fleet's own session."""
 
@@ -196,7 +199,7 @@ class LayoutGuard(Case):
             with self.subTest(value=value):
                 ctx = self.own_session(value)
                 asked, said = self.layout(ctx, False, (0, "", ""))
-                self.assertEqual(asked, [])
+                self.assertEqual(asked, [KEEP_DIVIDER])
                 self.assertIn("adaptive desk layout left off", said)
                 asked, said = self.layout(ctx, True, (0, "", ""))  # the 1.0 move turns it on regardless
                 self.assertEqual(asked, [("desks", "layout", "enable")])
@@ -213,8 +216,13 @@ class LayoutGuard(Case):
         self.assertEqual((asked, pending.exists()), ([("desks", "layout", "enable")], False))
         self.assertIn("adaptive desk layout on", said)
         asked, said = self.layout(ctx, False, (0, "", ""))  # once it worked, a 0 is the human's again
-        self.assertEqual(asked, [])
+        self.assertEqual(asked, [KEEP_DIVIDER])
         self.assertIn("left off", said)
+
+    def test_a_divider_watcher_that_does_not_start_only_warns(self):
+        asked, said = self.layout(self.own_session("0"), False, (1, "", "FAIL desk layout: no room"))
+        self.assertEqual(asked, [KEEP_DIVIDER])
+        self.assertIn("WARN migration: the divider between desks is not kept over a resize (FAIL desk layout: no room)", said)
 
     def test_a_rollback_turns_the_layout_off_again(self):
         ctx = self.own_session("1")
@@ -254,7 +262,7 @@ class LayoutGuard(Case):
         self.assertFalse(pending.exists())
         subprocess.run(["tmux", "set-option", "-t", "fleet:", "@fleet-desk-layout", "0"], check=True, timeout=10)
         asked, said = self.layout(ctx, False, (0, "", ""))
-        self.assertEqual(asked, [])
+        self.assertEqual(asked, [KEEP_DIVIDER])
         self.assertIn("adaptive desk layout left off", said)
 
     def test_a_timeout_or_a_stop_only_warns_in_plain_words(self):
