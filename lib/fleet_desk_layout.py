@@ -1103,7 +1103,8 @@ def divider_cli(target, verb, adaptive):
     elif verb == "reset":
         divider.save(on, {**{pair: [1, 1] for pair in ratios}, **divider.HALF})
     if verb != "off" and not divider.ensure(target):
-        raise ValueError("the choice is saved, but the old divider watcher did not end; run this again")
+        raise ValueError(("" if verb == "ensure" else "the choice is saved, but ") +
+                         "the old divider watcher did not end; run this again")
     if adaptive:
         ensure_watcher(target)
         if verb != "ensure" and reconcile(target, "refresh", None) == "zoomed":

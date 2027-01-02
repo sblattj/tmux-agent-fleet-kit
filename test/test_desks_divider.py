@@ -793,7 +793,7 @@ class Plain(Base):
             tm("set-option", "-t", self.target, dv.WATCH_CODE, "other code")
             got = subprocess.run([sys.executable, LIB + "/fleet_desk_layout.py", "divider", "ensure"],
                                  capture_output=True, text=True, timeout=60)
-            self.assertEqual((1, "FAIL desk layout: the choice is saved, but the old divider watcher did not end; run this again\n"),
+            self.assertEqual((1, "FAIL desk layout: the old divider watcher did not end; run this again\n"),
                              (got.returncode, got.stderr))
         finally:
             os.kill(old[0], signal.SIGCONT)
