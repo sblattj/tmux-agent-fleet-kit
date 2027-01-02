@@ -691,7 +691,7 @@ def admit_parallel(jobs):
         os.environ["FLEET_RUN_ALL_WRAPPER"] = str(os.getpid())
         os.execv(sys.executable, [sys.executable, slot, "run", "--note", "parallel run_all", "--",
                                   sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
-    if str(record.get("holder")).startswith("release-gate:") or os.environ.get("FLEET_TEST_SLOT_OTHER_LEG"):
+    if os.environ.get("TAFK_GATE_REPO"):
         os.environ.setdefault("FLEET_TEST_BOX_CHECK", "off")  # a gate older than the check runs this file and doesn't say so
     jobs = min(jobs, record["jobs"])
     share = os.environ.get("FLEET_TEST_SLOT_JOBS", "")

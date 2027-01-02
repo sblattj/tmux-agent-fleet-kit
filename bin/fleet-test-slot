@@ -48,7 +48,7 @@ run-many  runs the commands in FILE (- is stdin) side by side inside one slot (t
         wider than it was waits 2 s, so the box is read with the last one in it. Each gets its share of the slot as FLEET_TEST_SLOT_JOBS, no
         stdin, its own process group, a log in DIR, --timeout seconds (default 1800) and one line with its verdict:
         PASS, FAIL or TIMEOUT. A stop (TERM, INT or HUP), a timeout and a command's end send TERM to that command's
-        group, then KILL after --grace seconds (default 25), and touch nothing else. A HUP ignored at the start (nohup) stays ignored. The same --out DIR again skips the commands that finished there and
+        group, then KILL after --grace seconds (default 25; at most 5 at a command's own end), and touch nothing else. A HUP ignored at the start (nohup) stays ignored. The same --out DIR again skips the commands that finished there and
         still counts their verdicts; --failed-too runs the failed and timed-out ones again. Exit 0 when every command
         passed, 1 when one did not, 2 for a bad list, 3 BUSY, 128+signal after a stop.
 
@@ -122,7 +122,8 @@ def cores():
 
 
 def avail_mem_gb():
-    """Available memory in GB (Linux MemAvailable; macOS free pages and file cache), or None."""
+    """Available memory in GB (Linux MemAvailable; macOS free pages and file cache), or None. With the box check off
+    macOS counts what it did before the check, so the number of slots is the old one too."""
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -136,10 +137,11 @@ def avail_mem_gb():
         return None
     page = re.search(r"page size of (\d+) bytes", out)
     # "File-backed pages" holds the speculative ones too. Inactive pages are no measure: many are a program's own memory.
-    free, cache = (re.search(key + r":\s+(\d+)", out) for key in ("Pages free", "File-backed pages"))
-    if not (page and free and cache):
+    keys = ("Pages free", "Pages inactive", "Pages speculative") if check_off() else ("Pages free", "File-backed pages")
+    found = [re.search(key + r":\s+(\d+)", out) for key in keys]
+    if not (page and all(found)):
         return None
-    return (int(free.group(1)) + int(cache.group(1))) * int(page.group(1)) / (1024 ** 3)
+    return sum(int(m.group(1)) for m in found) * int(page.group(1)) / (1024 ** 3)
 
 
 def total_mem_gb():
@@ -152,10 +154,21 @@ def total_mem_gb():
 TOLD = set()
 
 
+def tell(text, err=False):
+    """print, and when nobody reads the output any more go on without it: run-many's logs and results.json have it all."""
+    f = sys.stderr if err else sys.stdout
+    try:
+        print(text, file=f, flush=True)
+    except BrokenPipeError:
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, f.fileno())
+        os.close(null)
+
+
 def tell_once(text):
     if text not in TOLD:
         TOLD.add(text)
-        print(f"test-slot: {text}", file=sys.stderr, flush=True)
+        tell(f"test-slot: {text}", err=True)
 
 
 def number(x):
@@ -234,22 +247,22 @@ def load_text(load, most):
     return f"load {load:.1f}, the limit is {most:g}" if load >= most else ""
 
 
-def box_full(fresh=0.0):
+def box_full(fresh=0.0, b=None):
     """-> why nothing new should start on this box now, "" when there is room. fresh is load the caller has started and
     the one-minute average does not show yet. Never call it under the mutex: a slow vm_stat would hold up every other
-    caller."""
-    b = box()
+    caller. b is a reading in hand."""
+    b = b or box()
     load = b["load"]
     if fresh and b.get("load1") is not None and b["max_load"]:
         load = load_text(b["load1"] + fresh, b["max_load"])
     return "; ".join(x for x in (b["memory"], load) if x)
 
 
-def slot_gap(n, held):
+def slot_gap(held):
     """-> seconds until the next slot may be given: START_GAP after the last one still held, else 0."""
     if check_off():
         return 0.0
-    ages = [now() - float(r.get("started") or 0) for k, r in held.items() if k <= n and not stale_reason(r)]
+    ages = [now() - float(r.get("started") or 0) for r in held.values() if not stale_reason(r)]
     return max([START_GAP - a for a in ages if 0 <= a < START_GAP], default=0.0)
 
 
@@ -456,11 +469,12 @@ def check_pause(d):
         sys.exit("test-slot: the fleet is paused. Retry after fleet resume.")
 
 
-def try_take(d, n, holder, pid, ttl, note, ticket=None, full=""):
+def try_take(d, n, holder, pid, ttl, note, ticket=None, b=None):
     """-> (k, rec) for the slot taken (or already held by holder), or (None, holders) when all n are held or go to the
-    waiters ahead: every live one, or with a ticket (this process waits) those before it. full (box_full's answer), or
+    waiters ahead: every live one, or with a ticket (this process waits) those before it. A full box (b is box()'s reading), or
     a slot given under START_GAP ago, gives no new slot; one the holder has already stays its own."""
-    b = box()  # before the mutex: a slow vm_stat would hold up every other caller
+    b = b or box()  # before the mutex: a slow vm_stat would hold up every other caller
+    full = box_full(b=b)
     with mutex(d):
         # Admission and the pause scanner use the same mutex. An existing waiter keeps its place.
         if ticket is None or ticket.seq is None:
@@ -474,7 +488,7 @@ def try_take(d, n, holder, pid, ttl, note, ticket=None, full=""):
         queue = waiters(d, prune=True)
         mine = ticket.seq if ticket else None
         k = open_slot(held, n, [w for seq, w in queue if (mine is None or seq < mine) and not box_blocks(w, b)])
-        if k is not None and not full and not slot_gap(n, held):
+        if k is not None and not full and not slot_gap(held):
             new = record(holder, pid, ttl, note, jobs_for(n))
             write(slot_path(d, k), new)
             if ticket:
@@ -483,7 +497,7 @@ def try_take(d, n, holder, pid, ttl, note, ticket=None, full=""):
         if ticket:
             ticket.keep(queue, n, holder, note, None if b["off"] else dict(
                 min_free_gb=b["min_free_gb"], max_load=b["max_load"], full=full))
-        return None, {k: r for k, r in held.items() if k <= n}
+        return None, held
 
 
 def try_lock(d, name, holder, pid, ttl, note):
@@ -545,7 +559,7 @@ def wait_loop(attempt, wait, what, more=lambda: 0.0):
             return ok, x
         kind, text = what() if callable(what) else ("", what)
         if kind not in said:
-            print(f"test-slot: waiting for {text} (up to {int(wait)}s)", file=sys.stderr, flush=True)
+            tell(f"test-slot: waiting for {text} (up to {int(wait)}s)", err=True)
             said.add(kind)
         time.sleep(0.5)
 
@@ -590,6 +604,12 @@ def inherited_slot(d, holder):
     return None, None
 
 
+def share_of(rec):
+    """-> the jobs a slot we are in leaves us, or None: an outer run-many passes on less than all of them."""
+    env = os.environ.get("FLEET_TEST_SLOT_JOBS", "")
+    return min([int(x) for x in (rec.get("jobs") or 0, env if env.isdigit() else 0) if int(x) > 0], default=None)
+
+
 def take_slot(a, pid, cancelled=None):
     """-> (ok, n, k, x, why): x is the slot's record, or when none came the held ones, and why what stood in the way."""
     d = state_dir()
@@ -600,8 +620,9 @@ def take_slot(a, pid, cancelled=None):
         def attempt():
             if cancelled:
                 return True, (None, None)
-            last["full"] = box_full()
-            k, x = try_take(d, n, a.holder, pid, a.ttl, a.note, ticket if a.wait > 0 else None, last["full"])
+            b = box()
+            last["full"] = box_full(b=b)
+            k, x = try_take(d, n, a.holder, pid, a.ttl, a.note, ticket if a.wait > 0 else None, b)
             last["held"] = x
             return k is not None, (k, x)
 
@@ -611,19 +632,19 @@ def take_slot(a, pid, cancelled=None):
 
 
 def slot_open(n, held):
-    return sum(1 for r in held.values() if not stale_reason(r)) < n
+    return sum(1 for k, r in held.items() if k <= n and not stale_reason(r)) < n
 
 
 def gap_time(n, held, full=""):
     """-> seconds to wait on when the time is up: the gap between two slots is no BUSY, also for a caller that does not wait."""
-    return START_GAP * n if not full and slot_open(n, held) and slot_gap(n, held) else 0.0
+    return START_GAP * (n + 1) if not full and slot_open(n, held) and slot_gap(held) else 0.0
 
 
 def waits_for(n, held, full=""):
     """-> (kind, text) for the waiting line: the box only when a slot is free, else a full box would hide who holds them."""
     if full and slot_open(n, held):
         return "box", f"room on this box: {full}"
-    if slot_open(n, held) and slot_gap(n, held):
+    if slot_open(n, held) and slot_gap(held):
         return "gap", f"{START_GAP:g} s between two slots"
     return "slot", f"one of {n} test slots"
 
@@ -640,7 +661,8 @@ def cmd_take(a):
     if not ok:
         print(f"BUSY: {why}")
         for kk, rec in sorted(x.items()):
-            print(f"  slot {kk}: {describe(rec)}")
+            if kk <= n:
+                print(f"  slot {kk}: {describe(rec)}")
         with mutex(state_dir()):
             queue = waiters(state_dir())
         for i, (_, rec) in enumerate(queue, 1):
@@ -729,10 +751,7 @@ def enter_slot(a, env, seen):
     whether the caller has to free it)."""
     k, x = inherited_slot(state_dir(), a.holder)
     if k is not None:  # issue #861: run inside a slot we hold already: reuse it, and leave it for its owner to free
-        share = env.get("FLEET_TEST_SLOT_JOBS", "")  # an outer run-many passes on less than all of the slot
-        share = [int(share)] if share.isdigit() and int(share) else []
-        jobs = min([int(x["jobs"])] + share) if x.get("jobs") else share[0] if share else jobs_for(slot_count(a.slots))
-        env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(jobs))
+        env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(share_of(x) or jobs_for(slot_count(a.slots))))
         tell(f"test-slot: SLOT {k} holder={x.get('holder')} jobs={env['FLEET_TEST_SLOT_JOBS']} (inherited)")
         return None, False
     ok, n, k, x, why = take_slot(a, os.getpid(), seen)
@@ -917,7 +936,7 @@ class Job:
         """TERM to the command's own group; poll sends KILL after grace."""
         if self.p is None:  # it never started
             return
-        if verdict and self.rc is None:
+        if verdict and self.p.poll() is None:  # one that ended while we looked elsewhere keeps its own
             self.verdict = verdict
         if self.kill_at is None:
             self.signal(signal.SIGTERM)
@@ -939,6 +958,8 @@ class Job:
             self.end(min(grace, 5))  # what the command left running in its group
         if self.kill_at is not None and now >= self.kill_at:
             if self.killed and now >= self.kill_at + 3:
+                if self.rc is None and now >= self.kill_at + 30:  # not even KILL ends it: it hangs in the kernel
+                    self.rc, self.secs, self.verdict = -signal.SIGKILL, now - self.t0, self.verdict or "FAIL"
                 return self.rc is not None
             self.signal(signal.SIGKILL)
             self.killed = True
@@ -970,16 +991,6 @@ def cmd_run_many(a):
         return 2
     finally:
         os.close(lock)
-
-
-def tell(text):
-    """print, and when nobody reads the output any more go on without it: run-many's logs and results.json have it all."""
-    try:
-        print(text, flush=True)
-    except BrokenPipeError:
-        null = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(null, sys.stdout.fileno())
-        os.close(null)
 
 
 def run_list(a, jobs, out):

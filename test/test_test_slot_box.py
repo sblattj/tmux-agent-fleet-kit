@@ -194,6 +194,22 @@ class BoxCheck(Case):
         self.assertGreaterEqual(started[1] - started[0], 2)
         self.assertLess(time.monotonic() - t0, 30)
 
+    def test_the_gap_counts_a_slot_above_the_callers_number_too(self):
+        d, me = os.path.join(self.state, "test-slots"), str(os.getpid())
+        os.makedirs(d)
+        Path(d, "slot-2.json").write_text(json.dumps({"holder": "a", "pid": os.getpid(), "started": time.time(), "ttl": 600}))
+        p = self.slot("take", "--holder", "b", "--pid", me, "--slots", "1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        held = self.held()
+        self.assertGreaterEqual(held["1"]["started"] - held["2"]["started"], 2)
+
+    def test_one_try_goes_by_one_reading(self):
+        slot = load_slot()
+        with mock.patch.dict(os.environ, self.env(), clear=True), mock.patch.object(slot, "box") as later:
+            full = {"off": False, "free_gb": 5, "load1": 3, "min_free_gb": 20.5, "max_load": 36, "memory": "5 GB free", "load": ""}
+            later.return_value = dict(full, free_gb=60, memory="")
+            self.assertEqual(slot.try_take(slot.state_dir(), 1, "a", None, 60, "", None, full), (None, {}))
+
     def test_waiters_keep_their_order_on_a_full_box(self):
         self.box(NO_MEMORY)
         order = os.path.join(self.tmp, "order")
@@ -226,18 +242,23 @@ class BoxCheck(Case):
         self.assertEqual(p.wait(timeout=60), 0, out())
 
     def test_nohup_stays_nohup(self):
-        for argv in (["run", "--", "sleep", "2"], ["run-many", "--out", os.path.join(self.tmp, "nohup"), "-"]):
+        go = os.path.join(self.tmp, "go")
+        wait = f"until [ -e {go} ]; do sleep 0.05; done"
+        for argv in (["run", "--", "sh", "-c", wait], ["run-many", "--out", os.path.join(self.tmp, "nohup"), "-"]):
             with self.subTest(argv[0]):
                 p = subprocess.Popen(["sh", "-c", 'trap "" HUP; exec "$@"', "sh", sys.executable, SLOT, *argv], env=self.env(),
                                      cwd=self.tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 self.addCleanup(p.wait)
-                p.stdin.write("sleep 2\n")
+                p.stdin.write(f"sh -c '{wait}'\n")
                 p.stdin.close()
                 self.assertTrue(wait_for(self.held))
                 p.send_signal(signal.SIGHUP)
+                time.sleep(1)
+                Path(go).touch()
                 said = p.stdout.read()
                 p.stdout.close()
                 self.assertEqual(p.wait(timeout=30), 0, said)
+                os.remove(go)
 
     def test_status_shows_the_box(self):
         self.box(NO_MEMORY)
@@ -258,6 +279,8 @@ class BoxCheck(Case):
             return real(path, *a, **k)
         with mock.patch.object(slot, "open", no_proc, create=True), mock.patch.object(slot.subprocess, "run", return_value=done):
             self.assertEqual(slot.avail_mem_gb(), 3.0)
+            with mock.patch.dict(os.environ, FLEET_TEST_BOX_CHECK="off"):  # as before: free, inactive and speculative
+                self.assertAlmostEqual(slot.avail_mem_gb(), (65536 + 800000 + 1000) * 16384 / 1024 ** 3)
             done.stdout = "Pages free: 1."
             self.assertIsNone(slot.avail_mem_gb())
 
@@ -315,8 +338,7 @@ class RunAll(Case):
                 self.assertEqual(self.run_all.admit_parallel(8), 4)
                 return os.environ.get("FLEET_TEST_BOX_CHECK")
         self.assertIsNone(check("lane"))
-        self.assertEqual(check("release-gate:0123456789ab"), "off")
-        self.assertEqual(check("lane", FLEET_TEST_SLOT_OTHER_LEG="8"), "off")
+        self.assertEqual(check("lane", TAFK_GATE_REPO="/repo"), "off", "every gate says this to each of its legs")
         self.assertEqual(check("lane", CI="true"), "off")
         self.assertEqual(check("lane", CI="true", FLEET_TEST_BOX_CHECK="on"), "on")
 
@@ -414,7 +436,10 @@ echo "GATE-LEG LEG PASS $1 1s"
         out = io.StringIO()
         with mock.patch.dict(os.environ, self.env(FLEET_TEST_SLOTS="2"), clear=True), contextlib.redirect_stdout(out):
             _, k, took = gate.take_gate_slot("0123456789abcdef", 0, [])
-        self.assertEqual((k, took), (2, True), out.getvalue())
+            self.assertEqual((k, took), (2, True), out.getvalue())
+            os.environ.update(FLEET_TEST_SLOT="1", FLEET_TEST_SLOT_JOBS="1", FLEET_NAME="a")  # in a's slot, with part of its share
+            _, k, took = gate.take_gate_slot("0123456789abcdef", 0, [])
+            self.assertEqual((k, took, os.environ["FLEET_TEST_SLOT_JOBS"]), (1, False, "1"), out.getvalue())
 
     def test_a_gate_that_gets_no_room_says_so(self):
         self.box(NO_MEMORY)
@@ -542,10 +567,11 @@ os.remove(os.path.join(up, "on-" + me))
         self.assertLess(at[3] - at[0], 1.9)
         self.assertGreater(at[4] - at[3], 1.9)
         self.assertGreater(at[5] - at[4], 1.9)
-        t0 = time.time()
         self.go(self.live()[0])
         self.assertTrue(wait_for(lambda: len(self.started()) == 7), out())
-        self.assertLess(time.time() - t0, 1.5, "one that takes a finished one's place waits for nothing")
+        t0 = os.path.getmtime(next(Path(self.out).glob("results.json")))  # written when the first one ended
+        self.assertLess(max(x.stat().st_mtime for x in Path(self.out).glob("*.log")) - t0, 1.5,
+                        "one that takes a finished one's place waits for nothing")
         self.go()
         self.assertEqual(p.wait(timeout=30), 0, out())
 
@@ -605,7 +631,7 @@ os.remove(os.path.join(up, "on-" + me))
         self.addCleanup(bystander.wait)
         self.addCleanup(bystander.kill)
         pids = os.path.join(self.tmp, "pids")
-        stubborn = f"sh -c 'trap \"\" TERM; (trap \"\" TERM; echo $(exec sh -c \"echo \\$PPID\") >> {pids}; while :; do sleep 0.1; done) & echo $$ >> {pids}; while :; do sleep 0.1; done'"
+        stubborn = f"sh -c 'trap \"\" TERM; (trap \"\" TERM; echo $(exec sh -c \"echo \\$PPID\") >> {pids}; while [ -e {pids} ]; do sleep 0.1; done) & echo $$ >> {pids}; while [ -e {pids} ]; do sleep 0.1; done'"
         left = f"sh -c 'sleep 300 & echo $! >> {pids}'"
         p = self.finish("--timeout", "2", "--grace", "1", "-j", "3", self.list(stubborn, left, "sh -c 'sleep 3; true'", "true"))
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
@@ -657,6 +683,35 @@ os.remove(os.path.join(up, "on-" + me))
         job.end(1, "STOPPED")
         self.assertEqual((job.poll(1), job.rc, job.verdict), (True, 127, "FAIL"))
 
+    def test_one_that_ended_in_time_keeps_its_verdict(self):
+        slot = load_slot()
+        for verdict in ("TIMEOUT", "STOPPED"):
+            job = slot.Job(1, ["true"], 1)
+            job.start(self.tmp, self.env())
+            os.waitid(os.P_PID, job.p.pid, os.WEXITED | os.WNOWAIT)  # over, and run-many hasn't looked yet
+            job.end(1, verdict)
+            self.assertTrue(wait_for(lambda: job.poll(1)))
+            self.assertEqual((job.rc, job.verdict), (0, "PASS"))
+
+    def test_one_that_even_kill_does_not_end_is_given_up(self):
+        slot = load_slot()
+        job = slot.Job(1, ["x"], 1)
+        job.t0, job.p = time.monotonic() - 99, mock.Mock(pid=1, poll=lambda: None)
+        with mock.patch.object(slot.os, "killpg"):
+            job.end(0, "TIMEOUT")
+            self.assertFalse(job.poll(0))
+            job.kill_at -= 31
+            self.assertTrue(job.poll(0))
+        self.assertEqual((job.rc, job.verdict), (-9, "TIMEOUT"))
+
+    def test_a_closed_error_output_ends_nothing(self):
+        code = f"import runpy; say = runpy.run_path({SLOT!r})['tell_once']; say('one'); say('two'); print('went on')"
+        r, w = os.pipe()
+        os.close(r)
+        p = subprocess.run([sys.executable, "-c", code], env=self.env(), stdout=subprocess.PIPE, stderr=w, text=True)
+        os.close(w)
+        self.assertEqual((p.returncode, p.stdout), (0, "went on\n"))
+
     def test_a_closed_output_ends_nothing(self):
         argv, env = self.many("-j", "1", self.list("true", "true", "sh -c 'exit 3'"))
         p = subprocess.Popen([sys.executable, SLOT, *argv], env=self.env(**env), cwd=self.tmp, stdin=subprocess.DEVNULL,
@@ -670,10 +725,12 @@ os.remove(os.path.join(up, "on-" + me))
 
     def test_a_run_many_inside_another_leaves_nothing_behind(self):
         pids = os.path.join(self.tmp, "pids")
-        Path(self.tmp, "inner").write_text(f"sh -c 'trap \"\" TERM; echo $$ >> {pids}; while :; do sleep 0.1; done'\n")
+        Path(self.tmp, "inner").write_text(f"sh -c 'trap \"\" TERM; echo $$ >> {pids}; while [ -e {pids} ]; do sleep 0.1; done'\n")
         inner = f"{sys.executable} {SLOT} run-many --holder me --grace 4 --out {self.tmp}/in {self.tmp}/inner"
-        p = self.finish("--timeout", "3", "--grace", "4", self.list(inner))
-        self.assertIn("TIMEOUT line 1", p.stdout, p.stderr)
+        p, out = self.begin("outer", "--grace", "4", self.list(inner))
+        self.assertTrue(wait_for(lambda: os.path.exists(pids) and Path(pids).read_text().strip()), out())
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=60), 143, out())
         got = Path(pids).read_text().split()
         self.assertEqual((len(got), [x for x in got if alive(x)]), (1, []))
 

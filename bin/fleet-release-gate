@@ -272,10 +272,11 @@ def take_gate_slot(sha, timeout, stop):
         end, said, full = time.monotonic() + timeout, set(), ""
         with lib.Ticket(d) as ticket:  # issue #885: its place among the box's waiters, first come, first served
             while not stop:
-                full = lib.box_full()  # issue #1232: a gate that has no slot yet waits for room like any run
+                b = lib.box()
+                full = lib.box_full(b=b)  # issue #1232: a gate that has no slot yet waits for room like any run
                 # ttl covers the slot wait and the legs' own --timeout; the gate's pid frees it sooner if the gate dies
                 k, rec = lib.try_take(d, n, holder, os.getpid(), 2 * timeout + 600, "fleet release-gate run",
-                                      ticket if timeout > 0 else None, full)
+                                      ticket if timeout > 0 else None, b)
                 if k is not None or time.monotonic() >= end + lib.gap_time(n, rec, full):
                     break
                 kind, text = lib.waits_for(n, rec, full)
@@ -293,7 +294,7 @@ def take_gate_slot(sha, timeout, stop):
         print(f"test-slot: SLOT {k} holder={rec.get('holder')} jobs={rec.get('jobs')} (inherited)", flush=True)
     os.environ["FLEET_TEST_SLOT"] = str(k)
     if rec.get("jobs"):
-        os.environ["FLEET_TEST_SLOT_JOBS"] = str(rec["jobs"])
+        os.environ["FLEET_TEST_SLOT_JOBS"] = str(rec["jobs"] if took else lib.share_of(rec))
     return lib, k, took
 
 
