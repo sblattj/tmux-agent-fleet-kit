@@ -157,9 +157,11 @@ TOLD = set()
 def tell(text, err=False):
     """print, and when nobody reads the output any more go on without it: run-many's logs and results.json have it all."""
     f = sys.stderr if err else sys.stdout
+    if f is None:  # closed before we started
+        return
     try:
         print(text, file=f, flush=True)
-    except BrokenPipeError:
+    except OSError:  # a closed pipe, or a terminal that is gone
         null = os.open(os.devnull, os.O_WRONLY)
         os.dup2(null, f.fileno())
         os.close(null)
@@ -758,7 +760,7 @@ def enter_slot(a, env, seen):
     if k is None and seen:
         return 128 + seen[0], False
     if not ok:
-        print(f"test-slot {a.cmd_name}: BUSY: {why} after {int(a.wait)}s", flush=True)
+        tell(f"test-slot {a.cmd_name}: BUSY: {why} after {int(a.wait)}s")
         return 3, False
     env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs", jobs_for(n))))
     tell(f"test-slot: SLOT {k}/{n} holder={a.holder} jobs={env['FLEET_TEST_SLOT_JOBS']}")
@@ -799,7 +801,7 @@ def cmd_run(a):
 
             ok, name = wait_loop(any_free, a.wait, "one of " + ", ".join(pool))
             if not ok:
-                print(f"test-slot run: BUSY: every lock of {', '.join(pool)} held after {int(a.wait)}s", flush=True)
+                tell(f"test-slot run: BUSY: every lock of {', '.join(pool)} held after {int(a.wait)}s")
                 return 3
             got_locks.append(name)
             env["FLEET_TEST_LOCK_ANY"] = name
@@ -809,7 +811,7 @@ def cmd_run(a):
                 return 128 + seen[0]
             ok, rec = lock_one(d, name, a, me)
             if not ok:
-                print(f"test-slot run: BUSY: lock {name} held by {describe(rec)} after {int(a.wait)}s", flush=True)
+                tell(f"test-slot run: BUSY: lock {name} held by {describe(rec)} after {int(a.wait)}s")
                 return 3
             got_locks.append(name)
             print(f"test-slot: LOCK {name} holder={a.holder}", flush=True)
@@ -885,10 +887,12 @@ def split_command(line):
 def read_list(path):
     """-> [(line number, words)]. Exits 2 on a bad line, before anything has started."""
     try:
+        if path == "-" and sys.stdin is None:
+            raise OSError("standard input is closed")
         with contextlib.nullcontext(sys.stdin.buffer) if path == "-" else open(path, "rb") as f:
             text = f.read().decode("utf-8", "surrogateescape")
     except OSError as e:
-        print(f"test-slot run-many: cannot read {path}: {e.strerror or e}", flush=True)
+        tell(f"test-slot run-many: cannot read {path}: {e.strerror or e}")
         sys.exit(2)
     out, bad = [], []
     for i, line in enumerate(text.split("\n"), 1):
@@ -901,7 +905,7 @@ def read_list(path):
     if not out and not bad:
         bad = ["test-slot run-many: the list holds no command"]
     if bad:
-        print("\n".join(bad), flush=True)
+        tell("\n".join(bad))
         sys.exit(2)
     return out
 
@@ -936,7 +940,8 @@ class Job:
         """TERM to the command's own group; poll sends KILL after grace."""
         if self.p is None:  # it never started
             return
-        if verdict and self.p.poll() is None:  # one that ended while we looked elsewhere keeps its own
+        # one that ended while we looked elsewhere keeps its own, and one over its limit stays TIMEOUT when a stop comes
+        if verdict and self.verdict is None and self.p.poll() is None:
             self.verdict = verdict
         if self.kill_at is None:
             self.signal(signal.SIGTERM)
@@ -967,10 +972,16 @@ class Job:
 
 
 def cmd_run_many(a):
-    if a.j < 1 or a.timeout <= 0 or a.grace < 0:
-        print("test-slot run-many: -j and --timeout must be above 0, --grace 0 or more", flush=True)
+    for fd in range(3):  # one closed before we started would go to a file we open, such as a log
+        try:
+            os.fstat(fd)
+        except OSError:
+            os.open(os.devnull, os.O_RDWR)
+    if a.j < 1 or not number(a.timeout) or number(a.grace) is None:  # number refuses nan, which no time ever reaches
+        tell("test-slot run-many: -j and --timeout must be above 0, --grace 0 or more")
         return 2
-    sys.stdout.reconfigure(errors="backslashreplace")
+    if sys.stdout:
+        sys.stdout.reconfigure(errors="backslashreplace")
     jobs, count = [], {}
     for line, words in read_list(a.file):
         nth = count[tuple(words)] = count.get(tuple(words), 0) + 1
@@ -981,13 +992,13 @@ def cmd_run_many(a):
         os.makedirs(out, mode=0o700, exist_ok=True)
         lock = os.open(os.path.join(out, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as e:
-        print(f"test-slot run-many: cannot use {a.out or 'a new folder'}: {e.strerror or e}", flush=True)
+        tell(f"test-slot run-many: cannot use {a.out or 'a new folder'}: {e.strerror or e}")
         return 2
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return run_list(a, jobs, out)
     except BlockingIOError:
-        print(f"test-slot run-many: another run-many works in {out}", flush=True)
+        tell(f"test-slot run-many: another run-many works in {out}")
         return 2
     finally:
         os.close(lock)
@@ -998,7 +1009,7 @@ def run_list(a, jobs, out):
     done = read(results)
     if done is not None and not all(isinstance(r, dict) and {"rc", "secs", "log"} <= set(r)
                                     and r.get("verdict") in ("PASS", "FAIL", "TIMEOUT") for r in done.values()) or done == {}:
-        print(f"test-slot run-many: {results} is damaged: move it away to run everything again", flush=True)
+        tell(f"test-slot run-many: {results} is damaged: move it away to run everything again")
         return 2
     done = done or {}
     old = {j.key: done[j.key] for j in jobs if j.key in done and (done[j.key]["verdict"] == "PASS" or not a.failed_too)}

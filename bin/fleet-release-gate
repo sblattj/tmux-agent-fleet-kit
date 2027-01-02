@@ -290,11 +290,12 @@ def take_gate_slot(sha, timeout, stop):
             return lib, None, False
         took = True
         print(f"test-slot: SLOT {k}/{n} holder={holder} jobs={rec.get('jobs')}", flush=True)
-    else:
-        print(f"test-slot: SLOT {k} holder={rec.get('holder')} jobs={rec.get('jobs')} (inherited)", flush=True)
+    jobs = rec.get("jobs") if took else lib.share_of(rec)
+    if not took:
+        print(f"test-slot: SLOT {k} holder={rec.get('holder')} jobs={jobs} (inherited)", flush=True)
     os.environ["FLEET_TEST_SLOT"] = str(k)
-    if rec.get("jobs"):
-        os.environ["FLEET_TEST_SLOT_JOBS"] = str(rec["jobs"] if took else lib.share_of(rec))
+    if jobs:
+        os.environ["FLEET_TEST_SLOT_JOBS"] = str(jobs)
     return lib, k, took
 
 

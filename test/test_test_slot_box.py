@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import pty
 import shutil
 import signal
 import subprocess
@@ -341,6 +342,18 @@ class RunAll(Case):
         self.assertEqual(check("lane", TAFK_GATE_REPO="/repo"), "off", "every gate says this to each of its legs")
         self.assertEqual(check("lane", CI="true"), "off")
         self.assertEqual(check("lane", CI="true", FLEET_TEST_BOX_CHECK="on"), "on")
+        # with no slot it can verify the runner takes one of its own: off by then, or the gate's leg waits for room
+        for extra, want in (({}, None), ({"TAFK_GATE_REPO": "/repo"}, "off")):
+            said = []
+            api = {"inherited_slot": lambda *_: (None, None), "state_dir": str, "default_holder": str}
+
+            def execv(*_):
+                said.append(os.environ.get("FLEET_TEST_BOX_CHECK"))
+                raise InterruptedError
+            with mock.patch.dict(os.environ, self.env(**extra), clear=True), mock.patch.object(os, "execv", execv), \
+                    mock.patch.object(self.run_all.runpy, "run_path", lambda _: api):
+                self.assertRaises(InterruptedError, self.run_all.admit_parallel, 8)
+            self.assertEqual(said, [want])
 
     def test_a_named_run_goes_on_one_by_one_and_widens_when_memory_comes_back(self):
         root = Path(self.tmp, "kit")
@@ -440,6 +453,7 @@ echo "GATE-LEG LEG PASS $1 1s"
             os.environ.update(FLEET_TEST_SLOT="1", FLEET_TEST_SLOT_JOBS="1", FLEET_NAME="a")  # in a's slot, with part of its share
             _, k, took = gate.take_gate_slot("0123456789abcdef", 0, [])
             self.assertEqual((k, took, os.environ["FLEET_TEST_SLOT_JOBS"]), (1, False, "1"), out.getvalue())
+            self.assertIn("jobs=1 (inherited)", out.getvalue())
 
     def test_a_gate_that_gets_no_room_says_so(self):
         self.box(NO_MEMORY)
@@ -712,16 +726,57 @@ os.remove(os.path.join(up, "on-" + me))
         os.close(w)
         self.assertEqual((p.returncode, p.stdout), (0, "went on\n"))
 
+    def closed(self, kind, *args, slot=True, **extra):
+        """run-many whose output nobody reads: a closed pipe, a terminal that is gone, or closed from the start."""
+        argv, env = self.many(*args, **extra) if slot else (["run-many", "--out", self.out, *args], extra)
+        r, w = pty.openpty() if kind == "terminal" else os.pipe()
+        os.close(r)
+        shut = ["sh", "-c", 'exec "$@" >&-', "sh"] if kind == "start" else []
+        p = subprocess.run([*shut, sys.executable, SLOT, *argv], env=self.env(**env), cwd=self.tmp, stdin=subprocess.DEVNULL,
+                           stdout=w, stderr=subprocess.PIPE, text=True, timeout=60)
+        os.close(w)
+        return p.returncode, p.stderr
+
     def test_a_closed_output_ends_nothing(self):
-        argv, env = self.many("-j", "1", self.list("true", "true", "sh -c 'exit 3'"))
-        p = subprocess.Popen([sys.executable, SLOT, *argv], env=self.env(**env), cwd=self.tmp, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        p.stdout.close()
-        err = p.stderr.read()
-        p.stderr.close()
-        self.assertEqual((p.wait(timeout=30), err), (1, ""))
-        got = json.loads(Path(self.out, "results.json").read_text())
-        self.assertEqual(sorted(r["verdict"] for r in got.values()), ["FAIL", "PASS", "PASS"])
+        for kind in ("pipe", "terminal", "start"):
+            with self.subTest(kind):
+                shutil.rmtree(self.out, True)
+                self.assertEqual(self.closed(kind, "-j", "1", self.list("true", "true", "sh -c 'exit 3'")), (1, ""))
+                got = json.loads(Path(self.out, "results.json").read_text())
+                self.assertEqual(sorted(r["verdict"] for r in got.values()), ["FAIL", "PASS", "PASS"])
+
+    def test_a_closed_output_keeps_the_exit_code(self):
+        self.assertEqual(self.closed("pipe", self.list("echo $HOME")), (2, ""))
+        self.box(NO_MEMORY)
+        for kind in ("pipe", "terminal", "start"):
+            with self.subTest(kind):
+                code, err = self.closed(kind, "--wait", "0", self.list("true"), slot=False)
+                self.assertEqual(code, 3, err)
+                self.assertNotIn("Traceback", err)
+
+    def test_a_list_from_a_closed_input_is_refused(self):
+        argv, env = self.many("-")
+        p = subprocess.run(["sh", "-c", 'exec "$@" <&-', "sh", sys.executable, SLOT, *argv], env=self.env(**env), cwd=self.tmp,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((p.returncode, p.stderr), (2, ""))
+        self.assertIn("standard input is closed", p.stdout)
+
+    def test_a_limit_no_time_reaches_is_refused(self):
+        for limit in ("--timeout", "--grace"):
+            for x in ("nan", "inf", "-1"):
+                with self.subTest(limit=limit, x=x):
+                    p = self.finish(f"{limit}={x}", self.list("true"))
+                    self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                    self.assertIn("must be above 0", p.stdout)
+
+    def test_a_stop_leaves_a_timeout_a_timeout(self):
+        slot = load_slot()
+        job = slot.Job(1, ["x"], 1)
+        job.t0, job.p = time.monotonic() - 99, mock.Mock(pid=1, poll=lambda: None)
+        with mock.patch.object(slot.os, "killpg"):
+            job.end(4, "TIMEOUT")
+            job.end(4, "STOPPED")
+        self.assertEqual(job.verdict, "TIMEOUT")
 
     def test_a_run_many_inside_another_leaves_nothing_behind(self):
         pids = os.path.join(self.tmp, "pids")
