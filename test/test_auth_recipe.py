@@ -189,6 +189,38 @@ class Keep(RecipeCase):
         self.get("New Name")
 
 
+    def test_a_step_that_comes_twice_is_kept_with_its_own_date(self):
+        steps = ["enter the name", "press Next", "wait for the form", "press Next"]
+        args = [x for s in steps for x in ("--step", s)]
+        self.recipe("save", "Example Stream", *args)
+        self.recipe("worked", "Example Stream", "--steps", "2")
+        self.recipe("save", "Example Stream", *args)
+        got = self.get()["step"]
+        self.assertEqual([s["text"] for s in got], steps)
+        self.assertEqual(["tested" in s for s in got], [False, True, False, False])
+        self.recipe("save", "Example Stream", "--add", "--step", "press Next")
+        self.assertEqual(len(self.get()["step"]), 5)
+
+    def test_a_model_number_is_a_device_not_a_secret(self):
+        self.recipe("save", "Example Stream", "--device", "LG OLED65C1PUB")
+        self.assertEqual(self.get()["device"], ["LG OLED65C1PUB"])
+
+    def test_purge_by_an_alias_is_refused(self):
+        self.recipe("save", "New Name", "--alias", "Nick")
+        self.assertEqual(self.run_fa("recipe", "drop", "Nick", "--purge")[0], 1)
+        self.recipe("drop", "newname", "--purge")
+        self.assertEqual(self.run_fa("recipe", "show", "New Name")[0], 1)
+
+    def test_a_dropped_damaged_file_is_never_pushed_out(self):
+        self.save()
+        with open(os.path.join(self.dir, "example-stream.json"), "w") as f:
+            f.write("junk")
+        self.recipe("drop", "Example Stream")
+        for i in range(8):
+            self.recipe("save", "Example Stream", "--note", "turn %s" % "abcdefgh"[i])
+        self.assertIn(b"junk", [read(p) for p in glob.glob(self.dir + "/old/*")])
+
+
 class Private(RecipeCase):
     def test_files_are_0600_in_a_0700_folder_whatever_the_umask(self):
         self.save(umask="000")
@@ -266,7 +298,12 @@ class Private(RecipeCase):
                      "totp secret abcdefghijklmnop", "Bearer abcdefghijklmnopqrst", "code #4829", "code sent: 4829",
                      "4829 (pin)", "SMS: 4829", "code: 4 8 2 9", "code 12-34-56", "482.915", "482,915", "code: xkjqpz",
                      "recovery codes: abcd-efgh ijkl-mnop", "RECOVERY: ABCD-EFGH-JKLM-NPQR", "backup: 3f9a1c2b",
-                     "4111.1111.1111.1111", "https://x.example.com/reset/QWxhZGRpbjpvcGVu"):
+                     "4111.1111.1111.1111", "https://x.example.com/reset/QWxhZGRpbjpvcGVu",
+                     "my_password: rover99", "password1: rover99", "DB_PASSWORD: Rover99!", "my_pin: 4829",
+                     "client_secret=abcdefghijkl", "the password is now Rover99!", "password for tv: rover99",
+                     "the password (tv) is Rover99!", "the pin for the tv is 4821", "enter 4829 as pin",
+                     "password: 4829", "PIN 4829 times out after 5 min", "zip 90210 4111 1111 1111 1111",
+                     'Password: "my dog rover"', "the tv shows code KXPW", "login.example.com/signin?sid=abcdefgh"):
             with self.subTest(text=text):
                 rc, out = self.run_fa("recipe", "save", "Example Stream", "--note", text)
                 self.assertEqual(rc, 1, out)
@@ -296,7 +333,10 @@ class Private(RecipeCase):
                      "code EXPIRED => ask for a new one", "the page says code INVALID", "MFA REQUIRED",
                      "the code VERIFY button", "code AADSTS50076 means more proof is needed",
                      "password: 1Password fills it", "after the password 'Stay signed in?' comes up, click No",
-                     "invalid_oauth2_client => the app was removed", "press Cmd+Option+Shift+4", "password: required"):
+                     "invalid_oauth2_client => the app was removed", "press Cmd+Option+Shift+4", "password: required",
+                     "error 0xC004F074", "error CE-108255-1", "2FA: TOTP", "MFA: push", "security key: YubiKey",
+                     "username -> password -> code", "recovery codes: printed", "press key F12", "code: voice",
+                     "the code is 10 minutes valid", "password for the tv is the saved one"):
             with self.subTest(text=text):
                 self.recipe("save", "Example Stream", "--note", text)
 
@@ -426,7 +466,10 @@ class Find(RecipeCase):
 
     def test_a_link_is_found_whatever_follows_it(self):
         for words in ("open https://login.example.com, then it fails", "signed out (https://login.example.com)",
-                      'see "https://login.example.com"', "at https://login.example.com/x."):
+                      'see "https://login.example.com"', "at https://login.example.com/x.", "**https://login.example.com**",
+                      "\u201chttps://login.example.com\u201d", "https://login.example.com|x",
+                      "https://login.example.com\u2019s page", "push to git@login.example.com:team/repo.git denied",
+                      "ssh://git@login.example.com/x"):
             self.assertEqual(self.find(words), ["example-stream"], words)
 
     def test_an_alias_or_other_spelling_changes_the_same_recipe(self):
@@ -436,6 +479,16 @@ class Find(RecipeCase):
         self.assertEqual(len(glob.glob(self.dir + "/*.json")), before)
         self.assertEqual(len(self.get()["note"]), 3)
         self.assertIn("earlier", self.recipe("show", "Ex+ Tele", "--old"))
+
+    def test_a_service_named_like_a_host(self):
+        self.recipe("save", "Monday.example", "--host", "auth.monday.example")
+        self.assertEqual(self.find("sign in to Monday.example expired"), ["monday-example"])
+        self.assertEqual(self.find("--site", "monday.example"), ["monday-example"])
+        self.assertEqual(self.find("--site", "mon-day.example"), [])
+
+    def test_a_recipe_for_any_device_stays_beside_the_one_for_this_device(self):
+        self.recipe("save", "Partner", "--host", "partner.example")
+        self.assertEqual(self.find("Example Stream on the tv, signs in through partner"), ["example-stream", "partner"])
 
     def test_find_by_ask_heeds_the_device(self):
         self.recipe("save", "Phone One", "--host", "login.example.com", "--device", "phone")
@@ -603,7 +656,8 @@ class Robust(RecipeCase):
         self.save("Good One")
         self.save("Odd One")
         p = os.path.join(self.dir, "odd-one.json")
-        for field, value in (("lastWorked", 5), ("doubtful", {"at": 5}), ("updatedAt", [])):
+        for field, value in (("lastWorked", 5), ("doubtful", {"at": 5}), ("updatedAt", []),
+                             ("doubtful", {"at": "\ud800"}), ("note", ["\ud800"]), ("lastWorked", "soon")):
             with open(p, "w") as f:
                 json.dump({"service": "Odd One", "host": ["login.example.com"], field: value}, f)
             with self.subTest(field=field):

@@ -24,8 +24,9 @@ AUTH only says that one is on file, `begin` and `end` name it in AUTH's own outp
 What a save refuses (the field is named, the value never repeated): what the auth log refuses (tokens, keys, a password
 after the word), one-time and recovery codes, card and other long numbers, TOTP seeds, links with a query or a user
 part, full email addresses (--account is masked as the auth log masks it). It goes by the look of a text, so it can't be
-complete: a password or recovery phrase of plain words ("the password is rover", three words after "password:"), or a
-code written out in words, gets through. Never write one.
+complete: a password or recovery phrase of plain words ("the password is rover", three words after "password:"), a code
+written out in words, or a secret with no label beside it that looks like a word or a model number, gets through. Never
+write one.
 
 Finding: the name, service and aliases in any case, spacing and accents; a host that is exactly one in `hosts`, so a
 sibling host counts once it is listed; a whole name or host inside an ask's text, the longest name winning. Never by a
@@ -133,15 +134,18 @@ def host_of(s):
 
 _CODE = r"(?:codes?|pins?|otps?|passcodes?|cvv|cvc|2fa|mfa|totp)"
 _LABEL = re.compile(r"(?<!\w)(pass(?:word|wd|phrase|code|wort)?s?|kennwort|pwd|pw|secrets?|seeds?|tokens?|bearer|keys?|credentials?"
-                    r"|recovery|backup|" + _CODE + r")(?!\w)(\s*(?:[:=\u2192]|->|=>)\s*|\s+-\s+|\s+(?:is|was)\s+|\s+)"
+                    r"|recovery|backup|" + _CODE + r")\d?(?!\w)(\s*(?:[:=\u2192]|->|=>)\s*|\s+-\s+|\s+(?:is|was)\s+|\s+)"
                     r"([\"'`(]?)([^\s\"'`()]+)(.?)(\s*\S?)", re.I)
 # single words that may follow "password:" or "code" and say something about it: no secret
-_ORDINARY = frozenset("""accepted activate allowed asked automatic autofill autofilled blank blocked cancel changed confirm
-    continue correct denied disabled email emailed empty enabled enter entered error expired failed filled filler fine forgotten
-    found generated hidden ignored incorrect injector invalid keychain known later letters locked login mail manager
-    manual masked missing needed never next none numeric okay only optional phone prefilled prompt ready refused rejected
-    remembered required resend reset retry same saved screen sent shown skip skipped stored submit text texted typed unknown
-    unchanged unused used vault verify verified visible works wrong""".split())
+_ORDINARY = frozenset("""accepted activate allowed app asked authenticator automatic autofill autofilled biometric
+    bitwarden blank blocked browser cancel capitals case-sensitive changed code codes confirm continue correct current
+    denied disabled digits email emailed empty enabled enter entered error expired face failed filled filler fine
+    fingerprint forgotten found generated hidden ignored incorrect injector invalid keychain keypad known later letters
+    locked login lowercase mail manager manual manually masked missing needed never new next none numbers numeric okay old
+    only optional passkey password pasted phone pin printed prefilled prompt push ready refused rejected remembered
+    required resend reset retry rotated same saved screen sent shown signal skip skipped sms stored submit tap telegram
+    text texted token totp touch typed unavailable unchanged unknown unsupported unused uppercase used username vault
+    verify verified visible voice whatsapp works wrong yubikey okta""".split())
 _STRONG = re.compile(r"[:=\u2192>-]")
 # numbers that are not codes: an error number, a port, a date, a length of time, a price, a version, an address
 _PLAIN_NUMBER = re.compile(
@@ -154,12 +158,21 @@ _PLAIN_NUMBER = re.compile(
     r"|[$\u20ac\u00a3]\s?\d[\d.,]*"
     r"|(?<!\w)(?:version\s+|v)\d+(?:\.\d+)+"
     r"|(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])", re.I)
+_COUNT = re.compile(r"^\d{4}\D")
+_ERROR_CODE = re.compile(r"(?<!\w)0x[0-9a-f]{4,8}(?!\w)|(?<!\w)(?:error|status|reason)s?(?:\s+(?:codes?|numbers?|no\.?|id))?"
+                         r"\s*[:#]?\s*[A-Z]{1,5}-?\d{1,8}(?:-\d{1,6}){0,2}(?![\w-])", re.I)
 _RUN = r"\d(?:[ .,_\u2013-]?\d){%s}"
 _DIGITS = re.compile(r"(?<!\w)" + _RUN % "5," + r"(?!\w)")
 _NEAR_CODE = re.compile(r"(?<!\w)(?:" + _CODE + r"\W{1,4}(?:[a-z]+\W{1,3}){0,2}|(?:sms|text|e?mail|message)\s*[:=#]\s*)"
                         + _RUN % "3,7" + r"(?!\w)", re.I)
+_PAN = re.compile(r"(?<!\d)(?:\d{4}([ .,_-]?)\d{4}\1\d{4}\1\d{1,7}|\d{4}([ .,_-]?)\d{6}\2\d{5})(?!\d)")
+# "the password for the tv is Rover99!", "password (tv): rover99", "the pin for the tv is 4821"
+_FAR = re.compile(r"(?<!\w)(?:(pass(?:word|phrase|code)?s?|pwd|pw)|" + _CODE + r")\d?(?!\w)[^.;:=\n]{1,30}?"
+                  r"(?:(?<!\w)(?:is|was)(?:\s+now)?\s+|\s*[:=]\s*)[\"'`]?([^\s\"'`()]+)", re.I)
+_PHRASE = re.compile(r"(?<!\w)(?:pass(?:word|phrase|code)?s?|pwd|pw|secrets?|recovery(?:\s+\w+)?)\d?\s*[:=]\s*"
+                     r"([\"'`])([^\"'`?]{4,})\1", re.I)
 _CVV = re.compile(r"(?<!\w)(?:cvv|cvc|security code)\W{1,4}(?:is\s+)?\d{3}(?!\w)", re.I)
-_CODE_AFTER = re.compile(r"(?<!\w)" + _RUN % "3,7" + r"(?:\s*[(:=]?\s*|\s+(?:is|was)\s+(?:the|my|a|our)\s+(?:\S+\s+){0,2})"
+_CODE_AFTER = re.compile(r"(?<!\w)" + _RUN % "3,7" + r"(?:\s*[(:=]?\s*|\s+as\s+(?:(?:the|a|my)\s+)?|\s+(?:is|was)\s+(?:the|my|a|our)\s+(?:\S+\s+){0,2})"
                          + _CODE + r"(?!\w)", re.I)
 _MIXED = re.compile(r"(?<![\w-])[A-Za-z0-9]{4,8}(?:-[A-Za-z0-9]{4,8})+(?![\w-])")
 _GROUPS = re.compile(r"(?<!\w)(?:recovery|backup)\b[^.;]*?(?<![\w-])(\w{4,}(?:-\w{4,})+)(?![\w-])", re.I)
@@ -191,6 +204,8 @@ def _labelled(t):
             continue
         label, sep, quote, value, after, more = m.groups()
         value = value.rstrip(".,;:!?")
+        if re.match(r"^F\d{1,2}$", value):  # a key on the keyboard
+            continue
         lone = not quote and not re.match(r"\s*\w", after + more) or bool(quote) and after in ("\"", "'", "`", ")")
         code = re.fullmatch(_CODE, label, re.I) and label.lower() not in ("passcode", "passcodes")
         if value.lower() in _ORDINARY or _ERROR_NAME.match(value) or "://" in value:
@@ -201,12 +216,19 @@ def _labelled(t):
             return what
         if quote and quote != "(" and lone and len(value) >= 4:
             return what
-        if _STRONG.search(sep) and lone and len(value) >= 4 and not value.isdigit():
+        if _STRONG.search(sep) and lone and len(value) >= 4:
             return what
-        if code and lone and re.match(r"^(?:[A-Z]{5,10}|[A-Z]{4}-[A-Z]{4})$", value):
+        if code and lone and re.match(r"^(?:[A-Z]{4,10}|[A-Z]{4}-[A-Z]{4})$", value):
             return what
         if not code and re.match(r"^[A-Za-z]{16,}$", value) and not re.search(r"(?:tion|ties|ment|ness|ing)s?$", value):
             return what
+    for m in _FAR.finditer(t):
+        v = m.group(2).rstrip(".,;:!?")
+        if re.match(r"^\d{4,8}$", v) or m.group(1) and len(v) >= 5 and _has_both(v) and "." not in v \
+                and not re.match(r"^\d+-?[a-z]+$", v):
+            return "a password, key or token" if m.group(1) else "a one-time or recovery code"
+    if any(not _ORDINARY & set(m.group(2).lower().split()) for m in _PHRASE.finditer(t)):
+        return "a password, key or token"
     return ""
 
 
@@ -221,18 +243,30 @@ def _blob(v):
     return not _ERROR_NAME.match(v) and (len(v) >= 16 or (len(re.findall(r"\d", v)) >= 3 and turns >= 3))
 
 
-def secret_kind(text):
-    """What kind of secret the text seems to hold ('' for none). Leans to refusing: the writer can say it in words."""
+def _plain_number(t):
+    """Blanks the numbers that are no codes. '4829 times' is a count, but not right after 'pin'."""
+    def one(m):
+        code = _COUNT.match(m.group()) and re.search(r"(?<!\w)" + _CODE + r"\W{0,3}$", t[:m.start()], re.I)
+        return m.group() if code else " . "
+    return _PLAIN_NUMBER.sub(one, t)
+
+
+def secret_kind(text, device=False):
+    """What kind of secret the text seems to hold ('' for none). Leans to refusing: the writer can say it in words.
+    device: a model number is fine there."""
     t = unicodedata.normalize("NFKC", str(text or ""))
     t = "".join(c for c in t if unicodedata.category(c) != "Cf")
     t = re.sub(r"(?<!\w)1password(?!\w)", "Vault", t, flags=re.I)  # a product, not a value
     if A.is_secret(t):
         return "a token, key or password"
+    t = _ERROR_CODE.sub(" . ", t)
+    t = re.sub(r"_(?=[A-Za-z]+\d?\s*(?::|=(?!>)))", " ", t)  # client_secret=... reads as a secret with its label
     if re.search(r"\botpauth(?:-migration)?://", t, re.I) or _SEED.search(t):
         return "a TOTP seed"
     if any(sum(_has_both(g) for g in re.split(r"[ -]", m.group())) >= 2 for m in _SEED_GROUPS.finditer(t)):
         return "a TOTP seed"
-    if re.search(r"\b[a-z][a-z0-9+.-]*://(?:[^\s/?#]*@|[^\s?#]*[?][^\s]*=|[^\s#]*#[^\s]*=)", t, re.I):
+    if re.search(r"\b[a-z][a-z0-9+.-]*://(?:[^\s/?#]*@|[^\s?#]*[?][^\s]*=|[^\s#]*#[^\s]*=)"
+                 r"|(?<!\w)[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s?#]*)?[?#][^\s=]+=", t, re.I):
         return "a link with a query or a user part (write the address without it)"
     for m in _MIXED.finditer(t):
         if sum(_has_both(g) for g in m.group().split("-")) >= 2:
@@ -240,7 +274,9 @@ def secret_kind(text):
     for m in _GROUPS.finditer(t):
         if len(set(len(g) for g in m.group(1).split("-"))) == 1:
             return "a recovery code"
-    n = _PLAIN_NUMBER.sub(" . ", t)
+    if any(_luhn(re.sub(r"\D", "", m.group())) for m in _PAN.finditer(t)):
+        return "a card number"
+    n = _plain_number(t)
     for m in _DIGITS.finditer(n):
         d = re.sub(r"\D", "", m.group())
         if 13 <= len(d) <= 19 and _luhn(d):
@@ -251,7 +287,7 @@ def secret_kind(text):
     kind = _labelled(n)
     if kind:
         return kind
-    if any(_blob(m.group()) for m in _BLOB.finditer(t)):
+    if not device and any(_blob(m.group()) for m in _BLOB.finditer(t)):
         return "a key or recovery code"
     if _EMAIL.search(t):
         return "a full email address (name the account by a label)"
@@ -264,26 +300,25 @@ def _mask(m):
     return A.identity.handle(m.group())
 
 
-def _clean(field, value, mask=False, host=False):
-    """One line of plain text. The secret check comes first, so no later refusal can repeat a secret; no message here
-    ever repeats the value."""
+def _clean(field, value, mask=False, host=False, device=False):
+    """One line of plain text. No message here ever repeats the value."""
     if not isinstance(value, str):
         raise A.Refused("%s must be text; nothing was saved" % field)
     v = "".join(" " if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c for c in value
                 if unicodedata.category(c) not in ("Cf", "Cs"))
     v = " ".join(v.split())
+    if len(v) > MAX_TEXT:
+        raise A.Refused("%s is %d characters, over %d. Nothing was saved, nothing was cut; what was on file stays as "
+                        "it was. Split it up" % (field, len(v), MAX_TEXT))
     if mask:
         v = _EMAIL.sub(_mask, v)
     if host:  # a tenant's host may hold a long number: only what is surely a token counts there
         kind = "a token or key" if A.is_secret(v) else ""
     else:
-        kind = secret_kind(re.sub(r"\*\*\*@", " ", v) if mask else v)
+        kind = secret_kind(re.sub(r"\*\*\*@", " ", v) if mask else v, device)
     if kind:
         raise A.Refused("%s looks like it holds %s; a recipe never does. Say in words what it is for and where it is "
-                        "seen; write an error's number as 'error 1234'. Nothing was saved" % (field, kind))
-    if len(v) > MAX_TEXT:
-        raise A.Refused("%s is %d characters, over %d. Nothing was saved, nothing was cut; what was on file stays as "
-                        "it was. Split it up" % (field, len(v), MAX_TEXT))
+                        "seen; write an error's number as 'error 1234', a model number in --device. Nothing was saved" % (field, kind))
     return v
 
 
@@ -413,6 +448,11 @@ def _parse(data):
     stamps = [r.get(k, "") for k in STAMPS if k != "doubtful"] + [s.get("tested", "") for s in r.get("step", [])]
     if not isinstance(d, dict) or not all(isinstance(x, str) for x in stamps + [d.get("at", ""), d.get("why", "")]):
         raise ValueError("not a recipe")
+    if not all(re.match(r"^(?:\d{4}-\d\d-\d\d[\dT:.Z+-]*)?$", x) for x in
+               [r.get(k, "") for k in ("createdAt", "updatedAt", "lastWorked", "lastFailed")] + [d.get("at", "")]
+               + [x.get("tested", "") for x in r.get("step", [])]):
+        raise ValueError("not a recipe")
+    json.dumps(r, ensure_ascii=False).encode("utf-8")  # a half character can't be printed: a ValueError here
     return r
 
 
@@ -484,7 +524,7 @@ def _checked(fields):
                 raise A.Refused("%s must be a list of texts; nothing was saved" % _field(k))
             vs = []
             for i, x in enumerate(v, 1):
-                x = _clean("%s %d" % (_field(k), i), x, host=(k == "host"))
+                x = _clean("%s %d" % (_field(k), i), x, host=(k == "host"), device=(k == "device"))
                 if k == "host" and x:
                     if re.search(r"[?#@]|[^/:]/[^/]", x):
                         raise A.Refused("%s %d has more than a host in it; only the host is matched. Put the rest in "
@@ -492,7 +532,7 @@ def _checked(fields):
                     x = host_of(x)
                     if not x:
                         raise A.Refused("%s %d is not a host name; nothing was saved" % (_field(k), i))
-                if x and x not in vs:
+                if x and (k == "step" or x not in vs):  # the same step may come twice
                     vs.append(x)
             out[k] = vs
         else:
@@ -520,11 +560,16 @@ def save(name, fields, add=False):
         except (OSError, ValueError, RecursionError):
             damaged = True
         r = json.loads(json.dumps(old or {"service": name, "createdAt": A.now_iso()}))
-        had = {s["text"]: s for s in r.get("step", [])}
+        had = list(r.get("step", []))
         for k, v in fields.items():
             if k == "step":
-                new = [dict(had.get(x) or {"text": x}) for x in v]
-                v = r.get(k, []) + [s for s in new if s["text"] not in had] if add else new
+                new = []
+                for x in v:  # a step that stays keeps the day it was tested
+                    was = None if add else next((h for h in had if h["text"] == x), None)
+                    if was:
+                        had.remove(was)
+                    new.append(was or {"text": x})
+                v = had + new if add else new
             elif k in LISTS and add:
                 v = r.get(k, []) + [x for x in v if x not in r.get(k, [])]
             if v:
@@ -550,7 +595,8 @@ def _recheck(r):
         _clean(_field(k), r.get(k, ""), mask=(k == "account"))
     for k in LISTS:
         for i, x in enumerate(r.get(k, []), 1):
-            _clean("%s %d" % (_field(k), i), x["text"] if k == "step" else x, host=(k == "host"))
+            _clean("%s %d" % (_field(k), i), x["text"] if k == "step" else x, host=(k == "host"),
+                   device=(k == "device"))
 
 
 def _named(name, recipes):
@@ -622,9 +668,16 @@ def drop(name, purge=False):
             if purge and _olds(rid):
                 also = ", ".join(_named(name, load_all()[0]))
             else:
-                rid = _known(name)[0]
+                rid, r = _known(name)
+                if purge and key(name) not in (key(rid), key(r["service"])):
+                    raise A.Refused("that is another name of %s. To delete it for good, use its own name" % rid)
         if not purge:
-            _set_aside(rid, "was")
+            try:
+                load(rid)
+                what = "was"
+            except (OSError, ValueError, RecursionError):
+                what = "damaged"
+            _set_aside(rid, what)
             _prune(rid)
             return rid, 1, ""
         files = ([_path(rid)] if os.path.lexists(_path(rid)) else []) + _olds(rid)
@@ -639,8 +692,14 @@ def _keys(rid, r):
     return set(k for k in [key(rid), key(r["service"])] + [key(a) for a in r.get("alias", [])] if k)
 
 
-_HOST_IN_TEXT = re.compile(r"(?:[a-z][a-z0-9+.-]*://[^\s,;()\"'`<>\[\]]+|(?<![\w@.-])[^\W_](?:[\w-]*\.)+[^\W\d_][\w-]+)",
-                           re.I)
+_LINK = re.compile(r"[a-z][a-z0-9+.-]*://(?:[^\s/@]*@)?([\w.-]+)\S*", re.I)
+_AT_HOST = re.compile(r"(?<![\w.@-])[\w.-]+@([\w-]+(?:\.[\w-]+)+):(?=[\w~/])\S*")  # git@host:path
+_BARE_HOST = re.compile(r"(?<![\w@.-])[^\W_](?:[\w-]*\.)+[^\W\d_][\w-]+")
+
+
+def _host_names(r):
+    """A recipe's names that are hosts themselves, like Example.com."""
+    return set(host_of(n) for n in [r["service"]] + r.get("alias", []) if "." in n) - {""}
 
 
 def _breaks(name):
@@ -656,13 +715,20 @@ def _breaks(name):
 def _in_text(text, recipes):
     """{id: how} for the recipes whose host or whole name is in the text. A name inside a longer hit does not count:
     'Example' is not meant by 'Example Stream' when both have a recipe."""
-    text = _EMAIL.sub(" . ", text or "")  # the domain of somebody's address names no service
-    out, hosts = {}, set(host_of(m.group().rstrip(".:!?")) for m in _HOST_IN_TEXT.finditer(text))
-    words = _words(_HOST_IN_TEXT.sub(" . ", text))
-    spans = []
+    out, hosts, text = {}, set(), text or ""
+
+    def host(m):
+        hosts.add(host_of(m.group(m.lastindex or 0).strip("._-")))
+        return " . "
+    text = _AT_HOST.sub(host, _LINK.sub(host, text))
+    text = _EMAIL.sub(" . ", text)  # the domain of somebody's address names no service
+    words, spans = _words(_BARE_HOST.sub(host, text)), []
+    hosts.discard("")
     for rid, r in recipes.items():
         if hosts & set(r.get("host", [])):
             out[rid] = "host"
+        elif hosts & _host_names(r):
+            out[rid] = "name"
         for name in [rid, r["service"]] + r.get("alias", []):
             k, breaks = key(name), _breaks(name)
             if len(k) < 3:
@@ -689,8 +755,13 @@ def find(site="", text="", device=""):
     for s in [site, text]:
         s = str(s or "").strip()
         if s:
-            hits = {rid: "name" if key(s) in _keys(rid, r) else "host" for rid, r in good.items()
-                    if key(s) in _keys(rid, r) or (host_of(s) and host_of(s) in r.get("host", []))}
+            h = host_of(s)
+            if "." in h:  # a host is compared as a host: my-site.example is not mysite.example
+                hits = {rid: "host" if h in r.get("host", []) else "name" for rid, r in good.items()
+                        if h in r.get("host", []) or h in _host_names(r)}
+            else:
+                hits = {rid: "name" if key(s) in _keys(rid, r) else "host" for rid, r in good.items()
+                        if key(s) in _keys(rid, r) or (h and h in r.get("host", []))}
         if hits:
             break
         if s and s == str(site).strip() and "." in s and host_of(s):
@@ -701,6 +772,8 @@ def find(site="", text="", device=""):
     want = {key(device)} if device else set(key(d) for r in good.values() for d in r.get("device", [])
                                             if set(_words(d)) <= words)
     mine = [rid for rid in hits if want & set(key(d) for d in good[rid].get("device", []))]
+    if mine:
+        mine += sorted(rid for rid in hits if not good[rid].get("device"))
     return [(rid, good[rid], hits[rid]) for rid in (mine or sorted(hits))]
 
 
@@ -792,12 +865,12 @@ def _state(r):
     return ", ".join(bits)
 
 
-def _shown(text, mask=False, host=False):
+def _shown(text, mask=False, host=False, device=False):
     """A text from the file, safe to print: a secret put there by hand is not repeated, no control characters."""
     try:
-        return _clean("x", text, mask, host)
+        return _clean("x", text, mask, host, device)
     except A.Refused:
-        kind = "a token or key" if host else secret_kind(text)
+        kind = "" if len(text) > MAX_TEXT else "a token or key" if host else secret_kind(text, device)
         return "(left out, it looks like %s)" % kind if kind else "(left out, too long)"
 
 
@@ -810,7 +883,7 @@ def view(rid, r):
     for k in LISTS:
         if r.get(k):
             out[k] = [dict({"text": _shown(x["text"])}, **({"tested": _day(x["tested"])} if x.get("tested") else {}))
-                      if k == "step" else _shown(x, host=(k == "host")) for x in r[k]]
+                      if k == "step" else _shown(x, host=(k == "host"), device=(k == "device")) for x in r[k]]
     for k in ("createdAt", "updatedAt", "lastWorked", "lastFailed"):
         if r.get(k):
             out[k] = _shown(str(r[k])[:20])
@@ -914,7 +987,7 @@ def _fields(args):
 
 def _print_hits(hits):
     for rid, r, how in hits:
-        dev = (", for %s" % ", ".join(_shown(d) for d in r["device"])) if r.get("device") else ""
+        dev = (", for %s" % ", ".join(_shown(d, device=True) for d in r["device"])) if r.get("device") else ""
         print("%s  %s%s (by %s): %s" % (rid, _shown(r["service"]), dev, how, _state(r)))
 
 
