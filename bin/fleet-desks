@@ -268,7 +268,7 @@ if [ "${1:-}" = layout ]; then
   esac
   case $verb:$role:${3:-} in
     show::|hide::) usage ;;
-    divider:*:status|divider::on|divider::off|divider::reset|divider:route:on|divider:route:off|divider:route:reset) # issue #1233
+    divider:*:status|divider::on|divider::off|divider::reset|divider::ensure|divider:route:ensure|divider:route:on|divider:route:off|divider:route:reset) # issue #1233
       shift
       [ "$#" -eq 2 ] || usage
       desk_layout "$@"

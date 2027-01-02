@@ -220,6 +220,8 @@ def _room(pane):
     if not grow:
         yield
         return
+    # the mark the wake box sets too: what puts a desk window's split back leaves it alone meanwhile (#1233)
+    mesh._run(mesh._tmux_argv("set-option", "-w", "-t", f[6], "@fleet-wake-room", "1"))
     mesh._run(mesh._tmux_argv("resize-pane", "-t", pane, "-x", str(max(w, ROOM[0])), "-y", str(max(h, ROOM[1]))))
     try:
         end = time.time() + 2
@@ -229,6 +231,7 @@ def _room(pane):
     finally:
         if _pane_there(pane):  # an exited lane's pane is gone, and the saved layout with it
             mesh._run(mesh._tmux_argv("select-layout", "-t", f[6], plain_layout(f[7])))
+        mesh._run(mesh._tmux_argv("set-option", "-wu", "-t", f[6], "@fleet-wake-room"))
 
 
 def _key(pane, key):

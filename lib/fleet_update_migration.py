@@ -959,6 +959,18 @@ def ctrl_z_on(ctx):
             "it again")
 
 
+def keep_divider(ctx):
+    """With the adaptive layout off a watcher of its own keeps the desks' divider over a resize (#1233); this starts it, or
+    the new code of it. The turned-on layout does that itself. Only warns."""
+    if not own_session(ctx):
+        return
+    code, out, err = ctx.fleet("desks", "layout", "divider", "ensure", timeout=60)
+    if code:
+        why = (err.strip() or out.strip() or f"exit {code}").splitlines()[-1]
+        say(f"WARN migration: the divider between desks is not kept over a resize ({why}); the update is done. "
+            "Run fleet desks up to try again", sys.stderr)
+
+
 def layout_on(ctx, first):
     """Turn the adaptive desk layout on at the end of an applied update; FIRST says this run was the 1.0 move.
     Never raises, never fails the update."""
@@ -972,6 +984,7 @@ def layout_on(ctx, first):
         if not turn_on:
             if line:
                 say(line)
+                keep_divider(ctx)
             return
         ctx.env["FLEET_DESKS_LOCK_WAIT"] = str(LAYOUT_WAIT)
         code, out, err = ctx.fleet("desks", "layout", "enable", timeout=LAYOUT_WAIT + 30)

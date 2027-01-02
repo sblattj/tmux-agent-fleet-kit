@@ -8,11 +8,11 @@ fleet with that layout off.
 Ratios live in desk-divider.json in the fleet state dir, as the two sizes the human left ([70, 105]), and are written
 only for a move a person made. A restored or clamped size is never written back, so nothing drifts by rounding.
 
-Who moved it: three tmux hooks at array index HOOK_INDEX only count, each with set-option on the window. HUMAN goes up for
-a mouse drag (resize-pane -M, which does nothing without a mouse event) and for a resize key while its client is in the
-prefix table (tmux's own C-arrow and M-arrow keys repeat, so they stay in it). OTHER goes up for any other resize-pane or
-select-layout, RESIZED for a window resize. A command from a lane or the kit never counts as the human's. With the hooks
-hidden or gone nothing is learned; the split is still put back."""
+Who moved it: tmux hooks at array index HOOK_INDEX only write window options. HUMAN goes up for a mouse drag (resize-pane
+-M, which does nothing without a mouse event) and for a resize key: no -t, and a client in the prefix table (tmux's own
+C-arrow and M-arrow keys repeat, so they stay in it). DRAG is the layout a drag began with. OTHER goes up for any other
+resize-pane, a select-layout and a split-window, RESIZED for a window resize, and OWN is the layout the kit set last
+(own_mark). With the hooks hidden or gone nothing is learned; the split is still put back."""
 import argparse
 import fcntl
 import hashlib
@@ -20,13 +20,11 @@ import json
 import logging
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import fleet_cred_env as cred_env  # noqa: E402
 import fleet_pane_owner as owner  # noqa: E402
 import fleet_rows  # noqa: E402
 from fleet_tmux_layout import checksum, plain_layout  # noqa: E402
@@ -35,9 +33,14 @@ FILE = "desk-divider.json"
 LOCK, LAYOUT_LOCK = "desk-divider.watch.lock", "desk-layout.lock"
 HOOK_INDEX = 1233
 HUMAN, OTHER, RESIZED = "@fleet-divider-human", "@fleet-divider-other", "@fleet-divider-resized"
+DRAG, OWN = "@fleet-divider-drag", "@fleet-divider-own"
 HOOKS_SET = "@fleet-divider-hooks"
+WATCH_CODE = "@fleet-divider-watch-code"
 ROOM = "@fleet-wake-room"  # lib/fleet_wake_box.py: a pane is grown for a moment
 MIN_COLS, MIN_ROWS = 20, 6  # a pane keeps at least this much while the window has room for it
+DESK_COLS = {"DECIDE": 40}
+HAND = 30  # seconds a hand may rest on the divider; tmux does not say when the button goes up
+ROOM_MAX = 120  # a ROOM mark older than this was left by a process that died
 POLL, SETTLE, SETTLE_MAX = .5, .1, 20
 COLUMNS, COLUMN = "ROUTE|DECIDE", "AUTH/ROUTE"
 HALF = {COLUMNS: [1, 1], "WATCH|LEARN": [1, 1], COLUMN: [2, 3]}  # what `reset` puts in place
@@ -49,14 +52,21 @@ def _count(name):
     return "set-option -w -F %s '#{e|+:#{?%s,#{%s},0},1}'" % (name, name, name)
 
 
-_HUMAN = "#{||:#{?hook_flag_M,1,0},#{&&:#{client_prefix},#{||:#{||:%s},#{||:%s}}}}" % (
+_KEY = "#{&&:#{client_prefix},#{&&:#{==:#{hook_flag_t},},#{||:#{||:%s},#{||:%s}}}}" % (
     "#{?hook_flag_L,1,0},#{?hook_flag_R,1,0}", "#{?hook_flag_U,1,0},#{?hook_flag_D,1,0}")
+_HAND = "%s ; set-option -w -F %s '#{?hook_flag_M,#{%s}:#{window_layout},}'" % (_count(HUMAN), DRAG, RESIZED)
 HOOKS = (
-    ("after-resize-pane", 'if-shell -F \'%s\' "%s" "if-shell -F \'#{?hook_flag_Z,0,1}\' \\"%s\\""' % (
-        _HUMAN, _count(HUMAN), _count(OTHER))),
+    ("after-resize-pane", 'if-shell -F \'#{||:#{?hook_flag_M,1,0},%s}\' "%s" "if-shell -F \'#{?hook_flag_Z,0,1}\' \\"%s\\""' % (
+        _KEY, _HAND, _count(OTHER))),
     ("after-select-layout", _count(OTHER)),
+    ("after-split-window", _count(OTHER)),
     ("window-resized", _count(RESIZED)),
 )
+
+
+def own_mark(window):
+    """The command right after a select-layout of the kit's own: whose the last OTHER was, and the layout it gave."""
+    return ["set-option", "-w", "-F", "-t", window, OWN, "#{%s}:#{window_layout}" % OTHER]
 
 
 def note(message):
@@ -77,16 +87,26 @@ def stamp():
         return ""
 
 
+def _pair(value):
+    try:
+        a, b = value
+        a, b = int(a), int(b)
+        return [a, b] if 0 < a < 10 ** 6 and 0 < b < 10 ** 6 else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def load():
-    """(on, {key: [a, b]}). A missing or unreadable file is on with nothing remembered."""
+    """(on, {key: [a, b]}). A missing or unreadable file is on with nothing remembered; a bad ratio is left out."""
     try:
         with open(path()) as f:
             data = json.load(f)
-        ratios = {k: [int(v[0]), int(v[1])] for k, v in dict(data.get("ratios") or {}).items()
-                  if len(v) == 2 and int(v[0]) > 0 and int(v[1]) > 0}
-        return data.get("keep") != "off", ratios
-    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+    except (OSError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
         return True, {}
+    ratios = data.get("ratios") if isinstance(data.get("ratios"), dict) else {}
+    return data.get("keep") != "off", {k: _pair(v) for k, v in ratios.items() if _pair(v)}
 
 
 def save(on, ratios):
@@ -219,7 +239,9 @@ def ratios_of(tree, names):
 def learned(was, now, names, only=None):
     """The ratios a person just changed: only the dividers that moved, so a cell that was clamped is not taken over."""
     before, after = ratios_of(was, names), ratios_of(now, names)
-    return {k: v for k, v in after.items() if k in before and before[k] != v and (only is None or k in only)}
+    # the first cell too: a border below the second one (the browser pane under ROUTE) is another divider
+    return {k: v for k, v in after.items() if k in before and before[k][0] != v[0] and before[k][1] != v[1]
+            and (only is None or k in only)}
 
 
 def share(total, weights, least):
@@ -246,10 +268,10 @@ def share(total, weights, least):
     return sizes
 
 
-def _least(node, kind):
+def _least(node, kind, names):
     if node.kind == "p":
-        return MIN_COLS if kind == "h" else MIN_ROWS
-    lows = [_least(k, kind) for k in node.kids]
+        return DESK_COLS.get(names.get(node.pane), MIN_COLS) if kind == "h" else MIN_ROWS
+    lows = [_least(k, kind, names) for k in node.kids]
     return sum(lows) + len(lows) - 1 if node.kind == kind else max(lows)
 
 
@@ -268,7 +290,7 @@ def fit(tree, width, height, names, ratios):
             weights = [both * (a if k is kids[0] else b) if k in kids else k.size(node.kind) * (a + b)
                        for k in node.kids]
         sizes = share((w if node.kind == "h" else h) - len(node.kids) + 1, weights,
-                      [_least(k, node.kind) for k in node.kids])
+                      [_least(k, node.kind, names) for k in node.kids])
         if sizes is None:
             raise ValueError("no room")
         out = []
@@ -284,65 +306,94 @@ def fit(tree, width, height, names, ratios):
 
 # ---------------------------------------------------------------- one window over time
 
-FIELDS = ("#{window_id}", "#{window_width}", "#{window_height}", "#{window_zoomed_flag}", "#{%s}" % HUMAN,
-          "#{%s}" % OTHER, "#{%s}" % RESIZED, "#{%s}" % ROOM)
-LOOK = " ".join("#{?%s,%s,-}" % (f[2:-1], f) if "@" in f else f for f in FIELDS) + " #{window_layout}"
+FIELDS = ("#{window_id}", "#{window_width}", "#{window_height}", "#{window_zoomed_flag}",
+          *("#{%s}" % o for o in (HUMAN, OTHER, RESIZED, ROOM, DRAG, OWN)))
+LOOK = "|".join((*FIELDS, "#{window_layout}"))
+
+
+def _number(text):
+    return int(text) if text.isdigit() else 0
 
 
 class Look(object):
     def __init__(self, row):
-        self.window, w, h, zoom, self.human, self.other, self.resized, room, layout = row.split(" ", 8)
+        self.window, w, h, zoom, human, other, resized, room, drag, own, layout = row.split("|", 10)
         self.width, self.height = int(w), int(h)
-        self.zoomed, self.room = zoom == "1", room != "-"
+        self.human, self.other, self.resized = _number(human), _number(other), _number(resized)
+        self.zoomed, self.room = zoom == "1", bool(room)
+        self.drag_resized, _, drag = drag.partition(":")
+        self.drag = plain_layout(drag) if drag else None
+        self.own_other, _, own = own.partition(":")
+        self.own = plain_layout(own) if own else None
+        self.sum = layout[:4]
         self.layout = plain_layout(layout)
         self.tree = parse(layout)
         self.shape = self.tree.shape() if self.tree else None
+
+    def still(self):
+        """A tmux condition: nobody moved a divider of this window since this look."""
+        same = "#{==:#{?%s,#{%s},0},%d}" % (HUMAN, HUMAN, self.human)
+        if re.match(r"[0-9a-f]{4}$", self.sum):
+            same = "#{&&:%s,#{==:#{=4:window_layout},%s}}" % (same, self.sum)
+        return same
 
 
 class Tracker(object):
     """Tells who changed a window's layout between two looks."""
 
     def __init__(self):
-        self.seen = self.was = None
-        self.armed = False  # a person's drag is under way: it counts once at its start, then only moves the layout
+        self.seen = None
+        self.base = None  # the tree a person moved a divider in, after a "human" step
+        self.hand = None  # when a person last moved it: a drag counts once at its start, then only moves the layout
 
     def step(self, now):
-        """first, zoomed, shape (panes came or went), resized, same, human or kit."""
+        """first, zoomed, shape (panes came or went), resized, same, human or kit (anyone but a person)."""
         if now.zoomed:  # the look before the zoom stays, so what happened meanwhile is seen after it
             return "zoomed"
-        self.was, self.seen = self.seen, now
-        was = self.was
+        was, self.seen = self.seen, now
         if was is None:
             return "first"
         if now.shape != was.shape:
-            self.armed = False
+            self.hand = None
             return "shape"
+        began, at = now.human != was.human, time.monotonic()
+        ours = now.other == was.other + 1 and now.own_other == str(now.other) and now.own is not None
+        foreign = now.other != was.other and not ours
+        if began:
+            self.hand = at
+        elif foreign or (self.hand is not None and at - self.hand > HAND):
+            self.hand = None
         if (now.width, now.height, now.resized) != (was.width, was.height, was.resized):
-            self.armed = False
-            return "resized"
-        if now.other != was.other:
-            self.armed = False
-        elif now.human != was.human:
-            self.armed = True
-        if now.layout == was.layout:
+            if not (began and now.drag and now.drag_resized == str(now.resized)) or now.other != was.other:
+                return "resized"
+            base = now.drag  # the drag began after the last resize
+        elif foreign:
+            return "kit"
+        else:
+            base = now.own if ours else was.layout
+        if now.layout == base:
             return "same"
-        return "human" if self.armed else "kit"
+        if self.hand is None:
+            return "kit"
+        self.hand, self.base = at, parse(base)
+        return "human" if self.base and self.base.shape() == now.shape else "kit"
 
 
 class Keeper(object):
-    """Keeps the splits of the desk windows, all but SKIP (deskA while the adaptive layout runs it)."""
+    """Keeps the splits of the desk windows."""
 
     def __init__(self, target):
         self.target = target
         self.windows = {}  # id -> [tracker, the layout to scale from, what was set last, a fix is due]
         self.stamp = None
+        self.rooms = {}  # id -> when its ROOM mark was first seen
 
     def rows(self):
         looks, names = {}, {}
         for row in fleet_rows.split(tm("list-panes", "-s", "-t", self.target, "-F", "#{pane_id} #{@fleet-desk} |" + LOOK)):
             head, _, look = row.partition("|")
             pane, _, desk = head.strip().partition(" ")
-            window = look.partition(" ")[0]
+            window = look.partition("|")[0]
             looks.setdefault(window, look)
             names.setdefault(window, {})[pane] = desk.strip().upper()
         return {w: (Look(look), names[w]) for w, look in looks.items()
@@ -352,8 +403,9 @@ class Keeper(object):
         """A fix still has to be made: tmux refused it, or the size never stayed put for long enough."""
         return any(mine[3] for mine in self.windows.values())
 
-    def run(self, apply, skip=None):
-        """One pass. APPLY(look, layout) sets a layout. True while a resize has not settled: look again soon."""
+    def run(self, apply, skip=()):
+        """One pass over every window but one with a desk of SKIP in it (the adaptive layout runs deskA). APPLY(look,
+        layout) sets a layout. True while a resize has not settled: look again soon."""
         on, ratios = load()
         if not on:
             return False
@@ -363,10 +415,11 @@ class Keeper(object):
         for gone in set(self.windows) - set(found):
             del self.windows[gone]
         for window, (now, names) in found.items():
-            if window == skip:
+            if set(names.values()) & set(skip):
                 self.windows.pop(window, None)
                 continue
-            if now.room or now.tree is None:
+            since = self.rooms.setdefault(window, time.monotonic()) if now.room else self.rooms.pop(window, None)
+            if now.tree is None or now.room and time.monotonic() - since < ROOM_MAX:
                 continue
             mine = self.windows.setdefault(window, [Tracker(), None, None, False])
             event = mine[0].step(now)
@@ -377,8 +430,8 @@ class Keeper(object):
                 mine[3] = busy = True  # once the size stays put, one fix for the whole burst
                 continue
             if event == "human":
-                moved = learned(mine[0].was.tree, now.tree, names)
-                mine[1] = now.tree
+                moved = learned(mine[0].base, now.tree, names)
+                mine[1], mine[3] = now.tree, True  # a floor is kept once the hand rests
                 if moved:
                     ratios.update(moved)
                     save(on, ratios)
@@ -400,36 +453,35 @@ class Keeper(object):
 
 def watch(target, server_pid):
     import fleet_desk_layout as dl
-
-    def apply(now, layout):
-        snapshot, _, _ = dl.focus_snapshot(target)
-        return dl.batch([["select-layout", "-t", now.window, layout]], target, snapshot, {now.window},
-                        (now.window, now.width, now.height))
-
     state = owner.state_dir()
     with open(os.path.join(state, LOCK), "a") as alone:
         try:
             fcntl.flock(alone, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+        code = dl.option(target, WATCH_CODE)
         keeper, wait, fast, outage = Keeper(target), POLL, 0, False
         while True:
             time.sleep(wait)
             wait = POLL
+            try:  # before the layout lock: who replaces this watcher holds it
+                pid, layout_on, now_code = tm("display-message", "-p", "-t", target + ":", "#{pid}/#{%s}/#{%s}" % (
+                    dl.ENABLED, WATCH_CODE)).split("/")
+            except subprocess.CalledProcessError:
+                return  # the session or its server is gone
+            except (OSError, ValueError, subprocess.SubprocessError):
+                wait = 2
+                continue
+            if pid != str(server_pid) or layout_on == "1" or now_code != code or not load()[0]:
+                return
             with open(os.path.join(state, LAYOUT_LOCK), "a") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # held while the wake box grows a pane
                 except BlockingIOError:
                     continue
                 try:
-                    try:
-                        pid, _, layout_on = tm("display-message", "-p", "-t", target + ":",
-                                               "#{pid}/#{%s}" % dl.ENABLED).partition("/")
-                    except subprocess.CalledProcessError:
-                        return  # the session or its server is gone
-                    if pid != str(server_pid) or layout_on == "1" or not load()[0]:
-                        return
-                    fast = fast + 1 if keeper.run(apply) and fast < SETTLE_MAX else 0
+                    fast = fast + 1 if keeper.run(lambda now, layout: dl.set_split(target, now, layout)) \
+                        and fast < SETTLE_MAX else 0
                     if fast:
                         wait = SETTLE
                     outage = False
@@ -440,19 +492,43 @@ def watch(target, server_pid):
 
 
 def ensure(target):
-    """Start the watcher when nothing else keeps the split: the switch on, the adaptive layout off, none running."""
+    """Start the watcher when nothing else keeps the split: the switch on, the adaptive layout off, none running. One with
+    older code ends by itself once WATCH_CODE changes."""
     import fleet_desk_layout as dl
     if not load()[0]:
         return
     install_hooks()
     if dl.option(target, dl.ENABLED) == "1":
         return
+    code = dl.watch_code()
+    if dl.option(target, WATCH_CODE) != code:
+        tm("set-option", "-t", target, WATCH_CODE, code)
+        end = time.monotonic() + 5
+        while running() and time.monotonic() < end:
+            time.sleep(.05)
+    if not running():
+        dl.start_script(target, os.path.abspath(__file__), "watch")
+
+
+def restart(target):
+    """fleet watchers restart: the watcher of a fleet with the adaptive layout off ends, and a new one starts."""
+    tm("set-option", "-t", target, WATCH_CODE, "restart")
+    end = time.monotonic() + 5
+    while running():
+        if time.monotonic() > end:
+            return False
+        time.sleep(.05)
+    ensure(target)
+    return True
+
+
+def running():
     with open(os.path.join(owner.state_dir(), LOCK), "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
-    dl.start_script(target, os.path.abspath(__file__), "watch")
+            return True
+    return False
 
 
 def status():

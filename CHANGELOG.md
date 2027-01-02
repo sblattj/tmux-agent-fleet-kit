@@ -18,6 +18,7 @@
 
 - Zooming the terminal or switching to one of another size no longer moves the divider between ROUTE and DECIDE (fixes #1233). Put it where you want it, and that ratio comes back after every resize, a kit update and a tmux restart. The line between AUTH and ROUTE and the splits of the other desk windows are kept too.
   - Only your own drag or tmux resize keys change the ratio. Before, the adaptive layout put a divider you moved back within a second.
+  - `fleet watchers restart` also replaces the watcher that keeps the divider while the adaptive layout is off.
   - `fleet desks layout divider reset` goes back to half and half, `divider off` to the behaviour before this release, and `divider status` shows what is remembered.
   - The update starts it on a running fleet. No desk restarts.
 - Two test files failed in every run from 31 December 2026 on: their made-up calls had expired. A third, the browser tab tests, would have failed the same way from 15 January 2027 (fixes #1226). The tests only; the kit itself is unchanged.

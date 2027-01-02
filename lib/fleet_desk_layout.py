@@ -317,6 +317,7 @@ def ensure_watcher(target):
 FOCUS_ROW = "#{session_id}/#{window_id}/#{pane_id}/#{session_attached}|"
 FOCUS = "#{S:" + FOCUS_ROW + "}"
 DESK_NAMES = "|".join(name.lower() for name in ("ROUTE", "DECIDE", *OPTIONAL))
+DIVIDED_WINDOW = "#{P:#{?#{m/ri:^(" + "|".join((*divider.ORDER, BROWSER_JOBS)) + ")$,#{@fleet-desk}},1,}}"  # deskB, C too
 DESK_WINDOW = "#{P:#{?#{m/r:^(" + DESK_NAMES + ")$,#{@fleet-desk}},1,}}"
 
 
@@ -394,7 +395,8 @@ def batch(commands, target, snapshot, windows, geometry=None):
     """Validate once in the server, then apply the entire command list."""
     if not commands:
         return True
-    body = batch_script(commands)
+    body = batch_script([part for command in commands for part in (
+        [command, divider.own_mark(command[2])] if command[:2] == ["select-layout", "-t"] else [command])])
     windows = {window for window in windows if window}
     pattern = "|".join(sorted(windows))
     relevant = f"#{{m/r:^({pattern})$,#{{window_id}}}}"
@@ -403,11 +405,13 @@ def batch(commands, target, snapshot, windows, geometry=None):
                        if row and row.split("/")[1] in windows)
     guard = f"#{{==:{current},{expected}}}"
     if geometry:
-        window, width, height = geometry
+        window, width, height, *more = geometry
         target = window
         dimensions = f"#{{==:#{{window_width}}x#{{window_height}},{width}x{height}}}"
         zoom = "#{==:#{window_zoomed_flag},0}"
         guard = f"#{{&&:{guard},#{{&&:{dimensions},{zoom}}}}}"
+        for condition in more:
+            guard = f"#{{&&:{guard},{condition}}}"
     script = (script_line(["if-shell", "-F", "-t", target, guard]) +
               " {\n" + body + "} { display-message -p retry }\n")
     return "retry" not in tm("source-file", "-", stdin=script).splitlines()
@@ -697,8 +701,16 @@ def shown_desks(window, desks, zoom):
     return [name for name in OPTIONAL if desks.get(name) in usable]
 
 
-def reconcile(target, action, desk):
-    """True once the layout holds, "zoomed" when deskA is zoomed and nothing could move (#657), False when deferred."""
+def set_split(target, now, layout):
+    """One select-layout of LAYOUT, unless the window changed or a person moved a divider since the look NOW (#1233)."""
+    snapshot, _, _ = focus_snapshot(target)
+    return batch([["select-layout", "-t", now.window, layout]], target, snapshot, {now.window},
+                 (now.window, now.width, now.height, now.still()))
+
+
+def reconcile(target, action, desk, seen=None):
+    """True once the layout holds, "zoomed" when deskA is zoomed and nothing could move (#657), False when deferred.
+    SEEN is the watcher's look at deskA: nothing moves when a person moved a divider since (#1233)."""
     zoomed = False
     for attempt in range(4):
         desks = live_desks()
@@ -738,6 +750,8 @@ def reconcile(target, action, desk):
                 tm("set-option", "-t", target, ROUTE_SHOWN, "0" if shown else "1")
                 anchor = route if not shown else burn
         previous = plain_layout(previous)
+        if seen and not zoomed and window == seen.window and previous != seen.layout:
+            return False
         current = panes_in(window)
         wanted, body = plan(int(width), int(height), desks, set(requested) & desks.keys(), anchor,
                             split_ratios())
@@ -825,7 +839,8 @@ def reconcile(target, action, desk):
                 selected = focus[target][1]
             commands.append(["select-pane", "-t", selected if selected in wanted else decide])
         try:
-            if apply_moves(commands, target, snapshot, affected, recovery, (window, width, height)):
+            if apply_moves(commands, target, snapshot, affected, recovery,
+                           (window, width, height, *([seen.still()] if seen and window == seen.window else []))):
                 break
         except subprocess.CalledProcessError as err:
             if attempt or "index in use:" not in (err.stderr or ""):
@@ -1056,25 +1071,25 @@ def finish_disable(target, desks, prior):
 
 
 def deska_event(target, tracker):
-    """(what happened to DECIDE's window since the last look, its id); a divider the human moved is remembered (#1233)."""
+    """(what happened to DECIDE's window since the last look, the look); a divider the human moved is remembered (#1233)."""
     desks = live_desks()
     if "DECIDE" not in desks:
         return None, None
     now = divider.Look(fmt(desks["DECIDE"], divider.LOOK))
     if now.tree is None:
-        return None, now.window
+        return None, None
     event = tracker.step(now)
     if event == "human":
         names = {pane: name for name, pane in desks.items()}
         known, _ = burn_panes(target)
         if known:
             names[known] = "ROUTE"  # it stands in ROUTE's place (#644)
-        moved = divider.learned(tracker.was.tree, now.tree, names, (divider.COLUMNS, divider.COLUMN))
+        moved = divider.learned(tracker.base, now.tree, names, (divider.COLUMNS, divider.COLUMN))
         if moved:
             on, ratios = divider.load()
             ratios.update(moved)
             divider.save(on, ratios)
-    return event, now.window
+    return event, now
 
 
 def divider_cli(target, verb, adaptive):
@@ -1101,7 +1116,7 @@ def watch(target, state, server_pid):
     # One watcher per fleet session. It samples server state, so unrelated
     # events, overridable hooks and resize bursts never queue workers.
     focus = matching_loop("S", f"#{{&&:#{{session_attached}},{DESK_WINDOW}}}", FOCUS_ROW)
-    windows = matching_loop("W", DESK_WINDOW,
+    windows = matching_loop("W", DIVIDED_WINDOW,
                             "#{window_id}/#{window_layout}/#{window_zoomed_flag}/#{pane_id}"
                             "/#{P:#{pane_dead}}/#{" + divider.HUMAN + "}/#{" + divider.OTHER + "}/#{" +
                             divider.RESIZED + "}|")
@@ -1125,12 +1140,6 @@ def watch(target, state, server_pid):
         outage = False
         # Issue #1233: who moved deskA's divider since the last look, and the splits of every other desk window.
         tracker, keeper, settling, moving = divider.Tracker(), divider.Keeper(target), 0, False
-
-        def keep(now, layout):
-            snapshot, _, _ = focus_snapshot(target)
-            return batch([["select-layout", "-t", now.window, layout]], target, snapshot, {now.window},
-                         (now.window, now.width, now.height))
-
         while True:
             time.sleep(2 if outage else divider.SETTLE if settling else .5)
             with open(os.path.join(state, "desk-layout.lock"), "a") as lock:
@@ -1153,10 +1162,13 @@ def watch(target, state, server_pid):
                             browser += "/gone"
                     fingerprint = browser + "/" + fingerprint + "/" + divider.stamp()
                     changed = fingerprint != previous or outage
-                    event = None
-                    if (changed or settling or moving or keeper.due()) and divider.load()[0]:
-                        event, window = deska_event(target, tracker)
-                        busy = keeper.run(keep, skip=window)
+                    event = now = None
+                    kept = divider.load()[0]
+                    if not kept:  # what happens while it is off is nobody's move
+                        tracker, keeper = divider.Tracker(), divider.Keeper(target)
+                    if (changed or settling or moving or keeper.due()) and kept:
+                        event, now = deska_event(target, tracker)
+                        busy = keeper.run(lambda look, split: set_split(target, look, split), ("ROUTE", "DECIDE"))
                         # one fix for a burst of resizes, once the size stays put for a moment
                         settling = settling + 1 if (busy or event == "resized") and settling < divider.SETTLE_MAX else 0
                         moving = moving or event == "resized"
@@ -1168,7 +1180,7 @@ def watch(target, state, server_pid):
                     if event == "human":  # their hand may still be on it: lay out again once it rests
                         previous, moving = fingerprint, True
                         continue
-                    if (changed or moving) and reconcile(target, "refresh", None):
+                    if (changed or moving) and reconcile(target, "refresh", None, now):
                         previous, moving = fingerprint, False
                 except (OSError, ValueError, subprocess.SubprocessError) as err:
                     if not outage:
