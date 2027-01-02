@@ -8,7 +8,7 @@
   - AUTH's line now holds both in full, line breaks kept. Over 4000 characters together, a typed ask is refused and nothing is filed or sent. The kit's own askers pass `--auto` and are never refused for length.
   - The sign-in heads-up to DECIDE, and the notes of `end`, `resolve` and `wrong-account` to the asking lane, are whole too, with the same bound.
   - The log and every display keep the short line. `fleet auth log --id A5` shows the whole text.
-  - A token split over two lines is now refused as a secret.
+  - A token split over two lines (the end of one, the start of the next) is now refused as a secret.
 
 ## v1.0.56 (2027-01-01)
 

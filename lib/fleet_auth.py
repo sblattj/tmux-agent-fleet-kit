@@ -275,14 +275,14 @@ def parse_time(s):
 
 # ---------------------------------------------------------------- secrets
 
-_SECRET = None
+_LISTEN = None
 
 
 def is_secret(text):
-    global _SECRET
-    if _SECRET is None:
-        _SECRET = _load("fleet_listen").is_secret
-    return _SECRET(text or "")
+    global _LISTEN
+    if _LISTEN is None:
+        _LISTEN = _load("fleet_listen")
+    return _LISTEN.is_secret(text or "")
 
 
 def _clean(field, value, limit=300):
@@ -302,11 +302,21 @@ def _clean(field, value, limit=300):
 TEXT_MAX = 4000
 
 
+def _split_token(text):
+    """A token broken over two lines: the last word of a line glued to the first word of the next, only those two, so
+    the words around them neither hide the token nor join into one."""
+    lines = [w for w in ([x for x in ln.split() if x.strip(">|\\")] for ln in text.splitlines()) if w]
+    pairs = [a[-1].rstrip("\\") + b[0] for a, b in zip(lines, lines[1:])]
+    if pairs:
+        is_secret("")  # loads fleet_listen
+    return any(_LISTEN.is_token(p) for p in pairs)
+
+
 def _whole(field, value):
     """(line, whole) for text another lane reads. line is _clean's one short line, for the log's usual fields, every
     display and the renew checks; whole is the text with its line breaks, for the message."""
     v = str(value or "").strip()
-    if is_secret(v) or is_secret("".join(x.strip() for x in v.splitlines())):  # a token split over two lines
+    if _split_token(v):  # _clean below checks the text as one line, as before
         raise Refused("%s looks like a secret; a token, key or password never goes in the auth log or a message" % field)
     return _clean(field, fleet_inbox_text.UNSAFE.sub(" ", v)), "\n".join(v.splitlines())
 
@@ -326,6 +336,12 @@ def _keep(row, key, line, whole):
         row[key] = line
         if whole != line:
             row[key + "Full"] = whole
+
+
+def _one_line(text):
+    """All of a text on one line, " / " where its lines broke."""
+    lines = (fleet_inbox_text.UNSAFE.sub(" ", ln).strip() for ln in text.split("\n"))
+    return " / ".join(ln for ln in lines if ln)
 
 
 def _full(row, key):
@@ -560,7 +576,7 @@ def begin(what, for_lane="", match="", ask_id="", flow="password", site="", limi
             notes.append("WARN broke stale sign-in slot %s (%ds old)" % (slot.get("id"), age))
         rid = _next_id(rows)
         heads = "AUTH heads-up: sign-in %s, %s for %s, starting now (%s)%s" % (
-            rid, what_full, for_lane, "reuses a signed-in browser session" if flow == "session" else "fresh password sign-in",
+            rid, _one_line(what_full), for_lane, "reuses a signed-in browser session" if flow == "session" else "fresh password sign-in",
             ("; match %s on the prompt" % match) if match else "; any number to match shows in AUTH's pane")
         res, hint = _wake_decide(heads)  # raises before anything starts if the inbox can't be written
         if hint:
@@ -637,7 +653,7 @@ def end(rid, result, note="", site="", verified=None, cdp_base="", limit=0):
     if result not in RESULTS:
         raise Refused("--result must be one of %s" % ", ".join(RESULTS))
     note, note_full = _whole("note", note)
-    _fits(limit, "--note", note_full)
+    _fits(limit, "--note (sign-in %s still holds the slot)" % rid, note_full)
     site = _clean("site", site, 120)
     with _Locked():
         rows = read_log()

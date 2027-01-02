@@ -186,6 +186,23 @@ class TestSecret(Case):
         self.refused_unrepeated("the build token\n%s\n%s\nexpired" % (TOKEN[:12], TOKEN[12:]))
         self.refused_unrepeated("sso", why="use %s\r\n    %s" % (TOKEN[:12], TOKEN[12:]))
 
+    def test_split_token_with_words_around_it(self):
+        """Fake keys only the shape rules catch: nothing long and mixed enough for the random-string rule."""
+        for head, tail in (("AKIA" + "IOSFO", "DNN7EXAMPLE"), ("gh" + "p_a1b2c3d4", "e5f6a7b8c9d0e1f2g3h4")):
+            for text in ("key from the console\n%s\n%s" % (head, tail), "%s\n%s\nfrom the console" % (head, tail),
+                         "the key %s\n%s was shown" % (head, tail), "> %s\\\n> %s" % (head, tail)):
+                rc, out = self.fa("ask", "--what", text)
+                self.assertNotEqual(rc, 0, text + out)
+                self.assertNotIn(tail, out)
+                self.nothing_filed()
+
+    def test_ordinary_lists_are_not_secrets(self):
+        for text in ("1. Git host token: expired\n2. Do not delete the old grant",
+                     "The saved password is wrong\n* read only", "API key: expired\n3 lanes wait on it",
+                     "Lanes waiting:\nBuildBox\nReviewDesk\nWorker12\nDeployBot3\nRelayHost"):
+            self.ok("ask", "--what", text)
+        self.assertEqual(len(self.inbox()), 4)
+
     def test_over_the_bound_with_a_secret_repeats_nothing(self):
         """passes on base and branch."""
         self.refused_unrepeated(long_text(LIMIT + 10) + "\n" + TOKEN)
@@ -208,6 +225,11 @@ class TestDisplay(Case):
         self.assertEqual(len([ln for ln in status.split("\n") if "second" in ln]), 1, status)
         self.auth("begin", "--what", self.HOSTILE, "--for", "W1", "--ask", "A1")
         self.auth("number", "42")
+        status = self.ok("status")
+        self.assertNotRegex(status, "[\x0d\x1b\u202e\u2028]")
+        slot = [ln for ln in status.split("\n") if ln.startswith("slot")]
+        self.assertEqual(len(slot), 1, status)
+        self.assertLess(len(slot[0]), 500)
         page = json.loads(self.py("import json, os, types, fleet_ui_authbanner as b\n"
                                   "ctx = types.SimpleNamespace(path=lambda *p: os.path.join(%r, *p))\n"
                                   "print(json.dumps(b.auth(ctx)[1]))" % self.st))
@@ -223,7 +245,9 @@ class TestResultMessages(Case):
     def test_begin_heads_up_is_whole(self):
         what = long_text(900)
         self.auth("begin", "--what", what)
-        self.assertIn(what, self.inbox("DECIDE")[0])
+        heads = self.inbox("DECIDE")[0]
+        self.assertNotIn("\n", heads)
+        self.assertIn(" / ".join(x.strip() for x in what.split("\n") if x.strip()), heads)
 
     def test_end_resolve_and_wrong_account_notes_are_whole(self):
         note = long_text(900, last="NOTE END: use the second profile")
