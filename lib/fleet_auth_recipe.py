@@ -29,9 +29,10 @@ written out in words, or a secret with no label beside it that looks like a word
 write one.
 
 Finding: the name, service and aliases in any case, spacing and accents; a host that is exactly one in `hosts`, so a
-sibling host counts once it is listed; a whole name or host inside an ask's text, the longest name winning. Never by a
-similar name or a shared domain: two tenants of one provider share that. When --site is a host, a recipe that lists
-other hosts only is not offered. A service named like an everyday word (Box) is offered when a text uses the word.
+sibling host counts once it is listed; a name that is itself a host (dr.example) as it is written; a whole name or host
+inside an ask's text, the longest name winning. Never by a similar name or a shared domain: two tenants of one provider
+share that. When --site is a host, a recipe that lists other hosts only is not offered. A service named like an everyday
+word (Box) is offered when a text uses the word.
 
 Damage: each recipe is its own file, written to a temp file and renamed, under this folder's own lock. A file that can't
 be read is skipped with a WARN and moved to old/ by the next save of that name. ask, begin and end go on without
@@ -160,7 +161,7 @@ _PLAIN_NUMBER = re.compile(
     r"|(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])", re.I)
 _COUNT = re.compile(r"^\d{4}\D")
 _ERROR_CODE = re.compile(r"(?<!\w)0x[0-9a-f]{4,8}(?!\w)|(?<!\w)(?:error|status|reason)s?(?:\s+(?:codes?|numbers?|no\.?|id))?"
-                         r"\s*[:#]?\s*[A-Z]{1,5}-?\d{1,8}(?:-\d{1,6}){0,2}(?![\w-])", re.I)
+                         r"\s*[:#]?\s*(?![A-Z]-\d{6}(?!\d))[A-Z]{1,5}-?\d{1,8}(?:-\d{1,6}){0,2}(?![\w-])", re.I)
 _RUN = r"\d(?:[ .,_\u2013-]?\d){%s}"
 _DIGITS = re.compile(r"(?<!\w)" + _RUN % "5," + r"(?!\w)")
 _NEAR_CODE = re.compile(r"(?<!\w)(?:" + _CODE + r"\W{1,4}(?:[a-z]+\W{1,3}){0,2}|(?:sms|text|e?mail|message)\s*[:=#]\s*)"
@@ -171,6 +172,10 @@ _FAR = re.compile(r"(?<!\w)(?:(pass(?:word|phrase|code)?s?|pwd|pw)|" + _CODE + r
                   r"(?:(?<!\w)(?:is|was)(?:\s+now)?\s+|\s*[:=]\s*)[\"'`]?([^\s\"'`()]+)", re.I)
 _PHRASE = re.compile(r"(?<!\w)(?:pass(?:word|phrase|code)?s?|pwd|pw|secrets?|recovery(?:\s+\w+)?)\d?\s*[:=]\s*"
                      r"([\"'`])([^\"'`?]{4,})\1", re.I)
+# words that make the rest a remark on the box or the page, not the secret itself
+_REMARK = re.compile(r"(?<!\w)(?:items?|entry|entries|titles?|pages?|forms?|fields?|boxe?s?|labels?|headings?|changed|works?"
+                     r"|managers?|vaults?|fillers?|links?|buttons?|screens?|rules?|hints?|must|use|choose|another|characters"
+                     r"|try|click|sign|log|stay|forgot)(?!\w)", re.I)
 _CVV = re.compile(r"(?<!\w)(?:cvv|cvc|security code)\W{1,4}(?:is\s+)?\d{3}(?!\w)", re.I)
 _CODE_AFTER = re.compile(r"(?<!\w)" + _RUN % "3,7" + r"(?:\s*[(:=]?\s*|\s+as\s+(?:(?:the|a|my)\s+)?|\s+(?:is|was)\s+(?:the|my|a|our)\s+(?:\S+\s+){0,2})"
                          + _CODE + r"(?!\w)", re.I)
@@ -218,16 +223,18 @@ def _labelled(t):
             return what
         if _STRONG.search(sep) and lone and len(value) >= 4:
             return what
-        if code and lone and re.match(r"^(?:[A-Z]{4,10}|[A-Z]{4}-[A-Z]{4})$", value):
+        if code and lone and re.match(r"^(?:[A-Z]{5,10}|(?=[A-Z]*[B-DF-HJ-NP-TV-Z]{3})[A-Z]{4}|[A-Z]{4}-[A-Z]{4})$", value):
             return what
         if not code and re.match(r"^[A-Za-z]{16,}$", value) and not re.search(r"(?:tion|ties|ment|ness|ing)s?$", value):
             return what
     for m in _FAR.finditer(t):
         v = m.group(2).rstrip(".,;:!?")
+        if _REMARK.search(m.group()[:m.start(2) - m.start()]) or re.match(r"^(?:19|20)\d\d$", v):
+            continue
         if re.match(r"^\d{4,8}$", v) or m.group(1) and len(v) >= 5 and _has_both(v) and "." not in v \
                 and not re.match(r"^\d+-?[a-z]+$", v):
             return "a password, key or token" if m.group(1) else "a one-time or recovery code"
-    if any(not _ORDINARY & set(m.group(2).lower().split()) for m in _PHRASE.finditer(t)):
+    if any(not _ORDINARY & set(m.group(2).lower().split()) and not _REMARK.search(m.group(2)) for m in _PHRASE.finditer(t)):
         return "a password, key or token"
     return ""
 
@@ -260,7 +267,7 @@ def secret_kind(text, device=False):
     if A.is_secret(t):
         return "a token, key or password"
     t = _ERROR_CODE.sub(" . ", t)
-    t = re.sub(r"_(?=[A-Za-z]+\d?\s*(?::|=(?!>)))", " ", t)  # client_secret=... reads as a secret with its label
+    t = re.sub(r"_(?=(?:pass(?:word|phrase|code)?|pwd|pw|secret|pin)\d?\s*(?::|=(?!>)))", " ", t, flags=re.I)  # client_secret=... reads as a secret with its label
     if re.search(r"\botpauth(?:-migration)?://", t, re.I) or _SEED.search(t):
         return "a TOTP seed"
     if any(sum(_has_both(g) for g in re.split(r"[ -]", m.group())) >= 2 for m in _SEED_GROUPS.finditer(t)):
@@ -287,7 +294,8 @@ def secret_kind(text, device=False):
     kind = _labelled(n)
     if kind:
         return kind
-    if not device and any(_blob(m.group()) for m in _BLOB.finditer(t)):
+    if any(_blob(m.group()) for m in _BLOB.finditer(t)
+           if not device or len(m.group()) >= 16 and re.search(r"[a-z]", m.group())):
         return "a key or recovery code"
     if _EMAIL.search(t):
         return "a full email address (name the account by a label)"
@@ -692,8 +700,8 @@ def _keys(rid, r):
     return set(k for k in [key(rid), key(r["service"])] + [key(a) for a in r.get("alias", [])] if k)
 
 
-_LINK = re.compile(r"[a-z][a-z0-9+.-]*://(?:[^\s/@]*@)?([\w.-]+)\S*", re.I)
-_AT_HOST = re.compile(r"(?<![\w.@-])[\w.-]+@([\w-]+(?:\.[\w-]+)+):(?=[\w~/])\S*")  # git@host:path
+_LINK = re.compile(r"[a-z][a-z0-9+.-]*://(?:[^\s/?#@]*@)?([\w.-]+)[^\s,;()\"'`<>\[\]]*", re.I)
+_AT_HOST = re.compile(r"(?<![\w.@-])[\w.-]+@([\w-]+(?:\.[\w-]+)+):(?=[^\s,;]*[/~])[^\s,;]*")  # git@host:path
 _BARE_HOST = re.compile(r"(?<![\w@.-])[^\W_](?:[\w-]*\.)+[^\W\d_][\w-]+")
 
 

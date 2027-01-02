@@ -204,6 +204,7 @@ class Keep(RecipeCase):
     def test_a_model_number_is_a_device_not_a_secret(self):
         self.recipe("save", "Example Stream", "--device", "LG OLED65C1PUB")
         self.assertEqual(self.get()["device"], ["LG OLED65C1PUB"])
+        self.assertEqual(self.run_fa("recipe", "save", "Example Stream", "--device", "k3Jd92LmQx81" + "ZpTr")[0], 1)
 
     def test_purge_by_an_alias_is_refused(self):
         self.recipe("save", "New Name", "--alias", "Nick")
@@ -303,7 +304,7 @@ class Private(RecipeCase):
                      "client_secret=abcdefghijkl", "the password is now Rover99!", "password for tv: rover99",
                      "the password (tv) is Rover99!", "the pin for the tv is 4821", "enter 4829 as pin",
                      "password: 4829", "PIN 4829 times out after 5 min", "zip 90210 4111 1111 1111 1111",
-                     'Password: "my dog rover"', "the tv shows code KXPW", "login.example.com/signin?sid=abcdefgh"):
+                     'Password: "my dog rover"', "the tv shows code KXPW", "error code: G-482913", "login.example.com/signin?sid=abcdefgh"):
             with self.subTest(text=text):
                 rc, out = self.run_fa("recipe", "save", "Example Stream", "--note", text)
                 self.assertEqual(rc, 1, out)
@@ -336,7 +337,11 @@ class Private(RecipeCase):
                      "invalid_oauth2_client => the app was removed", "press Cmd+Option+Shift+4", "password: required",
                      "error 0xC004F074", "error CE-108255-1", "2FA: TOTP", "MFA: push", "security key: YubiKey",
                      "username -> password -> code", "recovery codes: printed", "press key F12", "code: voice",
-                     "the code is 10 minutes valid", "password for the tv is the saved one"):
+                     "the code is 10 minutes valid", "password for the tv is the saved one",
+                     "password vault item: example-tv2", "password page title: Office365",
+                     "the password form is OAuth2", "password last changed: 2026", "enter the CODE HERE",
+                     'password: "must be at least 8 characters"', 'password: "Use another way" link is under the form',
+                     "ERR_BAD_TOKEN: reinstall", "wrong_key: reinstall"):
             with self.subTest(text=text):
                 self.recipe("save", "Example Stream", "--note", text)
 
@@ -479,6 +484,14 @@ class Find(RecipeCase):
         self.assertEqual(len(glob.glob(self.dir + "/*.json")), before)
         self.assertEqual(len(self.get()["note"]), 3)
         self.assertIn("earlier", self.recipe("show", "Ex+ Tele", "--old"))
+
+    def test_an_address_in_a_link_and_text_joined_to_one(self):
+        self.recipe("save", "Corp", "--host", "corp.example")
+        self.assertEqual(self.find("open https://login.example.com?user=bob@corp.example now"), ["example-stream"])
+        self.assertEqual(self.find("bob@corp.example:he knows"), [])
+        self.assertEqual(self.find("open https://login.example.com/x,https://corp.example now"),
+                         ["corp", "example-stream"])
+        self.assertEqual(self.find("see https://login.other.test/x;Corp fails"), ["corp"])
 
     def test_a_service_named_like_a_host(self):
         self.recipe("save", "Monday.example", "--host", "auth.monday.example")
