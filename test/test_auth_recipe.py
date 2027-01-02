@@ -402,6 +402,7 @@ class Private(RecipeCase):
             self.assertEqual(self.holding(word), [], word)
         self.assertEqual(self.holding("recipe on file"), ["inbox/AUTH.jsonl"])
         status = self.ok("status", "--json", role="worker", name="W1") + self.ok("log", role="worker", name="W1")
+        status = status.replace(self.st, "STATE")  # the runner names its temp folder after this file
         for word in (MARK, "quokka", "recipe"):
             self.assertNotIn(word, status.lower())
 
@@ -724,7 +725,8 @@ class Robust(RecipeCase):
 
     def test_a_linked_recipes_folder_is_not_written_through(self):
         other = os.path.join(self.st, "other")
-        os.mkdir(other, 0o755)
+        os.mkdir(other)
+        os.chmod(other, 0o755)  # whatever the umask: the runner's is 077
         os.makedirs(os.path.dirname(self.dir))
         os.symlink(other, self.dir)
         self.assertEqual(self.run_fa("recipe", "save", "x", "--note", "y")[0], 1)
