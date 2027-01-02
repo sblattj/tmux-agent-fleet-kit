@@ -48,6 +48,7 @@ FAULTS = {
                   "def batch(commands, target, snapshot, windows, geometry=None):\n    geometry = None\n",
                   "        if seen and not zoomed and", "        if False and"),
     "no-drag": ("fleet_desk_layout.py", 'if event == "human" and', 'if False and'),
+    "endless-retry": ("fleet_desk_divider.py", "TRIES = 5 ", "TRIES = 10 ** 9 "),
     "keep-80": ("fleet_desk_layout.py", "if ratios is not None and width >= columns:", "if False:"),
 }
 fault = os.environ.get("DIVIDER_FAULT")
@@ -830,6 +831,95 @@ class Plain(Base):
         until("and hands back", self.watching)
 
 
+class Refusing(Base):
+    """A tmux that refuses every new split while the file REFUSE is there, and counts them in REFUSED."""
+    tries = 5
+    REFUSE, REFUSED = T + "/refuse", T + "/refused"
+
+    def setUp(self):
+        os.makedirs(T + "/tool", exist_ok=True)
+        for folder in os.environ["PATH"].split(":"):  # the program itself: a script in its place may look for the next tmux
+            real = os.path.join(folder, "tmux")
+            if os.access(real, os.X_OK):
+                with open(real, "rb") as f:
+                    if f.read(2) != b"#!":
+                        break
+        with open(T + "/tool/tmux", "w") as f:
+            f.write("""#!/bin/sh
+if [ -e '%s' ]; then
+  case " $* " in *" source-file "*)
+    text=$(cat)
+    case "$text" in *select-layout*) echo x >> '%s'; echo "refused by the test" >&2; exit 1 ;; esac
+    printf '%%s\\n' "$text" | '%s' "$@"
+    exit ;;
+  esac
+fi
+exec '%s' "$@"
+""" % (self.REFUSE, self.REFUSED, real, real))
+        os.chmod(T + "/tool/tmux", 0o755)
+        path = mock.patch.dict(os.environ, PATH=T + "/tool:" + os.environ["PATH"])
+        path.start()  # the server and its watcher find this tmux first
+        self.addCleanup(path.stop)
+        for name in (self.REFUSE, self.REFUSED):
+            self.addCleanup(lambda name=name: os.path.exists(name) and os.unlink(name))
+        super().setUp()
+
+    def refuse(self, on):
+        if on:
+            open(self.REFUSE, "w").close()
+        else:
+            os.unlink(self.REFUSE)
+
+    def refused(self):
+        try:
+            with open(self.REFUSED) as f:
+                return len(f.readlines())
+        except FileNotFoundError:
+            return 0
+
+    def given_up(self):
+        with open(os.environ["FLEET_STATE"] + "/desk-layout.log") as f:
+            return [line for line in f if "refused by the test" in line]
+
+    def test_a_split_tmux_refuses_is_given_up(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(client, 105)
+        self.rest()
+        part = self.width() / 175
+        self.refuse(True)
+        client.size(140, 50)
+        until("the tries", lambda: self.refused() >= self.tries)
+        self.rest(3)
+        self.assertEqual(self.tries, self.refused(), "tried without end")
+        self.assertEqual(1, len(self.given_up()), self.given_up())
+        self.assertIn("did not go through %d times" % self.tries, self.given_up()[0])
+        self.refuse(False)
+        left = self.width()
+        self.rest(2)
+        self.assertEqual(left, self.width(), "tried again with nothing new")
+        client.size(160, 50)  # a new size
+        until("size", lambda: self.columns() == 160)
+        self.rest()
+        self.near(159 * part, self.width(), "after a new size")
+        self.refuse(True)
+        before = self.refused()
+        self.drag(client, 5)  # a person's move, under ROUTE's least width: it has to be put at 20
+        until("the tries after a move", lambda: self.refused() >= before + self.tries)
+        self.rest(3)
+        self.assertEqual(before + self.tries, self.refused())
+        self.assertEqual(2, len(self.given_up()), self.given_up())
+        self.refuse(False)
+        self.drag(client, 6)
+        self.rest()
+        self.assertEqual(20, self.width(), "after a move")
+
+
+class RefusingPlain(Refusing):
+    adaptive = False
+
+
 class InfoPane(Base):
     """The one-time hook install and the info pane's check that a person typed (lib/fleet_info_pane_send.py)."""
 
@@ -964,6 +1054,37 @@ class Pure(unittest.TestCase):
         keeper.run(apply)
         self.assertEqual(2, len(calls))
         self.assertTrue(keeper.due())
+
+    def test_a_fix_that_never_goes_through_ends(self):
+        for how in ("an error", "a window that keeps changing"):
+            with self.subTest(how), mock.patch.object(dv, "note") as note:
+                names = {"%1": "WATCH", "%2": "LEARN"}
+                dv.save(True, {})
+                keeper, calls = dv.Keeper("$1"), []
+
+                def apply(now, layout):
+                    calls.append(layout)
+                    if how == "an error":
+                        raise subprocess.CalledProcessError(1, "tmux", stderr="no")
+                    return False
+
+                def passes(now, count=20):
+                    calls.clear()
+                    keeper.rows = lambda: {"@1": (now, names)}
+                    for _ in range(count):
+                        keeper.run(apply)
+                    return len(calls)
+                keeper.rows = lambda: {"@1": (self.look(177, 88), names)}
+                keeper.run(apply)
+                self.assertEqual((5, 1), (passes(self.look(121, 32, resized=1)), note.call_count))
+                self.assertFalse(keeper.due())
+                self.assertEqual((0, 1), (passes(self.look(121, 32, resized=1)), note.call_count))
+                self.assertEqual((5, 2), (passes(self.look(141, 42, resized=2)), note.call_count), "a new size")
+                self.assertEqual((5, 3), (passes(self.look(141, 5, 1, 2)), note.call_count), "a person's move")
+                dv.save(True, dict(dv.HALF))
+                self.assertEqual((5, 4), (passes(self.look(141, 5, 1, 2)), note.call_count), "divider reset")
+                names = {"%1": "WATCH", "%2": "AUTH"}
+                self.assertEqual((5, 5), (passes(self.look(141, 5, 1, 2)), note.call_count), "another desk")
 
     def test_auth_keeps_six_rows(self):
         desks = {"ROUTE": "%1", "DECIDE": "%2", "AUTH": "%3", "BROWSER-JOBS": "%4"}

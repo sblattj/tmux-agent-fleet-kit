@@ -12,6 +12,7 @@
   - Only your own drag or tmux resize keys change the ratio. Before, the adaptive layout put a divider you moved back within a second.
   - `fleet watchers restart` also replaces the watcher that keeps the divider while the adaptive layout is off.
   - `fleet desks layout divider reset` goes back to half and half, `divider off` to the behaviour before this release, and `divider status` shows what is remembered.
+  - A split that tmux refuses is tried five times and logged once. The next try comes after a new window size or a move of yours.
   - The update starts it on a running fleet. No desk restarts.
 
 ## v1.0.56 (2027-01-01)

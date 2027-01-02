@@ -708,6 +708,10 @@ def set_split(target, now, layout):
                  (now.window, now.width, now.height, now.still()))
 
 
+class SplitRefused(subprocess.CalledProcessError):
+    """tmux refused a layout that only splits deskA another way; no pane had to come or go (#1233)."""
+
+
 def reconcile(target, action, desk, seen=None):
     """True once the layout holds, "zoomed" when deskA is zoomed and nothing could move (#657), False when deferred.
     SEEN is the watcher's look at deskA: nothing moves when a person moved a divider since (#1233)."""
@@ -844,6 +848,8 @@ def reconcile(target, action, desk, seen=None):
                 break
         except subprocess.CalledProcessError as err:
             if attempt or "index in use:" not in (err.stderr or ""):
+                if {command[0] for command in commands} <= {"select-layout", "select-pane"}:
+                    raise SplitRefused(err.returncode, err.cmd, err.stdout, err.stderr) from err
                 raise
     else:
         note("desk layout deferred while the operator changed focus")
@@ -1141,6 +1147,7 @@ def watch(target, state, server_pid):
         outage = False
         # Issue #1233: who moved deskA's divider since the last look, and the splits of every other desk window.
         tracker, keeper, settling, moving = divider.Tracker(), divider.Keeper(target), 0, False
+        refused = None, 0  # the window's size and the person's last move at a split tmux refused, and how often it did
         while True:
             time.sleep(2 if outage else divider.SETTLE if settling else .5)
             with open(os.path.join(state, "desk-layout.lock"), "a") as lock:
@@ -1181,8 +1188,20 @@ def watch(target, state, server_pid):
                     if event == "human":  # their hand may still be on it: lay out again once it rests
                         previous, moving = fingerprint, True
                         continue
-                    if (changed or moving) and reconcile(target, "refresh", None, now):
-                        previous, moving = fingerprint, False
+                    if changed or moving:
+                        try:
+                            held = reconcile(target, "refresh", None, now)
+                            refused = None, 0
+                        except SplitRefused as err:
+                            if now is None:  # the divider is off: as it always was
+                                raise
+                            at = now.width, now.height, now.resized, now.human, divider.stamp()
+                            refused = at, refused[1] + 1 if at == refused[0] else 1
+                            if refused[1] == divider.TRIES:
+                                divider.gave_up(now.window, err)
+                            held, previous = refused[1] >= divider.TRIES, None
+                        if held:
+                            previous, moving = fingerprint, False
                 except (OSError, ValueError, subprocess.SubprocessError) as err:
                     if not outage:
                         note(getattr(err, "stderr", None) or str(err))

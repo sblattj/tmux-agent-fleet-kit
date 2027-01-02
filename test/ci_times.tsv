@@ -164,7 +164,7 @@ test_desk_tabs.py	6.0
 test_desk_wake_idle.sh	53.3
 test_desks_default.sh	100.5
 test_desks_inbox.sh	90.2
-test_desks_divider.py	335.0
+test_desks_divider.py	420.0
 test_desks_layout.sh	62.3
 test_desks_layout_attached.sh	106.8
 test_desks_layout_batch_order.sh	0.1

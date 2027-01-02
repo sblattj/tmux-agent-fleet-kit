@@ -42,6 +42,7 @@ DESK_COLS = {"DECIDE": 40}
 HAND = 10  # seconds a hand may rest on the divider; tmux does not say when the button goes up
 ROOM_MAX = 120  # a ROOM mark older than this was left by a process that died
 POLL, SETTLE, SETTLE_MAX = .5, .1, 20
+TRIES = 5  # how often a split tmux refuses is tried, until the window has a new size or a person moves a divider
 COLUMNS, COLUMN = "ROUTE|DECIDE", "AUTH/ROUTE"
 HALF = {COLUMNS: [1, 1], "WATCH|LEARN": [1, 1], COLUMN: [2, 3]}  # what `reset` puts in place
 # The desk a column or row is named after: the first of these in it.
@@ -379,15 +380,21 @@ class Tracker(object):
         return "human" if self.base and self.base.shape() == now.shape else "kit"
 
 
+def gave_up(window, why):
+    """The one log line of a split that tmux keeps refusing."""
+    note("divider: the split of %s did not go through %d times (%s); tried again after a new window size or a move by hand"
+         % (window, TRIES, (getattr(why, "stderr", None) or str(why)).strip()))
+
+
 class Keeper(object):
     """Keeps the splits of the desk windows."""
 
     def __init__(self, target):
         self.target = target
-        self.windows = {}  # id -> [tracker, the layout to scale from, what was set last, a fix is due, the desks' names]
+        # id -> [tracker, the layout to scale from, what was set last, a fix is due, the desks' names, fixes refused]
+        self.windows = {}
         self.stamp = None
         self.rooms = {}  # id -> when its ROOM mark was first seen
-        self.failing = False
 
     def rows(self):
         looks, names = {}, {}
@@ -401,7 +408,8 @@ class Keeper(object):
                 if len(names[w]) > 1 and set(names[w].values()) & set(ORDER)}
 
     def due(self):
-        """A fix still has to be made: tmux refused it, or the size never stayed put for long enough."""
+        """A fix still has to be made: tmux refused it fewer than TRIES times, or the size never stayed put for long
+        enough."""
         return any(mine[3] for mine in self.windows.values())
 
     def run(self, apply, skip=()):
@@ -411,13 +419,13 @@ class Keeper(object):
         if not on:
             return False
         stamp_now = stamp()
-        found, busy, failed = self.rows(), False, None
+        found, busy = self.rows(), False
         for gone in set(self.windows) - set(found):
             del self.windows[gone]
         if stamp_now != self.stamp:  # other ratios: every window is due until its own fix is made
             self.stamp = stamp_now
             for mine in self.windows.values():
-                mine[3] = True
+                mine[3], mine[5] = True, 0
         for window, (now, names) in found.items():
             if set(names.values()) & set(skip):
                 self.windows.pop(window, None)
@@ -425,12 +433,14 @@ class Keeper(object):
             since = self.rooms.setdefault(window, time.monotonic()) if now.room else self.rooms.pop(window, None)
             if now.tree is None or now.room and time.monotonic() - since < ROOM_MAX:
                 continue
-            mine = self.windows.setdefault(window, [Tracker(), None, None, False, names])
+            mine = self.windows.setdefault(window, [Tracker(), None, None, False, names, 0])
             if mine[4] != names:  # desks up names a pane only after its launch: only now is its ratio known
-                mine[3], mine[4] = True, names
+                mine[3], mine[4], mine[5] = True, names, 0
             event = mine[0].step(now)
             if event == "zoomed":
                 continue
+            if event in ("resized", "human", "shape"):
+                mine[5] = 0  # another size, a person's move or other panes: no longer the split tmux refused
             if event == "resized":
                 mine[3] = busy = True  # once the size stays put, one fix for the whole burst
                 continue
@@ -444,20 +454,23 @@ class Keeper(object):
                 continue
             if event in ("first", "shape") or (event == "kit" and now.layout != mine[2]):
                 mine[1], mine[3] = now.tree, True
+            if mine[5] >= TRIES:
+                mine[3] = False
             if not mine[3]:
                 continue
             layout = fit(mine[1], now.width, now.height, names, ratios)
             if layout and layout != now.layout:
-                mine[2] = layout
+                mine[2], why = layout, "the window or the focus kept changing"
                 try:
                     mine[3] = not apply(now, layout)
                 except (OSError, ValueError, subprocess.SubprocessError) as err:  # still due; the other windows go on
-                    failed = (getattr(err, "stderr", None) or str(err)).strip()
+                    why = err
+                mine[5] = mine[5] + 1 if mine[3] else 0
+                if mine[5] >= TRIES:
+                    mine[3] = False
+                    gave_up(window, why)
             else:
                 mine[3] = False
-        if failed and not self.failing:
-            note("divider: " + failed)
-        self.failing = bool(failed)
         return busy
 
 
