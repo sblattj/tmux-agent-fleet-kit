@@ -10,8 +10,16 @@
   - Not proven yet with a real send: that Messages finds a participant for a number it never talked to, and which service name it gives the new message. It counts as sent only when the message is there as a new iMessage row, sent and without an error.
   - Drafts to existing chats work as before. A draft to a new number from before the update needs a new card. No restart is needed.
 
+### Changed
+
+- ROUTE and DECIDE share the width half and half until you move the divider, on a terminal of 101 columns or more. Before, DECIDE always got at least 80 columns: at 107 wide the split was 26 and 80, now it is 53 and 53. Narrower terminals look as before.
+
 ### Fixed
 
+- Zooming the terminal or switching to one of another size no longer moves the divider between ROUTE and DECIDE (fixes #1233). Put it where you want it, and that ratio comes back after every resize, a kit update and a tmux restart. The line between AUTH and ROUTE and the splits of the other desk windows are kept too.
+  - Only your own drag or tmux resize keys change the ratio. Before, the adaptive layout put a divider you moved back within a second.
+  - `fleet desks layout divider reset` goes back to half and half, `divider off` to the behaviour before this release, and `divider status` shows what is remembered.
+  - The update starts it on a running fleet. No desk restarts.
 - Two test files failed in every run from 31 December 2026 on: their made-up calls had expired. A third, the browser tab tests, would have failed the same way from 15 January 2027 (fixes #1226). The tests only; the kit itself is unchanged.
 
 ## v1.0.54 (2026-12-31)

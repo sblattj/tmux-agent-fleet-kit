@@ -14,6 +14,8 @@
 #   fleet desks layout refresh   reconcile the adaptive layout
 #   fleet desks layout swap-route   with roles.toml deska_burn_pane = "on" (#644): ROUTE back in deskA and the burn pane
 #                                in its own window, or the other way round (tmux prefix R does the same)
+#   fleet desks layout divider status|reset|off|on   the divider between desks keeps its place over a resize (#1233):
+#                                what is remembered, back to half and half, and the switch (on by default)
 #   fleet desks layout disable   restore the previous desk layout (also FLEET_DESK_LAYOUT=0 fleet desks up)
 #   fleet desks status   one line per desk: live, stuck or down (its roster pane; parked when it was idle-parked: `parked
 #                        (roles.toml idle_park|cost mode idle_park|idle-parked): a message reopens it`),
@@ -266,6 +268,12 @@ if [ "${1:-}" = layout ]; then
   esac
   case $verb:$role:${3:-} in
     show::|hide::) usage ;;
+    divider:*:status|divider::on|divider::off|divider::reset|divider:route:on|divider:route:off|divider:route:reset) # issue #1233
+      shift
+      [ "$#" -eq 2 ] || usage
+      desk_layout "$@"
+      exit ;;
+    divider:?*:on|divider:?*:off|divider:?*:reset) die "role $role can't desks layout divider $3" ;;
     show::*|hide::*|show:route:*|hide:route:*|show:decide:*|hide:decide:*|    show:auth:AUTH|hide:auth:AUTH|show:inbox:INBOX|hide:inbox:INBOX|show:outbox:OUTBOX|hide:outbox:OUTBOX|    refresh::*|refresh:route:*|swap-route::|swap-route:route:|swap-route:decide:|disable::*|disable:route:*|enable::*|enable:route:*)
       shift
       if [ "$verb" = disable ] || [ "$verb" = enable ]; then
@@ -1217,6 +1225,9 @@ if [ "$adaptive" = 1 ] && [ "$layout_rollback_pending" = 0 ]; then
       echo "WARN desk layout not reapplied ($layout_why); fleet desks layout enable tries again"
   else desk_layout enable
   fi
+fi
+if [ "$adaptive" = 0 ] && [ "$dry" = 0 ]; then  # issue #1233: with the adaptive layout on, its own watcher does this
+  desk_layout divider ensure || echo "WARN the divider between desks is not kept over a resize; fleet desks up tries again"
 fi
 pn() { if unsure "$1" && ! running "$1"; then printf 'left down'; elif idle_parked "$1"; then printf parked; elif lane_paneless "$1"; then printf 'pid %s, no pane' "$(roster_get "$1" pid)"; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
 ob=; if live OUTBOX || idle_parked OUTBOX; then ob=" | OUTBOX=$(pn OUTBOX)"; fi  # shown once it runs (a desks line may leave it out)

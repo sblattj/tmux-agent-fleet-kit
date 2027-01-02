@@ -2,15 +2,18 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import logging
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
 
 import fleet_cred_env as cred_env
+import fleet_desk_divider as divider
 import fleet_pane_owner as owner
 import fleet_rows
 from fleet_tmux_keys import table_key
@@ -32,6 +35,7 @@ SUMMARY = "@fleet-desk-layout-summary"
 SAVED = "@fleet-desk-layout-saved-status"
 MIN_WIDTH = 80
 MIN_ROUTE_WIDTH = 20
+MIN_SPLIT_WIDTH = 40  # issue #1233: DECIDE's least width beside ROUTE while the divider is kept
 MIN_HEIGHT = 18
 POPUP_HEIGHT = 6
 # Issue #644: roles.toml deska_burn_pane = "on" puts the burn pane (`fleet burn-pane --watch 30`) where ROUTE sits in
@@ -135,8 +139,15 @@ def group(width, height, left, top, children, vertical=False):
     return f"{width}x{height},{left},{top}{start}{','.join(children)}{end}"
 
 
-def plan(width, height, desks, requested, left_pane=None):
-    """Return the desired pane order and serialized tmux geometry. LEFT_PANE takes ROUTE's cell (the burn pane, #644)."""
+def split_ratios():
+    """Issue #1233: {key: [a, b]} of the dividers the human moved ({}: half and half), or None with the switch off."""
+    on, ratios = divider.load()
+    return ratios if on else None
+
+
+def plan(width, height, desks, requested, left_pane=None, ratios=None):
+    """Return the desired pane order and serialized tmux geometry. LEFT_PANE takes ROUTE's cell (the burn pane, #644).
+    RATIOS (split_ratios) sets ROUTE | DECIDE and AUTH / ROUTE on a window wide enough for both (#1233)."""
     route, decide = left_pane or desks["ROUTE"], desks["DECIDE"]
     columns = MIN_WIDTH + MIN_ROUTE_WIDTH + 1
     needs_full_height = width >= MIN_WIDTH + 2 and MIN_HEIGHT <= height < MIN_HEIGHT + 2
@@ -147,6 +158,8 @@ def plan(width, height, desks, requested, left_pane=None):
         ], vertical=True)
 
     left = min((width - 1) // 2, max(1, width - 1 - MIN_WIDTH))
+    if ratios is not None and width >= columns:
+        left = divider.share(width - 1, ratios.get(divider.COLUMNS, [1, 1]), [MIN_ROUTE_WIDTH, MIN_SPLIT_WIDTH])[0]
     right = width - 1 - left
     x = left + 1
     order = [route, decide]
@@ -154,6 +167,12 @@ def plan(width, height, desks, requested, left_pane=None):
     right_body = cell(right, height, x, 0, decide)
     if width >= columns and height >= MIN_HEIGHT:
         auth_height = (height - 1) * 2 // 5 if "AUTH" in requested else 0
+        if auth_height and divider.COLUMN in (ratios or {}):
+            least = [POPUP_HEIGHT, POPUP_HEIGHT]
+            popup = POPUP_HEIGHT + 1 if BROWSER_JOBS in requested else 0
+            auth_height = divider.share(height - 1 - popup, ratios[divider.COLUMN], least)[0]
+            if popup and height - auth_height - 1 < 2 * popup - 1:  # the browser pane waits: AUTH and ROUTE have it all
+                auth_height = divider.share(height - 1, ratios[divider.COLUMN], least)[0]
         left_top = auth_height + 1 if auth_height else 0
         left_bottom = height
         left_cells = []
@@ -238,23 +257,61 @@ def watcher_running(state=None):
     return False
 
 
-def ensure_watcher(target):
-    state = owner.state_dir()
-    with open(os.path.join(state, "desk-layout.watch.lock"), "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
+WATCH_CODE = "@fleet-desk-layout-watch-code"
+
+
+def watch_code():
+    """Which code a watcher started now runs: an update replaces one that still runs the old (#1233)."""
+    digest = hashlib.sha256()
+    for path in (os.path.abspath(__file__), divider.__file__):
+        with open(path, "rb") as f:
+            digest.update(f.read())
+    return digest.hexdigest()[:12]
+
+
+def stop_old_watcher(target):
+    """True once the running watcher, which has older code, is gone. Only a pid whose command line names this watcher,
+    session and server is stopped (fleet_watchers.dl_holder)."""
+    try:
+        import fleet_watchers
+        pid = fleet_watchers.dl_holder(target, fmt(target, "#{pid}"))
+        if not pid:
+            return not watcher_running()
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except Exception as err:  # a reader that fails leaves the old watcher at work, as before
+        note(f"old desk layout watcher left running ({err}); fleet watchers restart replaces it")
+        return False
+    end = time.time() + 5
+    while watcher_running():
+        if time.time() > end:
+            note("old desk layout watcher still holds its lock; fleet watchers restart replaces it")
+            return False
+        time.sleep(.05)
+    return True
+
+
+def start_script(target, script, *args):
+    """Run SCRIPT ARGS TARGET SERVER-PID in the background, as a child of the tmux server."""
     env = {
-        "FLEET_STATE": state,
+        "FLEET_STATE": owner.state_dir(),
         "FLEET_TMUX_SOCKET": os.environ.get("FLEET_TMUX_SOCKET", ""),
         "FLEET_TMUX_SESSION": os.environ.get("FLEET_TMUX_SESSION", "fleet"),
     }
     server_pid = fmt(target, "#{pid}")
     # issue #923: run-shell hands the watcher the tmux server's env; drop a static credential (fleet_cred_env)
     command = shlex.join(["env", *cred_env.unset_args(), *(f"{k}={v}" for k, v in env.items()),
-                          sys.executable, os.path.abspath(__file__), "watch", target, server_pid])
+                          sys.executable, script, *args, target, server_pid])
     tm("run-shell", "-b", (command + " >/dev/null 2>&1 || :").replace("#", "##"))
+
+
+def ensure_watcher(target):
+    code = watch_code()
+    if watcher_running() and (option(target, WATCH_CODE) == code or not stop_old_watcher(target)):
+        return
+    tm("set-option", "-t", target, WATCH_CODE, code)
+    start_script(target, os.path.abspath(__file__), "watch")
 
 
 FOCUS_ROW = "#{session_id}/#{window_id}/#{pane_id}/#{session_attached}|"
@@ -682,7 +739,8 @@ def reconcile(target, action, desk):
                 anchor = route if not shown else burn
         previous = plain_layout(previous)
         current = panes_in(window)
-        wanted, body = plan(int(width), int(height), desks, set(requested) & desks.keys(), anchor)
+        wanted, body = plan(int(width), int(height), desks, set(requested) & desks.keys(), anchor,
+                            split_ratios())
         unrelated = set(current) - {desks[n] for n in ("ROUTE", "DECIDE", *OPTIONAL) if n in desks} - {burn_known}
         if unrelated:
             if option(target, "@fleet-desk-layout-extra-pane") != "1":
@@ -997,13 +1055,56 @@ def finish_disable(target, desks, prior):
     write_state("off")
 
 
+def deska_event(target, tracker):
+    """(what happened to DECIDE's window since the last look, its id); a divider the human moved is remembered (#1233)."""
+    desks = live_desks()
+    if "DECIDE" not in desks:
+        return None, None
+    now = divider.Look(fmt(desks["DECIDE"], divider.LOOK))
+    if now.tree is None:
+        return None, now.window
+    event = tracker.step(now)
+    if event == "human":
+        names = {pane: name for name, pane in desks.items()}
+        known, _ = burn_panes(target)
+        if known:
+            names[known] = "ROUTE"  # it stands in ROUTE's place (#644)
+        moved = divider.learned(tracker.was.tree, now.tree, names, (divider.COLUMNS, divider.COLUMN))
+        if moved:
+            on, ratios = divider.load()
+            ratios.update(moved)
+            divider.save(on, ratios)
+    return event, now.window
+
+
+def divider_cli(target, verb, adaptive):
+    """fleet desks layout divider status|on|off|reset, and ensure for desks up (#1233). Under the layout lock."""
+    on, ratios = divider.load()
+    if verb == "on":
+        divider.save(True, ratios)
+    elif verb == "off":
+        divider.save(False, ratios)
+        divider.remove_hooks()
+    elif verb == "reset":
+        divider.save(on, dict(divider.HALF))
+    if verb != "off":
+        divider.ensure(target)
+    if adaptive:
+        ensure_watcher(target)
+        if verb != "ensure" and reconcile(target, "refresh", None) == "zoomed":
+            print(ZOOM_DEFERRED)
+    if verb != "ensure":
+        print(divider.status())
+
+
 def watch(target, state, server_pid):
     # One watcher per fleet session. It samples server state, so unrelated
     # events, overridable hooks and resize bursts never queue workers.
     focus = matching_loop("S", f"#{{&&:#{{session_attached}},{DESK_WINDOW}}}", FOCUS_ROW)
     windows = matching_loop("W", DESK_WINDOW,
                             "#{window_id}/#{window_layout}/#{window_zoomed_flag}/#{pane_id}"
-                            "/#{P:#{pane_dead}}|")
+                            "/#{P:#{pane_dead}}/#{" + divider.HUMAN + "}/#{" + divider.OTHER + "}/#{" +
+                            divider.RESIZED + "}|")
     # A request can arrive and unzoom before the watcher samples either
     # zoom transition. Include request options so that pass still runs.
     requests = "/".join("#{" + REQUEST + name.lower() + "}" for name in OPTIONAL if name != BROWSER_JOBS)
@@ -1022,8 +1123,16 @@ def watch(target, state, server_pid):
             pass
         previous = None
         outage = False
+        # Issue #1233: who moved deskA's divider since the last look, and the splits of every other desk window.
+        tracker, keeper, settling, moving = divider.Tracker(), divider.Keeper(target), 0, False
+
+        def keep(now, layout):
+            snapshot, _, _ = focus_snapshot(target)
+            return batch([["select-layout", "-t", now.window, layout]], target, snapshot, {now.window},
+                         (now.window, now.width, now.height))
+
         while True:
-            time.sleep(2 if outage else .5)
+            time.sleep(2 if outage else divider.SETTLE if settling else .5)
             with open(os.path.join(state, "desk-layout.lock"), "a") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1042,9 +1151,25 @@ def watch(target, state, server_pid):
                             browser += "/" + fmt(browser, "#{pane_dead}")
                         except subprocess.CalledProcessError:
                             browser += "/gone"
-                    fingerprint = browser + "/" + fingerprint
-                    if (fingerprint != previous or outage) and reconcile(target, "refresh", None):
-                        previous = fingerprint
+                    fingerprint = browser + "/" + fingerprint + "/" + divider.stamp()
+                    changed = fingerprint != previous or outage
+                    event = None
+                    if (changed or settling or moving or keeper.due()) and divider.load()[0]:
+                        event, window = deska_event(target, tracker)
+                        busy = keeper.run(keep, skip=window)
+                        # one fix for a burst of resizes, once the size stays put for a moment
+                        settling = settling + 1 if (busy or event == "resized") and settling < divider.SETTLE_MAX else 0
+                        moving = moving or event == "resized"
+                        if settling:
+                            previous = None
+                            continue
+                    else:
+                        settling = 0
+                    if event == "human":  # their hand may still be on it: lay out again once it rests
+                        previous, moving = fingerprint, True
+                        continue
+                    if (changed or moving) and reconcile(target, "refresh", None):
+                        previous, moving = fingerprint, False
                 except (OSError, ValueError, subprocess.SubprocessError) as err:
                     if not outage:
                         note(getattr(err, "stderr", None) or str(err))
@@ -1081,12 +1206,14 @@ def reapply_line(before, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("enable", "disable", "show", "hide", "refresh", "watch", "place",
-                                           "swap-route", "saved"))
+                                           "swap-route", "saved", "divider"))
     parser.add_argument("value", nargs="?")
     parser.add_argument("index", nargs="?", type=int)
     args = parser.parse_args()
     desk = args.value if args.action in ("show", "hide") else None
     if (args.action in ("show", "hide") and (desk not in OPTIONAL or args.index is not None)
+            or args.action == "divider" and (args.value not in ("status", "on", "off", "reset", "ensure")
+                                             or args.index is not None)
             or args.action in ("place", "watch") and (not args.value or args.index is None)
             or args.action in ("disable", "enable", "refresh", "swap-route", "saved") and args.value):
         parser.error("unexpected arguments for " + args.action)
@@ -1094,6 +1221,9 @@ def main():
     state = owner.state_dir()
     if args.action == "saved":  # reads files only, never tmux (#674)
         print("%s\t%s" % saved())
+        return 0
+    if args.action == "divider" and args.value == "status":  # a file read too (#1233)
+        print(divider.status())
         return 0
     try:
         try:
@@ -1116,6 +1246,10 @@ def main():
                 install(target)
             elif args.action == "disable":
                 disable(target)
+                divider.ensure(target)
+                return 0
+            elif args.action == "divider":
+                divider_cli(target, args.value, enabled)
                 return 0
             elif args.action == "place":
                 place(target, args.value, args.index)
@@ -1123,6 +1257,7 @@ def main():
             elif not enabled:
                 raise ValueError("adaptive desk layout is off; fleet desks layout enable turns it on")
             ensure_watcher(target)
+            divider.ensure(target)
             if args.action == "swap-route":
                 write_state("on")
                 route_in = swap_route(target)

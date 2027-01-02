@@ -2917,6 +2917,21 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 - `fleet desks layout show|hide AUTH|INBOX|OUTBOX|BROWSER-JOBS`, `enable`, `refresh`, `swap-route`, `disable`. Roles: `route` and `decide` may show and hide
   any of the three desks, `auth`, `inbox` and `outbox` only their own; `enable`, `refresh` and `disable` are for `route` and a
   shell with no role. `BROWSER-JOBS` (the browser supervisor's pane) is for a shell with no role, and needs a live browser pane.
+- Divider (#1233, `lib/fleet_desk_divider.py`): `fleet desks layout divider status|on|off|reset` (`status` for everyone, the
+  rest for `route` and a shell with no role). `desk-divider.json` in the state dir is `{"keep": "on"|"off", "ratios":
+  {"ROUTE|DECIDE": [105, 70], "AUTH/ROUTE": [29, 20]}, "at": ...}`: the two sizes as the human left them, named after the
+  desks beside (`|`) or over (`/`) each other; the burn pane counts as ROUTE. Only a human's move writes `ratios`, and a
+  missing or bad file means on with nothing remembered. At 101 columns or more `plan()` splits ROUTE | DECIDE by it (half and
+  half without one, floors 20 and 40) and AUTH / ROUTE (2 : 3); under 101 the one-row view is unchanged.
+  Global hooks at index 1233 on `after-resize-pane`, `after-select-layout` and `window-resized` only count, in the window
+  options `@fleet-divider-human` (a mouse drag, or a resize key with the client in the prefix table),
+  `@fleet-divider-other` and `@fleet-divider-resized`. They are set when missing or changed (`@fleet-divider-hooks`), never
+  again after that, since each `set-hook` adds to the info pane's tamper mark. A layout change is the human's only when the
+  human count went up, and until one of the other two does. Nothing acts in a hook: the adaptive layout's watcher restores
+  deskA and the other desk windows, and with that layout off `fleet_desk_divider.py watch` does (lock
+  `desk-divider.watch.lock`). Both wait for the size to stay put for 0.1 s (at most 2 s), then set one layout; zoomed
+  windows and ones with `@fleet-wake-room` are left alone. `enable` replaces a layout watcher that runs older code
+  (`@fleet-desk-layout-watch-code`); no desk restarts.
 - Requests are tmux session options, cleared by `disable`. A requested pane shows once its desk is live and there is room; the
   status row reads `Shown: ... | Waiting: ...`. Hiding is `break-pane -d` into a `hidden-<name>` window.
 - Burn pane (#644): roles.toml top level `deska_burn_pane` = `off` (kit default) | `on`. Only a CLI entry (`enable`,

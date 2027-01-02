@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""The divider between desk panes stays where the human put it (issue #1233), on private tmux servers with real pty
+clients, mouse drags and keys included.
+
+    python3 test/test_desks_divider.py                 # every test
+    DIVIDER_FAULT=learn-any python3 test/...           # a planted fault (see FAULTS): the named tests must fail
+"""
+import fcntl
+import json
+import os
+import pty
+import random
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+T = os.path.realpath(tempfile.mkdtemp(prefix="divider."))
+for name in [n for n in os.environ if n.startswith("FLEET_")] + ["TMUX", "TMUX_PANE"]:
+    os.environ.pop(name, None)
+os.environ.update({"FLEET_STATE": T + "/state", "FLEET_CONFIG_DIR": T + "/config", "HOME": T + "/home",
+                   "FLEET_TMUX_SOCKET": "divider-%d" % os.getpid(), "FLEET_TMUX_SESSION": "dvd"})
+for name in ("state", "config", "home"):
+    os.makedirs(os.path.join(T, name))
+# a planted fault changes a copy of lib, never the tree
+LIB = os.path.join(ROOT, "lib")
+FAULTS = {
+    "learn-any": ("fleet_desk_divider.py", 'return "human" if self.armed else "kit"', 'return "human"'),
+    "write-back": ("fleet_desk_divider.py", "mine[2] = layout\n", "mine[2] = layout\n                mine[1] = parse(layout)\n"),
+    # two things keep a burst to one fix: the wait for the size to settle, and batch()'s check of the window's size
+    "no-settle": ("fleet_desk_layout.py", "                        if settling:\n", "                        if False:\n",
+                  "def batch(commands, target, snapshot, windows, geometry=None):\n",
+                  "def batch(commands, target, snapshot, windows, geometry=None):\n    geometry = None\n"),
+    "no-drag": ("fleet_desk_layout.py", 'if event == "human":\n        names', 'if False:\n        names'),
+    "keep-80": ("fleet_desk_layout.py", "if ratios is not None and width >= columns:", "if False:"),
+}
+fault = os.environ.get("DIVIDER_FAULT")
+if fault:
+    shutil.copytree(LIB, T + "/kit/lib")
+    os.symlink(os.path.join(ROOT, "bin"), T + "/kit/bin")
+    LIB = T + "/kit/lib"
+    name, *changes = FAULTS[fault]
+    with open(os.path.join(LIB, name)) as f:
+        text = f.read()
+    for old, new in zip(changes[::2], changes[1::2]):
+        assert text.count(old) == 1, "the planted fault no longer fits: " + fault
+        text = text.replace(old, new)
+    with open(os.path.join(LIB, name), "w") as f:
+        f.write(text)
+sys.path.insert(0, LIB)
+import fleet_desk_divider as dv  # noqa: E402
+import fleet_desk_layout as dl  # noqa: E402
+import fleet_info_pane_send as ips  # noqa: E402
+
+SOCKET = os.environ["FLEET_TMUX_SOCKET"]
+LIVE_SIZES = [(80, 24), (86, 29), (107, 34), (176, 56)]  # terminals one person really attaches from
+unittest.addModuleCleanup(shutil.rmtree, T, True)
+
+
+def tm(*args, check=True):
+    got = subprocess.run(["tmux", "-L", SOCKET, "-f", "/dev/null", *args], capture_output=True, text=True, timeout=20)
+    if check and got.returncode:
+        raise AssertionError("tmux %s: %s" % (args, got.stderr))
+    return got.stdout.strip()
+
+
+def until(what, probe, secs=15):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if probe():
+            return
+        time.sleep(.05)
+    raise AssertionError("not within %ss: %s (%s)" % (secs, what, tm("list-panes", "-s", "-t", "dvd", "-F",
+                                                                     "#{pane_id} #{@fleet-desk} #{window_layout}")))
+
+
+class Client:
+    def __init__(self, width, height):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.environ["TERM"] = "xterm-256color"
+            os.execvp("tmux", ["tmux", "-L", SOCKET, "attach-session", "-t", "dvd"])
+        self.size(width, height)
+        threading.Thread(target=self.drain, daemon=True).start()
+        until("client attached", lambda: str(self.pid) in tm("list-clients", "-F", "#{client_pid}").split())
+
+    def drain(self):
+        try:
+            while os.read(self.fd, 65536):
+                pass
+        except OSError:
+            pass
+
+    def size(self, width, height):
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
+    def send(self, data):
+        os.write(self.fd, data)
+
+    def press(self, x, y):
+        self.send(b"\x1b[<0;%d;%dM" % (x, y))
+
+    def move(self, x, y):
+        self.send(b"\x1b[<32;%d;%dM" % (x, y))
+
+    def release(self, x, y):
+        self.send(b"\x1b[<0;%d;%dm" % (x, y))
+
+    def close(self):
+        os.kill(self.pid, signal.SIGKILL)
+        os.waitpid(self.pid, 0)
+        os.close(self.fd)
+
+
+class Base(unittest.TestCase):
+    """Desk panes that run sleep, tagged as desks up tags them."""
+    adaptive = True
+
+    def setUp(self):
+        shutil.rmtree(os.environ["FLEET_STATE"], ignore_errors=True)
+        os.makedirs(os.environ["FLEET_STATE"])
+        self.addCleanup(self.stop)
+        self.clients = []
+        self.make()
+
+    def make(self):
+        tm("new-session", "-d", "-s", "dvd", "-n", "deskA", "-x", "177", "-y", "51",
+           self.script("ROUTE"))
+        tm("set-option", "-g", "mouse", "on")
+        tm("set-option", "-g", "status", "off")
+        self.route = tm("display-message", "-p", "-t", "dvd:", "#{pane_id}")
+        self.decide = tm("split-window", "-d", "-h", "-P", "-F", "#{pane_id}", "-l", "126", "-t", self.route,
+                         self.script("DECIDE"))
+        self.auth = tm("split-window", "-d", "-v", "-b", "-l", "20", "-P", "-F", "#{pane_id}", "-t", self.route,
+                       self.script("AUTH"))
+        for pane, desk in ((self.route, "route"), (self.decide, "decide"), (self.auth, "auth")):
+            tm("set-option", "-p", "-t", pane, "@fleet-desk", desk)
+        self.window = tm("display-message", "-p", "-t", self.decide, "#{window_id}")
+        self.target = tm("display-message", "-p", "-t", "dvd:", "#{session_id}")
+        self.roster()
+        if self.adaptive:
+            self.assertEqual({"ROUTE", "DECIDE", "AUTH"}, set(dl.live_desks()))
+            self.cli("enable")
+        else:
+            self.cli("divider", "ensure")
+        until("a watcher runs", self.watching)
+        self.rest()
+
+    def script(self, name):
+        """A desk's pane is known by its launch script (lib/fleet_pane_owner.py)."""
+        os.makedirs(os.environ["FLEET_STATE"] + "/launch", exist_ok=True)
+        path = "%s/launch/%s.sh" % (os.environ["FLEET_STATE"], name)
+        with open(path, "w") as f:
+            f.write("exec cat\n")
+        return "bash " + path
+
+    def roster(self):
+        rows = {}
+        for pane, desk in ((self.route, "ROUTE"), (self.decide, "DECIDE"), (self.auth, "AUTH")):
+            pid = tm("display-message", "-p", "-t", pane, "#{pane_pid}")
+            rows[desk] = {"pane": pane, "pid": int(pid), "panePid": int(pid), "role": desk.lower()}
+        with open(os.environ["FLEET_STATE"] + "/roster.json", "w") as f:
+            json.dump(rows, f)
+
+    def cli(self, *args):
+        got = subprocess.run([sys.executable, os.path.join(LIB, "fleet_desk_layout.py"), *args], capture_output=True,
+                             text=True, timeout=60)
+        self.assertEqual(0, got.returncode, got.stderr)
+        return got.stdout
+
+    def watching(self):
+        name = dl.WATCH_LOCK if self.adaptive else dv.LOCK
+        with open(os.path.join(os.environ["FLEET_STATE"], name), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+
+    def stop(self):
+        if os.environ.get("DIVIDER_LOG") and os.path.exists(os.environ["FLEET_STATE"] + "/desk-layout.log"):
+            with open(os.environ["FLEET_STATE"] + "/desk-layout.log") as f:
+                sys.stderr.write(f.read())
+            sys.stderr.write(tm("list-panes", "-s", "-F", "#{window_name} #{pane_id} #{@fleet-desk} #{window_layout}", check=False) + "\n")
+        for client in self.clients:
+            client.close()
+        subprocess.run(["tmux", "-L", SOCKET, "kill-server"], capture_output=True, timeout=20)
+        until_gone = time.monotonic() + 10
+        while (self.adaptive is not None and self.watching()) and time.monotonic() < until_gone:
+            time.sleep(.05)
+
+    def attach(self, width, height):
+        tm("set-option", "-wu", "-t", self.window, "window-size")  # resize-window sets it to manual on the window
+        client = Client(width, height)
+        self.clients.append(client)
+        return client
+
+    def width(self, pane=None):
+        return int(tm("display-message", "-p", "-t", pane or self.route, "#{pane_width}"))
+
+    def height(self, pane):
+        return int(tm("display-message", "-p", "-t", pane, "#{pane_height}"))
+
+    def window_height(self):
+        return int(tm("display-message", "-p", "-t", self.window, "#{window_height}"))
+
+    def columns(self):
+        return int(tm("display-message", "-p", "-t", self.window, "#{window_width}"))
+
+    def resize(self, width, height=50):
+        tm("resize-window", "-t", self.window, "-x", str(width), "-y", str(height))
+
+    def remembered(self):
+        return dv.load()[1]
+
+    def rest(self, quiet=1.3):
+        """Wait until the layout has been the same for longer than two looks of the watcher."""
+        last, since, end = None, time.monotonic(), time.monotonic() + 20
+        while time.monotonic() < end:
+            now = tm("display-message", "-p", "-t", self.window, "#{window_layout}") + dv.stamp()
+            if now != last:
+                last, since = now, time.monotonic()
+            elif time.monotonic() - since > quiet:
+                return
+            time.sleep(.05)
+        raise AssertionError("the layout never came to rest")
+
+    def drag(self, client, to, pause=.02, hold=0):
+        """Drag the divider right of ROUTE's column until it is TO columns wide."""
+        x = self.width() + 1  # the border's column, counted from 1
+        y = tm("display-message", "-p", "-t", self.decide, "#{pane_height}")
+        y = int(y) - 2
+        client.press(x, y)
+        time.sleep(.1)
+        step = 1 if to + 1 > x else -1
+        for at in range(x + step, to + 1 + step, step):
+            client.move(at, y)
+            time.sleep(pause)
+        time.sleep(hold)
+        client.release(to + 1, y)
+
+    def near(self, want, got, what=""):
+        self.assertLessEqual(abs(want - got), 1, "%s: wanted %s within one column, got %s" % (what, want, got))
+
+
+class Adaptive(Base):
+    def test_half_and_half_with_nothing_remembered(self):
+        for width in (176, 107, 101, 140, 107):
+            self.resize(width)
+            self.rest()
+            self.near((width - 1) / 2, self.width(), width)
+        self.assertEqual({}, self.remembered())
+
+    def test_a_drag_stays_and_holds_over_ten_sizes(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(client, 105)
+        self.rest()
+        self.assertEqual(105, self.width(), "the watcher put a drag back")
+        want = {dv.COLUMNS: [105, 70]}
+        self.assertEqual(want, self.remembered())
+        for width in (107, 176, 120, 101, 250, 133, 107, 199, 111, 176):
+            client.size(width, 50)
+            until("size %d" % width, lambda: self.columns() == width)
+            self.rest()
+            self.near((width - 1) * .6, self.width(), width)
+        self.assertEqual(105, self.width(), "drifted by rounding")
+        self.assertEqual(want, self.remembered())
+
+    def test_ten_sizes_in_a_row_with_no_wait(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(client, 60)
+        self.rest()
+        want = self.remembered()
+        self.assertEqual({dv.COLUMNS: [60, 115]}, want)
+        for _ in range(3):
+            for width in (107, 176, 120, 90, 250, 133, 60, 199, 111, 176):
+                client.size(width, 50)
+                time.sleep(.03)
+        until("the last size", lambda: self.columns() == 176)
+        self.rest()
+        self.assertEqual(60, self.width())
+        self.assertEqual(want, self.remembered())
+
+    def test_live_sizes_in_random_order_two_clients_taking_turns(self):
+        one, two = self.attach(176, 56), self.attach(107, 34)
+        one.send(b"x")
+        until("the big client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(one, 100)
+        self.rest()
+        want = self.remembered()
+        self.assertEqual({dv.COLUMNS: [100, 75]}, want)
+        rng = random.Random(1233)
+        sizes = LIVE_SIZES * 3
+        rng.shuffle(sizes)
+        for n, (width, height) in enumerate(sizes):
+            client = (one, two)[n % 2]
+            client.size(width, height)
+            client.send(b"x")  # the latest client is the one that typed last
+            until("size %d" % width, lambda: self.columns() == width)
+            if rng.random() < .5:
+                continue
+            self.rest()
+            if width < 101:
+                self.assertEqual((width, 1), (self.width(), self.height(self.route)), "the narrow view is as before")
+            else:
+                self.near((width - 1) * 100 / 175, self.width(), width)
+        for client, size in ((one, (176, 56)), (two, (107, 34))) * 6:  # faster than the watcher looks
+            client.size(*size)
+            client.send(b"x")
+            time.sleep(.1)
+        one.send(b"x")
+        until("the big client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.assertEqual(100, self.width())
+        self.assertEqual(want, self.remembered())
+
+    def test_the_last_of_two_drags_wins(self):
+        one, two = self.attach(176, 50), self.attach(120, 50)
+        one.send(b"x")
+        until("one's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(one, 100)
+        self.rest()
+        two.send(b"x")
+        until("two's size", lambda: self.columns() == 120)
+        self.rest()
+        self.near(119 * 100 / 175, self.width())
+        self.drag(two, 40)
+        self.rest()
+        self.assertEqual({dv.COLUMNS: [40, 79]}, self.remembered())
+        one.send(b"x")
+        until("one's size", lambda: self.columns() == 176)
+        self.rest()
+        self.near(175 * 40 / 119, self.width())
+
+    def test_a_slow_drag_is_not_fought(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(client, 120, pause=.06, hold=1.5)
+        self.assertEqual(120, self.width(), "snapped back while the button was down")
+        self.rest()
+        self.assertEqual(120, self.width())
+        self.assertEqual({dv.COLUMNS: [120, 55]}, self.remembered())
+
+    def test_past_the_floors(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(client, 165)
+        self.rest()
+        self.assertEqual(40, self.width(self.decide), "DECIDE keeps 40 columns")
+        self.drag(client, 90)
+        self.rest()
+        self.assertEqual(90, self.width())
+
+    def test_resize_keys_count(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        start = self.width()
+        client.send(b"\x02")
+        for _ in range(4):
+            time.sleep(.05)
+            client.send(b"\x1b[1;5D")  # C-Left repeats in the prefix table
+        self.rest()
+        self.assertEqual(start - 4, self.width())
+        self.assertEqual({dv.COLUMNS: [start - 4, 175 - start + 4]}, self.remembered())
+
+    def test_only_a_person_changes_it(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(client, 105)
+        self.rest()
+        want = self.remembered()
+
+        def lane():
+            tm("resize-pane", "-t", self.route, "-L", "9")
+
+        def zoom():
+            tm("resize-pane", "-Z", "-t", self.decide)
+            self.rest()
+            client.size(120, 50)
+            until("size", lambda: self.columns() == 120)
+            self.rest()
+            self.assertEqual("1", tm("display-message", "-p", "-t", self.window, "#{window_zoomed_flag}"))
+            client.size(176, 50)
+            until("size", lambda: self.columns() == 176)
+            tm("resize-pane", "-Z", "-t", self.decide)
+
+        def repair():
+            tm("select-layout", "-t", self.window, "even-horizontal")
+
+        def wake_box():
+            self.grow_and_put_back(self.route)
+
+        def comes_and_goes():
+            self.cli("show", "AUTH")
+            self.rest()
+            self.assertEqual(self.window, tm("display-message", "-p", "-t", self.auth, "#{window_id}"))
+            self.near(105, self.width(), "with AUTH shown")
+            self.cli("hide", "AUTH")
+
+        def desk_restart():
+            pane = tm("split-window", "-d", "-h", "-P", "-F", "#{pane_id}", "-t", self.decide,
+                      self.script("DECIDE"))
+            tm("set-option", "-p", "-t", pane, "@fleet-desk", "decide")
+            tm("kill-pane", "-t", self.decide)
+            self.decide = pane
+            self.roster()
+
+        for step in (lane, zoom, repair, wake_box, comes_and_goes, desk_restart):
+            with self.subTest(step.__name__):
+                step()
+                self.rest()
+                self.assertEqual(want, self.remembered())
+                self.assertEqual(105, self.width())
+
+    def grow_and_put_back(self, pane):
+        import fleet_mesh as mesh
+        import fleet_wake_box as wake
+        with mock_low(wake), wake.Room(mesh, pane, "a note") as why:
+            self.assertEqual("the pane shows no input box", why)  # it grew: a cat draws no box
+        return why
+
+    def test_auth_over_route(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.cli("show", "AUTH")
+        self.rest()
+        self.assertEqual(19, self.height(self.auth))
+        y = 20
+        client.press(10, y)
+        time.sleep(.1)
+        for at in range(y, 31):
+            client.move(10, at)
+            time.sleep(.03)
+        client.release(10, 30)
+        self.rest()
+        self.assertEqual(29, self.height(self.auth))
+        self.assertEqual({dv.COLUMN: [29, 19]}, self.remembered(), "only the divider that moved")
+        for height in (30, 56, 24, 50):
+            client.size(176, height)
+            until("height %d" % height, lambda: self.window_height() == height - 1)  # the status row takes one
+            self.rest()
+            self.near((height - 2) * 29 / 48, self.height(self.auth), height)
+        self.cli("hide", "AUTH")
+        self.cli("show", "AUTH")
+        self.rest()
+        self.assertEqual(29, self.height(self.auth))
+
+    def test_a_new_server_and_a_new_watcher(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(client, 105)
+        self.rest()
+        old = dl.watcher_running() and open(os.environ["FLEET_STATE"] + "/" + dl.WATCH_PID).read()
+        tm("set-option", "-t", self.target, dl.WATCH_CODE, "older")  # an update: the watcher runs the old code
+        self.cli("enable")
+        until("a new watcher", lambda: open(os.environ["FLEET_STATE"] + "/" + dl.WATCH_PID).read() != old)
+        again = open(os.environ["FLEET_STATE"] + "/" + dl.WATCH_PID).read()
+        self.cli("enable")
+        self.assertEqual(again, open(os.environ["FLEET_STATE"] + "/" + dl.WATCH_PID).read(), "replaced for nothing")
+        self.rest()
+        self.assertEqual(105, self.width())
+        self.stop()
+        self.clients = []
+        self.make()
+        self.assertNotEqual(105, self.width())  # the control: the new server's window is 177 wide
+        self.near(176 * .6, self.width())
+
+    def test_reset_off_and_on(self):
+        client = self.attach(107, 50)
+        until("the client's size", lambda: self.columns() == 107)
+        self.rest()
+        self.drag(client, 64)
+        self.rest()
+        self.assertIn("60% / 40%", self.cli("divider", "status"))
+        self.cli("divider", "reset")
+        self.rest()
+        self.assertEqual(53, self.width())
+        self.drag(client, 64)
+        self.rest()
+        self.cli("divider", "off")
+        self.rest()
+        self.assertEqual((26, 80), (self.width(), self.width(self.decide)), "off is what the kit did before")
+        self.assertNotIn("1233", tm("show-hooks", "-g"))
+        self.cli("divider", "on")
+        self.rest()
+        self.assertEqual(64, self.width())
+
+    def test_quiet(self):
+        """No key typed, focus and zoom left alone, and one fix for a burst."""
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        tm("select-pane", "-t", self.route)
+        screens = [tm("capture-pane", "-p", "-t", p) for p in (self.route, self.decide)]
+        before = int(tm("show-options", "-wqv", "-t", self.window, dv.OTHER) or 0)
+        for n in range(25):
+            client.size(110 + n * 3, 50)
+            time.sleep(.04)
+        until("the last size", lambda: self.columns() == 182)
+        self.rest()
+        # every layout the kit sets counts once in OTHER
+        self.assertEqual(1, int(tm("show-options", "-wqv", "-t", self.window, dv.OTHER)) - before, "fixes for one burst")
+        self.assertEqual(self.route, tm("display-message", "-p", "-t", self.window, "#{pane_id}"))
+        self.assertEqual("0", tm("display-message", "-p", "-t", self.window, "#{window_zoomed_flag}"))
+        self.assertEqual(screens, [tm("capture-pane", "-p", "-t", p) for p in (self.route, self.decide)])
+
+
+class mock_low(object):
+    """A pane of a fleet too big for the wake box to grow: let it grow any pane."""
+
+    def __init__(self, wake):
+        self.wake, self.rows = wake, wake.ROOM_ROWS
+
+    def __enter__(self):
+        os.environ["FLEET_WAKE_QUIET"] = "0"
+        self.min, self.wake.MIN_ROWS = self.wake.MIN_ROWS, 999
+
+    def __exit__(self, *exc):
+        self.wake.MIN_ROWS = self.min
+        os.environ.pop("FLEET_WAKE_QUIET", None)
+        return False
+
+
+class Plain(Base):
+    """The adaptive layout off: AUTH over ROUTE | DECIDE, and deskB, kept by a watcher of its own."""
+    adaptive = False
+
+    def test_the_split_before_the_resize_comes_back(self):
+        tm("resize-pane", "-t", self.route, "-x", "60")
+        self.rest()
+        layout = tm("display-message", "-p", "-t", self.window, "#{window_layout}")
+        for width, height in ((107, 50), (176, 30), (60, 50), (30, 12), (250, 50), (86, 29), (177, 51)):
+            self.resize(width, height)
+            self.rest()
+            if width >= 86:
+                self.near((width - 1) * 60 / 176, self.width(), width)
+            if width == 60:
+                self.assertEqual(20, self.width(), "a pane keeps 20 columns")
+        self.assertEqual(layout, tm("display-message", "-p", "-t", self.window, "#{window_layout}"))
+        self.assertEqual({}, self.remembered())
+
+    def test_drag_then_repair_then_resizes(self):
+        client = self.attach(176, 50)
+        until("the client's size", lambda: self.columns() == 176)
+        self.rest()
+        self.drag(client, 105)
+        self.rest()
+        want = self.remembered()
+        self.assertEqual({dv.COLUMNS: [105, 70]}, want)
+        tm("select-layout", "-t", self.window, "even-horizontal")
+        tm("resize-pane", "-t", self.route, "-R", "3")
+        self.rest()
+        tm("resize-pane", "-Z", "-t", self.decide)
+        self.rest()
+        tm("resize-pane", "-Z", "-t", self.decide)
+        for width in (107, 90, 176, 60, 120, 200, 101, 86, 133, 176):
+            client.size(width, 50)
+            time.sleep(.05)
+        until("the last size", lambda: self.columns() == 176)
+        self.rest()
+        self.assertEqual(want, self.remembered())
+
+    def test_desk_b(self):
+        watch = tm("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "dvd:", "-n", "deskB", "cat")
+        learn = tm("split-window", "-d", "-h", "-P", "-F", "#{pane_id}", "-t", watch, "cat")
+        inbox = tm("split-window", "-d", "-v", "-P", "-F", "#{pane_id}", "-t", learn, "cat")
+        for pane, desk in ((watch, "watch"), (learn, "learn"), (inbox, "inbox")):
+            tm("set-option", "-p", "-t", pane, "@fleet-desk", desk)
+        self.window = tm("display-message", "-p", "-t", watch, "#{window_id}")
+        self.resize(177, 51)
+        tm("resize-pane", "-t", watch, "-x", "60")
+        tm("resize-pane", "-t", learn, "-y", "30")
+        self.rest()
+        for width, height in ((107, 30), (200, 60), (177, 51)):
+            self.resize(width, height)
+            self.rest()
+            self.near((width - 1) * 60 / 176, self.width(watch), width)
+            self.near((height - 1) * 30 / 50, self.height(learn), height)
+        self.assertEqual((60, 30), (self.width(watch), self.height(learn)))
+
+    def test_off_ends_the_watcher_and_the_layout_takes_over(self):
+        self.cli("divider", "off")
+        until("the watcher ends", lambda: not self.watching())
+        self.cli("divider", "on")
+        until("it is back", self.watching)
+        self.cli("enable")
+        until("the adaptive layout takes over", lambda: not self.watching())
+        self.assertTrue(dl.watcher_running())
+        self.cli("disable")
+        until("and hands back", self.watching)
+
+
+class InfoPane(Base):
+    """The one-time hook install and the info pane's check that a person typed (lib/fleet_info_pane_send.py)."""
+
+    def mark(self):
+        return ips.mark_state(lambda *a: tm(*a, check=False), self.route)
+
+    def test_the_mark_only_ever_refuses(self):
+        dv.remove_hooks()
+        self.assertTrue(ips.install_hooks(lambda *a: tm(*a, check=False)))
+        idle = self.mark()
+        self.assertEqual((None, None), idle[1:])
+        self.cli("divider", "on")
+        during = self.mark()
+        # a turn whose keys were typed before the install and approved after it: the two marks differ, so it is refused
+        self.assertNotEqual(idle[0], during[0])
+        self.assertEqual((None, None), during[1:], "the pane goes on by itself: no red alert, no reopen")
+        with self.assertRaises(ips.Refused) as refused:
+            ips.require_keys(lambda *a: tm(*a, check=False), self.route, idle[0], time.time())
+        self.assertIn("type it again yourself", str(refused.exception))
+        # nothing that was refused before is let through after it
+        tm("send-keys", "-t", self.route, "x")
+        self.assertNotEqual(during[0], self.mark()[0], "typed by a command: still seen")
+        client = self.attach(176, 50)  # sets a window option itself
+        until("the client's size", lambda: self.columns() == 176)
+        typed = self.mark()
+        for again in (("divider", "ensure"), ("enable",), ("refresh",), ("divider", "on")):
+            self.cli(*again)
+        self.assertEqual(typed, self.mark(), "a second run sets no hook")
+        self.rest()
+        self.drag(client, 105)
+        self.rest()
+        self.assertEqual(typed, self.mark(), "neither a drag nor a resize touches the mark")
+        tm("set-option", "-p", "-t", self.route, ips.COUNTER, "0")
+        self.assertEqual("tamper", self.mark()[1], "a set key counter is still a red alert")
+
+    def test_the_humans_own_hooks_stay(self):
+        for name, _ in dv.HOOKS:
+            tm("set-hook", "-g", name + "[0]", "set-option -g @mine 1")
+        self.cli("divider", "off")
+        self.cli("divider", "on")
+        for name, _ in dv.HOOKS:
+            lines = tm("show-hooks", "-g", name)
+            self.assertIn("[0] set-option -g @mine 1", lines)
+            self.assertIn("[%d] " % dv.HOOK_INDEX, lines)
+
+
+class Pure(unittest.TestCase):
+    def test_share(self):
+        for total in range(2, 300):
+            for weights in ([1, 1], [105, 70], [1, 9], [3, 4, 5]):
+                got = dv.share(total, weights, [20] * len(weights)) if total >= len(weights) else None
+                self.assertEqual(total, sum(got) if got else total)
+                if got:
+                    self.assertGreaterEqual(min(got), min(20, total // len(weights)))
+        self.assertIsNone(dv.share(1, [1, 1], [1, 1]))
+
+    def test_fit_gives_the_same_layout_back(self):
+        for body in ("177x51,0,0{88x51,0,0[88x20,0,0,2,88x30,0,21,0],88x51,89,0,1}", "80x24,0,0,3",
+                     "90x40,0,0[90x6,0,0,1,90x26,0,7,2,90x6,0,34,3]"):
+            layout = dl.checksum(body)
+            tree = dv.parse(layout)
+            self.assertEqual(layout, dv.fit(tree, tree.w, tree.h, {}, {}))
+
+    def test_a_bad_file_is_on_with_nothing(self):
+        for text in ("", "[]", "{", '{"ratios": 3}', '{"ratios": {"a": [0, 1]}}', '{"ratios": {"a": "xy"}}'):
+            with open(dv.path(), "w") as f:
+                f.write(text)
+            self.assertEqual((True, {}), dv.load(), text)
+        os.unlink(dv.path())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
